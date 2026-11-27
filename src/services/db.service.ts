@@ -12,12 +12,13 @@ import { widenCheckConstraint } from "./db-widen-check-constraint.ts";
 import { backfillScheduleCreators } from "./schedule-creator-backfill.ts";
 import { applyPpmTasksSchema, applyPpmTasksSnoozeSchema } from "./ppm-tasks/ppm-tasks-schema.ts";
 import { applyPeerConnectionsSchema } from "./peer-connections/peer-connections-schema.ts";
+import { applyOrgSchema } from "./org/org-schema.ts";
 
 const log = createLogger("db");
 const proxyLog = createLogger("proxy");
 // Must equal the last `PRAGMA user_version` below: the pre-migration snapshot is skipped for
 // any database already at this version, so a stale value silently drops that backup.
-export const CURRENT_SCHEMA_VERSION = 83;
+export const CURRENT_SCHEMA_VERSION = 84;
 
 let db: Database | null = null;
 let dbProfile: string | null = null;
@@ -1741,6 +1742,13 @@ export function runMigrations(database: Database): void {
     // transports. Only adds tables (`peer-connections/peer-connections-schema.ts`).
     applyPeerConnectionsSchema(database);
     database.exec(`PRAGMA user_version = 83;`);
+  }
+
+  if (current < 84) {
+    // The agent org chart (`src/services/org/`): members, departments, layered rules and their
+    // history. Only adds tables; nothing existing is read or changed.
+    applyOrgSchema(database);
+    database.exec(`PRAGMA user_version = 84;`);
   }
 }
 

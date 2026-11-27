@@ -13,6 +13,7 @@ import type { PPMBotConfig } from "../types/config.ts";
 import { getAssistantSettings, writeAssistantPermissionMode, writeAssistantSettingsTools } from "./assistant/assistant-settings.service.ts";
 import { readVoiceSettings, updateVoiceSettings, voiceMessagesEnabled } from "./voice-message/voice-settings.ts";
 import { rememberedApprovals } from "./remembered-approvals/remembered-approvals.service.ts";
+import { orgEnabledChoice, setOrgEnabled } from "./org/org-settings.ts";
 import {
   answerFromSwitches, FEATURE_INTRO_SKIP_WINDOW_MS, FEATURE_INTROS, featureIntroById, MAX_FEATURE_INTRO_SKIPS, switchesForAnswer,
   type FeatureIntro, type FeatureIntroAnswer, type FeatureIntroSetting, type FeatureIntroState, type FeatureIntroStates, type FeatureIntrosView,
@@ -100,6 +101,10 @@ function answerFromSetting(setting: FeatureIntroSetting): FeatureIntroAnswer | n
       const on = (configService.get("clawbot") as Partial<PPMBotConfig> | undefined)?.card_desk;
       return on === true ? "on" : on === false ? "off" : null;
     }
+    case "agent_org": {
+      const enabled = orgEnabledChoice();
+      return enabled === true ? "on" : enabled === false ? "off" : null;
+    }
   }
 }
 
@@ -135,6 +140,9 @@ function writeSettingAnswer(setting: FeatureIntroSetting, answer: FeatureIntroAn
       void import("./assistant-telegram/assistant-telegram.service.ts")
         .then(({ assistantTelegramBridge }) => assistantTelegramBridge.refreshCardDesk())
         .catch((e) => log.warn(`card desk not refreshed: ${(e as Error).message}`));
+      return;
+    case "agent_org":
+      setOrgEnabled(answer === "on");
       return;
   }
 }

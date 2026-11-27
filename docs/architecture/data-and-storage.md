@@ -309,6 +309,37 @@ address (`isPublicHttpsUrl`), so a self-hosted Jira on an intranet name stays pl
 
 ---
 
+## Agent org chart store
+
+Which chats hold a lasting role in a project's team (agents), whom each reports to, and the
+project's departments, kept in `ppm.db`. Off until the user turns it on (`agent_org.enabled`, asked
+once by the tour's new-features step, `agent-org-2026-11`); while off, every write is refused with
+409 and nothing else in PPM reads the tables. The PPM Assistant is the implicit root and has no row;
+a project's manager chat comes from `manager_chats` and may also hold a member row for a title and
+icon; chats an org chat created (`spawned_by`) are shown under it, never as members.
+
+**Where things are.** Tables: migration 84, `src/services/org/org-schema.ts` (only adds tables):
+`org_members` (one row per agent, keyed by session id), `org_departments` (one live name per
+project), and `org_rules` + `org_rules_history`, the layered rules store, created now and filled
+by the rules work that follows. Shapes and limits: `src/shared/org.ts`. Rows: `org-db.ts`. Writes:
+`org.service.ts`. The read: `org-view.ts`. Routes: `/api/org` (`src/server/routes/org.ts`).
+
+**Who may report to whom.** A superior is an agent of the same project, that project's manager
+chat, or an Assistant session; a project's manager reports only to the Assistant; a chain that
+comes back round to the agent is refused. No superior means the project's manager, else the
+Assistant. A department's head is an agent of the project or its manager. Archiving or removing an
+agent, or deleting its chat, moves whoever reported to it up to its own superior and clears the
+departments it led; deleting a chat runs even while the feature is off. Session ids are stored as
+given and followed through `migrated_to` on read.
+
+**The read.** `GET /api/org` (`?project=` for one) answers each project with a manager, an agent or
+a department: the manager, departments, members (active first, each with `reportsTo` resolved),
+and up to 20 newest child chats per org chat with `childCounts`. Every chat carries its live
+`state` (`needs` when a card waits on the user, else `working` mid-turn, else `idle`), session
+schedule count and current task, the open task naming it as working session, read in one SQL query
+over every alias (`ppm-tasks-working-session.ts`). Writes announce `org:changed` with project names
+on `/ws/global`; views read the chart again.
+
 ## Browser cache layer
 
 The chat startup path (see [New chat preparation](ai-chat-and-providers.md#new-chat-preparation))

@@ -31,6 +31,8 @@ const DEDICATED: readonly { pattern: string; where: string }[] = [
   { pattern: "projects", where: "`ppm projects`" },
   // Approving without a card is the user's to turn on, on a screen: never from a command an AI can run.
   { pattern: "remembered_approvals", where: "PPM's Settings → Approvals" },
+  // Agents act on their own across a project: turning the team on is the user's, on a screen.
+  { pattern: "agent_org", where: "PPM's new-features step, or `PUT /api/org/settings` from PPM's own screens" },
 ];
 
 export const EXPOSURE_CONFIG_KEYS: readonly string[] = [

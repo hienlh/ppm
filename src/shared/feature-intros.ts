@@ -41,10 +41,11 @@ export interface FeatureIntro {
  * asked only once voice messages are on (it means nothing without them).
  * `assistant_settings_tools`: `assistant.settings_tools`. `remembered_approvals`: `remembered_approvals.enabled`.
  * `web_browser`: `web_browser.enabled`. `telegram_card_desk`: `clawbot.card_desk`.
+ * `agent_org`: `agent_org.enabled`.
  */
 export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
-  | "web_browser" | "telegram_card_desk";
+  | "web_browser" | "telegram_card_desk" | "agent_org";
 
 export const FEATURE_INTROS: readonly FeatureIntro[] = [
   {
@@ -150,6 +151,16 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
       + "bottom. Switch it in Settings → PPM Assistant → Sessions & Telegram.",
     tools: [],
     setting: "telegram_card_desk",
+    since: "2026-11",
+  },
+  {
+    id: "agent-org-2026-11",
+    title: "Your team of agents",
+    body: "Give a chat a lasting job — QL Mail, QL Review PR — with a title, an icon and someone it reports to, and "
+      + "see every project's agents, departments and the chats they started as one org chart. Agents an AI proposes "
+      + "always wait for your approval. It stays off until you choose.",
+    tools: [],
+    setting: "agent_org",
     since: "2026-11",
   },
 ];

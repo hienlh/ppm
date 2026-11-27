@@ -112,6 +112,11 @@ export interface PpmConfig {
    */
   remembered_approvals?: { enabled?: boolean };
   /**
+   * The agent org chart (`services/org/`): off until the user turns it on. The team itself lives
+   * in `org_members` and `org_departments`; this is only the switch.
+   */
+  agent_org?: { enabled?: boolean };
+  /**
    * Voice messages: on/off, review before send, and the word lists. Read through
    * `readVoiceSettings` (`services/voice-message/voice-settings.ts`), which validates the shape.
    */

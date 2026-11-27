@@ -352,6 +352,13 @@ class ChatService {
     } catch (e) {
       log.warn(`session=${sessionId} could not drop its Assistant roles: ${(e as Error).message}`);
     }
+    // It is no agent any more, and whoever reported to it moves up a level.
+    try {
+      const { orgService } = await import("./org/org.service.ts");
+      orgService.forgetSession(sessionId);
+    } catch (e) {
+      log.warn(`session=${sessionId} could not leave the org chart: ${(e as Error).message}`);
+    }
   }
 
   /**

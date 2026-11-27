@@ -79,13 +79,13 @@ function FeatureIntroStep({ intro, position, total }: { intro: FeatureIntro; pos
     <Button variant="ghost" className="w-full min-h-11 mt-1" disabled={busy} onClick={() => void later(intro.id)}>Later</Button>
     {/* Deciding there is answering, so this hides the part without counting a skip. A feature that
         is one setting is changed where that setting lives, not among the tools. */}
-    <Button variant="link" className="w-full min-h-11 text-xs" onClick={() => {
+    {settingsLink && <Button variant="link" className="w-full min-h-11 text-xs" onClick={() => {
       hide();
       if (settingsLink.assistantTab) useAssistantSettingsTab.getState().setTab(settingsLink.assistantTab);
       openSettings(settingsLink.category);
     }}>
       {settingsLink.label}
-    </Button>
+    </Button>}
   </div>;
 }
 
