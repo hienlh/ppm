@@ -73,7 +73,11 @@ export interface OrgMember {
   projectName: string;
   title: string;
   icon: OrgIcon;
-  /** The superior chosen for this agent; null reports to the project's manager, else the Assistant. */
+  /**
+   * The superior chosen for this agent; null reports to the project's manager, else the Assistant.
+   * Ignored for the project's manager chat, which always reports to the Assistant (a chat can be
+   * made manager after it joined under someone): read `reportsTo`, never walk this field raw.
+   */
   superiorSessionId: string | null;
   departmentId: string | null;
   createdByKind: OrgCreatedByKind;

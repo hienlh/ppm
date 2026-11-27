@@ -156,6 +156,10 @@ export function buildOrgView(env: OrgViewEnv, filter?: { project?: string }): Or
   const reportsTo = (member: OrgMemberRow, k: string, active: Set<string>): OrgReportsTo => {
     const manager = managers.get(k)?.sessionId ?? null;
     const chosen = member.superiorSessionId ? env.resolve(member.superiorSessionId) : null;
+    // The manager reports only to the Assistant, whatever its row kept from before it was manager.
+    if (member.sessionId === manager) {
+      return { kind: "assistant", sessionId: chosen && env.isAssistantSession(chosen) ? chosen : assistantId };
+    }
     if (chosen && chosen !== member.sessionId) {
       if (active.has(chosen)) return { kind: "member", sessionId: chosen };
       if (chosen === manager) return { kind: "manager", sessionId: chosen };
@@ -190,7 +194,8 @@ export function buildOrgView(env: OrgViewEnv, filter?: { project?: string }): Or
         reportsTo: reportsTo(m, k, active),
       };
     });
-    const parents = [...(manager ? [manager.sessionId] : []), ...mine.map((m) => m.sessionId)];
+    // A manager holding a member row is one parent, not two.
+    const parents = [...new Set([...(manager ? [manager.sessionId] : []), ...mine.map((m) => m.sessionId)])];
     const children: OrgChildChat[] = [];
     const childCounts: Record<string, number> = {};
     for (const parent of parents) {

@@ -125,6 +125,22 @@ describe("whom an agent reports to", () => {
     expect(view.members[0]).toMatchObject({ sessionId: manager, icon: "users", reportsTo: { kind: "assistant", sessionId: main } });
   });
 
+  it("a chat made manager after joining under an agent reports to the Assistant, and its children appear once", () => {
+    const o = org();
+    main = `assistant-${crypto.randomUUID()}`;
+    const lead = chat();
+    o.addMember({ project: A.name, sessionId: lead, title: "QL Review" });
+    const later = chat();
+    o.addMember({ project: A.name, sessionId: later, title: "QL alpha", superiorSessionId: lead });
+    managers = [{ projectKey: projectKey(A.path), sessionId: later, providerId: "claude" }];
+    const child = chat();
+    children.set(later, [child]);
+    const view = buildOrgView(env()).projects[0]!;
+    expect(view.members.find((m) => m.sessionId === later)?.reportsTo).toEqual({ kind: "assistant", sessionId: main });
+    expect(view.children.map((c) => c.sessionId)).toEqual([child]);
+    expect(view.childCounts).toEqual({ [later]: 1 });
+  });
+
   it("names a renamed chat by its new id", () => {
     const o = org();
     const old = chat();

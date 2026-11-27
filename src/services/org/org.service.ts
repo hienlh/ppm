@@ -26,7 +26,7 @@ import {
 import {
   clearOrgDepartmentHeads, countActiveOrgDepartments, countActiveOrgMembers, deleteOrgDepartmentRow, deleteOrgMemberRow,
   findOrgDepartmentByName, getOrgDepartmentRow, getOrgMemberRow, insertOrgDepartmentRow, insertOrgMemberRow,
-  listOrgMemberRows, patchOrgDepartmentRow, patchOrgMemberRow, repointOrgSuperiors,
+  listOrgDepartmentRows, listOrgMemberRows, patchOrgDepartmentRow, patchOrgMemberRow, repointOrgSuperiors,
   type OrgDepartmentRow, type OrgMemberPatch, type OrgMemberRow,
 } from "./org-db.ts";
 import { createOrgChecks, OrgError, type OrgEnv } from "./org-checks.ts";
@@ -99,15 +99,21 @@ export function createOrgService(env: OrgEnv = realEnv) {
   const { project, nameForKey, memberOf, requireMember, title, icon, checkSuperior, checkDepartment, checkHead } = createOrgChecks(env);
 
   /**
-   * Takes a chat out of the chart's links: whoever reported to it reports to its own superior (or
-   * the default when it had none or is not a member), and departments it led lose their head.
-   * Runs in the caller's transaction.
+   * Takes a chat out of the chart's links: whoever reported to it moves up to its superior when
+   * that is another live agent of the project, and otherwise to no explicit superior — which reads
+   * as the project's manager, else the Assistant, so a later manager picks them up. Departments it
+   * led lose their head. Runs in the caller's transaction.
    */
   function unlinkChat(ids: string[], member: OrgMemberRow | null, now: number): void {
-    const to = member?.superiorSessionId ?? null;
-    repointOrgSuperiors(ids, to && ids.includes(to) ? null : to, now);
+    const up = member?.superiorSessionId ? env.resolve(member.superiorSessionId) : null;
+    const upRow = up && !ids.includes(up) ? memberOf(up) : null;
+    const to = upRow && upRow.archivedAt === null && upRow.projectKey === member!.projectKey ? up : null;
+    repointOrgSuperiors(ids, to, now);
     clearOrgDepartmentHeads(ids);
   }
+
+  /** Whether the row is the project's current manager, whose reports and departments stay put. */
+  const isCurrentManager = (row: OrgMemberRow) => env.managerOf(row.projectKey) === env.resolve(row.sessionId);
 
   return {
     nameForKey,
@@ -173,8 +179,9 @@ export function createOrgService(env: OrgEnv = realEnv) {
       if (row.archivedAt !== null) return row;
       const ids = env.aliases(row.sessionId);
       const now = env.now();
+      // Archiving the manager's own title row leaves its team where it is: it is still the manager.
       getDb().transaction(() => {
-        unlinkChat(ids, row, now);
+        if (!isCurrentManager(row)) unlinkChat(ids, row, now);
         patchOrgMemberRow(row.sessionId, { archivedAt: now }, now);
       })();
       env.changed([nameForKey(row.projectKey)]);
@@ -215,8 +222,9 @@ export function createOrgService(env: OrgEnv = realEnv) {
       const row = requireMember(sessionId);
       const ids = env.aliases(row.sessionId);
       const now = env.now();
+      // Removing the manager's own title row only drops the title: it is still the manager.
       getDb().transaction(() => {
-        unlinkChat(ids, row, now);
+        if (!isCurrentManager(row)) unlinkChat(ids, row, now);
         deleteOrgMemberRow(row.sessionId);
       })();
       env.changed([nameForKey(row.projectKey)]);
@@ -275,9 +283,16 @@ export function createOrgService(env: OrgEnv = realEnv) {
       return true;
     },
 
+    /** Whether the chat holds an agent row, archived or not: such a chat is kept by clean-ups. */
+    isMember(sessionId: string): boolean {
+      return memberOf(sessionId) !== null;
+    },
+
     /**
-     * A deleted chat leaves the chart: its member row goes, anyone it led reports to its own
-     * superior, and departments it headed lose their head. Runs whether or not the feature is on.
+     * A deleted chat leaves the chart: its member row goes, anyone it led moves up (see
+     * `unlinkChat`), and departments it headed lose their head. A deleted manager is already gone
+     * from `manager_chats` here, so its reports fall back to no explicit superior. Runs whether or
+     * not the feature is on.
      */
     forgetSession(sessionId: string): void {
       const ids = env.aliases(sessionId);
@@ -286,6 +301,7 @@ export function createOrgService(env: OrgEnv = realEnv) {
       const touched = new Set<string>();
       if (row) touched.add(row.projectKey);
       for (const m of listOrgMemberRows()) if (m.superiorSessionId && ids.includes(m.superiorSessionId)) touched.add(m.projectKey);
+      for (const d of listOrgDepartmentRows()) if (d.headSessionId && ids.includes(d.headSessionId)) touched.add(d.projectKey);
       getDb().transaction(() => {
         unlinkChat(ids, row, now);
         if (row) deleteOrgMemberRow(row.sessionId);

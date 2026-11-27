@@ -85,14 +85,17 @@ export function createOrgChecks(env: OrgEnv) {
     if (superior === member) throw new OrgError("An agent cannot report to itself");
     if (env.isAssistantSession(superior)) return superior;
     if (isManager) throw new OrgError("A project's manager chat reports only to the PPM Assistant");
-    if (superior === env.managerOf(key)) return superior;
+    const manager = env.managerOf(key);
+    // The manager reports to the Assistant whatever its own row says (a chat can become manager
+    // after it joined under someone), so every chain ends there.
+    if (superior === manager) return superior;
     const row = memberOf(superior);
     if (!row || row.archivedAt !== null || row.projectKey !== key) {
       throw new OrgError("A superior must be an agent of the same project, its manager chat or the PPM Assistant");
     }
     // Walk up from the new superior: reaching the member means the chain would loop.
     let next: string | null = row.superiorSessionId ? env.resolve(row.superiorSessionId) : null;
-    for (let i = 0; next && i < MAX_CHAIN; i++) {
+    for (let i = 0; next && next !== manager && i < MAX_CHAIN; i++) {
       if (next === member) throw new OrgError("That would make the agent report to one of its own reports");
       const up = memberOf(next);
       next = up?.superiorSessionId ? env.resolve(up.superiorSessionId) : null;

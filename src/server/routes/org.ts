@@ -6,6 +6,7 @@ import { buildOrgView, liveOrgViewEnv } from "../../services/org/org-view.ts";
 import { setOrgEnabled } from "../../services/org/org-settings.ts";
 import { announceOrgChanged } from "../../services/org/org-announce.ts";
 import { readJsonObject as readBody } from "./assistant-manager-route-helpers.ts";
+import { providerRegistry } from "../../providers/registry.ts";
 
 /**
  * The agent org chart (`/api/org…`), behind PPM's auth. `GET /` is the whole chart (or one
@@ -60,6 +61,10 @@ orgRoutes.post("/members", async (c) => {
   const department = optionalId(body, "departmentId");
   if (!superior.ok) return c.json(err("superiorSessionId is not a session id"), 400);
   if (!department.ok) return c.json(err("departmentId is not an id"), 400);
+  // Only stored when PPM recorded no provider for the chat, so it must name one PPM has.
+  if (body.providerId !== undefined && (typeof body.providerId !== "string" || !providerRegistry.get(body.providerId))) {
+    return c.json(err("providerId is not a provider PPM knows"), 400);
+  }
   try {
     const member = orgService.addMember({
       project: body.project,

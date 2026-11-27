@@ -49,6 +49,7 @@ import { setSessionTag, bulkSetSessionTag, getTagById } from "../../services/tag
 import { recordBranch, resolveVersionGroup, hasChildren, deleteBranchesFor } from "../../services/session-branch.service.ts";
 import { listProjectSessions, searchProjectChats } from "../../services/chat-session-queries.service.ts";
 import { managerChats } from "../../services/assistant-managers/manager-chats.service.ts";
+import { orgService } from "../../services/org/org.service.ts";
 import { antigravitySessionOutsideProject, historyProviderFor, readSessionHistory } from "../../services/chat-history-read.service.ts";
 import { parseHistoryPageQuery } from "./chat-history-page.ts";
 import { ok, err } from "../../types/api.ts";
@@ -351,10 +352,10 @@ chatRoutes.delete("/sessions", async (c) => {
     const pinnedIds = getPinnedSessionIds();
     // A chat with a turn in flight is in use, however old it is.
     const runningIds = new Set((chatControl()?.listLive() ?? []).filter((s) => s.running).map((s) => s.sessionId));
-    // Like a pinned chat, the project's manager is kept: a clean-up must not end its role.
+    // Like a pinned chat, the project's manager and its agents are kept: a clean-up must not end a role.
     const toDelete = allSessions.filter((s) =>
       new Date(s.createdAt) < cutoff && !pinnedIds.has(s.id) && !hasChildren(s.id) && !managerChats.isManagerChat(s.id)
-      && !runningIds.has(s.id),
+      && !orgService.isMember(s.id) && !runningIds.has(s.id),
     );
 
     let deleted = 0;

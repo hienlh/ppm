@@ -184,6 +184,17 @@ describe("whom an agent may report to", () => {
     expect(o.addMember({ project: A.name, sessionId: manager, title: "QL alpha", superiorSessionId: assistant }).superiorSessionId).toBe(assistant);
   });
 
+  it("never loops through a chat made manager after it joined under one of its reports", () => {
+    const o = org();
+    const y = agent(o);
+    const x = agent(o, A, y);
+    managers.set(projectKey(A.path), x);
+    // X's own row still names Y, but the manager reports to the Assistant: Y may report to X.
+    expect(o.updateMember(y, { superiorSessionId: x }).superiorSessionId).toBe(x);
+    // And X, as manager, still may not name Y.
+    expect(() => o.updateMember(x, { superiorSessionId: y })).toThrow("only to the PPM Assistant");
+  });
+
   it("follows a chat a provider renamed, on both ends", () => {
     const o = org();
     const old = agent(o);
@@ -241,6 +252,50 @@ describe("archiving, removing and deleting", () => {
     expect(archived.archivedAt).not.toBeNull();
     expect(getOrgMemberRow([low])?.superiorSessionId).toBe(top);
     expect(o.updateDepartment(dept.id, {}).headSessionId).toBeNull();
+  });
+
+  it("removing or archiving the manager's own title row leaves its team and departments alone", () => {
+    const o = org();
+    const manager = chat();
+    managers.set(projectKey(A.path), manager);
+    const assistant = `assistant-${crypto.randomUUID()}`;
+    assistants.add(assistant);
+    o.addMember({ project: A.name, sessionId: manager, title: "QL alpha", superiorSessionId: assistant });
+    const low = agent(o, A, manager);
+    const dept = o.addDepartment({ project: A.name, name: "Ops", headSessionId: manager });
+    o.archiveMember(manager);
+    o.removeMember(manager);
+    expect(getOrgMemberRow([low])?.superiorSessionId).toBe(manager);
+    expect(o.updateDepartment(dept.id, {}).headSessionId).toBe(manager);
+  });
+
+  it("moves reports up only to a live agent; an Assistant or manager superior becomes the default", () => {
+    const o = org();
+    const assistant = `assistant-${crypto.randomUUID()}`;
+    assistants.add(assistant);
+    const mid = agent(o, A, assistant);
+    const low = agent(o, A, mid);
+    o.removeMember(mid);
+    expect(getOrgMemberRow([low])?.superiorSessionId).toBeNull();
+  });
+
+  it("a deleted chat that only headed a department is announced", () => {
+    const o = org();
+    const manager = chat();
+    managers.set(projectKey(A.path), manager);
+    o.addDepartment({ project: A.name, name: "Ops", headSessionId: manager });
+    changes = [];
+    o.forgetSession(manager);
+    expect(changes).toEqual([[A.name]]);
+  });
+
+  it("knows which chats hold an agent row, archived ones too", () => {
+    const o = org();
+    const id = agent(o);
+    expect(o.isMember(id)).toBe(true);
+    o.archiveMember(id);
+    expect(o.isMember(id)).toBe(true);
+    expect(o.isMember(chat())).toBe(false);
   });
 
   it("restoring brings the agent back, dropping a superior that is no longer valid", () => {

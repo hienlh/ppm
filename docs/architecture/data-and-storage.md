@@ -325,12 +325,17 @@ by the rules work that follows. Shapes and limits: `src/shared/org.ts`. Rows: `o
 `org.service.ts`. The read: `org-view.ts`. Routes: `/api/org` (`src/server/routes/org.ts`).
 
 **Who may report to whom.** A superior is an agent of the same project, that project's manager
-chat, or an Assistant session; a project's manager reports only to the Assistant; a chain that
-comes back round to the agent is refused. No superior means the project's manager, else the
-Assistant. A department's head is an agent of the project or its manager. Archiving or removing an
-agent, or deleting its chat, moves whoever reported to it up to its own superior and clears the
-departments it led; deleting a chat runs even while the feature is off. Session ids are stored as
-given and followed through `migrated_to` on read.
+chat, or an Assistant session; a chain that comes back round to the agent is refused. A project's
+manager reports only to the Assistant, whatever its member row says: a chat can be made manager
+after it joined under one of its future reports, so every chain stops at the manager and nothing
+should walk `superior_session_id` raw (`reportsTo` in the read is the resolved answer). No superior
+means the project's manager, else the Assistant. A department's head is an agent of the project or
+its manager. Archiving or removing an agent, or deleting its chat, moves whoever reported to it up
+to its superior when that is another live agent, else to no explicit superior, and clears the
+departments it led; the manager's own title row is the exception, since it is still the manager.
+Deleting a chat runs even while the feature is off, and the bulk "delete old chats" clean-up keeps
+agents, archived ones included. Session ids are stored as given and followed through
+`migrated_to` on read.
 
 **The read.** `GET /api/org` (`?project=` for one) answers each project with a manager, an agent or
 a department: the manager, departments, members (active first, each with `reportsTo` resolved),
