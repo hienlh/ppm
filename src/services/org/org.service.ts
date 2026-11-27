@@ -13,7 +13,6 @@
  * Writes are refused while the feature is off; forgetting a deleted chat is not, since the row
  * must go whatever the switch says.
  */
-import { basename } from "node:path";
 import {
   getDb, getSessionDesignSlug, getSessionProjectPath, getSessionProvider, resolveMigratedSession, sessionIdAliases,
 } from "../db.service.ts";
@@ -22,8 +21,7 @@ import { projectKey } from "../project-name-for-path.ts";
 import { isAssistantSession } from "../assistant/assistant-session.ts";
 import { createLogger } from "../logger.ts";
 import {
-  cleanOrgLabel, isOrgIcon, ORG_DEFAULT_ICON, ORG_DEPARTMENT_NAME_MAX, ORG_MAX_DEPARTMENTS_PER_PROJECT,
-  ORG_MAX_MEMBERS_PER_PROJECT, ORG_TITLE_MAX, type OrgCreatedByKind, type OrgIcon,
+  cleanOrgLabel, ORG_DEPARTMENT_NAME_MAX, ORG_MAX_DEPARTMENTS_PER_PROJECT, ORG_MAX_MEMBERS_PER_PROJECT, type OrgCreatedByKind,
 } from "../../shared/org.ts";
 import {
   clearOrgDepartmentHeads, countActiveOrgDepartments, countActiveOrgMembers, deleteOrgDepartmentRow, deleteOrgMemberRow,
@@ -31,40 +29,12 @@ import {
   listOrgMemberRows, patchOrgDepartmentRow, patchOrgMemberRow, repointOrgSuperiors,
   type OrgDepartmentRow, type OrgMemberPatch, type OrgMemberRow,
 } from "./org-db.ts";
+import { createOrgChecks, OrgError, type OrgEnv } from "./org-checks.ts";
 import { isOrgEnabled } from "./org-settings.ts";
 
+export { OrgError, type OrgEnv, type OrgProject } from "./org-checks.ts";
+
 const log = createLogger("org");
-
-/** How far a superior chain is walked looking for a cycle; deeper than any real team. */
-const MAX_CHAIN = 32;
-
-export class OrgError extends Error {
-  constructor(message: string, readonly status: 400 | 404 | 409 = 400) {
-    super(message);
-  }
-}
-
-export interface OrgProject {
-  name: string;
-  path: string;
-  key: string;
-}
-
-/** What the service needs from the rest of PPM; tests pass their own. */
-export interface OrgEnv {
-  enabled(): boolean;
-  projects(): Array<{ name: string; path: string }>;
-  /** The project's manager chat, canonical, or null. */
-  managerOf(projectKey: string): string | null;
-  isAssistantSession(sessionId: string): boolean;
-  /** Where and on what the chat runs, as PPM recorded it; null fields where nothing is recorded. */
-  sessionFacts(sessionId: string): { projectPath: string | null; providerId: string | null; designSlug: string | null };
-  resolve(sessionId: string): string;
-  aliases(sessionId: string): string[];
-  changed(projectNames: string[]): void;
-  now(): number;
-  newId(): string;
-}
 
 const realEnv: OrgEnv = {
   enabled: isOrgEnabled,
@@ -126,81 +96,7 @@ export function createOrgService(env: OrgEnv = realEnv) {
     if (!env.enabled()) throw new OrgError("The agent org chart is turned off", 409);
   }
 
-  function project(name: string): OrgProject {
-    const found = env.projects().find((p) => p.name === name);
-    if (!found) throw new OrgError(`No project named "${name}"`, 404);
-    return { name: found.name, path: found.path, key: projectKey(found.path) };
-  }
-
-  /** The name the chart shows for a project key: the registered project's, else its folder's. */
-  function nameForKey(key: string): string {
-    return env.projects().find((p) => projectKey(p.path) === key)?.name ?? basename(key);
-  }
-
-  function memberOf(sessionId: string): OrgMemberRow | null {
-    return getOrgMemberRow(env.aliases(sessionId));
-  }
-
-  function requireMember(sessionId: string): OrgMemberRow {
-    const row = memberOf(sessionId);
-    if (!row) throw new OrgError("That chat is not an agent", 404);
-    return row;
-  }
-
-  function title(value: unknown): string {
-    const text = cleanOrgLabel(value, ORG_TITLE_MAX);
-    if (!text) throw new OrgError(`A title is required, one line of at most ${ORG_TITLE_MAX} characters`);
-    return text;
-  }
-
-  function icon(value: unknown): OrgIcon {
-    if (value === undefined || value === null) return ORG_DEFAULT_ICON;
-    if (!isOrgIcon(value)) throw new OrgError("That icon is not one an agent can carry");
-    return value;
-  }
-
-  /**
-   * The superior to store for `member` (canonical id) in `key`, or why it may not be. `isManager`
-   * is whether the member is that project's manager chat, which reports only to the Assistant.
-   */
-  function checkSuperior(member: string, key: string, asked: string | null | undefined, isManager: boolean): string | null {
-    if (asked === undefined || asked === null || asked === "") return null;
-    const superior = env.resolve(asked);
-    if (superior === member) throw new OrgError("An agent cannot report to itself");
-    if (env.isAssistantSession(superior)) return superior;
-    if (isManager) throw new OrgError("A project's manager chat reports only to the PPM Assistant");
-    if (superior === env.managerOf(key)) return superior;
-    const row = memberOf(superior);
-    if (!row || row.archivedAt !== null || row.projectKey !== key) {
-      throw new OrgError("A superior must be an agent of the same project, its manager chat or the PPM Assistant");
-    }
-    // Walk up from the new superior: reaching the member means the chain would loop.
-    let next: string | null = row.superiorSessionId ? env.resolve(row.superiorSessionId) : null;
-    for (let i = 0; next && i < MAX_CHAIN; i++) {
-      if (next === member) throw new OrgError("That would make the agent report to one of its own reports");
-      const up = memberOf(next);
-      next = up?.superiorSessionId ? env.resolve(up.superiorSessionId) : null;
-    }
-    return superior;
-  }
-
-  function checkDepartment(key: string, id: string | null | undefined): string | null {
-    if (id === undefined || id === null || id === "") return null;
-    const dept = getOrgDepartmentRow(id);
-    if (!dept || dept.archivedAt !== null || dept.projectKey !== key) throw new OrgError("No such department in this project", 404);
-    return dept.id;
-  }
-
-  function checkHead(key: string, asked: string | null | undefined): string | null {
-    if (asked === undefined || asked === null || asked === "") return null;
-    const head = env.resolve(asked);
-    if (head === env.managerOf(key)) return head;
-    const row = memberOf(head);
-    if (!row || row.archivedAt !== null || row.projectKey !== key) {
-      throw new OrgError("A department's head must be an agent of the project or its manager chat");
-    }
-    return head;
-  }
+  const { project, nameForKey, memberOf, requireMember, title, icon, checkSuperior, checkDepartment, checkHead } = createOrgChecks(env);
 
   /**
    * Takes a chat out of the chart's links: whoever reported to it reports to its own superior (or
