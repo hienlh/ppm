@@ -1,0 +1,28 @@
+//! PPM Console Host spike.
+//!
+//! A LocalSystem service that, for the session shown on the machine's own console, captures and
+//! clicks the screens PPM's normal remote desktop cannot reach: the sign-in screen, the lock
+//! screen, the UAC prompt, the Ctrl+Alt+Del screen and windows running as administrator.
+//!
+//! Scope is view and click only. The spike never changes which session owns the console, never
+//! turns a display on or off, and never writes the registry while it runs; `tests/forbidden_calls.rs`
+//! scans this crate's source to keep it that way.
+//!
+//! The modules here are platform-independent and unit-tested on a developer machine. Everything
+//! that needs Win32 lives under `windows/` and is only proven by running the installed service.
+
+pub mod auth;
+pub mod config;
+pub mod expiry;
+pub mod http;
+pub mod limits;
+pub mod lifecycle;
+pub mod peer;
+pub mod protocol;
+pub mod surface;
+pub mod tailscale_api;
+pub mod vk_map;
+pub mod wire;
+
+#[cfg(windows)]
+pub mod windows;

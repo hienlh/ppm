@@ -1,0 +1,66 @@
+//! `ppm-console-host-spike.exe`
+//!
+//! - `service`: what the Service Control Manager runs (install.ps1 registers exactly this).
+//! - `worker <up-pipe> <down-pipe>`: started by the service inside the console session.
+//! - `off`: ask a running spike to stop (any signed-in user may).
+//! - `check`: read-only report for an admin shell: Tailscale state, certificate, config, expiry.
+
+#[cfg(windows)]
+fn main() {
+    use ppm_console_host::config::{InstallPaths, SpikeConfig, CONTROL_PIPE};
+    use ppm_console_host::expiry::{run_deadline, unix_now};
+    use ppm_console_host::windows::{pipes, service, tailscale_pipe, worker};
+
+    let args: Vec<String> = std::env::args().collect();
+    let code = match args.get(1).map(String::as_str) {
+        Some("service") => match service::dispatch() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e}\n`service` is only run by the Service Control Manager.");
+                1
+            }
+        },
+        Some("worker") if args.len() == 4 => worker::run(&args[2], &args[3]),
+        Some("off") => match pipes::send_off(CONTROL_PIPE) {
+            Ok(()) => {
+                println!("off sent");
+                0
+            }
+            Err(e) => {
+                eprintln!("could not reach the spike (not running?): {e}");
+                1
+            }
+        },
+        Some("check") => {
+            match tailscale_pipe::status() {
+                Ok(me) => {
+                    println!("tailscale running: {}", me.running);
+                    println!("magicdns name: {}", me.dns_name);
+                    println!("ipv4: {:?}", me.ipv4());
+                    println!("https certificate allowed for this name: {}", me.cert_domains.iter().any(|d| d == &me.dns_name));
+                }
+                Err(e) => println!("tailscale LocalAPI: {e} (run from an administrator shell)"),
+            }
+            let exe = std::env::current_exe().unwrap_or_default();
+            match SpikeConfig::load(&InstallPaths::from_exe(&exe).config()) {
+                Ok(cfg) => match run_deadline(unix_now(), &cfg) {
+                    Ok(d) => println!("config ok; a run started now would end in {} s", d - unix_now()),
+                    Err(r) => println!("config present but the spike would refuse to start: {r}"),
+                },
+                Err(e) => println!("no usable config next to this exe: {e}"),
+            }
+            0
+        }
+        _ => {
+            eprintln!("usage: ppm-console-host-spike <service|off|check>");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("the console host spike is Windows-only");
+    std::process::exit(2);
+}

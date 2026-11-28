@@ -1,0 +1,18 @@
+//! Everything that needs Win32. The service half (`service`, `worker_link`, `net`, `viewer`,
+//! `hub`, `sas`, `tailscale_pipe`) runs in session 0; the worker half (`worker`, `desktop`,
+//! `capture`, `input`) runs inside the console session. `session`, `pipes` and `log` serve both.
+
+pub mod capture;
+pub mod desktop;
+pub mod hub;
+pub mod input;
+pub mod log;
+pub mod net;
+pub mod pipes;
+pub mod sas;
+pub mod service;
+pub mod session;
+pub mod tailscale_pipe;
+pub mod viewer;
+pub mod worker;
+pub mod worker_link;

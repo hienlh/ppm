@@ -1,0 +1,141 @@
+//! What the service knows about the worker right now, shared between the thread that reads the
+//! worker's pipe and the thread serving the viewer. Only the latest frame is kept: a slow viewer
+//! skips frames instead of queueing them.
+
+use crate::protocol::{CaptureMethod, ServerMsg};
+use crate::surface::SurfaceKind;
+use crate::wire::{self, WorkerCommand, KIND_COMMAND};
+use std::fs::File;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct Snapshot {
+    pub surface: SurfaceKind,
+    pub desktop: Option<String>,
+    pub surface_version: u64,
+    pub capture: Option<ServerMsg>,
+    pub capture_version: u64,
+    pub frame: Option<Arc<Vec<u8>>>,
+    pub frame_seq: u64,
+}
+
+struct Inner {
+    snap: Snapshot,
+    down: Option<File>,
+    streaming: bool,
+    method: CaptureMethod,
+}
+
+#[derive(Clone)]
+pub struct Hub {
+    inner: Arc<(Mutex<Inner>, Condvar)>,
+}
+
+impl Hub {
+    pub fn new(method: CaptureMethod) -> Self {
+        let snap = Snapshot {
+            surface: SurfaceKind::Unknown,
+            desktop: None,
+            surface_version: 0,
+            capture: None,
+            capture_version: 0,
+            frame: None,
+            frame_seq: 0,
+        };
+        let inner = Inner { snap, down: None, streaming: false, method };
+        Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn changed(&self) {
+        self.inner.1.notify_all();
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.lock().snap.clone()
+    }
+
+    /// Wait up to `timeout` for anything to change after `seen` (surface, capture or frame versions).
+    pub fn wait_change(&self, seen: (u64, u64, u64), timeout: Duration) -> Snapshot {
+        let guard = self.lock();
+        let (guard, _) = self
+            .inner
+            .1
+            .wait_timeout_while(guard, timeout, |i| {
+                (i.snap.surface_version, i.snap.capture_version, i.snap.frame_seq) == seen
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        guard.snap.clone()
+    }
+
+    /// A worker connected: remember its command pipe and tell it the current viewer state.
+    pub fn attach_worker(&self, mut down: File) {
+        let mut inner = self.lock();
+        let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Capture(inner.method));
+        let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Stream(inner.streaming));
+        inner.down = Some(down);
+    }
+
+    /// The worker went away: forget it, and say the surface is unknown until the next one reports.
+    pub fn detach_worker(&self) {
+        let mut inner = self.lock();
+        inner.down = None;
+        inner.snap.surface = SurfaceKind::Unknown;
+        inner.snap.desktop = None;
+        inner.snap.surface_version += 1;
+        inner.snap.frame = None;
+        drop(inner);
+        self.changed();
+    }
+
+    pub fn send(&self, cmd: &WorkerCommand) {
+        let mut inner = self.lock();
+        if let WorkerCommand::Capture(m) = cmd {
+            inner.method = *m;
+        }
+        if let WorkerCommand::Stream(on) = cmd {
+            inner.streaming = *on;
+        }
+        if let Some(down) = inner.down.as_mut() {
+            if wire::write_json(down, KIND_COMMAND, cmd).is_err() {
+                inner.down = None;
+            }
+        }
+    }
+
+    pub fn method(&self) -> CaptureMethod {
+        self.lock().method
+    }
+
+    pub fn set_surface(&self, kind: SurfaceKind, desktop: Option<String>) {
+        let mut inner = self.lock();
+        inner.snap.surface = kind;
+        inner.snap.desktop = desktop;
+        inner.snap.surface_version += 1;
+        if !kind.is_served() {
+            inner.snap.frame = None;
+        }
+        drop(inner);
+        self.changed();
+    }
+
+    pub fn set_capture(&self, msg: ServerMsg) {
+        let mut inner = self.lock();
+        inner.snap.capture = Some(msg);
+        inner.snap.capture_version += 1;
+        drop(inner);
+        self.changed();
+    }
+
+    pub fn set_frame(&self, jpeg: Vec<u8>) {
+        let mut inner = self.lock();
+        inner.snap.frame = Some(Arc::new(jpeg));
+        inner.snap.frame_seq += 1;
+        drop(inner);
+        self.changed();
+    }
+}
