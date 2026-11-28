@@ -40,6 +40,10 @@ struct State {
     last_capture_report: Option<WorkerReport>,
     next_frame: Instant,
     dropped_input: u64,
+    /// What this worker has pressed and not yet released, so it can let go of exactly that.
+    pressed_keys: Vec<String>,
+    pressed_buttons: (bool, bool),
+    reported_once: bool,
 }
 
 pub fn run(up_name: &str, down_name: &str) -> i32 {
@@ -89,6 +93,9 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         last_capture_report: None,
         next_frame: Instant::now(),
         dropped_input: 0,
+        pressed_keys: Vec::new(),
+        pressed_buttons: (false, false),
+        reported_once: false,
     };
     st.log(&format!("worker started in session {session}"));
     let mut next_observe = Instant::now();
@@ -127,7 +134,7 @@ impl State {
             WorkerCommand::Stream(on) => {
                 self.streaming = on;
                 self.last_frame.clear();
-                input::send(&input::release_all_records());
+                self.release_pressed();
                 if self.dropped_input > 0 {
                     let n = self.dropped_input;
                     self.log(&format!("dropped {n} input events while nothing was served"));
@@ -144,8 +151,11 @@ impl State {
     }
 
     fn inject(&mut self, ev: InputEvent) {
+        // A desktop switch since the last look means the surface may no longer be served (UAC just
+        // closed, the session just unlocked): classify again before anything is injected.
         if self.follower.refresh() {
             self.on_desktop_switch();
+            self.classify_now();
         }
         if !self.streaming || !self.surface.is_served() {
             self.dropped_input += 1;
@@ -155,17 +165,49 @@ impl State {
             InputEvent::Pointer { x, y, button, down } => {
                 let (vx, vy) = self.to_virtual(x, y);
                 let btn = button.zip(down).map(|(b, d)| (b == Button::Left, d));
+                if let Some((left, d)) = btn {
+                    if left {
+                        self.pressed_buttons.0 = d;
+                    } else {
+                        self.pressed_buttons.1 = d;
+                    }
+                }
                 input::pointer_records(vx, vy, btn)
             }
             InputEvent::Wheel { dy } => input::wheel_records(dy),
             InputEvent::Key { code, down } => match input::key_records(&code, down) {
-                Some(r) => r,
+                Some(r) => {
+                    self.pressed_keys.retain(|k| k != &code);
+                    if down {
+                        self.pressed_keys.push(code);
+                    }
+                    r
+                }
                 None => return,
             },
             InputEvent::Text { text } => input::text_records(&text),
-            InputEvent::ReleaseAll => input::release_all_records(),
+            InputEvent::ReleaseAll => {
+                self.release_pressed();
+                return;
+            }
         };
         input::send(&records);
+    }
+
+    /// Key-up and button-up for exactly what this worker pressed. Sends nothing when nothing is
+    /// held, so no event ever reaches a desktop the spike is not serving without a reason.
+    fn release_pressed(&mut self) {
+        let mut records = Vec::new();
+        for code in std::mem::take(&mut self.pressed_keys) {
+            if let Some(r) = input::key_records(&code, false) {
+                records.extend_from_slice(&r);
+            }
+        }
+        let (left, right) = std::mem::take(&mut self.pressed_buttons);
+        records.extend_from_slice(&input::button_up_records(left, right));
+        if !records.is_empty() {
+            input::send(&records);
+        }
     }
 
     /// Fractions of the last frame to fractions of the virtual desktop.
@@ -183,13 +225,19 @@ impl State {
     fn on_desktop_switch(&mut self) {
         self.dup = None;
         self.last_frame.clear();
-        input::send(&input::release_all_records());
+        self.release_pressed();
     }
 
     fn observe(&mut self) {
         if self.follower.refresh() {
             self.on_desktop_switch();
         }
+        self.classify_now();
+    }
+
+    /// Classify what the attached desktop shows and report it when it changed (and once at start,
+    /// so a fresh worker never leaves an older worker's surface standing).
+    fn classify_now(&mut self) {
         let desktop = self.follower.name().map(str::to_string);
         let windows = self.follower.visible_windows();
         let on_default = desktop.as_deref().map(|d| d.eq_ignore_ascii_case("Default")).unwrap_or(false);
@@ -205,18 +253,22 @@ impl State {
             user_signed_in: user_signed_in(self.session),
             elevated_window: !elevated.is_empty(),
         });
-        let detail = if !elevated.is_empty() {
-            Some(elevated.join(","))
+        // For the trial report: which elevated windows are open, and which window is in front
+        // (covered versus foreground elevated windows are measured, not acted on differently).
+        let detail = if on_default && !elevated.is_empty() {
+            let front = self.follower.foreground_owner().map(|w| format!("{}:{:#x}", w.image, w.integrity.unwrap_or(0)));
+            Some(format!("elevated=[{}] front={}", elevated.join(","), front.unwrap_or_else(|| "-".into())))
         } else if !secure.is_empty() {
             Some(secure.join(","))
         } else {
             None
         };
-        if kind != self.surface || detail != self.detail {
+        if kind != self.surface || detail != self.detail || !self.reported_once {
             if kind != self.surface {
-                input::send(&input::release_all_records());
+                self.release_pressed();
                 self.last_frame.clear();
             }
+            self.reported_once = true;
             self.surface = kind;
             self.detail = detail.clone();
             self.send_report(&WorkerReport::Surface { kind, desktop, detail });

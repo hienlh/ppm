@@ -88,12 +88,13 @@ pub fn run(signal: &StopSignal) -> StopReason {
         cfg.expires_at
     ));
 
+    // No kill switch, no run: the control pipe must exist before anything else starts.
+    let control = match pipes::bind_control(CONTROL_PIPE, SDDL_CONTROL) {
+        Ok(p) => p,
+        Err(e) => return stop(signal, StopReason::Fatal(format!("control pipe: {e}"))),
+    };
     let s = signal.clone();
-    std::thread::spawn(move || {
-        if let Err(e) = pipes::serve_control(CONTROL_PIPE, SDDL_CONTROL, s, log::line) {
-            log::line(&format!("control pipe unavailable: {e}"));
-        }
-    });
+    std::thread::spawn(move || pipes::serve_control(control, CONTROL_PIPE, SDDL_CONTROL, s, log::line));
 
     let method = if cfg.capture == "dxgi" { CaptureMethod::Dxgi } else { CaptureMethod::Gdi };
     let hub = Hub::new(method);
@@ -105,7 +106,9 @@ pub fn run(signal: &StopSignal) -> StopReason {
     let port = cfg.port;
     std::thread::spawn(move || net::serve(NetConfig { port, ctx }, h, s));
 
-    let reason = run_until_stopped(signal, deadline, unix_now);
+    // Measured on the monotonic clock: a wall-clock step cannot lengthen the run.
+    let run_for = Duration::from_secs(deadline.saturating_sub(unix_now()));
+    let reason = run_until_stopped(signal, run_for);
     log::line(&format!("stopping: {reason:?}"));
     let _ = supervisor.join();
     // Give the viewer thread a moment to send its goodbye before the process ends.

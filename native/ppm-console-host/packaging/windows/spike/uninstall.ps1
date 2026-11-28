@@ -22,14 +22,21 @@ $InstallDir = Join-Path $env:ProgramFiles 'PPM Console Host Spike'
 $Record = Join-Path $InstallDir 'install-record.json'
 $PolicyKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 
+if (-not [Environment]::Is64BitProcess) { throw 'Run this from 64-bit PowerShell (32-bit PowerShell sees a different Program Files).' }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw 'Run this from an elevated PowerShell.'
 }
 
 $state = $null
+$recordReadable = $true
+$recordCopy = $null
 if (Test-Path -LiteralPath $Record) {
-  $state = Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json
+  # Keep a copy outside the folder first: it holds the only record of the original policy value.
+  $recordCopy = Join-Path $env:TEMP ("ppm-console-host-spike-install-record-{0}.json" -f (Get-Date -Format 'yyMMdd-HHmmss'))
+  Copy-Item -LiteralPath $Record -Destination $recordCopy
+  try { $state = Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json } catch { $recordReadable = $false }
+  if ($null -eq $state) { $recordReadable = $false }
 }
 
 # 1. Stop.
@@ -61,14 +68,18 @@ Remove-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue
 # 4. Ctrl+Alt+Del policy, only if set-sas-policy.ps1 recorded a change.
 $expectedSas = $null
 $sasRecorded = $false
+$sasRestored = $true
 if ($state -and $state.sasPolicy) {
   $sasRecorded = $true
-  if ($state.sasPolicy.existed) {
-    $expectedSas = [int]$state.sasPolicy.previous
-    Set-ItemProperty -Path $PolicyKey -Name 'SoftwareSASGeneration' -Value $expectedSas -Type DWord
-  } else {
-    Remove-ItemProperty -Path $PolicyKey -Name 'SoftwareSASGeneration' -ErrorAction SilentlyContinue
-  }
+  try {
+    if ($state.sasPolicy.existed) {
+      $expectedSas = [int]$state.sasPolicy.previous
+      Set-ItemProperty -Path $PolicyKey -Name 'SoftwareSASGeneration' -Value $expectedSas -Type DWord -ErrorAction Stop
+    } else {
+      Remove-ItemProperty -Path $PolicyKey -Name 'SoftwareSASGeneration' -ErrorAction SilentlyContinue
+    }
+  } catch { Write-Host "Could not restore SoftwareSASGeneration: $($_.Exception.Message)" }
+  $sasRestored = ((Get-ItemProperty -Path $PolicyKey -ErrorAction SilentlyContinue).SoftwareSASGeneration -eq $expectedSas)
 }
 
 # 5. Folder (logs and config with it). Keep a copy of the log for the report first.
@@ -78,7 +89,9 @@ if (Test-Path -LiteralPath $log) {
   $logCopy = Join-Path $env:TEMP ("ppm-console-host-spike-{0}.log" -f (Get-Date -Format 'yyMMdd-HHmmss'))
   Copy-Item -LiteralPath $log -Destination $logCopy
 }
-if (Test-Path -LiteralPath $InstallDir) {
+if (-not $sasRestored -or -not $recordReadable) {
+  Write-Host 'Keeping the install folder: the Ctrl+Alt+Del policy is not back to its recorded value, or the record could not be read.'
+} elseif (Test-Path -LiteralPath $InstallDir) {
   Remove-Item -LiteralPath $InstallDir -Recurse -Force
 }
 
@@ -87,7 +100,8 @@ $results = [ordered]@{}
 $results['service gone'] = -not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)
 $results['firewall rule gone'] = -not (Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue)
 $results['folder gone'] = -not (Test-Path -LiteralPath $InstallDir)
-$results['no spike process'] = -not (Get-CimInstance Win32_Process -Filter "Name = 'ppm-console-host-spike.exe'")
+$results['no spike process'] = -not (Get-CimInstance Win32_Process -Filter "Name = 'ppm-console-host-spike.exe'" | Where-Object { $_.ExecutablePath -ieq $exePath })
+$results['install record readable (or absent)'] = $recordReadable
 $current = (Get-ItemProperty -Path $PolicyKey -ErrorAction SilentlyContinue).SoftwareSASGeneration
 if ($sasRecorded) {
   $results['SoftwareSASGeneration restored'] = ($current -eq $expectedSas)
@@ -101,6 +115,7 @@ foreach ($k in $results.Keys) {
   Write-Host ("{0}  {1}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $k)
 }
 if ($logCopy) { Write-Host "Log copied to $logCopy" }
+if ($recordCopy) { Write-Host "Install record copied to $recordCopy" }
 if ($failed -gt 0) { exit 1 }
 Write-Host 'Uninstalled cleanly.'
 exit 0

@@ -25,6 +25,9 @@ struct Inner {
     down: Option<File>,
     streaming: bool,
     method: CaptureMethod,
+    /// Which worker the hub listens to. Reports from a replaced worker carry an older number and
+    /// are ignored, so its last surface or frame can never stand in for the new worker's.
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -43,7 +46,7 @@ impl Hub {
             frame: None,
             frame_seq: 0,
         };
-        let inner = Inner { snap, down: None, streaming: false, method };
+        let inner = Inner { snap, down: None, streaming: false, method, generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
     }
 
@@ -72,18 +75,22 @@ impl Hub {
         guard.snap.clone()
     }
 
-    /// A worker connected: remember its command pipe and tell it the current viewer state.
-    pub fn attach_worker(&self, mut down: File) {
+    /// A worker connected: remember its command pipe, tell it the current viewer state, and return
+    /// the generation its reports must carry.
+    pub fn attach_worker(&self, mut down: File) -> u64 {
         let mut inner = self.lock();
         let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Capture(inner.method));
         let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Stream(inner.streaming));
         inner.down = Some(down);
+        inner.generation += 1;
+        inner.generation
     }
 
     /// The worker went away: forget it, and say the surface is unknown until the next one reports.
     pub fn detach_worker(&self) {
         let mut inner = self.lock();
         inner.down = None;
+        inner.generation += 1;
         inner.snap.surface = SurfaceKind::Unknown;
         inner.snap.desktop = None;
         inner.snap.surface_version += 1;
@@ -111,8 +118,11 @@ impl Hub {
         self.lock().method
     }
 
-    pub fn set_surface(&self, kind: SurfaceKind, desktop: Option<String>) {
+    pub fn set_surface(&self, generation: u64, kind: SurfaceKind, desktop: Option<String>) {
         let mut inner = self.lock();
+        if inner.generation != generation {
+            return;
+        }
         inner.snap.surface = kind;
         inner.snap.desktop = desktop;
         inner.snap.surface_version += 1;
@@ -123,16 +133,22 @@ impl Hub {
         self.changed();
     }
 
-    pub fn set_capture(&self, msg: ServerMsg) {
+    pub fn set_capture(&self, generation: u64, msg: ServerMsg) {
         let mut inner = self.lock();
+        if inner.generation != generation {
+            return;
+        }
         inner.snap.capture = Some(msg);
         inner.snap.capture_version += 1;
         drop(inner);
         self.changed();
     }
 
-    pub fn set_frame(&self, jpeg: Vec<u8>) {
+    pub fn set_frame(&self, generation: u64, jpeg: Vec<u8>) {
         let mut inner = self.lock();
+        if inner.generation != generation || !inner.snap.surface.is_served() {
+            return;
+        }
         inner.snap.frame = Some(Arc::new(jpeg));
         inner.snap.frame_seq += 1;
         drop(inner);

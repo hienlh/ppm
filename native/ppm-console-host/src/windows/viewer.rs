@@ -143,9 +143,14 @@ fn serve(ws: &mut Ws, hub: &Hub, signal: &StopSignal) {
             Ok(None) => continue,
             Err(()) => return,
         };
-        let Ok(msg) = parse_client(&text) else {
-            dropped += 1;
-            continue;
+        // Design D4: anything outside the closed list ends the connection.
+        let msg = match parse_client(&text) {
+            Ok(m) => m,
+            Err(e) => {
+                log::line(&format!("closing the viewer: {e}"));
+                let _ = send_json(ws, &ServerMsg::Error { message: "unknown message".into() });
+                return;
+            }
         };
         let t = now_ms();
         match &msg {
@@ -165,8 +170,11 @@ fn serve(ws: &mut Ws, hub: &Hub, signal: &StopSignal) {
             }
             ClientMsg::Auth { .. } => {}
             other => {
+                // Letting go is never rate-limited: a dropped key-up or button-up would leave it
+                // held on the console.
                 let allowed = match other {
                     ClientMsg::Text { text } => limiter.allow_text(t, text.chars().count()),
+                    m if m.is_release() => true,
                     _ => limiter.allow_event(t),
                 };
                 match (allowed && snap.surface.is_served(), other.as_input()) {

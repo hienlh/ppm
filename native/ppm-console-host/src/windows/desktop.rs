@@ -28,6 +28,7 @@ extern "system" {
     fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
     fn GetWindowLongPtrW(hWnd: isize, nIndex: i32) -> isize;
     fn GetWindowRect(hWnd: isize, lpRect: *mut [i32; 4]) -> i32;
+    fn GetForegroundWindow() -> isize;
 }
 
 #[link(name = "dwmapi")]
@@ -123,6 +124,20 @@ impl DesktopFollower {
             owners.push(owner);
         }
         owners
+    }
+}
+
+impl DesktopFollower {
+    /// The process owning the window in front, if any. Read-only; used to tell a covered elevated
+    /// window from one the user is working in.
+    pub fn foreground_owner(&self) -> Option<WindowOwner> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd == 0 {
+            return None;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        (pid != 0).then(|| describe_process(pid))
     }
 }
 

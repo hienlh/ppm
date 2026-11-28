@@ -15,6 +15,7 @@ $ErrorActionPreference = 'Stop'
 $ServiceName = 'PPMConsoleHostSpike'
 $Record = Join-Path (Join-Path $env:ProgramFiles 'PPM Console Host Spike') 'install-record.json'
 
+if (-not [Environment]::Is64BitProcess) { throw 'Run this from 64-bit PowerShell (32-bit PowerShell sees a different Program Files).' }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw 'Run this from an elevated PowerShell.'

@@ -177,6 +177,10 @@ impl Duplication {
         let texture: ID3D11Texture2D = resource.ok_or("no frame resource")?.cast().map_err(|e| format!("texture: {e}"))?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
+        if desc.Format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM {
+            // An HDR desktop hands out 16-bit floats; reading them as BGRA gives garbage.
+            return Err(format!("desktop format {:?} is not 8-bit BGRA; use GDI", desc.Format));
+        }
         let (w, h) = (desc.Width, desc.Height);
         if self.staging.as_ref().map(|(sw, sh, _)| (*sw, *sh)) != Some((w, h)) {
             let staging_desc = D3D11_TEXTURE2D_DESC {

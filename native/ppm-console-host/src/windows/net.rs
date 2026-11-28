@@ -16,12 +16,22 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 const PAGE_HTML: &str = include_str!("../../assets/spike-page.html");
 const PAGE_JS: &str = include_str!("../../assets/spike-page.js");
+/// Connections handled at once; more are closed straight away (before any `whois` or TLS).
+const MAX_CONNECTIONS: usize = 8;
+
+/// Frees a slot (connection count or the single viewer) however the thread holding it ends.
+struct Slot<'a>(&'a dyn Fn());
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
 
 pub struct NetConfig {
     pub port: u16,
@@ -50,15 +60,31 @@ pub fn serve(cfg: NetConfig, hub: Hub, signal: StopSignal) {
         if signal.is_stopped() {
             return;
         }
-        match tailscale_pipe::status() {
-            Ok(me) if me.running && me.ipv4().is_some() && !me.dns_name.is_empty() => match tls_config(&me) {
+        // Tailscale may still be starting (5 s between looks). A certificate is only asked for when
+        // the tailnet allows one for this name, and at most once a minute: each request can make
+        // tailscaled order a certificate.
+        let wait = match tailscale_pipe::status() {
+            Ok(me) if me.running && me.ipv4().is_some() && me.cert_domains.contains(&me.dns_name) => match tls_config(&me) {
                 Ok(tls) => break (me, tls),
-                Err(e) => log::line(&format!("no HTTPS certificate yet: {e}")),
+                Err(e) => {
+                    log::line(&format!("no HTTPS certificate yet: {e}"));
+                    60
+                }
             },
-            Ok(_) => log::line("Tailscale is not running yet"),
-            Err(e) => log::line(&format!("Tailscale LocalAPI: {e}")),
-        }
-        signal.wait(Duration::from_secs(5));
+            Ok(me) if me.running && !me.cert_domains.contains(&me.dns_name) => {
+                log::line("HTTPS certificates are not enabled for this machine's name in the tailnet");
+                60
+            }
+            Ok(_) => {
+                log::line("Tailscale is not running yet");
+                5
+            }
+            Err(e) => {
+                log::line(&format!("Tailscale LocalAPI: {e}"));
+                5
+            }
+        };
+        signal.wait(Duration::from_secs(wait));
     };
     let addr = SocketAddr::new(me.ipv4().expect("checked above"), cfg.port);
     let listener = match TcpListener::bind(addr) {
@@ -73,12 +99,25 @@ pub fn serve(cfg: NetConfig, hub: Hub, signal: StopSignal) {
     log::line(&format!("listening on {addr} as {origin} for {}'s devices", me.owner_login));
     let me = Arc::new(me);
     let viewer_busy = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(AtomicUsize::new(0));
     while !signal.is_stopped() {
         match listener.accept() {
             Ok((stream, peer)) => {
-                let (me, tls, hub, signal, ctx, origin, busy) =
-                    (me.clone(), tls.clone(), hub.clone(), signal.clone(), cfg.ctx.clone(), origin.clone(), viewer_busy.clone());
-                std::thread::spawn(move || handle(stream, peer, &me, tls, hub, signal, ctx, &origin, busy));
+                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    log::throttled(&format!("refused {peer}: too many connections"));
+                    continue;
+                }
+                let (me, tls, hub, signal, ctx, origin, busy, active) = (
+                    me.clone(), tls.clone(), hub.clone(), signal.clone(), cfg.ctx.clone(), origin.clone(), viewer_busy.clone(), active.clone(),
+                );
+                std::thread::spawn(move || {
+                    let release = || {
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    };
+                    let _slot = Slot(&release);
+                    handle(stream, peer, &me, tls, hub, signal, ctx, &origin, busy);
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => {
@@ -93,18 +132,18 @@ pub fn serve(cfg: NetConfig, hub: Hub, signal: StopSignal) {
 #[allow(clippy::too_many_arguments)]
 fn handle(stream: TcpStream, peer: SocketAddr, me: &SelfInfo, tls: Arc<ServerConfig>, hub: Hub, signal: StopSignal, ctx: Arc<ViewerContext>, origin: &str, busy: Arc<AtomicBool>) {
     if let PeerVerdict::Refuse(why) = precheck(&peer.ip(), me) {
-        log::line(&format!("refused {peer}: {why}"));
+        log::throttled(&format!("refused {peer}: {why}"));
         return;
     }
     let who = match tailscale_pipe::whois(peer) {
         Ok(w) => w,
         Err(e) => {
-            log::line(&format!("refused {peer}: whois failed: {e}"));
+            log::throttled(&format!("refused {peer}: whois failed: {e}"));
             return;
         }
     };
     if let PeerVerdict::Refuse(why) = verdict(&who, me) {
-        log::line(&format!("refused {peer} ({}): {why}", who.node_name));
+        log::throttled(&format!("refused {peer} ({}): {why}", who.node_name));
         return;
     }
     let _ = stream.set_nonblocking(false);
@@ -141,6 +180,8 @@ fn route(head: RequestHead, mut s: StreamOwned<ServerConnection, TcpStream>, pee
             if busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
                 return reply(&mut s, http::response("409 Conflict", "text/plain", b"another viewer is connected"));
             }
+            let free = || busy.store(false, Ordering::SeqCst);
+            let _slot = Slot(&free);
             let key = head.header("sec-websocket-key").unwrap_or("").to_string();
             let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
             if s.write_all(&http::switching_protocols(&accept)).and_then(|_| s.flush()).is_ok() {
@@ -148,7 +189,6 @@ fn route(head: RequestHead, mut s: StreamOwned<ServerConnection, TcpStream>, pee
                 viewer::run(s, &ctx, &hub, &signal);
                 log::line(&format!("viewer from {device} left"));
             }
-            busy.store(false, Ordering::SeqCst);
         }
         _ => reply(&mut s, http::response("404 Not Found", "text/plain", b"not found")),
     }

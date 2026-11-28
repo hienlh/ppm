@@ -70,10 +70,10 @@ fn start(session: u32, exe: &PathBuf) -> Result<(Worker, File, File), String> {
     }
 }
 
-fn read_reports(mut up: File, hub: Hub) {
+fn read_reports(mut up: File, hub: Hub, generation: u64) {
     while let Ok((kind, payload)) = wire::read_message(&mut up) {
         match kind {
-            KIND_FRAME => hub.set_frame(payload),
+            KIND_FRAME => hub.set_frame(generation, payload),
             KIND_REPORT => match serde_json::from_slice::<WorkerReport>(&payload) {
                 Ok(WorkerReport::Surface { kind, desktop, detail }) => {
                     log::line(&format!(
@@ -82,11 +82,11 @@ fn read_reports(mut up: File, hub: Hub) {
                         desktop.as_deref().unwrap_or("?"),
                         detail.as_deref().unwrap_or("-")
                     ));
-                    hub.set_surface(kind, desktop);
+                    hub.set_surface(generation, kind, desktop);
                 }
                 Ok(WorkerReport::Capture { method, width, height, error }) => {
                     log::line(&format!("capture {method:?} {width}x{height} error={}", error.as_deref().unwrap_or("-")));
-                    hub.set_capture(ServerMsg::Capture { method, width, height, error });
+                    hub.set_capture(generation, ServerMsg::Capture { method, width, height, error });
                 }
                 Ok(WorkerReport::Log { line }) => log::line(&format!("worker: {line}")),
                 Err(e) => log::line(&format!("worker sent an unreadable report: {e}")),
@@ -120,9 +120,9 @@ pub fn supervise(exe: PathBuf, hub: Hub, signal: StopSignal) {
                 match start(session, &exe) {
                     Ok((worker, up, down)) => {
                         log::line(&format!("worker {} started in console session {session}", worker.pid));
-                        hub.attach_worker(down);
+                        let generation = hub.attach_worker(down);
                         let hub2 = hub.clone();
-                        std::thread::spawn(move || read_reports(up, hub2));
+                        std::thread::spawn(move || read_reports(up, hub2, generation));
                         current = Some(worker);
                     }
                     Err(e) => {

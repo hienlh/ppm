@@ -105,6 +105,14 @@ fn validate(msg: &ClientMsg) -> Result<(), String> {
 }
 
 impl ClientMsg {
+    /// A key-up, a button-up or release-all: these are never dropped by the rate limit.
+    pub fn is_release(&self) -> bool {
+        matches!(
+            self,
+            ClientMsg::Key { down: false, .. } | ClientMsg::Pointer { down: Some(false), .. } | ClientMsg::ReleaseAll {}
+        )
+    }
+
     /// The input part of a message, if it is input.
     pub fn as_input(&self) -> Option<InputEvent> {
         Some(match self {
@@ -179,6 +187,15 @@ mod tests {
         assert!(parse_client(&long).is_err());
         let huge = format!(r#"{{"t":"auth","code":"{}"}}"#, "a".repeat(5000));
         assert!(parse_client(&huge).is_err());
+    }
+
+    #[test]
+    fn releases_are_recognised() {
+        assert!(parse_client(r#"{"t":"key","code":"KeyA","down":false}"#).unwrap().is_release());
+        assert!(parse_client(r#"{"t":"pointer","x":0,"y":0,"button":"left","down":false}"#).unwrap().is_release());
+        assert!(ClientMsg::ReleaseAll {}.is_release());
+        assert!(!parse_client(r#"{"t":"key","code":"KeyA","down":true}"#).unwrap().is_release());
+        assert!(!parse_client(r#"{"t":"pointer","x":0,"y":0}"#).unwrap().is_release());
     }
 
     #[test]

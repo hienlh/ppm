@@ -3,7 +3,7 @@
 //! why the run really ended.
 
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
@@ -61,28 +61,26 @@ impl StopSignal {
     }
 }
 
-/// Block until something stops the run or `deadline_unix` passes (then record
-/// [`StopReason::Deadline`]). `now` is injectable so tests can use a short real deadline.
-pub fn run_until_stopped(signal: &StopSignal, deadline_unix: u64, now: impl Fn() -> u64) -> StopReason {
+/// Block until something stops the run or `run_for` has passed on the monotonic clock (then record
+/// [`StopReason::Deadline`]). A wall-clock change cannot make the run longer.
+pub fn run_until_stopped(signal: &StopSignal, run_for: Duration) -> StopReason {
+    let end = Instant::now() + run_for;
     loop {
         if let Some(reason) = signal.reason() {
             return reason;
         }
-        let t = now();
-        if t >= deadline_unix {
+        let now = Instant::now();
+        if now >= end {
             signal.request(StopReason::Deadline);
             continue;
         }
-        let left = Duration::from_secs(deadline_unix - t).min(Duration::from_millis(500));
-        signal.wait(left);
+        signal.wait((end - now).min(Duration::from_millis(500)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expiry::unix_now;
-    use std::time::Instant;
 
     #[test]
     fn first_reason_wins() {
@@ -96,7 +94,7 @@ mod tests {
     fn a_run_ends_by_itself_at_its_deadline() {
         let s = StopSignal::new();
         let started = Instant::now();
-        let reason = run_until_stopped(&s, unix_now() + 2, unix_now);
+        let reason = run_until_stopped(&s, Duration::from_secs(2));
         assert_eq!(reason, StopReason::Deadline);
         let took = started.elapsed();
         assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(4), "took {took:?}");
@@ -111,7 +109,7 @@ mod tests {
             other.request(StopReason::OffCommand);
         });
         let started = Instant::now();
-        assert_eq!(run_until_stopped(&s, unix_now() + 900, unix_now), StopReason::OffCommand);
+        assert_eq!(run_until_stopped(&s, Duration::from_secs(900)), StopReason::OffCommand);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

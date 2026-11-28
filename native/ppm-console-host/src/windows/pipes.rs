@@ -18,7 +18,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
@@ -97,15 +97,32 @@ pub fn open_client(name: &str, dir: Direction) -> std::io::Result<File> {
     opts.open(name)
 }
 
-/// Serve the control pipe until the process ends: each connection may send `off` (up to 16 bytes
-/// are read, surrounding whitespace ignored); anything else is ignored.
-pub fn serve_control(name: &str, sddl: &str, signal: StopSignal, log: impl Fn(&str) + Send + Sync + 'static) -> std::io::Result<()> {
+/// Create the control pipe's first instance. The service must not run without its kill switch, so
+/// a failure here (the name already exists, or anything else) stops the run.
+pub fn bind_control(name: &str, sddl: &str) -> std::io::Result<File> {
+    create_server(name, sddl, Direction::Inbound, true, PIPE_UNLIMITED_INSTANCES)
+}
+
+/// Serve the control pipe until the process ends: each connection may send `off` within 2 seconds
+/// (up to 16 bytes are read, surrounding whitespace ignored); anything else, or silence, is
+/// dropped. At most [`MAX_CONTROL_READERS`] connections are read at once, each for at most 2 s, so
+/// idle connections cannot lock `off` out for long.
+pub fn serve_control(first: File, name: &str, sddl: &str, signal: StopSignal, log: impl Fn(&str) + Send + Sync + 'static) {
     let log = Arc::new(log);
     let readers = Arc::new(AtomicUsize::new(0));
-    let mut first = true;
+    let mut next = Some(first);
     loop {
-        let pipe = create_server(name, sddl, Direction::Inbound, first, PIPE_UNLIMITED_INSTANCES)?;
-        first = false;
+        let pipe = match next.take() {
+            Some(p) => p,
+            None => match create_server(name, sddl, Direction::Inbound, false, PIPE_UNLIMITED_INSTANCES) {
+                Ok(p) => p,
+                Err(e) => {
+                    log(&format!("control pipe: new instance failed ({e}); retrying"));
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+            },
+        };
         if wait_for_client(&pipe).is_err() {
             continue;
         }
@@ -117,16 +134,33 @@ pub fn serve_control(name: &str, sddl: &str, signal: StopSignal, log: impl Fn(&s
         std::thread::spawn(move || {
             let mut pipe = pipe;
             let mut buf = [0u8; 16];
-            let n = pipe.read(&mut buf).unwrap_or(0);
+            let n = if wait_for_bytes(&pipe, std::time::Duration::from_secs(2)) { pipe.read(&mut buf).unwrap_or(0) } else { 0 };
             if std::str::from_utf8(&buf[..n]).map(str::trim) == Ok("off") {
                 log("control pipe: off");
                 signal.request(StopReason::OffCommand);
             } else {
-                log("control pipe: ignored a message that was not `off`");
+                log("control pipe: dropped a connection that did not send `off`");
             }
             readers.fetch_sub(1, Ordering::SeqCst);
         });
     }
+}
+
+/// Poll until the pipe has bytes to read, up to `limit`. Never blocks in `ReadFile`, so a client
+/// that connects and stays silent costs at most `limit`.
+fn wait_for_bytes(pipe: &File, limit: std::time::Duration) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let handle = windows::Win32::Foundation::HANDLE(pipe.as_raw_handle());
+    let until = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < until {
+        let mut available = 0u32;
+        match unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) } {
+            Ok(()) if available > 0 => return true,
+            Ok(()) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Client side of `off`, used by `ppm-console-host-spike.exe off`.
@@ -156,7 +190,8 @@ mod tests {
         let name = unique("control");
         let signal = StopSignal::new();
         let (n, s) = (name.clone(), signal.clone());
-        std::thread::spawn(move || serve_control(&n, SDDL_TEST, s, |_| {}));
+        let first = bind_control(&name, SDDL_TEST).unwrap();
+        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, |_| {}));
         std::thread::sleep(Duration::from_millis(200));
 
         let mut junk = open_client(&name, Direction::Inbound).unwrap();
@@ -168,6 +203,39 @@ mod tests {
         send_off(&name).unwrap();
         assert!(signal.wait(Duration::from_secs(3)));
         assert_eq!(signal.reason(), Some(StopReason::OffCommand));
+    }
+
+    #[test]
+    fn silent_clients_cannot_lock_off_out() {
+        let name = unique("silent");
+        let signal = StopSignal::new();
+        let first = bind_control(&name, SDDL_TEST).unwrap();
+        let (n, s) = (name.clone(), signal.clone());
+        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, |_| {}));
+        std::thread::sleep(Duration::from_millis(200));
+        // More idle connections than there are readers; none of them ever writes.
+        let mut idle = Vec::new();
+        for _ in 0..(MAX_CONTROL_READERS + 4) {
+            if let Ok(c) = open_client(&name, Direction::Inbound) {
+                idle.push(c);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Each silent reader gives up after 2 s; `off` must get through soon after.
+        let started = std::time::Instant::now();
+        while !signal.is_stopped() && started.elapsed() < Duration::from_secs(8) {
+            let _ = send_off(&name);
+            signal.wait(Duration::from_millis(300));
+        }
+        assert_eq!(signal.reason(), Some(StopReason::OffCommand));
+        drop(idle);
+    }
+
+    #[test]
+    fn the_control_pipe_refuses_to_bind_when_the_name_is_taken() {
+        let name = unique("taken");
+        let _squatter = create_server(&name, SDDL_TEST, Direction::Inbound, true, PIPE_UNLIMITED_INSTANCES).unwrap();
+        assert!(bind_control(&name, SDDL_TEST).is_err());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! Only builds `INPUT` records and sends them. Tests check the records, never send them: running
 //! the tests must not move the developer's mouse.
 
-use crate::vk_map::{code_to_vk, MODIFIER_VK_CODES};
+use crate::vk_map::code_to_vk;
 
 #[link(name = "user32")]
 #[allow(non_snake_case)]
@@ -91,12 +91,15 @@ pub fn text_records(text: &str) -> Vec<u8> {
     buf
 }
 
-/// Key-up for every modifier, sent whenever the surface changes or the viewer goes away so no
-/// Shift/Ctrl/Alt/Win stays held.
-pub fn release_all_records() -> Vec<u8> {
-    let mut buf = vec![0u8; INPUT_SIZE * MODIFIER_VK_CODES.len()];
-    for (i, vk) in MODIFIER_VK_CODES.iter().enumerate() {
-        key(&mut buf[i * INPUT_SIZE..], *vk, 0, KEYEVENTF_KEYUP);
+/// Button-up for the mouse buttons that are held, without moving the pointer.
+pub fn button_up_records(left: bool, right: bool) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for (held, flag) in [(left, MOUSEEVENTF_LEFTUP), (right, MOUSEEVENTF_RIGHTUP)] {
+        if held {
+            let mut rec = vec![0u8; INPUT_SIZE];
+            mouse(&mut rec, 0, 0, flag, 0);
+            buf.extend_from_slice(&rec);
+        }
     }
     buf
 }
@@ -139,13 +142,15 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_are_dropped_and_modifiers_are_all_released() {
+    fn unknown_keys_are_dropped_and_held_buttons_are_released_without_moving() {
         assert!(key_records("NotAKey", true).is_none());
         let r = key_records("KeyA", false).unwrap();
         assert_eq!(u32_at(&r, 12), KEYEVENTF_KEYUP);
-        let all = release_all_records();
-        assert_eq!(all.len(), MODIFIER_VK_CODES.len() * INPUT_SIZE);
-        assert!(all.chunks(INPUT_SIZE).all(|c| u32_at(c, 12) == KEYEVENTF_KEYUP));
+        assert!(button_up_records(false, false).is_empty());
+        let both = button_up_records(true, true);
+        assert_eq!(both.len(), 2 * INPUT_SIZE);
+        assert_eq!(u32_at(&both, 20), MOUSEEVENTF_LEFTUP);
+        assert_eq!(u32_at(&both, INPUT_SIZE + 20), MOUSEEVENTF_RIGHTUP);
         assert!(wheel_records(0.2).is_empty());
     }
 }

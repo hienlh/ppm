@@ -5,7 +5,8 @@
 .DESCRIPTION
   Changes exactly these things, each recorded in install-record.json before it is made, so
   uninstall.ps1 can undo a partial install too:
-    1. folder  C:\Program Files\PPM Console Host Spike  (SYSTEM and Administrators only)
+    1. folder  C:\Program Files\PPM Console Host Spike  (SYSTEM and Administrators; users may only
+       run the exe, so anyone can send `off`; config and logs stay admin-only)
     2. service PPMConsoleHostSpike, LocalSystem, start type Manual, no recovery actions
     3. firewall rule PPM-ConsoleHostSpike-8444: inbound TCP 8444, Tailscale interface, this exe only
   Does not start the service. Prints the one-time access code once; only its SHA-256 is stored.
@@ -27,6 +28,7 @@ $InstallDir = Join-Path $env:ProgramFiles 'PPM Console Host Spike'
 $ExeName = 'ppm-console-host-spike.exe'
 $Record = Join-Path $InstallDir 'install-record.json'
 
+if (-not [Environment]::Is64BitProcess) { throw 'Run this from 64-bit PowerShell (32-bit PowerShell sees a different Program Files).' }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw 'Run this from an elevated PowerShell.'
@@ -58,6 +60,11 @@ if ($LASTEXITCODE -ne 0) { throw 'icacls failed; run uninstall.ps1.' }
 Save-Record
 Copy-Item -LiteralPath $exeSource -Destination (Join-Path $InstallDir $ExeName)
 $exe = Join-Path $InstallDir $ExeName
+# Users may open the folder itself (not its contents) and run the exe, so `<exe> off` works from a
+# normal shell. config.json and logs\ keep the folder's SYSTEM + Administrators only access.
+& icacls.exe $InstallDir /grant '*S-1-5-32-545:(RX)' | Out-Null
+& icacls.exe $exe /grant '*S-1-5-32-545:(RX)' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'icacls failed; run uninstall.ps1.' }
 $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 
 # Access code: 32 random bytes, base64url. Only the hash is kept.
@@ -104,5 +111,5 @@ Write-Host 'Access code (shown once, not stored):'
 Write-Host "  $code"
 Write-Host ''
 Write-Host 'Start:     sc.exe start PPMConsoleHostSpike   (stops by itself after 15 minutes)'
-Write-Host ('Turn off:  sc.exe stop PPMConsoleHostSpike   or   & "' + $exe + '" off')
+Write-Host ('Turn off:  sc.exe stop PPMConsoleHostSpike   or, from any shell:   & "' + $exe + '" off')
 Write-Host ('Uninstall: powershell -ExecutionPolicy Bypass -File "' + (Join-Path $PSScriptRoot 'uninstall.ps1') + '"')

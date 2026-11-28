@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 pub const SERVICE_NAME: &str = "PPMConsoleHostSpike";
 /// The only port the spike listens on, and only on the machine's Tailscale address.
 pub const DEFAULT_PORT: u16 = 8444;
-/// Named pipe that accepts exactly `off` from any signed-in user ("easy to turn off").
-pub const CONTROL_PIPE: &str = r"\\.\pipe\ppm-console-host-spike-control";
+/// Named pipe that accepts exactly `off` from any signed-in user ("easy to turn off"). It lives
+/// under `ProtectedPrefix\Administrators`, so only an administrator or SYSTEM can create the name:
+/// a normal user cannot squat it before the service starts and swallow `off`.
+pub const CONTROL_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-spike-control";
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

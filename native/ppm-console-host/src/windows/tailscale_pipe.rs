@@ -8,7 +8,19 @@ use std::net::SocketAddr;
 const LOCALAPI_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled";
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// A LocalAPI call that does not answer within 5 seconds is given up on (the thread doing the
+/// read is left to finish on its own; the connection cap in `net.rs` bounds how many can wait).
 fn get(path_and_query: &str) -> Result<Vec<u8>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = path_and_query.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(get_blocking(&path));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| Err(format!("LocalAPI {path_and_query}: no answer within 5 s")))
+}
+
+fn get_blocking(path_and_query: &str) -> Result<Vec<u8>, String> {
     let mut pipe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

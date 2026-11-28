@@ -24,7 +24,8 @@ pub enum SurfaceKind {
     Elevated,
     /// The normal desktop and nothing elevated: PPM's own viewer handles it.
     None,
-    /// The input desktop could not be opened. Seen when the worker is not running as SYSTEM.
+    /// The input desktop could not be opened (the worker is not running as SYSTEM, or a switch is
+    /// in progress), or it is a desktop some application created for itself.
     Unknown,
 }
 
@@ -53,8 +54,14 @@ pub fn classify(o: &Observation) -> SurfaceKind {
         if has("logonui.exe") {
             return if o.user_signed_in { SurfaceKind::Lock } else { SurfaceKind::Login };
         }
+        return SurfaceKind::Secure;
     }
-    SurfaceKind::Secure
+    if desktop.eq_ignore_ascii_case("Screen-saver") {
+        return SurfaceKind::Secure;
+    }
+    // A desktop some application created for itself (a password manager's "secure desktop", say)
+    // belongs to that application, not to Windows sign-in: never served.
+    SurfaceKind::Unknown
 }
 
 impl SurfaceKind {
@@ -73,7 +80,7 @@ impl SurfaceKind {
 
     /// Ctrl+Alt+Del is only sent from the sign-in or lock screen.
     pub fn accepts_sas(self) -> bool {
-        matches!(self, SurfaceKind::Login | SurfaceKind::Lock | SurfaceKind::Secure)
+        matches!(self, SurfaceKind::Login | SurfaceKind::Lock)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -112,6 +119,13 @@ mod tests {
     }
 
     #[test]
+    fn an_application_desktop_is_never_served() {
+        let k = classify(&obs(Some("KeePassSecureDesktop"), &["keepass.exe"], true, false));
+        assert_eq!(k, SurfaceKind::Unknown);
+        assert!(!k.is_served());
+    }
+
+    #[test]
     fn normal_desktop_is_served_only_with_an_elevated_window() {
         assert_eq!(classify(&obs(Some("Default"), &[], true, false)), SurfaceKind::None);
         assert_eq!(classify(&obs(Some("Default"), &[], true, true)), SurfaceKind::Elevated);
@@ -132,6 +146,7 @@ mod tests {
         assert!(SurfaceKind::Lock.accepts_sas());
         assert!(SurfaceKind::Login.accepts_sas());
         assert!(!SurfaceKind::Uac.accepts_sas());
+        assert!(!SurfaceKind::Secure.accepts_sas());
         assert!(!SurfaceKind::Elevated.accepts_sas());
         assert_eq!(SurfaceKind::Elevated.max_fps(), 20);
         assert_eq!(SurfaceKind::Uac.max_fps(), 10);
