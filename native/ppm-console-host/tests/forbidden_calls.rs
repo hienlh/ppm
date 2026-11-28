@@ -106,6 +106,37 @@ fn scripts_change_only_what_they_record() {
     }
 }
 
+/// Windows PowerShell 5.1 leaves `$PSScriptRoot` empty while it evaluates `param()` defaults, which
+/// broke the first real install (`Join-Path` got an empty path). Script folders are resolved in the body.
+#[test]
+fn no_script_reads_its_own_folder_in_a_parameter_default() {
+    for (name, text) in scripts() {
+        let Some(start) = text.find("param(") else { continue };
+        let rest = &text[start..];
+        let end = rest.find("\n)").or_else(|| rest.find(")\n")).unwrap_or(rest.len());
+        let params = &rest[..end];
+        for word in ["$psscriptroot", "$pscommandpath", "$myinvocation"] {
+            assert!(!params.contains(word), "{name} uses {word} in param()");
+        }
+    }
+}
+
+#[test]
+fn install_and_uninstall_offer_a_check_only_mode() {
+    for (name, text) in scripts() {
+        if name == "install.ps1" || name == "uninstall.ps1" {
+            assert!(text.contains("[switch]$checkonly"), "{name} lacks -CheckOnly");
+            let check = text.find("if ($checkonly)").expect("a CheckOnly branch");
+            let first_change = ["new-item", "new-service", "sc.exe stop", "set-itemproperty", "remove-item -literalpath $installdir"]
+                .iter()
+                .filter_map(|w| text.find(w))
+                .min()
+                .unwrap_or(usize::MAX);
+            assert!(check < first_change, "{name}: the CheckOnly exit must come before the first change");
+        }
+    }
+}
+
 #[test]
 fn the_installer_registers_a_manual_service_with_no_recovery() {
     let install = scripts().into_iter().find(|(n, _)| n == "install.ps1").unwrap().1;

@@ -11,9 +11,10 @@
     4. put SoftwareSASGeneration back as it was before set-sas-policy.ps1 (if that ran)
     5. delete the install folder
   Then checks each one and prints PASS or FAIL. Exit code 0 only when everything passed.
+  -CheckOnly lists what is installed (no administrator needed) and changes nothing.
 #>
 [CmdletBinding()]
-param()
+param([switch]$CheckOnly)
 $ErrorActionPreference = 'Continue'
 
 $ServiceName = 'PPMConsoleHostSpike'
@@ -23,6 +24,15 @@ $Record = Join-Path $InstallDir 'install-record.json'
 $PolicyKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 
 if (-not [Environment]::Is64BitProcess) { throw 'Run this from 64-bit PowerShell (32-bit PowerShell sees a different Program Files).' }
+if ($CheckOnly) {
+  Write-Host 'Check only: nothing will be changed.'
+  Write-Host ("  service {0}: {1}" -f $ServiceName, [bool](Get-Service -Name $ServiceName -ErrorAction SilentlyContinue))
+  Write-Host ("  firewall rule {0}: {1}" -f $RuleName, [bool](Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue))
+  Write-Host ("  folder {0}: {1}" -f $InstallDir, (Test-Path -LiteralPath $InstallDir))
+  $current = (Get-ItemProperty -Path $PolicyKey -ErrorAction SilentlyContinue).SoftwareSASGeneration
+  Write-Host ("  SoftwareSASGeneration: {0}" -f $(if ($null -eq $current) { '(absent)' } else { $current }))
+  exit 0
+}
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw 'Run this from an elevated PowerShell.'

@@ -12,15 +12,22 @@
   Does not start the service. Prints the one-time access code once; only its SHA-256 is stored.
   The install expires after -ExpiryHours (default 2, at most 4): the service then refuses to start.
 
+  -CheckOnly runs every read-only check (no administrator needed) and stops before changing anything.
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Source .\dist
 #>
 [CmdletBinding()]
 param(
-  [string]$Source = $PSScriptRoot,
-  [ValidateRange(0.1, 4)][double]$ExpiryHours = 2
+  # Defaults to this script's own folder, resolved in the body: Windows PowerShell 5.1 leaves the
+  # script-root variable empty while it evaluates parameter defaults.
+  [string]$Source,
+  [ValidateRange(0.1, 4)][double]$ExpiryHours = 2,
+  [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Source) { $Source = Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $Source) { throw 'Cannot tell which folder holds the exe; pass -Source <folder>.' }
 
 $ServiceName = 'PPMConsoleHostSpike'
 $RuleName = 'PPM-ConsoleHostSpike-8444'
@@ -30,7 +37,7 @@ $Record = Join-Path $InstallDir 'install-record.json'
 
 if (-not [Environment]::Is64BitProcess) { throw 'Run this from 64-bit PowerShell (32-bit PowerShell sees a different Program Files).' }
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+if (-not $CheckOnly -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw 'Run this from an elevated PowerShell.'
 }
 $exeSource = Join-Path $Source $ExeName
@@ -39,6 +46,14 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) { throw "Servi
 if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir already exists. Run uninstall.ps1 first." }
 if (Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue) { throw "Firewall rule $RuleName already exists. Run uninstall.ps1 first." }
 if (-not (Get-NetAdapter -Name 'Tailscale' -ErrorAction SilentlyContinue)) { throw 'No network adapter named Tailscale.' }
+
+if ($CheckOnly) {
+  Write-Host 'Check only: every check passed. Nothing was changed.'
+  Write-Host ("  exe:     {0}" -f $exeSource)
+  Write-Host ("  SHA-256: {0}" -f (Get-FileHash -LiteralPath $exeSource -Algorithm SHA256).Hash.ToLowerInvariant())
+  Write-Host ("  would create {0}, service {1} (Manual), firewall rule {2}" -f $InstallDir, $ServiceName, $RuleName)
+  exit 0
+}
 
 $state = [ordered]@{
   version = 1
