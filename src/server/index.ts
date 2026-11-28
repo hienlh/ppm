@@ -47,6 +47,7 @@ import { stopCommandScopesSync } from "../services/chat-session-processes/sessio
 import { isRemoteDesktopEnabled } from "../services/remote-desktop/remote-desktop-flag.ts";
 import { isAndroidEmulatorEnabled } from "../services/android/android-flag.ts";
 import { ok, err } from "../types/api.ts";
+import { checkAuthToken } from "../services/ppm-password.ts";
 
 /**
  * Send this process's log lines — `createLogger()` and bare `console.*` alike — to
@@ -126,7 +127,9 @@ async function followLogLevelConfig() {
 export function isWsUpgradeAuthorized(url: URL): boolean {
   const authConfig = configService.get("auth");
   if (!authConfig.enabled) return true;
-  return url.searchParams.get("token") === authConfig.token;
+  const token = url.searchParams.get("token");
+  // Constant-time, and on the login's wrong-guess counter: a socket is another door to the token.
+  return token !== null && checkAuthToken(token) === "ok";
 }
 
 const wsLog = createLogger("ws");

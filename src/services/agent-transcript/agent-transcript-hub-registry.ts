@@ -16,6 +16,7 @@ import {
 } from "./agent-transcript-session-hub-types.ts";
 import { dropAllTranscriptForWs, removeTranscriptSubscription } from "./agent-transcript-session-hub.ts";
 import { dropAllActivityForWs, removeActivitySubscription } from "./agent-transcript-session-hub-activity.ts";
+import { authTokenMatches } from "../ppm-password.ts";
 
 const sessionHubs = new Map<string, SessionHub>();
 /** Which session hub a client's transcript/activity `subId` currently lives in. */
@@ -30,7 +31,7 @@ export function hubKey(providerId: string, sessionId: string): string {
 export function tokenStillValid(ws: AgentTranscriptWsLike): boolean {
   const auth = configService.get("auth");
   if (!auth.enabled) return true;
-  return (ws.data?.token ?? null) === auth.token;
+  return authTokenMatches(ws.data?.token ?? null);
 }
 
 export function totalTranscriptSubs(): number {
