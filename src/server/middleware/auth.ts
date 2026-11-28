@@ -5,8 +5,14 @@ import { isExportTicket } from "../../services/database/grid-export-tickets.ts";
 import { GRID_EXPORT_DOWNLOAD_PREFIX } from "../../shared/db-grid-export.ts";
 import { DOWNLOAD_TICKET_PREFIX, isDownloadTicket } from "../../services/web-browser/download-manager.ts";
 import { err } from "../../types/api.ts";
+import { checkAuthToken, ppmPasswordLockSeconds } from "../../services/ppm-password.ts";
+import { ppmPasswordLockedText } from "../../shared/ppm-password-limit.ts";
 
-/** Auth middleware — checks Bearer token against config */
+/**
+ * Auth middleware — checks the Bearer token against config, in constant time and on the same
+ * wrong-guess counter as PPM's password typed again (`ppm-password.ts`): once it locks, every
+ * presented token is refused with 429 until the lock ends.
+ */
 export async function authMiddleware(c: Context, next: Next) {
   const authConfig = configService.get("auth");
 
@@ -20,12 +26,13 @@ export async function authMiddleware(c: Context, next: Next) {
     return next();
   }
 
+  // A presented token that the lock refused: the answer is then 429, not 401, so it is not retried as a typo.
+  let locked = false;
   const header = c.req.header("Authorization");
   if (header?.startsWith("Bearer ")) {
-    const token = header.slice(7);
-    if (token === authConfig.token) {
-      return next();
-    }
+    const verdict = checkAuthToken(header.slice(7));
+    if (verdict === "ok") return next();
+    if (verdict === "locked") locked = true;
   }
 
   // Fallback: ?token= query param for SSE/EventSource & iframe embeds (can't set custom headers)
@@ -42,8 +49,10 @@ export async function authMiddleware(c: Context, next: Next) {
     const isCardFile = /^\/api\/card-files\/[0-9a-f]{32}$/.test(p);
     if (p.endsWith("/stream") || isMediaPath || isAppIcon || isCardFile || p.endsWith("/image")) {
       const queryToken = c.req.query("token");
-      if (queryToken && queryToken === authConfig.token) {
-        return next();
+      if (queryToken) {
+        const verdict = checkAuthToken(queryToken);
+        if (verdict === "ok") return next();
+        if (verdict === "locked") locked = true;
       }
     }
   }
@@ -71,5 +80,6 @@ export async function authMiddleware(c: Context, next: Next) {
     if (isExportTicket(c.req.path.slice(GRID_EXPORT_DOWNLOAD_PREFIX.length))) return next();
   }
 
+  if (locked) return c.json(err(ppmPasswordLockedText(ppmPasswordLockSeconds())), 429);
   return c.json(err("Unauthorized"), 401);
 }

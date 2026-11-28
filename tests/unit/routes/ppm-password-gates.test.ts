@@ -1,7 +1,8 @@
 /**
  * PPM's password is asked again before every secret leaves the machine (database connections,
  * Codex logins) and before the password itself changes, and wrong guesses are capped: after
- * `PPM_PASSWORD_MAX_FAILURES` in a row every check is refused for a while, the right one too.
+ * `PPM_PASSWORD_MAX_FAILURES` different wrong values every check is refused for a while, the
+ * right one too.
  */
 import { afterAll, beforeEach, describe, expect, it } from "bun:test";
 import "../../test-setup.ts";
@@ -9,7 +10,8 @@ import { Hono } from "hono";
 import { configService } from "../../../src/services/config.service.ts";
 import { openTestDb, setDb } from "../../../src/services/db.service.ts";
 import {
-  _resetPpmPasswordAttempts, checkPpmPassword, PPM_PASSWORD_LOCK_MS, PPM_PASSWORD_MAX_FAILURES, ppmPasswordRefusal,
+  _resetPpmPasswordAttempts, checkPpmPassword, PPM_PASSWORD_FAILURE_WINDOW_MS, PPM_PASSWORD_LOCK_MS, PPM_PASSWORD_MAX_FAILURES,
+  ppmPasswordRefusal,
 } from "../../../src/services/ppm-password.ts";
 import { isPpmPasswordLockedText } from "../../../src/shared/ppm-password-limit.ts";
 import { settingsRoutes } from "../../../src/server/routes/settings.ts";
@@ -41,7 +43,7 @@ afterAll(() => {
 describe("the wrong-guess cap", () => {
   it("refuses even the right password once the guesses run out, until the lock ends", () => {
     const t = 1_000_000;
-    for (let i = 0; i < PPM_PASSWORD_MAX_FAILURES; i++) expect(checkPpmPassword("nope", t)).toBe(false);
+    for (let i = 0; i < PPM_PASSWORD_MAX_FAILURES; i++) expect(checkPpmPassword(`nope-${i}`, t)).toBe(false);
     expect(checkPpmPassword("ppm-pass", t + 1)).toBe(false);
     const refusal = ppmPasswordRefusal("ppm-pass", t + 1);
     expect(refusal?.status).toBe(429);
@@ -49,11 +51,23 @@ describe("the wrong-guess cap", () => {
     expect(checkPpmPassword("ppm-pass", t + PPM_PASSWORD_LOCK_MS)).toBe(true);
   });
 
-  it("counts wrong guesses in a row only: a right one starts the count again", () => {
-    for (let i = 0; i < PPM_PASSWORD_MAX_FAILURES - 1; i++) expect(checkPpmPassword("nope")).toBe(false);
+  it("the right password typed again starts the count again", () => {
+    for (let i = 0; i < PPM_PASSWORD_MAX_FAILURES - 1; i++) expect(checkPpmPassword(`a-${i}`)).toBe(false);
     expect(checkPpmPassword("ppm-pass")).toBe(true);
-    for (let i = 0; i < PPM_PASSWORD_MAX_FAILURES - 1; i++) expect(checkPpmPassword("nope")).toBe(false);
+    for (let i = 0; i < PPM_PASSWORD_MAX_FAILURES - 1; i++) expect(checkPpmPassword(`b-${i}`)).toBe(false);
     expect(checkPpmPassword("ppm-pass")).toBe(true);
+  });
+
+  it("counts a wrong value once, however often it is sent", () => {
+    for (let i = 0; i < 50; i++) expect(checkPpmPassword("the-old-password")).toBe(false);
+    expect(checkPpmPassword("ppm-pass")).toBe(true);
+  });
+
+  it("forgets wrong values older than the window", () => {
+    const t = 5_000_000;
+    for (let i = 0; i < PPM_PASSWORD_MAX_FAILURES - 1; i++) expect(checkPpmPassword(`old-${i}`, t)).toBe(false);
+    expect(checkPpmPassword("late", t + PPM_PASSWORD_FAILURE_WINDOW_MS + 1)).toBe(false);
+    expect(checkPpmPassword("ppm-pass", t + PPM_PASSWORD_FAILURE_WINDOW_MS + 2)).toBe(true);
   });
 
   it("says wrong, not locked, before the guesses run out", () => {
@@ -113,7 +127,7 @@ describe("PUT /api/settings/auth/password", () => {
   it("answers 429 once the guesses run out", async () => {
     let last = 0;
     for (let i = 0; i <= PPM_PASSWORD_MAX_FAILURES; i++) {
-      last = (await call("PUT", "/api/settings/auth/password", { password: "new-pass", confirm: "new-pass", current: "wrong" })).status;
+      last = (await call("PUT", "/api/settings/auth/password", { password: "new-pass", confirm: "new-pass", current: `wrong-${i}` })).status;
     }
     expect(last).toBe(429);
     expect(configService.get("auth").token).toBe("ppm-pass");

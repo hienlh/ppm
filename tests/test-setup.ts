@@ -33,6 +33,12 @@ configService.load();
 const config = (configService as any).config;
 config.auth.enabled = false;
 
+// Wrong tokens and passwords share one lock across the process (`ppm-password.ts`): tests that
+// send a few each would otherwise add up, across files, to a lock that refuses some later test.
+import { beforeEach } from "bun:test";
+import { _resetPpmPasswordAttempts } from "../src/services/ppm-password.ts";
+beforeEach(() => _resetPpmPasswordAttempts());
+
 // Vite's `?url` import is a string (the asset's URL). Bun 1.3.12 happened to answer it with the
 // file's path, but 1.4.4 loads `x.css?url` as a CSS module and the default export is `{}`, so a
 // `link.href` built from it was no URL at all (`file-icons.test.ts`). Answer it the way Vite does.
