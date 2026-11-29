@@ -149,6 +149,7 @@ try {
   });
 
   await check("desktop: editing the project layer saves at once and reaches both the org layer and the old manager columns", async () => {
+    const beforeEdit = await expectedFor(ids.agent);
     await desk.locator("[data-testid=org-rules-section][data-layer=project] header button").click();
     const area = desk.locator("[data-testid=org-rules-textarea]");
     await area.waitFor({ timeout: 15000 });
@@ -166,7 +167,7 @@ try {
     assert.equal(s.managerColumns.approved, project.approved, "the old manager columns follow in the same step");
     assert.equal(s.managerColumns.accepted, project.accepted);
     const fresh = await expectedFor(ids.agent);
-    assert.equal(fresh.lines, expectedDesk.lines + 1);
+    assert.equal(fresh.lines, beforeEdit.lines + 1);
     assert.match(await desk.locator("[data-testid=org-rules-summary]").textContent(), new RegExp(`^${fresh.lines} lines`));
     assert.equal(await desk.locator("[data-testid=org-rules-line][data-added]").count(), 0, "the AI-added badge is gone once it is approved");
   });
@@ -201,6 +202,7 @@ try {
     assert.equal(await phone.locator("[data-testid=org-rules-chips]").isVisible(), true);
     assert.equal(await phone.locator("[data-testid=org-rules-held]").count(), 0);
   });
+  await phone.screenshot({ path: join(shots, "org-rules-phone-390-merged.png") });
   await check("phone: a chip filters the page to one layer", async () => {
     await phone.locator("[data-testid=org-rules-chips] button", { hasText: "Global" }).click();
     assert.deepEqual(await phone.locator("[data-testid=org-rules-section]").evaluateAll((els) => els.map((e) => e.getAttribute("data-layer"))), ["global"]);
@@ -239,7 +241,6 @@ try {
     const self = (await state()).rules.find((r) => r.kind === "self");
     assert.match(self.approved, /Mention the PR number in every summary\./);
   });
-  await phone.screenshot({ path: join(shots, "org-rules-phone-390-merged.png") });
   await phone.context().close();
 } catch (error) {
   results.push({ name: "setup", passed: false, error: String(error?.stack ?? error) });

@@ -25,11 +25,11 @@ export function LayerCard({ layer, on, onPick }: { layer: OrgRulesLayerView; on:
         <span className="ml-auto shrink-0 text-[11px] font-medium text-text-3">{layer.lines} line{layer.lines === 1 ? "" : "s"}</span>
       </span>
       <span className="truncate text-[11px] text-text-3">{layer.who}</span>
-      <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-text-3">
-        {layer.scope.kind === "global" ? <Lock className="size-3" /> : <Pencil className="size-3" />}
-        <span>{layer.edit}</span>
-        {layer.held && <span className="rounded bg-warning/15 px-1.5 py-px text-[10px] font-semibold text-warning-ink">1 change waits</span>}
+      <span className="mt-0.5 flex items-start gap-1.5 text-[11px] text-text-3">
+        {layer.scope.kind === "global" ? <Lock className="mt-0.5 size-3 shrink-0" /> : <Pencil className="mt-0.5 size-3 shrink-0" />}
+        <span className="min-w-0">{layer.edit}</span>
       </span>
+      {layer.held && <span className="mt-0.5 w-fit rounded bg-warning/15 px-1.5 py-px text-[10px] font-semibold text-warning-ink">1 change waits</span>}
     </button>
   );
 }
