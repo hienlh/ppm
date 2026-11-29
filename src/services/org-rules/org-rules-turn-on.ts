@@ -2,9 +2,11 @@
  * Said once when the agent org chart is turned on: each project that has a manager now has its
  * rules as one layer of every agent's rules, so lines written for the manager alone (a digest
  * time, say) reach agents and child chats too. One event per project, which becomes one card with
- * a button to the Rules screen; PPM moves no line to the manager's own layer by itself.
+ * a button to the Rules screen; PPM moves no line to the manager's own layer by itself. A project
+ * is announced once per install: the keys already told are kept in `agent_org.rulesAnnounced`.
  */
 import { createLogger } from "../logger.ts";
+import { configService } from "../config.service.ts";
 import { managerRulesEvents } from "../assistant-managers/manager-rules-events.ts";
 import { layerInput, projectNameOfKey } from "./org-rules-compose.ts";
 import { liveOrgRulesEnv, listOrgChats, type OrgRulesEnv } from "./org-rules-layers.ts";
@@ -34,7 +36,13 @@ export function projectsNowSharingRules(env: OrgRulesEnv): Array<{ projectKey: s
 /** Emits the event for each project; a failure is logged and never stops the switch from turning on. */
 export function announceRulesInUse(env: OrgRulesEnv = liveOrgRulesEnv): void {
   try {
-    for (const p of projectsNowSharingRules(env)) {
+    const done = new Set(configService.get("agent_org")?.rulesAnnounced ?? []);
+    const fresh = projectsNowSharingRules(env).filter((p) => !done.has(p.projectKey));
+    // Remembered before the notes go out: turning the chart off and on again says nothing twice.
+    if (fresh.length > 0) {
+      configService.set("agent_org", { ...(configService.get("agent_org") ?? {}), rulesAnnounced: [...done, ...fresh.map((p) => p.projectKey)] });
+    }
+    for (const p of fresh) {
       managerRulesEvents.emit({
         type: "rules_apply_to_team", projectKey: p.projectKey, projectName: p.projectName, sessionId: p.sessionId,
         lines: p.lines, agents: p.agents, childChats: p.childChats,

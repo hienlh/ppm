@@ -155,3 +155,16 @@ describe("rules written to a project that had no manager", () => {
     expect(readProjectRules(w.keyB)).toMatchObject({ approved: "- Written before any manager." });
   });
 });
+
+describe("history", () => {
+  it("keeps the latest 200 rows of a layer and drops older ones as new ones are written", () => {
+    for (let i = 0; i < 205; i++) user()(`- version ${i}`, 100 + i);
+    const rows = readOrgRulesHistory(SELF, 500);
+    expect(rows).toHaveLength(200);
+    expect(rows[0]!.text).toBe("- version 204");
+    expect(rows.at(-1)!.text).toBe("- version 5");
+    // Another layer's history is not touched.
+    user({ kind: "self", id: "chat-2" })("- other");
+    expect(readOrgRulesHistory(SELF, 500)).toHaveLength(200);
+  });
+});

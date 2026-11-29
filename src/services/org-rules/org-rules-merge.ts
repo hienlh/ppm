@@ -51,6 +51,14 @@ export interface MergedRules {
 
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 
+/**
+ * A layer's own Markdown headings, pushed below the merge's (`##` layer, `###` added lines) so a
+ * `# Manager rules` inside a layer never outranks the heading that says where the layer comes from.
+ */
+export function demoteHeadings(text: string): string {
+  return text.replace(/^(#{1,6})(?=\s)/gm, (marks) => "#".repeat(Math.min(6, marks.length + 3)));
+}
+
 /** One layer split into what is approved and what came on top, with its size. */
 export function splitLayer(input: Pick<MergeLayerInput, "scope" | "approved" | "accepted">): MergedLayer {
   const approved = input.approved.trim();
@@ -71,7 +79,7 @@ export function mergeOrgRules(inputs: readonly MergeLayerInput[]): MergedRules {
     const layer = layers[i]!;
     if (layer.lines === 0) return;
     const section = [`## ${oneLine(input.heading)}`];
-    if (layer.approved) section.push(layer.approved);
+    if (layer.approved) section.push(demoteHeadings(layer.approved));
     if (layer.added.length > 0) section.push(`${ORG_ADDED_HEADING}\n${layer.added.join("\n")}`);
     parts.push(section.join("\n"));
   });

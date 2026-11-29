@@ -29,3 +29,17 @@ describe("the rules-now-apply note", () => {
     expect(fileCard({ lines: 1, agents: 1, childChats: 1 }).title).toBe("Project rules of ppm (1 line) now apply to 1 agent and 1 child chat");
   });
 });
+
+describe("the note for a write from outside the page", () => {
+  it("names the layer and what the request did, and quotes the lines", () => {
+    const created: NewCard[] = [];
+    const deps = { cards: { create: (input: NewCard) => { created.push(input); return {} as never; } }, now: () => 1, openBy: () => [] } as unknown as EventCardsDeps;
+    rulesEventCard(deps, { type: "rules_layer_foreign", layer: "Global", action: "edit", fetchSite: null, added: ["- new"], removed: ["- old"] });
+    expect(created[0]).toMatchObject({
+      kind: "rules_note", projectName: null, sessionId: null,
+      title: 'Something outside the PPM page edited the "Global" rules',
+      payload: { added: ["- new"], removed: ["- old"] },
+    });
+    expect(created[0]!.body).toContain("no page at all");
+  });
+});

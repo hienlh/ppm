@@ -9,6 +9,8 @@
  * values. Right after copying, each project's `approved`, `accepted` and `proposed` are hashed on
  * both sides and compared; any difference throws, naming the project, and because the caller runs
  * this inside one transaction nothing of the copy is kept and the database stays at schema 87.
+ * The one exception is a project that already has a different layer row: that row is kept and a
+ * warning is logged, since a database that cannot open is worse than a layer nobody copied over.
  *
  * Depends on nothing but the database it is given: migrations run before the rest of PPM can read it.
  */
@@ -48,8 +50,20 @@ function projectRulesRows(database: Database): RulesRow[] {
 }
 
 /** Copies and verifies; throws on the first project whose three texts do not match. Returns how many projects were copied. */
-export function copyManagerRulesToOrgRules(database: Database, now: number = Date.now()): number {
-  const rows = projectRulesRows(database);
+export function copyManagerRulesToOrgRules(database: Database, now: number = Date.now(), warn: (message: string) => void = () => {}): number {
+  const allRows = projectRulesRows(database);
+  // A project that already has a layer row (nothing writes one before this migration, so a dev
+  // database or a hand edit) keeps it as it is: PPM must still start. It is not copied over or checked.
+  const rows: RulesRow[] = [];
+  for (const r of allRows) {
+    const existing = database.query("SELECT approved, accepted, proposed, pending_hash, approved_at FROM org_rules WHERE scope_kind = 'project' AND scope_id = ?").get(r.project_key) as OrgRow | null;
+    if (existing && (existing.approved !== r.rules_approved || existing.accepted !== r.rules_accepted || existing.proposed !== r.rules_proposed
+      || existing.pending_hash !== r.rules_pending_hash || existing.approved_at !== r.rules_approved_at)) {
+      warn(`Migration 88 left the existing rules layer of project ${r.project_key} as it is: it differs from the manager rules columns`);
+      continue;
+    }
+    rows.push(r);
+  }
   const insert = database.query(
     `INSERT OR IGNORE INTO org_rules (scope_kind, scope_id, approved, accepted, proposed, pending_hash, approved_at, updated_at)
      VALUES ('project', ?, ?, ?, ?, ?, ?, ?)`,

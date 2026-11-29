@@ -63,7 +63,7 @@ orgRulesRoutes.post("/layer/decision", async (c) => {
   const body = await readBody(c);
   if (!body) return c.json(err("A JSON object is required"), 400);
   try {
-    const layer = await rules.decideLayer({ kind: body.kind, id: body.id }, body.action, body.hash);
+    const layer = await rules.decideLayer({ kind: body.kind, id: body.id }, body.action, body.hash, c.req.header("sec-fetch-site") ?? null);
     return c.json(ok({ layer }));
   } catch (e) {
     const f = failure(e);

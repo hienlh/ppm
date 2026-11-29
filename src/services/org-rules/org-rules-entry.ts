@@ -26,11 +26,14 @@ function mergedRulesText(sessionId: string, env: OrgRulesEnv): string | null {
  * said once, instead of leaving the model on the old ones. Never throws: a failure is logged and
  * the turn goes without the entry.
  */
-export function orgRulesEntryFor(sessionId: string, sentBefore: boolean, env: OrgRulesEnv = liveOrgRulesEnv): string | undefined {
-  if (!env.enabled()) return undefined;
+export function orgRulesEntryFor(
+  sessionId: string, sentBefore: boolean, env: OrgRulesEnv = liveOrgRulesEnv, enabled: boolean = env.enabled(),
+): string | undefined {
+  if (!enabled) return undefined;
   try {
     const text = mergedRulesText(sessionId, env);
-    if (text === null) return undefined;
+    // A chat the org no longer reaches (an archived agent, a child of an archived creator) is told once that its rules are gone.
+    if (text === null) return sentBefore ? ORG_RULES_EMPTY_ENTRY : undefined;
     if (text) return text;
     return sentBefore ? ORG_RULES_EMPTY_ENTRY : undefined;
   } catch (e) {
@@ -41,11 +44,11 @@ export function orgRulesEntryFor(sessionId: string, sentBefore: boolean, env: Or
 
 /**
  * Whether the `org` entry will carry this chat's rules this turn: the chart is on and the entry
- * can be built. A manager's own entry leaves its rules out only then, so a failure here never
+ * can be built. `enabled` is the switch as the turn read it, so both entries of one turn agree. A manager's own entry leaves its rules out only then, so a failure here never
  * leaves a manager without them.
  */
-export function orgEntryCarriesRules(sessionId: string, env: OrgRulesEnv = liveOrgRulesEnv): boolean {
-  if (!env.enabled()) return false;
+export function orgEntryCarriesRules(sessionId: string, env: OrgRulesEnv = liveOrgRulesEnv, enabled: boolean = env.enabled()): boolean {
+  if (!enabled) return false;
   try {
     return mergedRulesText(sessionId, env) !== null;
   } catch (e) {

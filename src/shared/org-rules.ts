@@ -9,6 +9,8 @@ import type { OrgRuleChange, OrgRuleScopeKind } from "./org.ts";
 export const ORG_RULES_LAYER_MAX_BYTES = 4 * 1024;
 /** What one chat receives, merged, is at most this many bytes; a save that would push any chat past it is refused. */
 export const ORG_RULES_MERGED_MAX_BYTES = 16 * 1024;
+/** History rows kept per layer; older ones are dropped as new ones are written. */
+export const ORG_RULES_HISTORY_KEEP = 200;
 /** History rows an answer carries. */
 export const ORG_RULES_HISTORY_LIMIT = 100;
 

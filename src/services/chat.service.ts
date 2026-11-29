@@ -633,10 +633,12 @@ class ChatService {
     // (never in the system prompt: a rules change must not restart the stream). Its file is
     // checked here, at every turn start; the entry is re-sent when it changes, after a compaction
     // and after an error, like every entry in this block.
+    // The org chart's switch, read once: the manager's entry and the org entry of this turn must agree on it.
+    const orgOn = (await import("./org/org-settings.ts")).isOrgEnabled();
     let managerEntry: string | undefined;
     if (manager && !slash) {
       const { managerRulesEntryFor } = await import("./assistant-managers/manager-rules.service.ts");
-      managerEntry = await managerRulesEntryFor(sessionId);
+      managerEntry = await managerRulesEntryFor(sessionId, undefined, orgOn);
       if (managerEntry && this.sharedSnapshots.unchanged(key, "manager", managerEntry)) managerEntry = undefined;
     }
     // The layered rules of an agent, a manager or a chat one started: PPM's own entry, merged from
@@ -644,10 +646,9 @@ class ChatService {
     // org chart is off, and a chat no layer reaches gets none.
     let orgEntry: string | undefined;
     if (!slash) {
-      const { isOrgEnabled } = await import("./org/org-settings.ts");
-      if (isOrgEnabled()) {
+      if (orgOn) {
         const { orgRulesEntryFor } = await import("./org-rules/org-rules-entry.ts");
-        orgEntry = orgRulesEntryFor(sessionId, this.sharedSnapshots.has(key, "org"));
+        orgEntry = orgRulesEntryFor(sessionId, this.sharedSnapshots.has(key, "org"), undefined, orgOn);
         if (orgEntry && this.sharedSnapshots.unchanged(key, "org", orgEntry)) orgEntry = undefined;
       }
     }

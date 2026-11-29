@@ -34,6 +34,7 @@ const HELD_TEXT: Record<string, string> = {
   too_large: "The file is larger than PPM keeps; it is held whole.",
   relaxes_or_unclear: "The check did not call every added line a restriction.",
   check_failed: "The check could not run, so the change waits for you.",
+  over_org_limit: "The change is over a size limit of the agent rules.",
 };
 
 const MAX_LINE = 500;
@@ -52,7 +53,18 @@ export function heldChangePayload(diff: readonly RulesChangeLine[] | null): { ch
   return complete ? { changes, rulesComplete: true } : { changes };
 }
 
+const ACTION_TEXT = { edit: "edited", approve: "approved a change to", keep: "kept the rules against a change to" } as const;
+
 export function rulesEventCard(deps: EventCardsDeps, e: ManagerRulesEvent): void {
+  if (e.type === "rules_layer_foreign") {
+    deps.cards.create({
+      kind: "rules_note", projectName: null, projectPath: null, sessionId: null,
+      title: `Something outside the PPM page ${ACTION_TEXT[e.action]} the "${cleanCardBody(e.layer, 80)}" rules`,
+      body: `The request did not come from the Rules screen (${e.fetchSite ? `a ${cleanCardBody(e.fetchSite, 40)} page` : "no page at all"}). If you did not do it, a script with PPM's token did.`,
+      payload: { added: lines(e.added), removed: lines(e.removed) },
+    });
+    return;
+  }
   const base = { projectName: e.projectName, projectPath: null, projectKey: e.projectKey, sessionId: e.sessionId } as const;
   const create = (input: NewCard) => deps.cards.create(input);
   switch (e.type) {
@@ -74,7 +86,9 @@ export function rulesEventCard(deps: EventCardsDeps, e: ManagerRulesEvent): void
       return;
     case "rules_loosen_pending": {
       if (deps.openBy("rules_change", "rulesHash", e.hash).length) return;
-      const reason = e.reason === "check_failed" && /no claude/i.test(e.detail ?? "")
+      const reason = e.reason === "over_org_limit" && e.detail
+        ? `${cleanCardBody(e.detail, 400)} The change waits for you.`
+        : e.reason === "check_failed" && /no claude/i.test(e.detail ?? "")
         ? "The check could not run (no Claude account could run it), so the change waits for you."
         : HELD_TEXT[e.reason] ?? "The change waits for you.";
       create({

@@ -14,7 +14,7 @@
 import { getDb } from "../db.service.ts";
 import { isOrgEnabled } from "../org/org-settings.ts";
 import type { OrgRuleChange } from "../../shared/org.ts";
-import { ORG_RULES_HISTORY_LIMIT, type OrgRuleScope, type OrgRulesHistoryEntry } from "../../shared/org-rules.ts";
+import { ORG_RULES_HISTORY_KEEP, ORG_RULES_HISTORY_LIMIT, type OrgRuleScope, type OrgRulesHistoryEntry } from "../../shared/org-rules.ts";
 import { EMPTY_RULES, readManagerColumns, writeManagerColumns, type OrgRulesValues } from "./org-rules-manager-columns.ts";
 
 export type { OrgRulesValues } from "./org-rules-manager-columns.ts";
@@ -114,6 +114,11 @@ export function writeOrgRules(input: OrgRulesWrite): OrgRulesValues | null {
     ).run(scope.kind, scope.id, next.approved, next.accepted, next.proposed, next.pendingHash, next.approvedAt, now);
     db.query("INSERT INTO org_rules_history (scope_kind, scope_id, text, change, actor, at) VALUES (?, ?, ?, ?, ?, ?)")
       .run(scope.kind, scope.id, historyText(change, current, next), change, actor, now);
+    // Each AI addition stores the whole text, so a layer keeps only its latest rows.
+    db.query(
+      `DELETE FROM org_rules_history WHERE scope_kind = ? AND scope_id = ? AND id NOT IN
+        (SELECT id FROM org_rules_history WHERE scope_kind = ? AND scope_id = ? ORDER BY at DESC, id DESC LIMIT ?)`,
+    ).run(scope.kind, scope.id, scope.kind, scope.id, ORG_RULES_HISTORY_KEEP);
     if (scope.kind === "project") writeManagerColumns(scope.id, next);
     return next;
   })();

@@ -8,6 +8,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { applyDbPragmas, CURRENT_SCHEMA_VERSION, runMigrations } from "../../../src/services/db.service.ts";
+import { copyManagerRulesToOrgRules } from "../../../src/services/org-rules/org-rules-manager-import.ts";
 
 /** A database at schema 87: every table exists and no project's rules have been copied. */
 function databaseAt87(): Database {
@@ -102,13 +103,28 @@ describe("migration 88", () => {
     expect(copy.approved!.includes("é")).toBe(true);
   });
 
+  it("keeps a project's existing, different layer row as it is and goes on, with a warning, instead of failing startup", () => {
+    const db = databaseAt87();
+    manager(db, "/work/good", { approved: "- good", accepted: "- good", proposed: null, hash: null, at: 1 });
+    manager(db, "/work/edited", { approved: "- column", accepted: "- column", proposed: null, hash: null, at: 2 });
+    db.query("INSERT INTO org_rules (scope_kind, scope_id, approved, accepted, approved_at, updated_at) VALUES ('project', '/work/edited', '- layer', '- layer', 9, 1)").run();
+    const warnings: string[] = [];
+    copyManagerRulesToOrgRules(db, 5, (m) => warnings.push(m));
+    expect(warnings).toEqual(["Migration 88 left the existing rules layer of project /work/edited as it is: it differs from the manager rules columns"]);
+    expect(orgRow(db, "/work/edited")).toMatchObject({ approved: "- layer", at: 9 });
+    expect(orgRow(db, "/work/good")?.approved).toBe("- good");
+    // Through the migration itself: it completes at 88.
+    runMigrations(db);
+    expect(version(db)).toBe(88);
+  });
+
   it("stops and keeps nothing when a project's copy does not match, naming the project", () => {
     const db = databaseAt87();
     manager(db, "/work/good", { approved: "- good", accepted: "- good", proposed: null, hash: null, at: 1 });
     manager(db, "/work/bad", { approved: "- bad", accepted: "- bad", proposed: null, hash: null, at: 2 });
-    // A different row already sitting in the project layer cannot be copied over, so the check sees it.
-    db.query("INSERT INTO org_rules (scope_kind, scope_id, approved, accepted, approved_at, updated_at) VALUES ('project', '/work/bad', '- other', '- other', 2, 1)").run();
-    expect(() => runMigrations(db)).toThrow("Migration 88 stopped: the rules of project /work/bad differ after the copy (approved, accepted)");
+    // Something rewrites a copy as it lands, so the check after the copy sees a difference.
+    db.exec("CREATE TRIGGER mangle_copy AFTER INSERT ON org_rules WHEN NEW.scope_id = '/work/bad' BEGIN UPDATE org_rules SET approved = '- mangled' WHERE scope_id = NEW.scope_id; END");
+    expect(() => runMigrations(db)).toThrow("Migration 88 stopped: the rules of project /work/bad differ after the copy (approved)");
     expect(version(db)).toBe(87);
     // The transaction took the good project's copy back too.
     expect(orgRow(db, "/work/good")).toBeNull();

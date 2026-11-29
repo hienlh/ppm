@@ -8,6 +8,7 @@ import "../../test-setup.ts";
 import { OrgError } from "../../../src/services/org/org-checks.ts";
 import { createOrgRulesService } from "../../../src/services/org-rules/org-rules.service.ts";
 import { readOrgRulesHistory, readOrgRulesRow, writeOrgRules } from "../../../src/services/org-rules/org-rules-store.ts";
+import { managerRulesEvents } from "../../../src/services/assistant-managers/manager-rules-events.ts";
 import { createWorld } from "../../helpers/org-rules-world.ts";
 
 const w = createWorld("service");
@@ -202,5 +203,37 @@ describe("the switch", () => {
     expect(await failure(s.saveLayer(GLOBAL, "- x"))).toMatchObject({ status: 409 });
     expect(await failure(s.decideLayer(GLOBAL, "approve", "h"))).toMatchObject({ status: 409 });
     expect(readOrgRulesRow(GLOBAL)).toBeNull();
+  });
+});
+
+describe("a write that did not come from PPM's own page", () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const off = managerRulesEvents.on((e) => { if (e.type === "rules_layer_foreign") seen.push(e as never); });
+  beforeEach(() => { seen.length = 0; });
+
+  it("is said for an edit of any non-manager layer, with the lines it changed and the fetch-site it came from", async () => {
+    w.manager();
+    await service().saveLayer(GLOBAL, "- one", "same-origin");
+    expect(seen).toEqual([]);
+    await service().saveLayer(GLOBAL, "- one\n- two", null);
+    await service().saveLayer(GLOBAL, "- two", "cross-site");
+    expect(seen).toEqual([
+      { type: "rules_layer_foreign", layer: "Global", action: "edit", fetchSite: null, added: ["- two"], removed: [] },
+      { type: "rules_layer_foreign", layer: "Global", action: "edit", fetchSite: "cross-site", added: [], removed: ["- one"] },
+    ]);
+  });
+
+  it("is said for a decision too, and not for the same-origin one", async () => {
+    const manager = w.manager();
+    const scope = { kind: "reports" as const, id: manager };
+    w.rules(scope, "- base");
+    writeOrgRules({ scope, change: "ai_proposed", actor: "manager", next: (c) => ({ ...c, proposed: "- base\n- more", pendingHash: "x1" }) });
+    await service().decideLayer(scope, "approve", "x1", "same-origin");
+    expect(seen).toEqual([]);
+    writeOrgRules({ scope, change: "ai_proposed", actor: "manager", next: (c) => ({ ...c, proposed: "- other", pendingHash: "x2" }) });
+    await service().decideLayer(scope, "revert", "x2", null);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ action: "keep", fetchSite: null });
+    off();
   });
 });

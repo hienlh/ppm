@@ -113,7 +113,11 @@ export function createManagerRulesGuard(overrides: Partial<RulesGuardEnv> = {}) 
   /** First rules for a project that has none: the template in force, an existing file held for the user. */
   async function seed(t: RulesTarget): Promise<void> {
     const rules = getManagerRules(t.projectKey);
-    if (!rules || rules.approved !== null) return;
+    if (!rules) return;
+    if (rules.approved !== null) {
+      await trustStoredRules(t, rules);
+      return;
+    }
     const template = env.template();
     const read = await readRulesFile(t.projectPath);
     let writeTemplate = read.kind === "missing";
@@ -140,6 +144,28 @@ export function createManagerRulesGuard(overrides: Partial<RulesGuardEnv> = {}) 
       env.emit({ ...base(t), type: "rules_loosen_pending", hash: held.hash, reason: "existing_file", lines: [], diff });
       env.pendingChanged(t.projectName);
     }
+  }
+
+  /**
+   * A manager is assigned to a project whose rules are already stored (it had a manager before, or
+   * the Rules screen wrote its layer meanwhile). The stored rules are the user's, so the file is
+   * written from them: judging the old file against them would read the user's own change as the
+   * new manager's edit and bring a deleted line back or hold an added one.
+   */
+  async function trustStoredRules(t: RulesTarget, rules: ManagerRules): Promise<void> {
+    if (rules.accepted === null) return;
+    const read = await readRulesFile(t.projectPath);
+    if (read.kind === "file" && read.text === rules.accepted) return;
+    if (read.kind === "unsafe" && !read.replaceable) {
+      unreadable(t, read.reason, UNREADABLE[read.reason]);
+      return;
+    }
+    const tracked = await env.tracked(t.projectPath);
+    if (tracked !== "untracked") {
+      unreadable(t, "tracked", tracked === "tracked" ? UNTRACK_MESSAGE : UNREADABLE.unknown_tracked);
+      return;
+    }
+    await write(t, rules.accepted);
   }
 
   /** The turn-start check: the file judged against the rules in force. Answers the rules in force. */
@@ -185,19 +211,20 @@ export function createManagerRulesGuard(overrides: Partial<RulesGuardEnv> = {}) 
       await write(t, accepted);
       return rules;
     }
-    // With the agent org chart on, the file is also one layer of every agent's rules, so text that
-    // would put the layer, or a chat that receives it, past a size limit is held whole like a file
-    // past the file limit.
-    if (!change || projectRulesLimitProblem(t.projectKey, read.text) !== null) {
-      await hold(t, rules, read.text, hash, "too_large", []);
-    }
+    if (!change) await hold(t, rules, read.text, hash, "too_large", []);
     else if (change.kind === "hold") await hold(t, rules, read.text, hash, change.reason, change.lines);
     else {
       // Each line with the heading it lands under: where it sits decides what it means.
       const verdict = await checkAddedRules(rules.approved ?? "", addedLinesWithHeading(accepted, read.text!), env.ask, env.checkTimeoutMs);
       if (verdict.ok) {
-        acceptManagerRules(t.projectKey, read.text);
-        env.emit({ ...base(t), type: "rules_tightened", lines: change.lines });
+        // With the agent org chart on, the file is also one layer of every agent's rules: text that
+        // would put the layer, or a chat that receives it, past a size limit is held, with the limit as the reason.
+        const limit = projectRulesLimitProblem(t.projectKey, read.text);
+        if (limit !== null) await hold(t, rules, read.text, hash, "over_org_limit", change.lines, limit);
+        else {
+          acceptManagerRules(t.projectKey, read.text);
+          env.emit({ ...base(t), type: "rules_tightened", lines: change.lines });
+        }
       } else if (verdict.reason === "relaxes_or_unclear") await hold(t, rules, read.text, hash, verdict.reason, verdict.lines);
       else await hold(t, rules, read.text, hash, verdict.reason, change.lines, verdict.detail);
     }

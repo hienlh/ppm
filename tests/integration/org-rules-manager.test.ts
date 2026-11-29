@@ -17,6 +17,7 @@ import { getDb } from "../../src/services/db.service.ts";
 import { DEFAULT_MANAGER_RULES_TEMPLATE } from "../../src/services/assistant-managers/manager-rules-default-template.ts";
 import { ADDED_RULES_HEADING, APPROVED_RULES_HEADING, buildManagerBlock } from "../../src/services/assistant-managers/manager-context-entry.ts";
 import { managerRulesEntryFor } from "../../src/services/assistant-managers/manager-rules.service.ts";
+import { managerChats } from "../../src/services/assistant-managers/manager-chats.service.ts";
 import { insertOrgMemberRow } from "../../src/services/org/org-db.ts";
 import { setOrgEnabled } from "../../src/services/org/org-settings.ts";
 import { createOrgRulesService } from "../../src/services/org-rules/org-rules.service.ts";
@@ -168,10 +169,13 @@ describe("turning the chart on", () => {
     await new Promise((r) => setTimeout(r, 50));
     const mine = () => fx.events.filter((e) => e.type === "rules_apply_to_team" && e.projectName === project.name);
     expect(mine()).toEqual([expect.objectContaining({ lines: ruleLines(T).length, agents: 2, childChats: 2 })]);
-    // Already on: setting it on again says nothing more.
+    // Already on: setting it on again says nothing more, and neither does turning it off and on.
     setOrgEnabled(true);
-    await new Promise((r) => setTimeout(r, 50));
+    setOrgEnabled(false);
+    setOrgEnabled(true);
+    await new Promise((r) => setTimeout(r, 80));
     expect(mine()).toHaveLength(1);
+    expect(configService.get("agent_org")?.rulesAnnounced).toContain(projectKey(project.path));
   });
 });
 
@@ -278,13 +282,17 @@ describe("turning the chart off again", () => {
 });
 
 describe("a limit on the project layer", () => {
-  it("holds a manager's file past 4 KB whole while the chart is on, as a file past the file limit is", async () => {
+  it("holds a manager's additions that take the layer past 4 KB, with the limit as the reason, while the chart is on", async () => {
     on();
     const { project, sessionId } = await fx.managed();
     await context(sessionId);
+    fx.state.check = async () => RESTRICTS_ALL(200);
     fx.writeRules(project.path, `${T}${"- Never deploy on Fridays.\n".repeat(200)}`);
     await context(sessionId);
-    expect(fx.events.filter((e) => e.type === "rules_loosen_pending")).toEqual([expect.objectContaining({ reason: "too_large" })]);
+    const held = fx.events.filter((e) => e.type === "rules_loosen_pending");
+    // Its own reason, naming the limit, with the change shown line by line (a file past the file limit has no diff).
+    expect(held).toEqual([expect.objectContaining({ reason: "over_org_limit", detail: expect.stringContaining("at most 4.0 KB") })]);
+    expect((held[0] as { diff: unknown[] | null }).diff?.length).toBeGreaterThan(0);
     expect(fx.readRules(project.path)).toBe(T);
   });
 
@@ -297,5 +305,47 @@ describe("a limit on the project layer", () => {
     expect(refused.json.error).toContain("at most 4.0 KB");
     off();
     expect((await fx.call("PUT", `/api/assistant/managers/${project.name}/rules`, { text: big })).status).toBe(200);
+  });
+});
+
+describe("rules changed while the project had no manager", () => {
+  /** A project that had a manager, lost it, and is given another chat. */
+  async function managerAssignedLater(edit: (current: string) => string) {
+    on();
+    const { project, sessionId } = await fx.managed();
+    await context(sessionId);
+    const key = projectKey(project.path);
+    managerChats.unassign(project.name);
+    const current = readManagerColumns(key)!.accepted!;
+    const edited = edit(current);
+    // The user's own edit on the Rules screen: the project has no manager, so only the stores change.
+    await createOrgRulesService().saveLayer({ kind: "project", id: key }, edited, "same-origin");
+    expect(fx.readRules(project.path)).toBe(current);
+    fx.events.length = 0;
+    const checksBefore = fx.state.checks;
+    const next = fx.chat(project);
+    const res = await fx.call("PUT", `/api/assistant/managers/${project.name}`, { sessionId: next });
+    expect(res.status).toBe(200);
+    const ctx = await context(next);
+    return { project, key, edited, ctx, asked: fx.state.checks - checksBefore };
+  }
+
+  it("a line the user deleted does not come back: the file is written from the stored rules, not judged", async () => {
+    const line = "- Keep client personal data and tax data out of reports; refer to ticket ids instead.";
+    const r = await managerAssignedLater((t) => t.replace(`${line}\n`, ""));
+    expect(fx.readRules(r.project.path)).toBe(r.edited);
+    expect(fx.readRules(r.project.path)).not.toContain(line);
+    expect(r.ctx).not.toContain(line);
+    expect(fx.events.filter((e) => e.type === "rules_loosen_pending" || e.type === "rules_tightened")).toEqual([]);
+    expect(r.asked).toBe(0);
+    expect(readManagerColumns(r.key)).toMatchObject({ approved: r.edited, accepted: r.edited, proposed: null });
+  });
+
+  it("a line the user added is in force and is not held as a removal", async () => {
+    const r = await managerAssignedLater((t) => `${t}- Ask before touching the release workflow.\n`);
+    expect(fx.readRules(r.project.path)).toBe(r.edited);
+    expect(r.ctx).toContain("- Ask before touching the release workflow.");
+    expect(fx.events.filter((e) => e.type === "rules_loosen_pending")).toEqual([]);
+    expect(readManagerColumns(r.key)?.pendingHash).toBeNull();
   });
 });

@@ -1758,7 +1758,7 @@ export function runMigrations(database: Database): void {
     // Each project's manager rules are copied into the `project/<projectKey>` layer of the org
     // rules and checked. A project whose copy differs stops the migration; the transaction takes
     // the whole copy back, the database stays at 87 and the old columns are never touched.
-    database.transaction(() => { copyManagerRulesToOrgRules(database); })();
+    database.transaction(() => { copyManagerRulesToOrgRules(database, Date.now(), (m) => log.warn(m)); })();
     database.exec(`PRAGMA user_version = 88;`);
   }
 }

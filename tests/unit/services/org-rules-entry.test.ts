@@ -10,6 +10,7 @@ import { ORG_RULES_EMPTY_ENTRY } from "../../../src/services/org-rules/org-rules
 import { managerRulesTemplate } from "../../../src/services/assistant-managers/manager-rules-default-template.ts";
 import { countRuleLines } from "../../../src/shared/org-rules.ts";
 import { orgRuleLineCount } from "../../../src/services/assistant-telegram/assistant-telegram-team-facts.ts";
+import { getDb } from "../../../src/services/db.service.ts";
 import { createWorld } from "../../helpers/org-rules-world.ts";
 
 const w = createWorld("entry");
@@ -91,5 +92,29 @@ describe("orgEntryCarriesRules", () => {
 
   it("is false for a chat no rules reach", () => {
     expect(orgEntryCarriesRules(w.chat(), w.env)).toBe(false);
+  });
+});
+
+describe("a chat that leaves the org", () => {
+  it("is told once that its rules are gone when it was sent some, and nothing when it never was", () => {
+    const agent = w.agent(w.A);
+    w.rules({ kind: "self", id: agent }, "- S1");
+    expect(orgRulesEntryFor(agent, false, w.env)).toContain("- S1");
+    getDb().query("UPDATE org_members SET archived_at = 1 WHERE session_id = ?").run(agent);
+    expect(orgRulesEntryFor(agent, true, w.env)).toBe(ORG_RULES_EMPTY_ENTRY);
+    expect(orgRulesEntryFor(agent, false, w.env)).toBeUndefined();
+  });
+
+  it("is told nothing when the whole chart is off, even if it was sent rules", () => {
+    const agent = w.agent(w.A);
+    w.setEnabled(false);
+    expect(orgRulesEntryFor(agent, true, w.env)).toBeUndefined();
+  });
+
+  it("uses the switch it is handed rather than reading it again", () => {
+    const manager = w.manager();
+    expect(orgEntryCarriesRules(manager, w.env, false)).toBe(false);
+    expect(orgRulesEntryFor(manager, false, w.env, false)).toBeUndefined();
+    expect(orgEntryCarriesRules(manager, w.env, true)).toBe(true);
   });
 });

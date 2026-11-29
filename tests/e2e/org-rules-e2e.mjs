@@ -131,6 +131,8 @@ try {
     assert.equal(await heightOf(desk.locator("[data-testid=org-rules-approve]")), 28);
     assert.equal(await heightOf(desk.locator("[data-testid=org-rules-keep]")), 28);
     assert.equal(await heightOf(desk.locator("[data-testid=org-rules-copy]")), 28);
+    assert.equal(await heightOf(desk.locator("[data-testid=org-rules-page-merged]")), 28);
+    assert.equal(await heightOf(desk.locator("[data-testid=org-rules-page-history]")), 28);
     assert.equal(await heightOf(desk.locator("[data-testid=org-rules-section] header button").first()), 28);
   });
   await desk.screenshot({ path: join(shots, "org-rules-desktop-1440-merged.png") });
@@ -228,6 +230,7 @@ try {
   });
   await check("phone: buttons are 26px tall and the edit sheet's Save sits in the bottom third", async () => {
     assert.equal(await heightOf(phone.locator("[data-testid=org-rules-copy]")), 26);
+    assert.equal(await heightOf(phone.locator("[data-testid=org-rules-page-merged]")), 26);
     await phone.locator("[data-testid=org-rules-section][data-layer=self] header button").click();
     await phone.locator("[data-testid=org-rules-edit-sheet] [data-testid=org-rules-textarea]").waitFor({ timeout: 15000 });
     const save = await phone.locator("[data-testid=org-rules-save]").boundingBox();

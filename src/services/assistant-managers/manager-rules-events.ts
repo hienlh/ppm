@@ -22,7 +22,7 @@ export interface RulesChangeLine {
 
 export type RulesHeldReason =
   | "existing_file" | "removed" | "structural" | "keyword" | "too_complex" | "too_large"
-  | "relaxes_or_unclear" | "check_failed";
+  | "relaxes_or_unclear" | "check_failed" | "over_org_limit";
 
 export type ManagerRulesEvent =
   /** The manager added lines PPM let through, quoted verbatim. */
@@ -45,7 +45,13 @@ export type ManagerRulesEvent =
    * The agent org chart was turned on: the project's rules are now one layer of every agent's rules
    * too. Said once per project, with how many lines and who they now reach.
    */
-  | (Base & { type: "rules_apply_to_team"; lines: number; agents: number; childChats: number });
+  | (Base & { type: "rules_apply_to_team"; lines: number; agents: number; childChats: number })
+  /**
+   * A layer of the org rules other than a managed project's was edited or decided by a request that
+   * did not come from PPM's own page (no `sec-fetch-site: same-origin`: a script holding the token).
+   * Said whatever the layer, so a write the user did not make is seen.
+   */
+  | { type: "rules_layer_foreign"; layer: string; action: "edit" | "approve" | "keep"; fetchSite: string | null; added: string[]; removed: string[] };
 
 type Listener = (event: ManagerRulesEvent) => void;
 const listeners = new Set<Listener>();
@@ -56,7 +62,7 @@ export const managerRulesEvents = {
     return () => { listeners.delete(listener); };
   },
   emit(event: ManagerRulesEvent): void {
-    log.info(`${event.type} project=${event.projectName} session=${event.sessionId}`
+    log.info(`${event.type}${"projectName" in event ? ` project=${event.projectName} session=${event.sessionId}` : ` layer=${event.layer}`}`
       + ("reason" in event ? ` reason=${event.reason}` : "")
       + ("hash" in event ? ` hash=${event.hash.slice(0, 12)}` : ""));
     for (const listener of listeners) {

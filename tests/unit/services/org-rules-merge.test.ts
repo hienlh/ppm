@@ -6,7 +6,7 @@
 import { describe, expect, it } from "bun:test";
 import { USER_WORDS_BLOCK_END, USER_WORDS_BLOCK_START } from "../../../src/shared/assistant-provenance.ts";
 import { countRuleLines } from "../../../src/shared/org-rules.ts";
-import { mergeOrgRules, ORG_ADDED_HEADING, type MergeLayerInput } from "../../../src/services/org-rules/org-rules-merge.ts";
+import { demoteHeadings, mergeOrgRules, ORG_ADDED_HEADING, type MergeLayerInput } from "../../../src/services/org-rules/org-rules-merge.ts";
 
 const layer = (kind: MergeLayerInput["scope"]["kind"], heading: string, approved: string, accepted = approved): MergeLayerInput => ({
   scope: { kind, id: kind === "global" ? "*" : `${kind}-id` }, heading, approved, accepted,
@@ -70,5 +70,14 @@ describe("countRuleLines", () => {
   it("skips blank lines and headings", () => {
     expect(countRuleLines("# T\n\n- a\n  - b\n## H\n")).toBe(2);
     expect(countRuleLines(null)).toBe(0);
+  });
+});
+
+describe("headings inside a layer", () => {
+  it("are pushed below the merge's own, so none outranks a layer heading", () => {
+    const merged = mergeOrgRules([layer("project", "Project rules", "# Manager rules\n## Allowed without asking\n- p1")]);
+    expect(merged.text).toContain("## Project rules\n#### Manager rules\n##### Allowed without asking\n- p1");
+    expect(merged.text.split("\n").filter((l) => /^#{1,3}\s/.test(l))).toEqual(["## Project rules"]);
+    expect(demoteHeadings("###### deep")).toBe("###### deep");
   });
 });

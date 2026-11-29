@@ -12,7 +12,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Layers, Loader2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
-import { TEXT_BUTTON } from "@/lib/control-size";
+import { TEXT_BUTTON, TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { cn } from "@/lib/utils";
@@ -116,10 +116,10 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
               </p>
             </div>
             <div className="flex items-center gap-1.5">
-              <div className="inline-flex rounded-full border border-border p-0.5" role="group" aria-label="Page">
+              <div className="inline-flex rounded-full border border-border" role="group" aria-label="Page">
                 {(["merged", "history"] as const).map((p) => (
                   <button key={p} type="button" aria-pressed={page === p} onClick={() => { setPage(p); setEditing(null); }}
-                    className={cn("h-6 rounded-full px-2.5 text-[11.5px] max-md:h-[22px]", page === p ? "bg-accent-wash text-text" : "text-text-3")} data-testid={`org-rules-page-${p}`}>
+                    className={cn(TEXT_CONTROL_HEIGHT, "rounded-full px-2.5 text-[11.5px] max-md:px-[5px]", page === p ? "bg-accent-wash text-text" : "text-text-3")} data-testid={`org-rules-page-${p}`}>
                     {p === "merged" ? "Merged" : "History"}
                   </button>
                 ))}

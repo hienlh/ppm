@@ -8,6 +8,7 @@
  * Refused while the agent org chart is off, like every org write.
  */
 import { createLogger } from "../logger.ts";
+import { managerRulesEvents } from "../assistant-managers/manager-rules-events.ts";
 import { getOrgDepartmentRow } from "../org/org-db.ts";
 import { OrgError } from "../org/org-checks.ts";
 import { ORG_GLOBAL_SCOPE_ID, ORG_RULE_SCOPES } from "../../shared/org.ts";
@@ -193,9 +194,11 @@ export function createOrgRulesService(env: OrgRulesEnv = liveOrgRulesEnv, writer
       requireEnabled();
       const scope = checkScope(raw);
       if (typeof text !== "string") throw new OrgError("text is required");
+      const before = layerView(scope).accepted;
+      let managed: string | null = null;
       try {
         checkOrgRulesLimits(env, scope, text);
-        const managed = scope.kind === "project" ? writer.managedProject(scope.id) : null;
+        managed = scope.kind === "project" ? writer.managedProject(scope.id) : null;
         if (managed) await writer.save(managed, text, fetchSite);
         else {
           const now = Date.now();
@@ -207,12 +210,14 @@ export function createOrgRulesService(env: OrgRulesEnv = liveOrgRulesEnv, writer
       } catch (e) {
         throw asOrgError(e);
       }
-      log.info(`rules of ${scope.kind}/${scopeLogId(scope)} set by the user (${countRuleLines(text)} lines)`);
+      log.info(`rules of ${scope.kind}/${scopeLogId(scope)} set by the user (${countRuleLines(text)} lines, fetch-site=${fetchSite ?? "none"})`);
+      // A managed project's own path already files a note for every edit; any other layer is said only when the request was not the page's.
+      if (!managed) announceForeign(scope, "edit", fetchSite, linesAddedSince(before, text), linesRemovedSince(before, text));
       return layerView(scope);
     },
 
     /** Approve (the held text becomes the rules) or keep the rules (the held change is dropped). */
-    async decideLayer(raw: { kind: unknown; id: unknown }, action: unknown, hash: unknown): Promise<OrgRulesLayerView> {
+    async decideLayer(raw: { kind: unknown; id: unknown }, action: unknown, hash: unknown, fetchSite: string | null = null): Promise<OrgRulesLayerView> {
       requireEnabled();
       const scope = checkScope(raw);
       if (action !== "approve" && action !== "revert") throw new OrgError("action must be approve or revert");
@@ -224,9 +229,17 @@ export function createOrgRulesService(env: OrgRulesEnv = liveOrgRulesEnv, writer
       } catch (e) {
         throw asOrgError(e);
       }
+      log.info(`held change of ${scope.kind}/${scopeLogId(scope)} ${action === "approve" ? "approved" : "kept out"} by the user (fetch-site=${fetchSite ?? "none"})`);
+      announceForeign(scope, action === "approve" ? "approve" : "keep", fetchSite, [], []);
       return layerView(scope);
     },
   };
+
+  /** Files the note for a write whose request was not PPM's own page; same-origin writes are the Rules screen. */
+  function announceForeign(scope: OrgRuleScope, action: "edit" | "approve" | "keep", fetchSite: string | null, added: string[], removed: string[]): void {
+    if (fetchSite === "same-origin") return;
+    managerRulesEvents.emit({ type: "rules_layer_foreign", layer: layerLabel(env, scope).label, action, fetchSite, added, removed });
+  }
 
   function decideDirect(scope: OrgRuleScope, action: "approve" | "revert", hash: string): void {
     const gone = () => new OrgError("That rules change is no longer waiting", 409);
