@@ -2,7 +2,7 @@
  * `/api/org/rules`: a chat's merged view, one layer with its history, the user's edit, the
  * decision on a held change, and the refusals (off switch, unknown layer, over a limit, stale hash).
  */
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, beforeEach, describe, expect, it } from "bun:test";
 import "../test-setup.ts";
 import { Hono } from "hono";
 import { orgRulesRoutes } from "../../src/server/routes/org-rules.ts";
@@ -12,11 +12,15 @@ import { createWorld } from "../helpers/org-rules-world.ts";
 
 const app = new Hono().route("/api/org/rules", orgRulesRoutes);
 const w = createWorld("routes");
+const config = (configService as unknown as { config: { projects: unknown } }).config;
+const savedProjects = config.projects;
 beforeEach(() => {
   w.reset();
   // The routes use PPM's own environment, which knows projects from its config.
-  (configService as unknown as { config: { projects: unknown } }).config.projects = [w.A, w.B];
+  config.projects = [w.A, w.B];
 });
+// Later files in the same bun process read the project list too.
+afterAll(() => { config.projects = savedProjects; });
 
 async function call(method: string, path: string, body?: unknown) {
   const res = await app.request(`/api/org/rules${path}`, {

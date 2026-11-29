@@ -2,7 +2,12 @@
  * A small agent org in PPM's in-memory test database, for the layered-rules tests: two projects, a
  * manager per project when asked, agents with superiors and departments, child chats, and a rules
  * environment pointed at them. Import `../test-setup.ts` first, as every test does.
+ *
+ * `reset()` turns the chart on, and bun runs every test file in one process, so the switch is put
+ * back as it was found once the file's tests are done: a later file that expects a fresh install
+ * (chart off, its feature question still pending, no `org_*` tools) would otherwise see it on.
  */
+import { afterAll } from "bun:test";
 import { join } from "node:path";
 import { configService } from "../../src/services/config.service.ts";
 import {
@@ -41,6 +46,8 @@ export function createWorld(name: string): World {
   const B = { name: `${name}-beta`, path: join(home, `${name}-beta`) };
   let assistant: string | null = null;
   let clock = 1_000;
+  const savedOrg = structuredClone(configService.get("agent_org"));
+  afterAll(() => { configService.set("agent_org", (savedOrg ?? {}) as never); });
 
   const env: OrgRulesEnv = {
     ...liveOrgRulesEnv,
