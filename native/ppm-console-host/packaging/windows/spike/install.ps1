@@ -117,13 +117,26 @@ $state.exeSha256 = $exeHash
 $state.expiresAt = $config.expiresAt
 Save-Record
 
+# The access code gets a screen of its own and is wiped before the summary appears, so the
+# screenshot people take of the result never contains it.
 Write-Host ''
+Write-Host 'Installed. The access code is shown once, on a screen of its own.'
+Write-Host 'Do NOT take a screenshot while it is shown. Press Enter to show it.'
+[void](Read-Host)
+Clear-Host
+Write-Host 'Access code (shown once, not stored). Do NOT take a screenshot now.'
+Write-Host ''
+Write-Host "  $code"
+Write-Host ''
+Write-Host 'Write it down, then press Enter to hide it.'
+[void](Read-Host)
+Clear-Host
+$code = $null
+
 Write-Host 'Installed. The service is NOT running.'
+Write-Host 'The access code was shown and hidden; it is not stored anywhere.'
 Write-Host ("Expires: {0} (local time)" -f ([DateTimeOffset]::FromUnixTimeSeconds($config.expiresAt).LocalDateTime))
 Write-Host ("exe SHA-256: {0}" -f $exeHash)
-Write-Host ''
-Write-Host 'Access code (shown once, not stored):'
-Write-Host "  $code"
 Write-Host ''
 Write-Host 'Start:     sc.exe start PPMConsoleHostSpike   (stops by itself after 15 minutes)'
 Write-Host ('Turn off:  sc.exe stop PPMConsoleHostSpike   or, from any shell:   & "' + $exe + '" off')

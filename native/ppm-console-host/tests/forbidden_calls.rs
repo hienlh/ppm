@@ -137,6 +137,23 @@ fn install_and_uninstall_offer_a_check_only_mode() {
     }
 }
 
+/// People screenshot the installer's result to report it. The code gets its own screen, shown only
+/// on Enter and wiped with Clear-Host before the summary they photograph is printed.
+#[test]
+fn the_access_code_is_wiped_before_the_summary_people_screenshot() {
+    let install = scripts().into_iter().find(|(n, _)| n == "install.ps1").unwrap().1;
+    let shown = install.find("write-host \"  $code\"").expect("the code is shown once");
+    let before = &install[..shown];
+    assert!(before.rfind("read-host").is_some() && before.rfind("clear-host").is_some(), "Enter, then a clean screen, before the code");
+    let after = &install[shown..];
+    let wipe = after.find("clear-host").expect("the screen is wiped after the code");
+    assert!(after[..wipe].contains("read-host"), "the code stays until Enter");
+    let summary = after.find("installed. the service is not running").expect("summary");
+    assert!(summary > wipe, "the summary comes after the wipe");
+    assert!(!after[summary..].contains("$code\""), "the summary never prints the code");
+    assert_eq!(install.matches("$code\"").count(), 1, "the code is printed exactly once");
+}
+
 #[test]
 fn the_installer_registers_a_manual_service_with_no_recovery() {
     let install = scripts().into_iter().find(|(n, _)| n == "install.ps1").unwrap().1;
