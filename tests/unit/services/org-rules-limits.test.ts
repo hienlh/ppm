@@ -6,6 +6,7 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import "../../test-setup.ts";
 import { checkOrgRulesLimits, OrgRulesLimitError } from "../../../src/services/org-rules/org-rules-limits.ts";
+import { projectRulesLimitProblem } from "../../../src/services/org-rules/org-rules-project-limits.ts";
 import { ORG_RULES_LAYER_MAX_BYTES } from "../../../src/shared/org-rules.ts";
 import { createWorld } from "../../helpers/org-rules-world.ts";
 
@@ -88,5 +89,26 @@ describe("what one chat receives, merged", () => {
     expect(refusal(() => checkOrgRulesLimits(w.env, { kind: "global", id: "*" }, lines(ORG_RULES_LAYER_MAX_BYTES * 4)))).toBeNull();
     // Growing it again is refused, by the layer limit first.
     expect(refusal(() => checkOrgRulesLimits(w.env, { kind: "global", id: "*" }, lines(ORG_RULES_LAYER_MAX_BYTES * 6)))).toContain("at most 4.0 KB");
+  });
+});
+
+describe("a project's manager rules while the chart is on", () => {
+  it("are refused, with the reason, when an addition would push a chat past 16 KB: the guard holds such text whole", () => {
+    const manager = w.manager();
+    const agent = w.agent(w.A, { title: "QL Review", superior: manager });
+    w.rules({ kind: "global", id: "*" }, lines(4000, "g"));
+    w.rules({ kind: "reports", id: manager }, lines(4000, "r"));
+    w.rules({ kind: "self", id: agent }, lines(ORG_RULES_LAYER_MAX_BYTES, "s"));
+    w.rules({ kind: "project", id: w.keyA }, lines(2000, "p"));
+    expect(projectRulesLimitProblem(w.keyA, lines(2100, "p"))).toBeNull();
+    const problem = projectRulesLimitProblem(w.keyA, lines(4000, "p"));
+    expect(problem).toContain("would be sent");
+    expect(problem).toContain("over the 16.0 KB one chat receives");
+  });
+
+  it("are never refused while the chart is off", () => {
+    w.manager();
+    w.setEnabled(false);
+    expect(projectRulesLimitProblem(w.keyA, lines(ORG_RULES_LAYER_MAX_BYTES * 3))).toBeNull();
   });
 });

@@ -41,8 +41,8 @@ describe("kilobytes", () => {
 
 describe("orgRulesRequestOf", () => {
   it("reads what the tab was asked to show, and ignores what is not a layer", () => {
-    expect(orgRulesRequestOf({ sessionId: "s1", project: "ppm", layer: { kind: "project", id: "/p" } }))
-      .toEqual({ sessionId: "s1", project: "ppm", layer: { kind: "project", id: "/p" } });
+    expect(orgRulesRequestOf({ sessionId: "s1", project: "ppm", layer: { kind: "project", id: "/p" }, orgRulesRequest: 7 }))
+      .toEqual({ sessionId: "s1", project: "ppm", layer: { kind: "project", id: "/p" }, requestedAt: 7 });
     expect(orgRulesRequestOf({ sessionId: 4, layer: { kind: "project" } })).toEqual({ sessionId: undefined, project: undefined, layer: undefined });
     expect(orgRulesRequestOf(undefined)).toEqual({ sessionId: undefined, project: undefined, layer: undefined });
   });

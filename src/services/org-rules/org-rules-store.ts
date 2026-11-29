@@ -85,7 +85,7 @@ function historyText(change: OrgRuleChange, current: OrgRulesValues, next: OrgRu
 export interface OrgRulesWrite {
   scope: OrgRuleScope;
   change: OrgRuleChange;
-  /** `user`, `ppm`, or `session:<id>` for an AI. Only `user` may write the global layer. */
+  /** `user`, `ppm`, or the role of the AI that wrote it (`manager`). Only `user` may write the global layer. */
   actor: string;
   /** The values to store given the current ones, or null to change nothing (a stale hash, a no-op). */
   next(current: OrgRulesValues): OrgRulesValues | null;

@@ -245,3 +245,63 @@ describe("history", () => {
 
   function project() { return LAYERS[1]!; }
 });
+
+describe("the History page and a repeated request", () => {
+  const project = () => LAYERS[1]!;
+  const detailAnswer = (layerView: OrgRulesLayerView, text: string) =>
+    on("GET", `/api/org/rules/layer?kind=${layerView.scope.kind}`, () => ok({
+      detail: detailOf(layerView, [{ id: 1, scope: layerView.scope, text, change: "user_edit" as const, actor: "user", at: 1_000 }]),
+    }));
+
+  it("has no All chip, since it always shows one layer, and never shows the previous layer's entries under the next chip", async () => {
+    routes.unshift(detailAnswer(project(), "- the project's text"));
+    await open();
+    await click(q("[data-testid=org-rules-page-history]"));
+    await settle();
+    const chips = all("[data-testid=org-rules-chips] button").map((b) => b.textContent ?? "");
+    expect(chips.some((c) => c.startsWith("All"))).toBe(false);
+    expect(q("[data-testid=org-rules-history]")?.textContent).toContain("1 lines");
+    // A slow answer for the next layer: until it arrives the list is not the project's.
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const realFetch2 = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith("/api/org/rules/layer?kind=global")) await gate;
+      return realFetch2(input, init);
+    }) as typeof fetch;
+    routes.unshift(detailAnswer(LAYERS[0]!, "- the global text"));
+    await click(all("[data-testid=org-rules-chips] button").find((b) => b.textContent?.startsWith("Global")) as Element);
+    await settle();
+    expect(q("[data-testid=org-rules-history] pre, [data-testid=org-rules-history]")?.textContent ?? "").not.toContain("the project's text");
+    release?.();
+    await settle();
+    expect(q("[data-testid=org-rules-history]")?.textContent).toContain("the global text");
+    globalThis.fetch = realFetch2;
+  });
+
+  it("shows a refresh that fails while the rules are already on screen", async () => {
+    await open();
+    routes.unshift(on("GET", "/api/org/rules/merged", () => fails(409, "The agent org chart is turned off")));
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await settle();
+    expect(q("[data-testid=org-rules-refresh-error]")?.textContent).toContain("turned off");
+    // What was on screen stays, so the reader still sees the rules they were looking at.
+    expect(all("[data-testid=org-rules-section]").length).toBeGreaterThan(0);
+  });
+
+  it("starts over when it is asked again for the same thing: an open editor closes", async () => {
+    routes.unshift(on("GET", "/api/org/rules/layer", () => ok({ detail: detailOf(project()) })));
+    const request = orgRulesRequestOf({ sessionId: "chat-1", layer: { kind: "project", id: "/work/ppm" }, orgRulesRequest: 1 });
+    screen = await mount(<OrgRulesScreen request={request} />);
+    await settle();
+    expect(q("[data-testid=org-rules-editor]")).not.toBeNull();
+    // The user cancels nothing: they close the editor by choosing another page, then something asks again.
+    await click(q("[data-testid=org-rules-page-history]"));
+    await settle();
+    expect(q("[data-testid=org-rules-editor]")).toBeNull();
+    await screen.rerender(<OrgRulesScreen request={orgRulesRequestOf({ sessionId: "chat-1", layer: { kind: "project", id: "/work/ppm" }, orgRulesRequest: 2 })} />);
+    await settle();
+    expect(q("[data-testid=org-rules-editor]")).not.toBeNull();
+    expect(q("[data-testid=org-rules-history]")).toBeNull();
+  });
+});

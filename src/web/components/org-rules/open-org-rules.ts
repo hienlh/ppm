@@ -31,6 +31,8 @@ export interface OpenOrgRulesInput {
   project?: string;
   /** Open on this layer's editor. */
   layer?: OrgRuleScope;
+  /** Changes with every call, so a screen already showing the same thing starts over when asked again. */
+  requestedAt?: number;
 }
 
 /** Wide enough for the layer list beside a rule table without the page scrolling sideways. */
@@ -43,6 +45,7 @@ export function orgRulesRequestOf(metadata: Record<string, unknown> | undefined)
     sessionId: typeof metadata?.sessionId === "string" ? metadata.sessionId : undefined,
     project: typeof metadata?.project === "string" ? metadata.project : undefined,
     layer: layer && typeof layer.kind === "string" && typeof layer.id === "string" ? { kind: layer.kind, id: layer.id } : undefined,
+    requestedAt: typeof metadata?.orgRulesRequest === "number" ? metadata.orgRulesRequest : undefined,
   };
 }
 

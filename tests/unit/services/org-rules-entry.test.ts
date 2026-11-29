@@ -5,7 +5,7 @@
  */
 import { beforeEach, describe, expect, it } from "bun:test";
 import "../../test-setup.ts";
-import { countMergedRuleLines, orgRulesEntryFor } from "../../../src/services/org-rules/org-rules-entry.ts";
+import { countMergedRuleLines, orgEntryCarriesRules, orgRulesEntryFor } from "../../../src/services/org-rules/org-rules-entry.ts";
 import { ORG_RULES_EMPTY_ENTRY } from "../../../src/services/org-rules/org-rules-merge.ts";
 import { managerRulesTemplate } from "../../../src/services/assistant-managers/manager-rules-default-template.ts";
 import { countRuleLines } from "../../../src/shared/org-rules.ts";
@@ -70,5 +70,26 @@ describe("the line count /team shows", () => {
     // The deck reads PPM's own environment, where this project has no manager and nothing else applies.
     expect(orgRuleLineCount(agent)).toBe(3);
     expect(orgRuleLineCount("no-such-chat")).toBe(0);
+  });
+});
+
+describe("orgEntryCarriesRules", () => {
+  it("is true for a manager the entry can be built for, false while the chart is off", () => {
+    const manager = w.manager();
+    expect(orgEntryCarriesRules(manager, w.env)).toBe(true);
+    w.setEnabled(false);
+    expect(orgEntryCarriesRules(manager, w.env)).toBe(false);
+  });
+
+  it("is false when the entry cannot be built, so the manager's own entry keeps its rules", () => {
+    const manager = w.manager();
+    const broken = { ...w.env, projects: () => { throw new Error("projects unreadable"); } };
+    expect(orgEntryCarriesRules(manager, broken)).toBe(false);
+    // Said the other way round for the entry itself: no entry rather than a failed turn.
+    expect(orgRulesEntryFor(manager, false, broken)).toBeUndefined();
+  });
+
+  it("is false for a chat no rules reach", () => {
+    expect(orgEntryCarriesRules(w.chat(), w.env)).toBe(false);
   });
 });

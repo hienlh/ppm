@@ -34,16 +34,20 @@ export function LayerCard({ layer, on, onPick }: { layer: OrgRulesLayerView; on:
   );
 }
 
-export function LayerChips({ layers, only, onOnly, total }: {
+export function LayerChips({ layers, only, onOnly, total, hideAll = false }: {
   layers: OrgRulesLayerView[]; only: OrgRuleScope | null; onOnly(scope: OrgRuleScope | null): void; total: number;
+  /** No "All" chip: for a page that always shows exactly one layer. */
+  hideAll?: boolean;
 }) {
   const chip = "inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full border px-2 text-[11.5px]";
   return (
     <div className="flex gap-1.5 overflow-x-auto" role="group" aria-label="Show a layer" data-testid="org-rules-chips">
-      <button type="button" onClick={() => onOnly(null)} aria-pressed={only === null}
-        className={cn(chip, only === null ? "border-primary bg-accent-wash text-text" : "border-border text-text-2")}>
-        All <span className="text-text-3">{total}</span>
-      </button>
+      {!hideAll && (
+        <button type="button" onClick={() => onOnly(null)} aria-pressed={only === null}
+          className={cn(chip, only === null ? "border-primary bg-accent-wash text-text" : "border-border text-text-2")}>
+          All <span className="text-text-3">{total}</span>
+        </button>
+      )}
       {layers.map((layer) => (
         <button
           key={`${layer.scope.kind}/${layer.scope.id}`} type="button" onClick={() => onOnly(layer.scope)} aria-pressed={sameScope(layer.scope, only)}

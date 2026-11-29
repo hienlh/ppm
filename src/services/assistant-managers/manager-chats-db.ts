@@ -100,7 +100,19 @@ export function putManagerChatRow(input: NewManagerChat): void {
         assigned_by = excluded.assigned_by, assigned_at = excluded.assigned_at
     `).run(input.projectKey, input.projectPath, current, input.providerId, input.assignedBy, input.assignedAt);
     const kept = db.query(`SELECT ${SETTINGS} FROM manager_project_settings WHERE project_key = ?`).get(input.projectKey) as KeptSettings | null;
-    if (!kept) return;
+    if (!kept) {
+      // Rules written to the project's layer of the org rules while it had no manager (the Rules
+      // screen can do that) belong to the manager it just got: the old columns take them, so they
+      // are not seeded over with the template the next time the chart is off.
+      const org = db.query(
+        "SELECT approved, accepted, proposed, pending_hash, approved_at FROM org_rules WHERE scope_kind = 'project' AND scope_id = ?",
+      ).get(input.projectKey) as { approved: string | null; accepted: string | null; proposed: string | null; pending_hash: string | null; approved_at: number | null } | null;
+      if (org) {
+        db.query(`UPDATE manager_chats SET rules_approved = ?, rules_accepted = ?, rules_proposed = ?, rules_pending_hash = ?, rules_approved_at = ?
+          WHERE project_key = ?`).run(org.approved, org.accepted, org.proposed, org.pending_hash, org.approved_at, input.projectKey);
+      }
+      return;
+    }
     db.query(`UPDATE manager_chats SET digest = ?, telegram_detail = ?, rules_approved = ?, rules_accepted = ?, rules_proposed = ?,
       rules_pending_hash = ?, rules_approved_at = ? WHERE project_key = ?`).run(
       kept.digest, kept.telegram_detail, kept.rules_approved, kept.rules_accepted, kept.rules_proposed,

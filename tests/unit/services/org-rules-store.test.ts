@@ -143,3 +143,15 @@ describe("the project layer and the old manager columns", () => {
     expect(readProjectRules(w.keyA)).toMatchObject({ approved: "- only here" });
   });
 });
+
+describe("rules written to a project that had no manager", () => {
+  it("go to the manager it gets later, so turning the chart off cannot seed the template over them", () => {
+    // The Rules screen can write the project layer before the project has any manager row.
+    w.rules({ kind: "project", id: w.keyB }, "- Written before any manager.", "- Written before any manager.\n- And one line more.");
+    expect(readManagerColumns(w.keyB)).toBeNull();
+    w.manager(w.B);
+    expect(readManagerColumns(w.keyB)).toMatchObject({ approved: "- Written before any manager.", accepted: "- Written before any manager.\n- And one line more." });
+    w.setEnabled(false);
+    expect(readProjectRules(w.keyB)).toMatchObject({ approved: "- Written before any manager." });
+  });
+});

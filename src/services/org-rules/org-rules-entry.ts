@@ -14,6 +14,12 @@ import { ORG_RULES_EMPTY_ENTRY } from "./org-rules-merge.ts";
 
 const log = createLogger("org-rules");
 
+/** The merged rules text the chat is sent; null when no layer reaches the chat. Throws when it cannot be built. */
+function mergedRulesText(sessionId: string, env: OrgRulesEnv): string | null {
+  const subject = subjectOf(env, sessionId);
+  return subject ? composeFor(env, subject).text : null;
+}
+
 /**
  * What the chat should be sent for its rules now, or undefined when nothing applies. `sentBefore`
  * is whether this chat was ever sent an `org` entry: rules that have all been removed since are
@@ -23,14 +29,28 @@ const log = createLogger("org-rules");
 export function orgRulesEntryFor(sessionId: string, sentBefore: boolean, env: OrgRulesEnv = liveOrgRulesEnv): string | undefined {
   if (!env.enabled()) return undefined;
   try {
-    const subject = subjectOf(env, sessionId);
-    if (!subject) return undefined;
-    const merged = composeFor(env, subject);
-    if (merged.text) return merged.text;
+    const text = mergedRulesText(sessionId, env);
+    if (text === null) return undefined;
+    if (text) return text;
     return sentBefore ? ORG_RULES_EMPTY_ENTRY : undefined;
   } catch (e) {
     log.warn(`could not build the rules entry for ${sessionId}: ${(e as Error).message}`);
     return undefined;
+  }
+}
+
+/**
+ * Whether the `org` entry will carry this chat's rules this turn: the chart is on and the entry
+ * can be built. A manager's own entry leaves its rules out only then, so a failure here never
+ * leaves a manager without them.
+ */
+export function orgEntryCarriesRules(sessionId: string, env: OrgRulesEnv = liveOrgRulesEnv): boolean {
+  if (!env.enabled()) return false;
+  try {
+    return mergedRulesText(sessionId, env) !== null;
+  } catch (e) {
+    log.warn(`the rules entry of ${sessionId} cannot be built, so its own entry keeps the rules: ${(e as Error).message}`);
+    return false;
   }
 }
 

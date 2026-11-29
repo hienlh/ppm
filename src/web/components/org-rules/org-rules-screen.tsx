@@ -45,7 +45,7 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
   const scroller = useRef<HTMLDivElement>(null);
 
   // Asked again (the org chart's button, a card): start from what was asked for.
-  const requestKey = `${request.sessionId ?? ""}|${request.project ?? ""}|${request.layer?.kind ?? ""}|${request.layer?.id ?? ""}`;
+  const requestKey = `${request.requestedAt ?? ""}|${request.sessionId ?? ""}|${request.project ?? ""}|${request.layer?.kind ?? ""}|${request.layer?.id ?? ""}`;
   useEffect(() => { setEditing(request.layer ?? null); setSelected(request.layer ?? null); setOnly(null); setError(null); setPage("merged"); }, [requestKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const view = merged.data;
@@ -90,6 +90,8 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
   const isProject = view.subject.kind === "project";
   const total = view.lines;
   const last = layers.flatMap((l) => (l.lastChange ? [l.lastChange] : [])).sort((a, b) => b.at - a.at)[0];
+  // The History page shows a layer's entries only once they are that layer's: never the previous one's.
+  const historyEntries = detail.data && historyScope && sameScope(detail.data.layer.scope, historyScope) ? detail.data.history : [];
   const editingDetail = editing && detail.data && sameScope(detail.data.layer.scope, editing) ? detail.data : null;
   const editor = editingDetail && (
     <LayerEditor detail={editingDetail} busy={busy} error={error} onSave={save} onCancel={() => { setEditing(null); setError(null); }} />
@@ -128,14 +130,15 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
             </div>
           </header>
           <div ref={scroller} className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
-            <div className="@3xl:hidden"><LayerChips layers={layers} only={only} onOnly={setOnly} total={total} /></div>
+            {merged.error && <p className="text-xs text-error-ink" role="alert" data-testid="org-rules-refresh-error">Could not refresh the rules: {merged.error}</p>}
+            {page === "merged" && <div className="@3xl:hidden"><LayerChips layers={layers} only={only} onOnly={setOnly} total={total} /></div>}
             {held.map((l) => isMobile
               ? <HeldChangeStrip key={`${l.scope.kind}/${l.scope.id}`} layer={l} open={sameScope(l.scope, sheetFor)} onOpen={() => setSheetFor(l.scope)} onClose={() => setSheetFor(null)} busy={busy} error={error} onDecide={decide} />
               : <HeldChangeCard key={`${l.scope.kind}/${l.scope.id}`} layer={l} busy={busy} error={error} onDecide={decide} />)}
             {page === "history" ? (
               <>
-                <LayerChips layers={layers} only={historyScope} onOnly={(s) => s && setSelected(s)} total={total} />
-                <LayerHistory entries={detail.data?.history ?? []} loading={detail.loading} />
+                <LayerChips layers={layers} only={historyScope} onOnly={(s) => s && setSelected(s)} total={total} hideAll />
+                <LayerHistory entries={historyEntries} loading={detail.loading} />
               </>
             ) : editing && !isMobile ? (editor ?? <div className="flex justify-center p-6"><Loader2 className="size-5 animate-spin text-text-3" /></div>) : (
               <>
