@@ -70,6 +70,21 @@ export interface TaskPress {
   historyId?: number;
 }
 
+/**
+ * A button of a `/team` deck (`assistant-telegram-team.ts`): page through the members, filter by
+ * project, open one member's card and come back, or read the chart again. `ref` names the deck held
+ * in memory; a press on one that is gone says "send /team again".
+ */
+export interface TeamPress {
+  kind: "team";
+  ref: string;
+  op: "prev" | "next" | "position" | "filter" | "open" | "back" | "refresh";
+  /** filter: the project's name, or null for All. */
+  projectName?: string | null;
+  /** open: the member's chat. */
+  sessionId?: string;
+}
+
 /** Undo on a "Changed N settings" card (`assistant-telegram-settings-changes.ts`): the user's own press. */
 export interface SettingsPress {
   kind: "settings";
@@ -110,5 +125,6 @@ export type BridgeAction =
   | CardPress
   | ManagerCardPress
   | TaskPress
+  | TeamPress
   | SettingsPress
   | DeskPress;

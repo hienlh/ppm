@@ -24,7 +24,7 @@ import { fetchPhoto, fetchPhotos } from "./assistant-telegram-photos.ts";
 import { MAX_REPLY_IMAGE_BYTES, REPLY_IMAGE_SIZE_TEXT } from "../assistant-cards/card-reply-images.ts";
 import { sendMessageTask, type AssistantTelegramSendQueue } from "./assistant-telegram-send-queue.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
-import type { BridgeAction, DeskPress, ManagerCardPress, SettingsPress, TaskPress } from "./assistant-telegram-actions.ts";
+import type { BridgeAction, DeskPress, ManagerCardPress, SettingsPress, TaskPress, TeamPress } from "./assistant-telegram-actions.ts";
 import type { DeskReplyRoute } from "./assistant-telegram-cards-desk.ts";
 import { DeskHeldReplies } from "./assistant-telegram-desk-held-replies.ts";
 import type { CardReplyMessage } from "./assistant-telegram-card-replies.ts";
@@ -91,6 +91,10 @@ export interface InboundDeps {
   pressSettings?: (chatId: string, press: SettingsPress, group: string) => Promise<string>;
   /** `/tasks [project]`. */
   showTasks?: (chatId: string, args: string, reply: (html: string) => void) => void;
+  /** A `/team` deck button: the toast to show, after acting. */
+  pressTeam?: (chatId: string, press: TeamPress, group: string) => Promise<string>;
+  /** `/team [project]`. */
+  showTeam?: (chatId: string, args: string, reply: (html: string) => void) => void;
   /**
    * The pinned card desk: its own buttons (`press`, the toast to show), where a reply to it goes (a
    * card's own message, or the cards to ask about; null when the reply is not to a desk), a waiting
@@ -319,6 +323,7 @@ export class AssistantTelegramInbound {
         quietCode: (on) => this.deps.codes.mint(chatId, `quiet:${chatId}:${updateId}`, { kind: "quiet", on }),
         relayCard: (card) => this.deps.relayCard(chatId, card),
         ...(this.deps.showTasks ? { tasks: (args: string) => this.deps.showTasks!(chatId, args, (html) => this.reply(chatId, html)) } : {}),
+        ...(this.deps.showTeam ? { team: (args: string) => this.deps.showTeam!(chatId, args, (html) => this.reply(chatId, html)) } : {}),
         ...(this.deps.desk ? { cards: () => this.deps.desk!.resend(chatId) } : {}),
       });
       return false;
@@ -723,6 +728,11 @@ export class AssistantTelegramInbound {
     }
     if (action.kind === "task") {
       const toast = this.deps.pressTask ? await this.deps.pressTask(chatId, action, found.group, cq) : "This button is no longer valid.";
+      await this.deps.client.answerCallbackQuery(cq.id, toast);
+      return;
+    }
+    if (action.kind === "team") {
+      const toast = this.deps.pressTeam ? await this.deps.pressTeam(chatId, action, found.group) : "This button is no longer valid.";
       await this.deps.client.answerCallbackQuery(cq.id, toast);
       return;
     }

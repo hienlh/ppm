@@ -1,0 +1,28 @@
+/**
+ * What `/team` needs that the org view does not carry: how much of a member's detail may reach the
+ * phone, and how many rule lines apply to it.
+ */
+import { projectKey } from "../project-name-for-path.ts";
+import { projectTelegramDetail } from "../assistant-managers/manager-chats-db.ts";
+import type { CardDetail } from "./assistant-telegram-card-kinds.ts";
+
+/**
+ * How many rule lines apply to this chat. The org rules are not read yet, so this is 0 for every
+ * chat; the rules part of the org chart replaces the body and `/team` shows the figure as it comes.
+ */
+export function orgRuleLineCount(_sessionId: string): number {
+  return 0;
+}
+
+/**
+ * A project's detail level on Telegram, read by its path as the project key is made from it. A
+ * project PPM has no setting for shows titles only, as the Assistant's cards do: the safe side for
+ * work whose details must not reach a phone.
+ */
+export function teamDetail(projectPath: string): CardDetail {
+  try {
+    return projectTelegramDetail(projectKey(projectPath)) ?? "title";
+  } catch {
+    return "title";
+  }
+}
