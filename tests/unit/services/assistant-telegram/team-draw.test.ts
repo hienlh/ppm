@@ -40,8 +40,8 @@ describe("the list", () => {
     expect(lines[0]).toBe("👥 <b>Team</b>");
     expect(lines).toContain("<b>alpha</b>");
     expect(lines).toContain("1. 🟢 <b>Manager</b> · manager chat · working");
-    expect(lines).toContain(" 2. 🟢 <b>Lead</b> · chat of Lead · working · +1 chat");
-    expect(lines).toContain("  3. 🔴 <b>Mail</b> · chat of Mail · needs you");
+    expect(lines).toContain("└ 2. 🟢 <b>Lead</b> · chat of Lead · working · +1 chat");
+    expect(lines).toContain("  └ 3. 🔴 <b>Mail</b> · chat of Mail · needs you");
     expect(lines.at(-1)).toBe("🟢 working · 🔴 needs you · ⚪ idle");
   });
 
@@ -74,6 +74,19 @@ describe("the list", () => {
     expect(texts(beta.rows).at(-2)).toEqual(["All", "alpha", "● beta"]);
     expect(beta.html).toContain("👥 <b>Team</b> · beta");
     expect(beta.html).not.toContain("<b>alpha</b>");
+  });
+
+  it("keeps the filter row with All while a filter is set, even when only one project has a team", () => {
+    const one = view(project("alpha", [member("alpha", "A")]));
+    const drawn = drawTeam({ projectName: "alpha", page: 0, detail: null }, { view: one, detailOf: full, link: null }, key);
+    expect(texts(drawn.rows).at(-2)).toEqual(["All", "● alpha"]);
+    expect(texts(drawTeam(list(), { view: one, detailOf: full, link: null }, key).rows).flat()).not.toContain("All");
+  });
+
+  it("shows the selected project's chip even past the first chips", () => {
+    const many = view(...Array.from({ length: 14 }, (_, i) => project(`p${String(i).padStart(2, "0")}`, [member(`p${i}`, `M${i}`)])));
+    const chips = texts(drawTeam({ projectName: "p13", page: 0, detail: null }, { view: many, detailOf: full, link: null }, key).rows).flat();
+    expect(chips).toContain("● p13");
   });
 
   it("escapes what a person or an AI wrote and redacts secrets", () => {

@@ -8,7 +8,7 @@
  * - Every redraw mints the message's buttons as one new group and drops the last one, so a second
  *   press on an old keyboard is "no longer valid". Decks live in memory: after a restart a press
  *   says "send /team again".
- * - Edits go through the send queue with one key per chat, so a burst of presses folds into the
+ * - Edits go through the send queue with one key per message, so a burst of presses folds into the
  *   newest edit; the first message is sent with `ifMaybeSent: "drop"` — a second copy of a list
  *   that edits itself would only confuse which one is live.
  * - The command exists only while the agent org chart is switched on.
@@ -64,7 +64,7 @@ const groupOf = (deck: TeamDeck): string => `team:${deck.id}:${deck.seq}`;
 export function editTeamMessage(queue: AssistantTelegramSendQueue, chatId: string, messageId: number, html: string, rows: InlineKeyboardButton[][]): void {
   let attempts = 0;
   queue.enqueue(chatId, {
-    key: `team:${chatId}`, final: true, label: "team deck",
+    key: `team:${chatId}:${messageId}`, final: true, label: "team deck",
     run: async (client) => outcomeOf(await client.editMessageText(chatId, messageId, html, {
       final: true, replyMarkup: { inline_keyboard: rows },
     }), ++attempts),
@@ -73,6 +73,9 @@ export function editTeamMessage(queue: AssistantTelegramSendQueue, chatId: strin
 
 export class AssistantTelegramTeam {
   private readonly decks = new Map<string, TeamDeck>();
+  /** The newest `/team` call per chat: an older one that finishes after it is dropped. */
+  private readonly latestShow = new Map<string, number>();
+  private showCount = 0;
 
   constructor(private readonly deps: TeamDeps) {}
 
@@ -94,7 +97,10 @@ export class AssistantTelegramTeam {
 
   private async showAsync(chatId: string, args: string, reply: (html: string) => void): Promise<void> {
     if (!this.enabled()) return reply(escapeTelegramHtml(TEAM_OFF_TEXT));
+    const call = ++this.showCount;
+    this.latestShow.set(chatId, call);
     const view = await this.loadView();
+    if (this.latestShow.get(chatId) !== call) return;
     let projectName: string | null = null;
     const asked = args.trim();
     if (asked) {
@@ -125,6 +131,7 @@ export class AssistantTelegramTeam {
 
   stop(): void {
     for (const id of [...this.decks.keys()]) this.dropDeck(id);
+    this.latestShow.clear();
   }
 
   get size(): number {
@@ -211,6 +218,8 @@ export class AssistantTelegramTeam {
   private async redraw(deck: TeamDeck, view: OrgView): Promise<void> {
     if (deck.messageId === null) return;
     const link = await this.linkFor(deck, view);
+    // A newer deck (or a disconnect) replaced this one while the link was made.
+    if (this.decks.get(deck.id) !== deck) return;
     const { html, rows } = this.draw(deck, view, link);
     editTeamMessage(this.deps.queue, deck.chatId, deck.messageId, html, rows);
   }

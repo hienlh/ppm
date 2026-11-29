@@ -178,6 +178,7 @@ interface Running {
   desk: AssistantTelegramCardsDesk;
   tasks: AssistantTelegramTasks;
   team: AssistantTelegramTeam;
+  client: TelegramBotClient;
   taskCreated: AssistantTelegramTaskCreated;
   settingsChanges: AssistantTelegramSettingsChanges;
   taskMessages: AssistantTelegramTaskMessages;
@@ -318,7 +319,7 @@ export class AssistantTelegramBridge {
     attachTaskFollowupSink(taskFollowups);
     taskCreated.attach();
     settingsChanges.attach();
-    this.run = { poller, queue, state, inbound, mirror, relay, dbNotices, cards, codes, reminders, desk, tasks, team, taskCreated, settingsChanges, taskMessages, offs };
+    this.run = { poller, queue, state, inbound, mirror, relay, dbNotices, cards, codes, reminders, desk, tasks, team, client, taskCreated, settingsChanges, taskMessages, offs };
 
     recoverInterrupted(queue, state);
     mirror.attach();
@@ -366,6 +367,12 @@ export class AssistantTelegramBridge {
     run.codes.dropChat(chatId);
     run.inbound.forgetChat(chatId);
     run.state.forgetChat(chatId);
+  }
+
+  /** The agent org chart's switch moved: the bot's menu gains or loses `/team` now. */
+  refreshCommands(): void {
+    const client = this.run?.client;
+    if (client) void client.setMyCommands(botCommands()).catch(() => {});
   }
 
   /** The pinned card desk's switch moved (Settings, or the feature's question): applied now. */

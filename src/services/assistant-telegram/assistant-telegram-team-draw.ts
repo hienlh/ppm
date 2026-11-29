@@ -100,7 +100,8 @@ function listCard(deck: TeamDeckView, ctx: TeamDrawContext, key: TeamKeyMaker, c
 }
 
 function rowLine(row: TeamRow, n: number, detail: CardDetail, clean: Clean): string {
-  const indent = " ".repeat(row.depth);
+  // A visible branch mark: Telegram may trim or collapse plain leading spaces.
+  const indent = row.depth > 0 ? `${"  ".repeat(row.depth - 1)}└ ` : "";
   const parts = [`${STATE_ICON[row.state]} <b>${clean(row.role, ROLE_MAX)}</b>`];
   if (detail === "full" && row.chatTitle) parts.push(clean(row.chatTitle, CHAT_TITLE_MAX));
   parts.push(STATE_WORD[row.state]);
@@ -109,11 +110,16 @@ function rowLine(row: TeamRow, n: number, detail: CardDetail, clean: Clean): str
 }
 
 function filterRows(deck: TeamDeckView, names: string[], key: TeamKeyMaker): InlineKeyboardButton[][] {
-  if (names.length < 2) return [];
+  const selected = deck.projectName;
+  // With a filter set the row stays, so "All" is always one tap away.
+  if (names.length < 2 && selected === null) return [];
   const mark = (on: boolean, text: string) => (on ? `● ${text}` : text);
+  // The selected project's chip is always shown, even when it falls past the first chips.
+  const shown = names.slice(0, FILTER_PROJECTS_MAX);
+  if (selected !== null && !shown.includes(selected)) shown.splice(Math.max(0, FILTER_PROJECTS_MAX - 1), 1, selected);
   const buttons = [
-    key(mark(deck.projectName === null, "All"), { op: "filter", projectName: null }),
-    ...names.slice(0, FILTER_PROJECTS_MAX).map((n) => key(mark(deck.projectName === n, buttonText(n, 20)), { op: "filter", projectName: n })),
+    key(mark(selected === null, "All"), { op: "filter", projectName: null }),
+    ...shown.map((n) => key(mark(selected === n, buttonText(n, 20)), { op: "filter", projectName: n })),
   ];
   return inRows(buttons, 4);
 }

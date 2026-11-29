@@ -13,6 +13,7 @@ import {
   getDb, getSessionProjectPath, getSessionProvider, getSessionDesignSlug, resolveMigratedSession, sessionIdAliases,
   setSessionMetadata, setSessionProvider, upsertApprovedPairing,
 } from "../../src/services/db.service.ts";
+import { setOrgEnabled } from "../../src/services/org/org-settings.ts";
 import { createOrgService } from "../../src/services/org/org.service.ts";
 import { buildOrgView, type OrgViewEnv } from "../../src/services/org/org-view.ts";
 import { assistantTelegramBridge } from "../../src/services/assistant-telegram/assistant-telegram.service.ts";
@@ -161,9 +162,18 @@ describe("while the agent org chart is off", () => {
 describe("/team", () => {
   it("is in /help once the feature is on", async () => {
     enabled = true;
-    configService.set("agent_org", { enabled: true });
+    setOrgEnabled(true);
     await send("/help");
     expect(fake.lastText(PHONE)).toContain("/team");
+  });
+
+  it("puts /team in the bot's menu when the switch turns on, and takes it out when it turns off, without a restart", async () => {
+    const inMenu = () => fake.commands.some((c) => c.command === "team");
+    await fake.waitFor(inMenu);
+    setOrgEnabled(false);
+    await fake.waitFor(() => !inMenu());
+    setOrgEnabled(true);
+    await fake.waitFor(inMenu);
   });
 
   it("lists the same members the chart has, in chart order, by project, with no AI turn", async () => {

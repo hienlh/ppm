@@ -18,4 +18,9 @@ export function orgEnabledChoice(): boolean | undefined {
 
 export function setOrgEnabled(on: boolean): void {
   configService.set("agent_org", { ...(configService.get("agent_org") ?? {}), enabled: on });
+  // A running Telegram bridge shows or hides /team in the bot's menu now. Loaded on use: the
+  // bridge imports this file.
+  void import("../assistant-telegram/assistant-telegram.service.ts")
+    .then(({ assistantTelegramBridge }) => assistantTelegramBridge.refreshCommands())
+    .catch(() => {});
 }
