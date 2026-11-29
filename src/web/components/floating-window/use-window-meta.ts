@@ -93,6 +93,7 @@ const TAB_LABELS: Partial<Record<TabType, string>> = {
   extension: "Extension",
   "extension-webview": "Extension",
   assistant: "Assistant",
+  "org-rules": "Rules",
 };
 
 const TAB_TONES: Partial<Record<TabType, string>> = {

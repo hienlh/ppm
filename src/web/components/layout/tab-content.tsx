@@ -159,6 +159,11 @@ const TAB_COMPONENTS: Record<TabType, React.LazyExoticComponent<React.ComponentT
       default: m.TaskTab,
     })),
   ),
+  "org-rules": lazy(() =>
+    import("@/components/org-rules/org-rules-tab").then((m) => ({
+      default: m.OrgRulesTab,
+    })),
+  ),
 };
 
 function LoadingFallback() {

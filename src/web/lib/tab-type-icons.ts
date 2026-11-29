@@ -50,6 +50,7 @@ export const TAB_TYPE_ICONS: Record<TabType, LucideIcon> = {
   schedules: CalendarClock,
   assistant: BotMessageSquare,
   task: ListTodo,
+  "org-rules": ScrollText,
 };
 
 /** Resolve the icon for a tab type, falling back to a generic glyph. */

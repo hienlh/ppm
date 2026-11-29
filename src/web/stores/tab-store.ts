@@ -33,7 +33,8 @@ export type TabType =
   | "logs"
   | "schedules"
   | "assistant"
-  | "task";
+  | "task"
+  | "org-rules";
 
 export interface Tab {
   id: string;

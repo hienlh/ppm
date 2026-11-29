@@ -115,6 +115,7 @@ export function createOrgRulesService(env: OrgRulesEnv = liveOrgRulesEnv, writer
       edit: WHO[scope.kind].edit,
       approved: split.approved,
       added: split.added,
+      accepted: input.accepted,
       lines: split.lines,
       bytes: split.bytes,
       held,

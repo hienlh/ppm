@@ -55,6 +55,8 @@ export interface OrgRulesLayerView {
   approved: string;
   /** Lines in force that the user has not approved yet, in order. */
   added: string[];
+  /** The rules in force whole (approved text with those lines in place): what the editor starts from. */
+  accepted: string;
   lines: number;
   bytes: number;
   held: OrgRulesHeldChange | null;
