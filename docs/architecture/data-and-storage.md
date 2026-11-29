@@ -318,7 +318,7 @@ once by the tour's new-features step, `agent-org-2026-11`); while off, every wri
 a project's manager chat comes from `manager_chats` and may also hold a member row for a title and
 icon; chats an org chat created (`spawned_by`) are shown under it, never as members.
 
-**Where things are.** Tables: migration 84, `src/services/org/org-schema.ts` (only adds tables):
+**Where things are.** Tables: migration 87, `src/services/org/org-schema.ts` (only adds tables):
 `org_members` (one row per agent, keyed by session id), `org_departments` (one live name per
 project), and `org_rules` + `org_rules_history`, the layered rules store, created now and filled
 by the rules work that follows. Shapes and limits: `src/shared/org.ts`. Rows: `org-db.ts`. Writes:

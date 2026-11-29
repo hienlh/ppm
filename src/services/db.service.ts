@@ -18,7 +18,7 @@ const log = createLogger("db");
 const proxyLog = createLogger("proxy");
 // Must equal the last `PRAGMA user_version` below: the pre-migration snapshot is skipped for
 // any database already at this version, so a stale value silently drops that backup.
-export const CURRENT_SCHEMA_VERSION = 84;
+export const CURRENT_SCHEMA_VERSION = 87;
 
 let db: Database | null = null;
 let dbProfile: string | null = null;
@@ -1744,11 +1744,13 @@ export function runMigrations(database: Database): void {
     database.exec(`PRAGMA user_version = 83;`);
   }
 
-  if (current < 84) {
+  // 84-86 are held by the cross-machine chat branches, which are still open; they must reach main
+  // first, or take numbers after this one, since a database at 87 never runs a step below it.
+  if (current < 87) {
     // The agent org chart (`src/services/org/`): members, departments, layered rules and their
     // history. Only adds tables; nothing existing is read or changed.
     applyOrgSchema(database);
-    database.exec(`PRAGMA user_version = 84;`);
+    database.exec(`PRAGMA user_version = 87;`);
   }
 }
 
