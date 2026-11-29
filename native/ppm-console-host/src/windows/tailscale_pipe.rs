@@ -30,13 +30,17 @@ pub(crate) fn localapi_open_options() -> std::fs::OpenOptions {
 /// A LocalAPI call that does not answer within 5 seconds is given up on (the thread doing the
 /// read is left to finish on its own; the connection cap in `net.rs` bounds how many can wait).
 fn get(path_and_query: &str) -> Result<Vec<u8>, String> {
+    get_within(path_and_query, 5)
+}
+
+fn get_within(path_and_query: &str, secs: u64) -> Result<Vec<u8>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let path = path_and_query.to_string();
     std::thread::spawn(move || {
         let _ = tx.send(get_blocking(&path));
     });
-    rx.recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap_or_else(|_| Err(format!("LocalAPI {path_and_query}: no answer within 5 s")))
+    rx.recv_timeout(std::time::Duration::from_secs(secs))
+        .unwrap_or_else(|_| Err(format!("LocalAPI {path_and_query}: no answer within {secs} s")))
 }
 
 fn get_blocking(path_and_query: &str) -> Result<Vec<u8>, String> {
@@ -82,7 +86,9 @@ pub fn cert_pair(domain: &str) -> Result<(String, String), String> {
     if !ok {
         return Err(format!("refusing an odd certificate domain: {domain}"));
     }
-    tailscale_api::split_cert_pair(&get(&format!("/localapi/v0/cert/{domain}?type=pair"))?)
+    // The first certificate for a name is ordered from Let's Encrypt by tailscaled while we wait,
+    // which can take a minute; later calls answer from its cache at once.
+    tailscale_api::split_cert_pair(&get_within(&format!("/localapi/v0/cert/{domain}?type=pair"), 90)?)
 }
 
 #[cfg(test)]
