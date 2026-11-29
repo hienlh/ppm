@@ -36,7 +36,8 @@ import { redactForTelegram } from "../telegram/telegram-html-format.ts";
 import type { PPMBotConfig } from "../../types/config.ts";
 import { canSendTo, reachableChats } from "./assistant-telegram-access.ts";
 import { assistantSessionTitle, BindingError, bindChat, onBindingChanged, unbindChat } from "./assistant-telegram-binding.ts";
-import { BOT_COMMANDS } from "./assistant-telegram-commands.ts";
+import { botCommands } from "./assistant-telegram-commands.ts";
+import { AssistantTelegramTeam, type TeamDeps } from "./assistant-telegram-team.ts";
 import { ButtonCodes } from "./assistant-telegram-button-codes.ts";
 import type { BridgeAction, CardPress } from "./assistant-telegram-actions.ts";
 import { AssistantTelegramInbound } from "./assistant-telegram-inbound.ts";
@@ -138,6 +139,8 @@ export interface BridgeStartOptions {
   /** `/tasks` and the created-task cards: their clock, the manager wake, the task link (tests). */
   tasks?: Partial<Pick<TaskTelegramDeps, "clock" | "wake" | "hasManager">> & Partial<Pick<TaskCreatedDeps, "taskLink" | "chatsOf">>
     & Partial<Pick<TaskMessageDeps, "forward">>;
+  /** `/team`: the chart, the feature switch and the member link (tests stand in for them). */
+  team?: Partial<Pick<TeamDeps, "enabled" | "loadView" | "chatLink" | "detail">>;
   /** Voice messages: Whisper, the clean-up and the feature switch; tests stand in for all three. */
   voice?: TelegramVoiceDeps;
   /** The pinned card desk: its switch, where its message ids are kept and its clock (tests). */
@@ -174,6 +177,8 @@ interface Running {
   reminders: CardReminders;
   desk: AssistantTelegramCardsDesk;
   tasks: AssistantTelegramTasks;
+  team: AssistantTelegramTeam;
+  client: TelegramBotClient;
   taskCreated: AssistantTelegramTaskCreated;
   settingsChanges: AssistantTelegramSettingsChanges;
   taskMessages: AssistantTelegramTaskMessages;
@@ -236,6 +241,7 @@ export class AssistantTelegramBridge {
     const tasks = new AssistantTelegramTasks({ queue, codes, ...opts.tasks });
     const taskCreated = new AssistantTelegramTaskCreated({ queue, codes, ...opts.tasks });
     const settingsChanges = new AssistantTelegramSettingsChanges({ queue, codes });
+    const team = new AssistantTelegramTeam({ queue, codes, chatLink: links.chatLink, ...opts.team });
     const taskMessages = new AssistantTelegramTaskMessages({
       queue, codes, ...(opts.tasks?.clock ? { clock: opts.tasks.clock } : {}), ...(opts.tasks?.forward ? { forward: opts.tasks.forward } : {}),
       taskAt: (chatId, messageId) => tasks.taskAt(chatId, messageId) ?? taskCreated.taskAt(chatId, messageId),
@@ -268,6 +274,8 @@ export class AssistantTelegramBridge {
       },
       pressSettings: (chatId, press, group) => settingsChanges.press(chatId, press, group),
       showTasks: (chatId, args, reply) => tasks.showDeck(chatId, args, reply),
+      pressTeam: (chatId, press, group) => team.press(chatId, press, group),
+      showTeam: (chatId, args, reply) => team.show(chatId, args, reply),
       desk: {
         press: (chatId, press, group) => desk.press(chatId, press, group),
         replyFor: (chatId, messageId, input) => desk.replyFor(chatId, messageId, input),
@@ -301,6 +309,7 @@ export class AssistantTelegramBridge {
       () => taskCreated.detach(),
       () => settingsChanges.detach(),
       () => tasks.stop(),
+      () => team.stop(),
       () => taskMessages.stop(),
       () => detachTaskFollowupSink(taskFollowups),
       () => detachCardFollowupSink(cardFollowups),
@@ -310,7 +319,7 @@ export class AssistantTelegramBridge {
     attachTaskFollowupSink(taskFollowups);
     taskCreated.attach();
     settingsChanges.attach();
-    this.run = { poller, queue, state, inbound, mirror, relay, dbNotices, cards, codes, reminders, desk, tasks, taskCreated, settingsChanges, taskMessages, offs };
+    this.run = { poller, queue, state, inbound, mirror, relay, dbNotices, cards, codes, reminders, desk, tasks, team, client, taskCreated, settingsChanges, taskMessages, offs };
 
     recoverInterrupted(queue, state);
     mirror.attach();
@@ -319,7 +328,7 @@ export class AssistantTelegramBridge {
     assistantBridgeReading(token);
     void desk.start(reachableChats().map((c) => c.chatId).filter(canSendTo))
       .catch((e) => log.warn(`card desk not started: ${(e as Error).message}`));
-    void client.setMyCommands(BOT_COMMANDS);
+    void client.setMyCommands(botCommands());
     log.info(`Reading Telegram bot ${client.botId}`);
     poller.start(opts.pollTimeoutS ?? POLL_TIMEOUT_S);
   }
@@ -351,12 +360,19 @@ export class AssistantTelegramBridge {
     run.cards.forgetChat(chatId);
     run.desk.forgetChat(chatId);
     run.tasks.forgetChat(chatId);
+    run.team.forgetChat(chatId);
     run.taskCreated.forgetChat(chatId);
     run.settingsChanges.forgetChat(chatId);
     run.taskMessages.forgetChat(chatId);
     run.codes.dropChat(chatId);
     run.inbound.forgetChat(chatId);
     run.state.forgetChat(chatId);
+  }
+
+  /** The agent org chart's switch moved: the bot's menu gains or loses `/team` now. */
+  refreshCommands(): void {
+    const client = this.run?.client;
+    if (client) void client.setMyCommands(botCommands()).catch(() => {});
   }
 
   /** The pinned card desk's switch moved (Settings, or the feature's question): applied now. */

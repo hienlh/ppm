@@ -21,6 +21,8 @@ import { SYSTEM_TOOLS } from "../../shared/assistant-system-tool-names.ts";
 import { SYSTEM_ROUTES, SYSTEM_TOOL_HANDLERS } from "./assistant-system-tools.ts";
 import { SETTINGS_TOOLS } from "../../shared/assistant-settings-tool-names.ts";
 import { SETTINGS_ROUTES, SETTINGS_TOOL_HANDLERS } from "../assistant-settings-tools/settings-tools.ts";
+import { ORG_ASSISTANT_TOOLS } from "../../shared/assistant-org-tool-names.ts";
+import { ORG_ROUTES, ORG_TOOL_HANDLERS } from "./assistant-org-tools.ts";
 
 /**
  * The tool families that work through PPM's own routes — git, schedules, tunnels, projects, chats,
@@ -35,7 +37,7 @@ import { SETTINGS_ROUTES, SETTINGS_TOOL_HANDLERS } from "../assistant-settings-t
  * import cycle with this dispatcher.
  */
 
-export type ToolFamily = "git" | "schedule" | "tunnel" | "project" | "chat" | "dbconn" | "manager" | "system" | "settings";
+export type ToolFamily = "git" | "schedule" | "tunnel" | "project" | "chat" | "dbconn" | "manager" | "system" | "settings" | "org";
 
 /** What one call of a family tool is handed. */
 export interface ToolContext {
@@ -94,6 +96,7 @@ export function toolFamilies(): readonly ToolFamilyEntry[] {
     { family: "manager", tools: MANAGER_TOOLS, handlers: MANAGER_TOOL_HANDLERS, routes: MANAGER_ROUTES },
     { family: "system", tools: SYSTEM_TOOLS, handlers: SYSTEM_TOOL_HANDLERS, routes: SYSTEM_ROUTES },
     { family: "settings", tools: SETTINGS_TOOLS, handlers: SETTINGS_TOOL_HANDLERS, routes: SETTINGS_ROUTES },
+    { family: "org", tools: ORG_ASSISTANT_TOOLS, handlers: ORG_TOOL_HANDLERS, routes: ORG_ROUTES },
   ];
   return families;
 }

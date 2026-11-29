@@ -19,6 +19,7 @@ import {
 import { CommandPaletteFilterChips } from "@/components/layout/command-palette-filter-chips";
 import { fileIconElement } from "@/lib/file-icons";
 import { composeCommands, type CommandContext } from "@/lib/commands/command-registry";
+import { useOrgPaletteCommands } from "@/components/org-chart/use-org-palette-commands";
 import { DB_TYPE_LABELS, type DbType } from "../../../shared/db-types";
 import { openTableTab } from "@/components/database/explorer/open-db-tabs";
 import { NewDesignDialogHost, useDesignCommands } from "./command-palette-design-commands";
@@ -182,6 +183,7 @@ export function CommandPalette({ open, onClose, initialQuery = "" }: { open: boo
 
   const designCommands = useDesignCommands(activeProject?.name ?? null, open);
   const dbPaletteCommands = useDbPaletteCommands(isMobile);
+  const orgCommands = useOrgPaletteCommands();
 
   /** What the registry's commands see when one is listed or picked here. */
   const commandContext = useMemo<CommandContext>(() => ({
@@ -190,9 +192,9 @@ export function CommandPalette({ open, onClose, initialQuery = "" }: { open: boo
 
   // Action commands: the registry's, in its order.
   const actionCommands = useMemo<CommandItem[]>(
-    () => composeCommands(commandContext, { design: designCommands, db: dbPaletteCommands })
+    () => composeCommands(commandContext, { design: designCommands, db: dbPaletteCommands, org: orgCommands })
       .map((cmd) => paletteItemFromCommand(cmd, commandContext, onClose)),
-    [commandContext, designCommands, dbPaletteCommands, onClose],
+    [commandContext, designCommands, dbPaletteCommands, orgCommands, onClose],
   );
 
   // File commands — from index when ready, fallback to flattened tree

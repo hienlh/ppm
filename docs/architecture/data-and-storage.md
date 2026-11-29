@@ -309,6 +309,94 @@ address (`isPublicHttpsUrl`), so a self-hosted Jira on an intranet name stays pl
 
 ---
 
+## Agent org chart store
+
+Which chats hold a lasting role in a project's team (agents), whom each reports to, and the
+project's departments, kept in `ppm.db`. Off until the user turns it on (`agent_org.enabled`, asked
+once by the tour's new-features step, `agent-org-2026-11`); while off, every write is refused with
+409 and nothing else in PPM reads the tables. The PPM Assistant is the implicit root and has no row;
+a project's manager chat comes from `manager_chats` and may also hold a member row for a title and
+icon; chats an org chat created (`spawned_by`) are shown under it, never as members.
+
+**Where things are.** Tables: migration 87, `src/services/org/org-schema.ts` (only adds tables):
+`org_members` (one row per agent, keyed by session id), `org_departments` (one live name per
+project), and `org_rules` + `org_rules_history`, the layered rules store, created by the same
+migration and filled by migration 88 (see below). Shapes and limits: `src/shared/org.ts` and
+`src/shared/org-rules.ts`. Rows: `org-db.ts`. Writes: `org.service.ts`. The read: `org-view.ts`.
+Routes: `/api/org` (`src/server/routes/org.ts`), `/api/org/rules` (`src/server/routes/org-rules.ts`).
+
+**Creating an agent.** `POST /api/org/agents` takes `{ project, providerId, title, icon?,
+superiorSessionId?, departmentId?, firstMessage? }`. Every check `POST /members` makes runs first
+(`checkNewAgent`), so a refused request creates nothing. The chat is then made the way the user's
+own new chat is, its title is recorded, `session:created` goes out, and the role is recorded. The
+first message, when given, goes in last as the user's own words (origin `ppm_ui`, through
+`chatControl()`); its outcome is reported in the answer and never fails the request. If the role is
+refused after the chat exists (two requests racing for the last place), the chat is removed again.
+
+**Who may report to whom.** A superior is an agent of the same project, that project's manager
+chat, or an Assistant session; a chain that comes back round to the agent is refused. A project's
+manager reports only to the Assistant, whatever its member row says: a chat can be made manager
+after it joined under one of its future reports, so every chain stops at the manager and nothing
+should walk `superior_session_id` raw (`reportsTo` in the read is the resolved answer). No superior
+means the project's manager, else the Assistant. A department's head is an agent of the project or
+its manager. Archiving or removing an agent, or deleting its chat, moves whoever reported to it up
+to its superior when that is another live agent, else to no explicit superior, and clears the
+departments it led; the manager's own title row is the exception, since it is still the manager.
+Deleting a chat runs even while the feature is off, and the bulk "delete old chats" clean-up keeps
+agents, archived ones included. Session ids are stored as given and followed through
+`migrated_to` on read.
+
+**The read.** `GET /api/org` (`?project=` for one) answers each project with a manager, an agent or
+a department: the manager, departments, members (active first, each with `reportsTo` resolved),
+and up to 20 newest child chats per org chat with `childCounts`. Every chat carries its live
+`state` (`needs` when a card waits on the user, else `working` mid-turn, else `idle`), session
+schedule count and current task, the open task naming it as working session, read in one SQL query
+over every alias (`ppm-tasks-working-session.ts`). Writes announce `org:changed` with project names
+on `/ws/global`; views read the chart again.
+
+### Layered rules store
+
+**Rows.** Each layer is one row of `org_rules`, addressed by scope: `global` (id `*`), `project`
+(the project key), `dept` (the department id), `reports` (the superior's session id) and `self`
+(the agent's own session id). A row holds `approved` (what the user approved, authoritative),
+`accepted` (the text in force: approved plus the lines an AI added since, unreviewed),
+`proposed` (a held change waiting on the user), `pending_hash` and `approved_at`. Every change
+also writes a row of `org_rules_history` (actor `user`, `ppm` or the AI's role; the latest 200 kept
+per layer). `writeOrgRules` (`org-rules-store.ts`) is the only writer. Its caller passes a function
+that sees the current row inside the transaction and may refuse the write (a compare-and-set on
+`pending_hash` is one such check). It refuses any actor but `user` for `global`.
+
+**Two places for a project's manager rules.** Every write of a project layer also writes the five
+old `rules_*` columns (`manager_chats`, or `manager_project_settings` for a project whose manager
+changed), in the same transaction. Reads follow the switch: the org layer while the chart is on,
+the old columns while it is off, so turning it on or off never needs a copy.
+
+**Migration 88.** It copies each project's five manager-rule values into `project/<projectKey>` and
+checks that `approved`, `accepted` and `proposed` (and the pending hash) match in both places. A
+copy that does not match throws; the transaction takes it back and the database stays at 87. A
+`project/*` row that already exists is kept with a warning, not overwritten. The old columns are
+never written by the migration and are not removed.
+
+**Limits.** A layer holds 4 KB; what one chat receives, merged, holds 16 KB, counting the child chat
+an agent would have. Text already over a limit (manager files allowed 16 KB) is refused only when a
+save makes it bigger. An AI addition past the merged limit is held with reason `over_org_limit`
+and keeps its diff.
+
+**Shared context.** The merged text reaches a chat as the `org` part of `<ppm-shared-context>`
+(`org-rules-entry.ts`, built in `chat.service.ts`). It is re-sent when it changes, after a
+compaction and after an error, never in the system prompt, so a rules change never restarts the
+stream. A chat that no layer reaches any more (an archived agent, a child of an archived creator)
+is sent the empty entry once. While the chart is off nothing is built or sent.
+
+**Notes.** Turning the chart on files one `rules_note` card per project that has a manager and
+rule lines (`rules_apply_to_team`, `org-rules-turn-on.ts`). Each project gets it once per install,
+kept in `agent_org.rulesAnnounced`.
+
+**Routes** (`/api/org/rules`, all 409 while the chart is off): `GET /merged?session=` or
+`?project=` (the text a chat receives), `GET /layer?kind=&id=`, `PUT /layer`,
+`POST /layer/decision` (Approve or Keep for a held change) and `GET /history`. A write that is not
+same-origin files a `rules_layer_foreign` card, so an edit made outside the browser is seen.
+
 ## Browser cache layer
 
 The chat startup path (see [New chat preparation](ai-chat-and-providers.md#new-chat-preparation))

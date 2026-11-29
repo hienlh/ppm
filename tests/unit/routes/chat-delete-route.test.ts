@@ -8,7 +8,7 @@
 import { afterAll, beforeEach, describe, expect, it } from "bun:test";
 import "../../test-setup.ts";
 import { Hono } from "hono";
-import { openTestDb, setDb, setSessionMetadata, setSessionProvider, setSessionTitle, getSessionTitle, pinSession, getPinnedSessionIds } from "../../../src/services/db.service.ts";
+import { getDb, openTestDb, setDb, setSessionMetadata, setSessionProvider, setSessionTitle, getSessionTitle, pinSession, getPinnedSessionIds } from "../../../src/services/db.service.ts";
 import { chatRoutes } from "../../../src/server/routes/chat.ts";
 import { CHAT_DELETE_WAIT_ENV_KEY, samePath } from "../../../src/server/routes/chat-session-delete.ts";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
@@ -201,6 +201,28 @@ describe("DELETE /chat/sessions (clean-up)", () => {
       expect(res.status).toBe(200);
       expect(deleted.map((d) => d.id)).toEqual(["old-idle"]);
       expect(announced).toEqual(["alpha"]);
+    } finally {
+      (chatService as unknown as { listSessions: unknown }).listSessions = origList;
+    }
+  });
+
+  it("keeps an agent of the org chart, archived or not, however old it is", async () => {
+    const old = new Date(Date.now() - 30 * 86400_000).toISOString();
+    const origList = chatService.listSessions.bind(chatService);
+    (chatService as unknown as { listSessions: unknown }).listSessions = async () => [
+      { id: "old-idle", providerId: "claude", createdAt: old },
+      { id: "old-agent", providerId: "claude", createdAt: old },
+      { id: "old-archived-agent", providerId: "claude", createdAt: old },
+    ];
+    try {
+      const insert = getDb().query(
+        "INSERT INTO org_members (session_id, provider_id, project_key, title, icon, created_by_kind, created_at, updated_at, archived_at) VALUES (?, 'claude', 'k', 'QL', 'bot', 'user', 1, 1, ?)",
+      );
+      insert.run("old-agent", null);
+      insert.run("old-archived-agent", 2);
+      const res = await app().request("/chat/sessions?olderThanDays=7", { method: "DELETE" }, env);
+      expect(res.status).toBe(200);
+      expect(deleted.map((d) => d.id)).toEqual(["old-idle"]);
     } finally {
       (chatService as unknown as { listSessions: unknown }).listSessions = origList;
     }

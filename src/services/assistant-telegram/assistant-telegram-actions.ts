@@ -37,6 +37,8 @@ export interface ManagerCardPress {
   /** approve/revert: the held change's hash, and the project it belongs to. */
   rulesHash?: string;
   projectName?: string;
+  /** approve/revert: the layer an agent's held change belongs to, when it is not a managed project's. */
+  rulesScope?: { kind: string; id: string };
   /** send_anyway: the reply waiting for the user's confirmation. */
   pendingId?: string;
 }
@@ -68,6 +70,21 @@ export interface TaskPress {
   value?: string;
   /** undo_history: the history row to undo. */
   historyId?: number;
+}
+
+/**
+ * A button of a `/team` deck (`assistant-telegram-team.ts`): page through the members, filter by
+ * project, open one member's card and come back, or read the chart again. `ref` names the deck held
+ * in memory; a press on one that is gone says "send /team again".
+ */
+export interface TeamPress {
+  kind: "team";
+  ref: string;
+  op: "prev" | "next" | "position" | "filter" | "open" | "back" | "refresh";
+  /** filter: the project's name, or null for All. */
+  projectName?: string | null;
+  /** open: the member's chat. */
+  sessionId?: string;
 }
 
 /** Undo on a "Changed N settings" card (`assistant-telegram-settings-changes.ts`): the user's own press. */
@@ -110,5 +127,6 @@ export type BridgeAction =
   | CardPress
   | ManagerCardPress
   | TaskPress
+  | TeamPress
   | SettingsPress
   | DeskPress;

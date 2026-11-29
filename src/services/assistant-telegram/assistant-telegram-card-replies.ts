@@ -21,6 +21,7 @@ import { assistantCards } from "../assistant-cards/assistant-cards.service.ts";
 import { cardWithdrawal, type AssistantCard } from "../../shared/assistant-cards.ts";
 import type { CardActor, SpokenWords } from "../assistant-cards/forward-verbatim.ts";
 import { decideManagerRules } from "../assistant-managers/manager-rules.service.ts";
+import type { OrgRuleScope } from "../../shared/org-rules.ts";
 import { escapeTelegramHtml } from "../notification-format.ts";
 import type { InlineKeyboardMarkup } from "../telegram/telegram-types.ts";
 import type { BridgeAction, ManagerCardPress } from "./assistant-telegram-actions.ts";
@@ -66,6 +67,8 @@ export interface CardRepliesDeps {
   choose?: typeof chooseCardOption;
   replyTo?: typeof replyToCard;
   decideRules?: (projectName: string, action: "approve" | "revert", hash: string) => Promise<void>;
+  /** A held change of an org layer other than a managed project's (the card's `rulesScope`). */
+  decideLayer?: (scope: OrgRuleScope, action: "approve" | "revert", hash: string) => Promise<void>;
   findCard?: typeof findCardByTelegramRef;
   /** The card as it is now, to choose how "Send anyway" confirms (default: the card store). */
   getCard?: (id: string) => AssistantCard | null;
@@ -199,12 +202,24 @@ export class AssistantTelegramCardReplies {
       this.answer(chatId, press.cardId, result, waiting.text, waiting.images, waiting.messageId, waiting.voice);
       return result.ok ? "Sent." : "Not sent.";
     }
-    if (!press.rulesHash || !press.projectName) return "This button is no longer valid.";
+    if (!press.rulesHash || (!press.projectName && !press.rulesScope)) return "This button is no longer valid.";
     try {
-      await (this.deps.decideRules ?? decideManagerRules)(press.projectName, press.op, press.rulesHash);
+      if (press.rulesScope) await (this.deps.decideLayer ?? decideOrgLayer)(press.rulesScope as OrgRuleScope, press.op, press.rulesHash);
+      else await (this.deps.decideRules ?? decideManagerRules)(press.projectName!, press.op, press.rulesHash);
       return press.op === "approve" ? "Change approved." : "Change reverted.";
     } catch (e) {
       return ((e as Error).message || "Could not decide the change.").slice(0, 180);
     }
   }
+}
+
+/**
+ * A press on the user's own paired chat decides a layer of the org rules the way the Rules screen
+ * does. It is passed as a same-origin request: that value only marks a request that did not come
+ * from PPM's page (a script holding the token) so it is said in a note, and this one is the user's own.
+ */
+async function decideOrgLayer(scope: OrgRuleScope, action: "approve" | "revert", hash: string): Promise<void> {
+  // Loaded on use: the rules service reaches the chat registry, which loads after the bridge.
+  const { createOrgRulesService } = await import("../org-rules/org-rules.service.ts");
+  await createOrgRulesService().decideLayer(scope, action, hash, "same-origin");
 }

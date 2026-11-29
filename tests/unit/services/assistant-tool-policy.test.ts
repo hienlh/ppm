@@ -48,6 +48,16 @@ afterAll(() => {
 
 const ctx = (projectRoots: string[]) => ({ cwd: project, projectRoots, home, env: {} });
 
+describe("PPM's own tools, which ask the user inside their endpoint", () => {
+  it("lets the agent org chart's session tools through, so the user gets the card and not a second generic one", () => {
+    for (const tool of ["org_member_update", "org_rules_propose", "create_session", "send_to_session"]) {
+      expect(assistantToolDecision(`mcp__ppm-sessions__${tool}`, {}, ctx([project]))).toBe("allow");
+    }
+    // A user's own server of a similar name is not PPM's.
+    expect(assistantToolDecision("mcp__ppm-sessions_x__org_member_update", {}, ctx([project]))).toBe("ask");
+  });
+});
+
 describe("network and device paths on Windows", () => {
   let realpaths: string[];
   let spy: ReturnType<typeof spyOn> | null = null;

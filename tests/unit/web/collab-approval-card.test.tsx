@@ -23,6 +23,14 @@ const escalation: SessionCollabApprovalInput = {
   kind: "escalation", targetSessionId: "cccccccc-2222-4000-8000-000000000002", targetTitle: "Deployer",
   senderMode: "default", targetMode: "bypassPermissions", message: "run the release",
 };
+const orgCreate: SessionCollabApprovalInput = {
+  kind: "org", action: "create_agent",
+  summary: {
+    headline: "Create the agent \"Mail manager\" in app: a chat with a lasting role in the team",
+    facts: [{ label: "Title", value: "Mail manager" }, { label: "Reports to", value: "QL app" }],
+    body: { label: "Task, then the rules it starts with", text: "Go through the inbox.\n\n--- Rules for this agent ---\n- never send without asking", format: "text" },
+  },
+};
 const buttons = (root: HTMLElement) => [...root.querySelectorAll("button")].map((b) => b.textContent);
 let view: Mounted | null = null;
 let post: ReturnType<typeof spyOn>;
@@ -43,6 +51,15 @@ describe("CollabApprovalCard", () => {
     expect(view.container.textContent).toContain("<i>Docs</i> pass");
     expect(view.container.querySelector("i")).toBeNull();
     expect(view.container.textContent).toContain("Codex · gpt-5 · depth 1");
+  });
+
+  it("asks to create an agent once or not at all, showing the whole role and its rules", async () => {
+    view = await mount(<CollabApprovalCard requestId="r8" input={orgCreate} />);
+    // Never "for this session": an agent is a standing change to the team.
+    expect(buttons(view.container)).toEqual(["Allow once", "Deny"]);
+    expect(view.container.textContent).toContain("The AI wants to create an agent");
+    expect(view.container.textContent).toContain("Mail manager");
+    expect(view.container.textContent).toContain("never send without asking");
   });
 
   it("offers more messages or Deny at the pair limit", async () => {

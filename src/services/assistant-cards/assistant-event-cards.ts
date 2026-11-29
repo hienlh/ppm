@@ -34,6 +34,8 @@ const HELD_TEXT: Record<string, string> = {
   too_large: "The file is larger than PPM keeps; it is held whole.",
   relaxes_or_unclear: "The check did not call every added line a restriction.",
   check_failed: "The check could not run, so the change waits for you.",
+  over_org_limit: "The change is over a size limit of the agent rules.",
+  duty: "An added line orders an action, and these rules are read by other chats as PPM's own.",
 };
 
 const MAX_LINE = 500;
@@ -52,7 +54,65 @@ export function heldChangePayload(diff: readonly RulesChangeLine[] | null): { ch
   return complete ? { changes, rulesComplete: true } : { changes };
 }
 
+const ACTION_TEXT = { edit: "edited", approve: "approved a change to", keep: "kept the rules against a change to" } as const;
+
+/** The agent's own reason for a change it proposed, quoted on the card after PPM's words. */
+const withNote = (body: string, note: string | undefined): string => (note ? `${body} Its reason: “${cleanCardBody(note, 400)}”` : body);
+
+const byWords = (by: string): string => (by === "manager" ? "A manager" : "An agent");
+
+type LayerEvent = Extract<ManagerRulesEvent, { type: "rules_layer_tightened" | "rules_layer_pending" | "rules_layer_decided" | "rules_change_withdrawn" }>;
+
+/** The events about a layer other than a managed project's (that one has a manager and events of its own). */
+function layerEventCard(deps: EventCardsDeps, e: LayerEvent): void {
+  if (e.type === "rules_change_withdrawn") {
+    const note = e.why === "replaced" ? "Replaced by a newer proposal" : "The rules were edited, so there is nothing left to decide";
+    for (const row of deps.openBy("rules_change", "rulesHash", e.hash)) {
+      deps.cards.transition(row.id, "resolved", { by: "ppm", channel: "ppm", at: deps.now(), note });
+    }
+    return;
+  }
+  if (e.type === "rules_layer_decided") {
+    for (const row of deps.openBy("rules_change", "rulesHash", e.hash)) {
+      deps.cards.transition(row.id, "answered", { by: "user", channel: "ppm", at: deps.now(), note: e.action === "approve" ? "Change approved" : "Change reverted" });
+    }
+    return;
+  }
+  const base = { projectName: e.projectName, projectPath: null, projectKey: e.projectKey, sessionId: null } as const;
+  if (e.type === "rules_layer_tightened") {
+    deps.cards.create({
+      ...base, kind: "rules_note",
+      title: `${byWords(e.by)} added ${e.lines.length} rule line${e.lines.length === 1 ? "" : "s"} to its rules (${cleanCardBody(e.layer, 80)})`,
+      payload: { added: lines(e.lines) },
+    });
+    return;
+  }
+  if (deps.openBy("rules_change", "rulesHash", e.hash).length) return;
+  const reason = e.reason === "over_org_limit" && e.detail
+    ? `${cleanCardBody(e.detail, 400)} The change waits for you.`
+    : e.reason === "check_failed" && /no claude/i.test(e.detail ?? "")
+    ? "The check could not run (no Claude account could run it), so the change waits for you."
+    : (HELD_TEXT[e.reason] ?? "The change waits for you.").replace(/^The manager\b/, byWords(e.by));
+  deps.cards.create({
+    ...base, kind: "rules_change", title: `${byWords(e.by)} proposed a change to its rules (${cleanCardBody(e.layer, 80)})`, body: withNote(reason, e.note),
+    payload: { ...heldChangePayload(e.diff), rulesHash: e.hash, rulesReason: e.reason, rulesScope: { kind: e.scope.kind, id: e.scope.id } },
+  });
+}
+
 export function rulesEventCard(deps: EventCardsDeps, e: ManagerRulesEvent): void {
+  if (e.type === "rules_layer_tightened" || e.type === "rules_layer_pending" || e.type === "rules_layer_decided" || e.type === "rules_change_withdrawn") {
+    layerEventCard(deps, e);
+    return;
+  }
+  if (e.type === "rules_layer_foreign") {
+    deps.cards.create({
+      kind: "rules_note", projectName: null, projectPath: null, sessionId: null,
+      title: `Something outside the PPM page ${ACTION_TEXT[e.action]} the "${cleanCardBody(e.layer, 80)}" rules`,
+      body: `The request did not come from the Rules screen (${e.fetchSite ? `a ${cleanCardBody(e.fetchSite, 40)} page` : "no page at all"}). If you did not do it, a script with PPM's token did.`,
+      payload: { added: lines(e.added), removed: lines(e.removed) },
+    });
+    return;
+  }
   const base = { projectName: e.projectName, projectPath: null, projectKey: e.projectKey, sessionId: e.sessionId } as const;
   const create = (input: NewCard) => deps.cards.create(input);
   switch (e.type) {
@@ -74,12 +134,24 @@ export function rulesEventCard(deps: EventCardsDeps, e: ManagerRulesEvent): void
       return;
     case "rules_loosen_pending": {
       if (deps.openBy("rules_change", "rulesHash", e.hash).length) return;
-      const reason = e.reason === "check_failed" && /no claude/i.test(e.detail ?? "")
+      const reason = e.reason === "over_org_limit" && e.detail
+        ? `${cleanCardBody(e.detail, 400)} The change waits for you.`
+        : e.reason === "check_failed" && /no claude/i.test(e.detail ?? "")
         ? "The check could not run (no Claude account could run it), so the change waits for you."
         : HELD_TEXT[e.reason] ?? "The change waits for you.";
       create({
-        ...base, kind: "rules_change", title: "The manager changed its rules", body: reason,
+        ...base, kind: "rules_change", title: "The manager changed its rules", body: withNote(reason, e.note),
         payload: { ...heldChangePayload(e.diff), rulesHash: e.hash, rulesReason: e.reason },
+      });
+      return;
+    }
+    case "rules_apply_to_team": {
+      const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+      create({
+        ...base, kind: "rules_note",
+        title: `Project rules of ${e.projectName} (${plural(e.lines, "line")}) now apply to ${plural(e.agents, "agent")} and ${plural(e.childChats, "child chat")}`,
+        body: "Lines meant only for the manager now reach them too. Open the rules to move those lines to the manager's own layer.",
+        payload: { openRules: { project: e.projectName } },
       });
       return;
     }

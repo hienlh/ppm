@@ -37,6 +37,7 @@ import { transcriptRedactor } from "./vault/transcript-redactor.ts";
 import { aiConnections } from "./db-ai-tools/db-ai-connections.ts";
 import { DB_TOOLS } from "../shared/db-ai-tools.ts";
 import { anyPpmToolOn, ppmToolOn, SESSION_TOOLS, TAB_TOOLS } from "../shared/ppm-tools.ts";
+import { isOrgEnabled } from "./org/org-settings.ts";
 import { PPM_TASK_LIST_TOOL } from "../shared/ppm-task-tools.ts";
 import { VAULT_TOOLS } from "../shared/vault.ts";
 import { sessionCollabMcpAccessFor, sessionCollabMcpTokens } from "./session-collab/session-collab-tokens.ts";
@@ -352,6 +353,13 @@ class ChatService {
     } catch (e) {
       log.warn(`session=${sessionId} could not drop its Assistant roles: ${(e as Error).message}`);
     }
+    // It is no agent any more, and whoever reported to it moves up a level.
+    try {
+      const { orgService } = await import("./org/org.service.ts");
+      orgService.forgetSession(sessionId);
+    } catch (e) {
+      log.warn(`session=${sessionId} could not leave the org chart: ${(e as Error).message}`);
+    }
   }
 
   /**
@@ -576,7 +584,7 @@ class ChatService {
       }
     }
     const sessionCollabMcp = (ppmTools || assistantSessionTools)
-      && (manager || assistantSessionTools || anyPpmToolOn(ai, SESSION_TOOLS) || (!bound && anyPpmToolOn(ai, VAULT_TOOLS)) || taskTools)
+      && (manager || assistantSessionTools || anyPpmToolOn(ai, SESSION_TOOLS) || (!bound && anyPpmToolOn(ai, VAULT_TOOLS)) || taskTools || isOrgEnabled())
       ? sessionCollabMcpAccessFor(sessionId) : null;
     const key = `${providerId}:${sessionId}`;
     // The user's shared instructions and memories belong to their own chats: an Assistant
@@ -626,11 +634,24 @@ class ChatService {
     // (never in the system prompt: a rules change must not restart the stream). Its file is
     // checked here, at every turn start; the entry is re-sent when it changes, after a compaction
     // and after an error, like every entry in this block.
+    // The org chart's switch, read once: the manager's entry and the org entry of this turn must agree on it.
+    const orgOn = (await import("./org/org-settings.ts")).isOrgEnabled();
     let managerEntry: string | undefined;
     if (manager && !slash) {
       const { managerRulesEntryFor } = await import("./assistant-managers/manager-rules.service.ts");
-      managerEntry = await managerRulesEntryFor(sessionId);
+      managerEntry = await managerRulesEntryFor(sessionId, undefined, orgOn);
       if (managerEntry && this.sharedSnapshots.unchanged(key, "manager", managerEntry)) managerEntry = undefined;
+    }
+    // The layered rules of an agent, a manager or a chat one started: PPM's own entry, merged from
+    // the org chart's layers and re-sent like the manager entry. Nothing is built while the agent
+    // org chart is off, and a chat no layer reaches gets none.
+    let orgEntry: string | undefined;
+    if (!slash) {
+      if (orgOn) {
+        const { orgRulesEntryFor } = await import("./org-rules/org-rules-entry.ts");
+        orgEntry = orgRulesEntryFor(sessionId, this.sharedSnapshots.has(key, "org"), undefined, orgOn);
+        if (orgEntry && this.sharedSnapshots.unchanged(key, "org", orgEntry)) orgEntry = undefined;
+      }
     }
     // Task changes the manager has not heard of: news once, never compared with a previous entry,
     // and marked told (`told`) only once the message is on its way.
@@ -654,7 +675,7 @@ class ChatService {
     // Cards the user answered themselves since the Assistant's last turn: news once, never compared.
     const cardNotes = design.assistantSession && !slash ? takeCardAnswerNotes(sessionId) : undefined;
     // Every entry is server-built: a caller's own `sharedContext` is dropped here.
-    const sharedContext = joinSharedContextEntries(managerEntry, taskNews?.text, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes);
+    const sharedContext = joinSharedContextEntries(managerEntry, orgEntry, taskNews?.text, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes);
     return {
       opts: {
         ...design, ...bound, ...(tabToolsMcp ? { tabToolsMcp } : {}), ...(dbToolsMcp ? { dbToolsMcp } : {}),
@@ -665,7 +686,7 @@ class ChatService {
         ...(cliHint && !design.assistantSession && !policySession ? { extensionCliHint: cliHint } : {}),
         sharedContext,
       },
-      sent: { shared, ui, manager: managerEntry, managers: managersEntry, notebook: notebookEntry },
+      sent: { shared, ui, manager: managerEntry, org: orgEntry, managers: managersEntry, notebook: notebookEntry },
       ...(taskNews ? { told: taskNews.commit } : {}),
     };
   }

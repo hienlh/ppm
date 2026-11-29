@@ -13,6 +13,7 @@ import type { CapturedShot as CapturedDesignShot } from "../design/shots/design-
 import type { CollabWaits } from "./collab-waits.ts";
 import type { CollabUnread } from "./collab-unread.ts";
 import type { AssistantCollabHooks } from "./collab-assistant-hooks.ts";
+import type { OrgCollabHooks } from "./collab-org-hooks.ts";
 
 /**
  * What the session tools need from the rest of PPM, as one object, so the tools' rules can be
@@ -123,6 +124,11 @@ export interface CollabEnv extends AssistantCollabHooks {
   announceLinks(projectName: string, sessionIds: string[]): void;
   /** Messages from `from` that no turn of `to` has taken yet, since `to` last asked about `from`. */
   unread: Pick<CollabUnread, "add" | "take" | "peek">;
+  /**
+   * The agent org chart: `create_session`'s `role`, `org_member_update` and `org_rules_propose`.
+   * Optional, so an environment without it refuses them as "turned off".
+   */
+  org?: OrgCollabHooks;
 }
 
 /** `assistant`: a PPM Assistant session, which reaches every registered project under its own policy. */

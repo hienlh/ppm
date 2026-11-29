@@ -13,6 +13,7 @@
 import { taskToolSummary } from "./ppm-tool-summaries-tasks";
 import { sessionToolSummary } from "./ppm-tool-summaries-sessions";
 import { browserToolSummary } from "./ppm-tool-summaries-browser";
+import { orgToolSummary } from "./ppm-tool-summaries-org";
 import { tabToolResultText } from "./tab-tool-call";
 import { isObj, jsonAnswer, oneLine, str, type Args, type PpmToolContext, type PpmToolSummary } from "./ppm-tool-summary-types";
 
@@ -85,7 +86,7 @@ export const PPM_TOOLS_NAMED_ONLY: Readonly<Record<string, string>> = {
 /** Whether a PPM tool has a line of its own read from its input and output. */
 export function ppmToolHasOwnLine(tool: string): boolean {
   const ctx: PpmToolContext = { tool, args: {}, text: "", isError: false, ok: false };
-  return (taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx)) !== null;
+  return (taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx)) !== null;
 }
 
 /** Where the call stands. */
@@ -108,14 +109,14 @@ export function ppmToolSummary(toolName: string, input: unknown, state: PpmToolS
     const ctx: PpmToolContext = {
       tool: name.tool, args: ppmToolArgs(input), text, isError: state.isError, ok: state.output !== undefined && !state.isError,
     };
-    return taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? genericSummary(ctx);
+    return taskToolSummary(ctx) ?? sessionToolSummary(ctx) ?? browserToolSummary(ctx) ?? orgToolSummary(ctx) ?? genericSummary(ctx);
   } catch {
     return { label: humanizeToolName(name.tool) };
   }
 }
 
 /** The icon family a PPM tool's chip shows. */
-export type PpmToolIcon = "task" | "search" | "turns" | "schedule" | "report" | "assistant" | "design" | "tool";
+export type PpmToolIcon = "task" | "search" | "turns" | "schedule" | "report" | "assistant" | "design" | "org" | "tool";
 
 export function ppmToolIcon(toolName: string): PpmToolIcon | null {
   const name = ppmToolName(toolName);
@@ -126,6 +127,7 @@ export function ppmToolIcon(toolName: string): PpmToolIcon | null {
   if (t === "list_session_turns" || t === "read_session_turns") return "turns";
   if (t.startsWith("session_schedule_")) return "schedule";
   if (t === "report_to_assistant" || t === "report_withdraw") return "report";
+  if (t.startsWith("org_")) return "org";
   if (name.server === "design" || t.startsWith("design_")) return "design";
   if (name.server === "assistant") return "assistant";
   return "tool";

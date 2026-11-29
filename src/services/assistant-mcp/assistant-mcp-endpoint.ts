@@ -33,6 +33,9 @@ import { callFamilyTool } from "./assistant-tool-family.ts";
 import { assistantTurnProvenance } from "../assistant/assistant-turn-provenance.ts";
 import { ownToolBringsOutsideText } from "../assistant/assistant-outside-text.ts";
 import { SETTINGS_TOOLS } from "../../shared/assistant-settings-tool-names.ts";
+import { ORG_ASSISTANT_TOOLS } from "../../shared/assistant-org-tool-names.ts";
+import { ORG_OFF_MESSAGE } from "../../shared/org-tools.ts";
+import { isOrgEnabled } from "../org/org-settings.ts";
 import { getAssistantSettings } from "../assistant/assistant-settings.service.ts";
 
 /**
@@ -53,7 +56,13 @@ const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 
  * (Settings → PPM Assistant → Changes, or the "PPM has new features" question). Read per request,
  * so turning them off hides them from the next `tools/list` and refuses a call already planned.
  */
-export function assistantToolOff(name: string, settingsToolsOn: () => boolean = () => getAssistantSettings().settings_tools === true): string | null {
+export function assistantToolOff(
+  name: string,
+  settingsToolsOn: () => boolean = () => getAssistantSettings().settings_tools === true,
+  orgOn: () => boolean = isOrgEnabled,
+): string | null {
+  // The org chart's read tool follows the chart's own switch (the tour's new-features step).
+  if ((ORG_ASSISTANT_TOOLS as readonly string[]).includes(name)) return orgOn() ? null : ORG_OFF_MESSAGE;
   if (!(SETTINGS_TOOLS as readonly string[]).includes(name)) return null;
   return settingsToolsOn() ? null : "The settings tools are off: the user turns them on in Settings → PPM Assistant → Changes.";
 }

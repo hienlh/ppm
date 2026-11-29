@@ -52,6 +52,7 @@ function heading(input: SessionCollabApprovalInput): string {
     return input.action === "create_script" ? "The AI proposes a script schedule"
       : input.action === "enable" ? "The AI wants to turn on a schedule" : "The AI wants to pause a schedule";
   }
+  if (input.kind === "org") return input.action === "create_agent" ? "The AI wants to create an agent" : "The AI wants to change an agent";
   if (input.kind === "message") return `The Assistant wants to message a chat in ${input.projectName}`;
   if (input.kind === "browser") return "The AI wants to use PPM's web browser";
   return "The AI wants to message a session with more rights";
@@ -127,7 +128,7 @@ export function CollabApprovalCard({ requestId, input, remember }: {
 
 function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
   // The server's own summary of the schedule, as the Assistant's schedule cards show it.
-  if (input.kind === "schedule") return <SummaryBody summary={input.summary} />;
+  if (input.kind === "schedule" || input.kind === "org") return <SummaryBody summary={input.summary} />;
   if (input.kind === "create") {
     return (
       <>

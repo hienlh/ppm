@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useMemo, memo } from "react";
 import { createPortal } from "react-dom";
-import { Settings, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Smartphone, CalendarClock } from "@/lib/icons";
+import { Settings, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Smartphone, CalendarClock, Users } from "@/lib/icons";
 import { AssistantBotIcon } from "@/components/assistant/assistant-bot-icon";
 import { toggleAssistant } from "@/components/assistant/open-assistant";
 import { useAssistantWindowShown } from "@/components/assistant/use-assistant-window-shown";
@@ -33,6 +33,8 @@ import { isMobileDevice } from "@/hooks/use-is-mobile";
 import { cn } from "@/lib/utils";
 import { usePpmTasksRailCount } from "@/hooks/use-ppm-tasks-rail-count";
 import { openSchedules } from "@/components/schedules/open-schedules";
+import { openOrgChart } from "@/components/org-chart/open-org-chart";
+import { useOrgEnabled, useOrgNeeds } from "@/stores/org-store";
 import { useSchedulesRailSummary } from "@/stores/schedules-overview-store";
 
 /**
@@ -205,6 +207,9 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
   const assistantWaiting = useAssistantWaitingTotal(!minimalMode);
   const assistantShown = useAssistantWindowShown();
   const schedules = useSchedulesRailSummary(!minimalMode);
+  const orgEnabled = useOrgEnabled();
+  const orgNeeds = useOrgNeeds();
+  const orgOpen = useWindowStore((s) => Object.values(s.windows).some((w) => w.kind === "org-chart" && w.state !== "minimized"));
   const schedulesOpen = useWindowStore((s) => Object.values(s.windows).some((w) => w.kind === "schedules" && w.state !== "minimized"));
 
   // Rail tab click: collapsed → open on any tab; open → clicking the active tab closes it.
@@ -288,6 +293,17 @@ export const NavSectionRail = memo(function NavSectionRail({ className }: { clas
           active={assistantShown}
           onClick={toggleAssistant}
         />
+        {/* The agent team chart, only while the feature is on; the red count is chats waiting on the user. */}
+        {orgEnabled && (
+          <FooterUtil
+            icon={Users}
+            testId="org-chart"
+            label={orgNeeds ? `Agent team · ${orgNeeds} waiting on you` : "Agent team"}
+            alert={orgNeeds}
+            active={orgOpen}
+            onClick={() => openOrgChart()}
+          />
+        )}
         {/* Every schedule of every project; the count is what runs in the next 24 h, the dot a failed or stuck run. */}
         <FooterUtil
           icon={CalendarClock}

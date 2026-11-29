@@ -1,5 +1,5 @@
 /**
- * The bot's commands: `/start`, `/new [claude|codex]`, `/sessions`, `/status`, `/tasks [project]`, `/cards`, `/stop`, `/quiet [on|off]`, `/help`. There is no
+ * The bot's commands: `/start`, `/new [claude|codex]`, `/sessions`, `/status`, `/tasks [project]`, `/cards`, `/team [project]` (only while the agent org chart is on), `/stop`, `/quiet [on|off]`, `/help`. There is no
  * `/restart`: restarting PPM is a change, and a change goes through an approval card (the
  * Assistant can run `ppm restart` in a shell, which asks).
  *
@@ -20,6 +20,7 @@ import type { RelayedCard } from "./assistant-telegram-cards.ts";
 import { quietWhileInPpm, setQuietWhileInPpm } from "./assistant-telegram-silence.ts";
 import { createLogger } from "../logger.ts";
 import { assistantNameForMessages } from "../assistant/assistant-settings.service.ts";
+import { isOrgEnabled } from "../org/org-settings.ts";
 
 const log = createLogger("assistant-telegram");
 
@@ -33,6 +34,16 @@ export const BOT_COMMANDS: TelegramBotCommand[] = [
   { command: "quiet", description: "Silence the phone while you are at PPM (on/off)" },
   { command: "help", description: "What this bot can do" },
 ];
+
+/** `/team`, offered only while the agent org chart is on. */
+const TEAM_COMMAND: TelegramBotCommand = { command: "team", description: "Your agents and what each is doing" };
+
+/** The commands Telegram's menu lists now: `/team` joins them once the agent org chart is on. */
+export function botCommands(orgOn = isOrgEnabled()): TelegramBotCommand[] {
+  if (!orgOn) return BOT_COMMANDS;
+  const at = BOT_COMMANDS.findIndex((c) => c.command === "cards") + 1;
+  return [...BOT_COMMANDS.slice(0, at), TEAM_COMMAND, ...BOT_COMMANDS.slice(at)];
+}
 
 const SESSIONS_SHOWN = 8;
 
@@ -58,6 +69,8 @@ export interface CommandContext {
   quietCode?(on: boolean): string;
   /** `/tasks [project]`: the task deck, with no AI turn. */
   tasks?(args: string): void;
+  /** `/team [project]`: the agent org chart as one self-editing message, with no AI turn. */
+  team?(args: string): void;
   /** `/cards`: the pinned card desk again at the bottom of the chat; what to reply, or null when the desk is the answer. */
   cards?(): string | null;
 }
@@ -67,12 +80,15 @@ export interface CommandDeps {
 }
 
 /** /help, headed with the Assistant's name when it has one ("<b>Mi</b> — PPM Assistant, …"). */
-export function helpText(name = assistantNameForMessages()): string {
+export function helpText(name = assistantNameForMessages(), orgOn = isOrgEnabled()): string {
   const head = name === "PPM Assistant"
     ? "<b>PPM Assistant</b> — the AI that works on your PPM."
     : `<b>${escapeTelegramHtml(name)}</b> — PPM Assistant, the AI that works on your PPM.`;
-  return [head, ...HELP_BODY].join("\n");
+  const body = orgOn ? HELP_BODY.flatMap((l) => (l.startsWith("/cards") ? [l, HELP_TEAM_LINE] : [l])) : HELP_BODY;
+  return [head, ...body].join("\n");
 }
+
+const HELP_TEAM_LINE = "/team — your agents by project and what each is doing now, one message you can page through (<code>/team &lt;project&gt;</code> for one project)";
 
 const HELP_BODY = [
   "",
@@ -90,7 +106,7 @@ const HELP_BODY = [
 ];
 
 /** /help with no name set. */
-export const HELP_TEXT = helpText("PPM Assistant");
+export const HELP_TEXT = helpText("PPM Assistant", false);
 
 function providerName(id: string): string {
   return providerRegistry.get(id)?.name ?? id;
@@ -111,6 +127,8 @@ export async function runCommand(cmd: ParsedCommand, ctx: CommandContext, deps: 
         return await showStatus(ctx, deps.status);
       case "tasks":
         return ctx.tasks ? ctx.tasks(cmd.args) : ctx.reply("Tasks are not available here.");
+      case "team":
+        return ctx.team ? ctx.team(cmd.args) : ctx.reply("The team view is not available here.");
       case "cards": {
         const said = ctx.cards ? ctx.cards() : "The card list is not available here.";
         return said === null ? undefined : ctx.reply(said);

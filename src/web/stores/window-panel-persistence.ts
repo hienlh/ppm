@@ -59,10 +59,13 @@ const POPPABLE_TAB_TYPES: Record<TabType, boolean> = {
   "web-browser": false,
   logs: false,
   schedules: false,
+  "org-chart": false,
   // The Assistant lives in a floating window on a desktop and comes back in one after a reload.
   assistant: true,
   // A task is a page of fields: it reads as well in a window as in the grid.
   task: true,
+  // The Rules screen is a page of text and forms: it reads as well in a window as in the grid.
+  "org-rules": true,
 };
 
 export function isPoppableTabType(type: unknown): type is TabType {

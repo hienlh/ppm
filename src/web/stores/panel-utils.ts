@@ -54,7 +54,7 @@ export const DOCK_ALLOWED_TAB_TYPES = new Set<TabType>(["terminal", "system-moni
  * context-menu item that offers it. Split across two files, adding a window kind meant
  * remembering both, and one of them was always the one that got forgotten.
  */
-export const NON_POPPABLE_TAB_TYPES = new Set<TabType>(["system-monitor", "settings", "problems", "logs", "schedules"]);
+export const NON_POPPABLE_TAB_TYPES = new Set<TabType>(["system-monitor", "settings", "problems", "logs", "schedules", "org-chart"]);
 
 /**
  * Tab types that may float in a window but never move into picture-in-picture.
@@ -275,6 +275,9 @@ export function deriveTabId(type: TabType, metadata?: Record<string, unknown>): 
     // One list of every schedule: on a phone a second open focuses the first.
     case "schedules":
       return "schedules";
+    // One team chart: on a phone a second open focuses the first.
+    case "org-chart":
+      return "org-chart";
     // One Assistant: it switches between its sessions inside the tab rather than opening more.
     case "assistant":
       return "assistant";
@@ -286,6 +289,9 @@ export function deriveTabId(type: TabType, metadata?: Record<string, unknown>): 
     // One tab per task; whether it is a preview is metadata, never part of the id.
     case "task":
       return `task:${metadata?.taskId ?? "unknown"}`;
+    // One Rules screen, showing whichever chat or project it was last asked about.
+    case "org-rules":
+      return "org-rules";
     // One tab per forwarded page: forwarding the same port again focuses it.
     case "web-preview":
       return `web-preview:${metadata?.url ?? "unknown"}`;

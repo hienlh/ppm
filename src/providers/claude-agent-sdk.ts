@@ -24,6 +24,7 @@ import { beginShellCommand, endShellCommand, noteFileToolWrite } from "../servic
 import { WarmSpares, spawnFingerprint } from "./claude-warm-spare.ts";
 import { hiddenBuiltinCronTools } from "./claude-builtin-cron.ts";
 import { ppmTasksAttachFor } from "../services/ppm-tasks/tools/ppm-task-tool-caller.ts";
+import { isOrgEnabled } from "../services/org/org-settings.ts";
 import { PromptTurnBinder } from "./claude-prompt-turn-binder.ts";
 import { CONTINUE_NUDGE } from "../shared/user-prompt-kind.ts";
 import { APPROVAL_WAKE, ApprovalQueue } from "./claude-approval-queue.ts";
@@ -1107,7 +1108,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
     // And the session tools: a spare is never a design session, which is the only chat without
     // them besides minimal mode, which runs no PPM tools at all.
     // The task store's tools put the same server on a chat of a project with Tasks on.
-    const sessionBase = !isMinimalMode() && (anyPpmToolOn(ai, SESSION_TOOLS) || ppmTasksAttachFor(projectPath, ai)) ? localServerBaseUrl() : null;
+    const sessionBase = !isMinimalMode() && (anyPpmToolOn(ai, SESSION_TOOLS) || ppmTasksAttachFor(projectPath, ai) || isOrgEnabled()) ? localServerBaseUrl() : null;
     const sessionTools = sessionBase ? { url: `${sessionBase}${SESSION_COLLAB_MCP_PATH}`, token: "" } : null;
     const options = this.buildQueryOptions({
       cwd: projectPath,

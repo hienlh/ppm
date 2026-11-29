@@ -5,8 +5,12 @@
  * server); otherwise the change is approved in Settings, which shows the full text. Revert is
  * always offered: it keeps the rules in force. The rules route decides; the card follows its event.
  */
-import { Check, ScrollText, Settings, Undo2 } from "@/lib/icons";
+import { Check, Layers, ScrollText, Settings, Undo2 } from "@/lib/icons";
+import { Button } from "@/components/ui/button";
+import { TEXT_BUTTON } from "@/lib/control-size";
 import { decideRulesChange } from "@/lib/assistant-cards-api";
+import { decideRulesLayer } from "@/components/org-rules/org-rules-api";
+import type { OrgRuleScope } from "../../../../shared/org-rules";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton, CardShell, cardTime } from "./card-shell";
 import { useCardAction } from "./use-card-action";
@@ -20,6 +24,11 @@ type Change = { op: "add" | "remove"; line: string };
  */
 const openRulesSettings = () => {
   void import("@/components/settings/open-settings").then(({ openSettings }) => openSettings("assistant")).catch(() => {});
+};
+
+/** The Rules screen of the agent org chart, for a note that points at it. Loaded on use like the settings above. */
+const openOrgRulesFor = (project: string) => {
+  void import("@/components/org-rules/open-org-rules").then(({ openOrgRules }) => openOrgRules({ project })).catch(() => {});
 };
 
 const DIFF_CLASS = "max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-panel-2 px-3 py-2 font-mono text-xs";
@@ -57,6 +66,13 @@ export function RulesNoteCard({ card }: Props) {
         <time className="ml-auto shrink-0">{cardTime(card.createdAt)}</time>
       </p>
       {card.body && <p className="pl-5">{card.body}</p>}
+      {card.payload.openRules && (
+        <div className="pl-5 pt-1">
+          <Button variant="outline" className={TEXT_BUTTON} onClick={() => openOrgRulesFor(card.payload.openRules!.project)} data-testid="rules-note-open-rules">
+            <Layers className="size-3.5" />Open rules
+          </Button>
+        </div>
+      )}
       {changes.length > 0 && (
         <details className="pl-5">
           <summary className="cursor-pointer py-1">Show the lines</summary>
@@ -71,9 +87,12 @@ export function RulesChangeCard({ card, onCard }: Props) {
   const { busy, error, run } = useCardAction(onCard);
   const hash = card.payload.rulesHash;
   const whole = card.payload.rulesComplete === true;
+  const scope = card.payload.rulesScope;
   const decide = (action: "approve" | "revert") => {
-    if (!card.projectName || !hash) return;
-    void run(() => decideRulesChange(card.projectName!, action, hash));
+    if (!hash) return;
+    // A layer other than a managed project's is decided through the org rules; the manager's own change through its project.
+    if (scope) void run(() => decideRulesLayer({ kind: scope.kind as OrgRuleScope["kind"], id: scope.id }, action, hash));
+    else if (card.projectName) void run(() => decideRulesChange(card.projectName!, action, hash));
   };
   return (
     <CardShell

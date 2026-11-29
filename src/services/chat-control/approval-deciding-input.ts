@@ -142,8 +142,8 @@ export function decidingInput(card: DecidingCard): DecidingInput {
 
   // A session tool's card: built by the server from input it checked, never capped on the way.
   const collab = sessionCollabApprovalInput(tool, input);
-  // A schedule card a chat's tool asks carries the same summary the Assistant's would.
-  if (collab?.kind === "schedule") return decidingInput({ tool, input: null, summary: collab.summary });
+  // A schedule or org-chart card a chat's tool asks carries the same kind of summary the Assistant's would.
+  if (collab?.kind === "schedule" || collab?.kind === "org") return decidingInput({ tool, input: null, summary: collab.summary });
   if (collab) return finish({ kind: "endpoint", ...collabDecidingParts(collab), lang: "text", complete: true }, null);
 
   if (tool === "AskUserQuestion") {

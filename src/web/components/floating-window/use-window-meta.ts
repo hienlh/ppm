@@ -73,6 +73,7 @@ const KIND_META: Record<Exclude<WindowKind, "tab-host">, { icon: ElementType; to
   logs: { icon: ScrollText, tone: tone("text-2"), label: "Logs" },
   "release-notes": { icon: History, tone: tone("accent"), label: "Release notes" },
   schedules: { icon: CalendarClock, tone: tone("primary"), label: "Schedules" },
+  "org-chart": { icon: Users, tone: tone("accent-2"), label: "Agent team" },
   "web-browser": { icon: Globe, tone: tone("info"), label: "Browser", badge: "web-browser" },
 };
 
@@ -93,6 +94,7 @@ const TAB_LABELS: Partial<Record<TabType, string>> = {
   extension: "Extension",
   "extension-webview": "Extension",
   assistant: "Assistant",
+  "org-rules": "Rules",
 };
 
 const TAB_TONES: Partial<Record<TabType, string>> = {

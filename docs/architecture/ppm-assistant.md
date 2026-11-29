@@ -1752,6 +1752,41 @@ the user stated, a deadline, who is who. Stored in `assistant_notes` (migration 
 - **Threat model.** As everywhere here: a process running as the same OS user can write the table
   directly; the guards target injected text.
 
+## Agent org chart
+
+With the agent org chart on (`agent_org.enabled`, see [workspace-and-ui.md](workspace-and-ui.md)
+→ Agent org chart), the Assistant can read the team and change it. Nothing here is offered while
+the chart is off: the tools answer that the chart is turned off, and `/team` is not listed in
+Telegram.
+
+| Tool or command | What it does | Asks the user? |
+|---|---|---|
+| `org_overview` (optional `project`) | The team as text, per project, in chart order: who each agent is, its state, whom it reports to, its department and session id. | No (read only) |
+| `org_member_update` | Changes an agent's title, icon, superior or department. The caller must oversee the agent: a chat above it in the chart, or the Assistant. Refused in an unattended turn. | Always, on an `org` card |
+| `create_session` with `role` | Makes a new chat an agent of the project, reporting to the Assistant (or the project's manager). Refused together with `manager` or `design`. | Always, on an `org` card showing the whole role |
+| `/team [project]` on Telegram | A read-only deck of the team: a list in chart order with paging and project chips, and a card for each member with **Open in PPM**. | No |
+
+**Privacy.** `org_overview` follows the project's Telegram detail in every Assistant turn, not only
+in turns that came from Telegram, because the model's answer is what Telegram relays. A project
+whose detail is "title" shows names and states only. The `/team` deck uses the same setting: chat
+titles, the current task and schedules stay hidden, while the role, state, superior, department and
+the number of rule lines show. Archived agents are left out of `/team`. Child chats appear as
+"+N chats" on their creator's row.
+
+**Cards.** An `org` card is never remembered (no "allow for this session" or rule), and the user
+answers it once or denies it. Full mode does not skip it, and Settings cannot turn it off. A held
+rules change raises a `rules_change` card with its scope (`rulesScope`), decided on PPM or
+Telegram. The Assistant itself cannot propose rules (`org_rules_propose` refuses it; `global` is
+only the user's).
+
+**Rules from the Assistant.** The chain of superiors ends at the Assistant, so the Assistant's own
+rules layer (`reports/<assistant session>`) reaches every agent under it. It is empty until the user
+writes it.
+
+**Telegram menu.** `/team` appears in the bot's menu when the bridge starts with the chart on, and
+when the chart is switched (`refreshCommands`). A button on a deck that was opened before a restart
+answers "no longer valid" (button codes live in memory), so send `/team` again.
+
 ## Telegram
 
 **A second window onto one Assistant session**, not a separate bot: what the user writes on the

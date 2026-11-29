@@ -60,7 +60,8 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
   const sent = sentAwaitingReply(call, result);
   const interrupted = reply && !reply.replied && reply.reason === "interrupted";
 
-  const verb = call.tool === "create_session" ? "Created" : call.tool === "send_to_session" ? "Message to" : "Session status";
+  const role = call.tool === "create_session" ? call.role : undefined;
+  const verb = call.tool === "create_session" ? (role ? "Created agent" : "Created") : call.tool === "send_to_session" ? "Message to" : "Session status";
   const Icon = call.tool === "create_session" ? UserPlus : call.tool === "send_to_session" ? MessageSquare : Search;
   // The PPM Assistant's calls reach other projects: the server names the target's project, and a
   // target with none named is never opened in the Assistant's own.
@@ -136,7 +137,15 @@ export function SessionCollabToolCard({ call, toolUseId, output, isError, done, 
       )}
       {expanded && (
         <div className="px-2.5 pb-2 space-y-1.5 select-text">
+          {role && (
+            <p className="text-text-subtle" data-collab-role="">
+              Agent role: <span className="text-text">{role.title}</span>{role.department ? ` · ${role.department}` : ""}
+              {result && !result.agent && " · not made an agent"}
+            </p>
+          )}
           {call.tool === "create_session" && call.task && <Excerpt label="Task" text={call.task} />}
+          {role?.rules && <Excerpt label="Rules" text={role.rules} />}
+          {result?.note && <p className="text-warning whitespace-pre-wrap break-words" data-collab-note="">{result.note}</p>}
           {call.tool === "send_to_session" && call.message && <Excerpt label="Message" text={call.message} />}
           {result?.status && call.tool !== "session_status" && <StatusLine status={result.status} />}
           {result?.sessions?.map((s) => (

@@ -1,6 +1,6 @@
 /**
  * Every tool `/api/sessions-mcp` (`ppm-sessions`) lists, in `tools/list` order: the session tools,
- * the schedule tools, `report_to_assistant`, `report_withdraw`, the vault's and the task store's. Kept apart from the
+ * the schedule tools, `report_to_assistant`, `report_withdraw`, the vault's, the task store's and the agent org chart's. Kept apart from the
  * endpoint so the chat's card coverage test reads the very list the server serves
  * (`tests/unit/web/ppm-tool-card-coverage.test.ts`).
  */
@@ -10,7 +10,8 @@ import { VAULT_TOOL_DEFINITIONS } from "../vault/vault-tools.ts";
 import { PPM_TASK_TOOL_DEFINITIONS } from "../ppm-tasks/tools/ppm-task-tool-definitions.ts";
 import { sessionScheduleToolDefinitions } from "./collab-schedule-tool-definitions.ts";
 import { sessionCollabToolDefinitions } from "./session-collab-tool.ts";
+import { orgSessionToolDefinitions } from "./collab-org-tool-definitions.ts";
 
 export function sessionServerToolDefinitions() {
-  return [...sessionCollabToolDefinitions(), ...sessionScheduleToolDefinitions(), reportToolDefinition(), reportWithdrawToolDefinition(), ...VAULT_TOOL_DEFINITIONS, ...PPM_TASK_TOOL_DEFINITIONS];
+  return [...sessionCollabToolDefinitions(), ...sessionScheduleToolDefinitions(), reportToolDefinition(), reportWithdrawToolDefinition(), ...VAULT_TOOL_DEFINITIONS, ...PPM_TASK_TOOL_DEFINITIONS, ...orgSessionToolDefinitions()];
 }

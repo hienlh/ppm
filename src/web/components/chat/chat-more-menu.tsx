@@ -7,7 +7,7 @@
  * under "More" and open in place, so the menu stays short until they are wanted.
  */
 import { useState, type ReactNode } from "react";
-import { BellOff, Bug, ChevronDown, ChevronRight, Circle, MoreHorizontal, RefreshCw, ScrollText, Settings2, Users } from "@/lib/icons";
+import { BellOff, Bug, ChevronDown, ChevronRight, Circle, MoreHorizontal, RefreshCw, ScrollText, Settings2, UserPlus, Users } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { ProviderBadge } from "./provider-selector";
 import { UsageMeter } from "./usage-meters";
@@ -29,6 +29,10 @@ export interface ChatMoreMenuProps {
   providerId?: string;
   onOpenAISettings: () => void;
   team?: { unread: number; onOpen: () => void } | null;
+  /** This chat holds a role on the agent team: its title there, and the way to see it on the chart. */
+  agent?: { title: string; onShow: () => void } | null;
+  /** Offered while the agent team is on and this chat has no role yet. */
+  onTurnIntoAgent?: () => void;
   isConnected?: boolean;
   onReload?: () => void;
   /** The session actions; absent before the chat has a session. */
@@ -42,7 +46,7 @@ export interface ChatMoreMenuProps {
 
 export function ChatMoreMenu({
   who, fiveHourPct = null, weekPct = null, fiveHourResetsAt = null, weekResetsAt = null, sessionCostUsd, accountCount, onSwitchAccount, providerId,
-  onOpenAISettings, team, isConnected, onReload, session,
+  onOpenAISettings, team, agent, onTurnIntoAgent, isConnected, onReload, session,
 }: ChatMoreMenuProps) {
   const [moreOpen, setMoreOpen] = useState(false);
   const showsUsage = who !== undefined;
@@ -78,6 +82,14 @@ export function ChatMoreMenu({
           <MenuItem icon={<Users />} onClick={team.onOpen} hint={team.unread > 0 ? <span className="size-2 rounded-full bg-primary" aria-label={`${team.unread} unread`} /> : undefined}>
             Team activity
           </MenuItem>
+        )}
+        {agent && (
+          <MenuItem icon={<Users />} onClick={agent.onShow} hint={<span className="rounded bg-accent-2/15 px-1.5 text-[10.5px] font-semibold text-accent-2" data-org-agent-menu-badge="">Agent</span>}>
+            <span data-org-agent-title="">{agent.title}</span>
+          </MenuItem>
+        )}
+        {onTurnIntoAgent && (
+          <MenuItem icon={<UserPlus />} onClick={onTurnIntoAgent}>Turn into agent</MenuItem>
         )}
         {onReload && (
           <>

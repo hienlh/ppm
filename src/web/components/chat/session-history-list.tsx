@@ -9,6 +9,7 @@ import { SessionContextMenu } from "./session-context-menu";
 import { ProviderBadge } from "./provider-selector";
 import { SpawnedSessionBadge } from "./spawned-session-badge";
 import { ManagerChatBadge } from "./manager-chat-badge";
+import { OrgAgentBadge } from "./org-agent-badge";
 import { SearchSnippet } from "./search-snippet";
 import { useSessionHistory } from "@/hooks/use-session-history";
 import { useChatSearch } from "@/hooks/use-chat-search";
@@ -264,6 +265,7 @@ export function SessionHistoryList({ projectName, variant, sessionId, onSelectSe
                                   : session.title || "Untitled"}
                               </span>
                               <ManagerChatBadge session={session} />
+                              <OrgAgentBadge session={session} />
                             </span>
                             {session.updatedAt && (
                               <span className="block text-[11px] text-text-subtle">{formatRelativeDate(session.updatedAt)}</span>

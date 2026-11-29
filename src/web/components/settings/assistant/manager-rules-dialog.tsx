@@ -9,13 +9,16 @@
  */
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { Check, Loader2, Plus, Undo2 } from "@/lib/icons";
+import { Check, Layers, Loader2, Plus, Undo2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import {
   decideManagerRules, getManagerRules, putManagerRules, utf8Bytes, type ManagerRulesView,
 } from "@/lib/assistant-settings-client";
 import { RULES_GUARD_HINT } from "@/lib/assistant-manager-table";
 import { RULES_FILE_MAX_BYTES } from "../../../../shared/assistant-limits";
+import { ORG_RULES_LAYER_MAX_BYTES } from "../../../../shared/org-rules";
+import { openOrgRules } from "@/components/org-rules/open-org-rules";
+import { useOrgEnabled } from "@/components/org-rules/use-org-enabled";
 import { hasManagerDelegateRule, MANAGER_DELEGATE_RULE, withManagerDelegateRule } from "../../../../shared/manager-default-rules";
 import { AssistantSettingsDialog, DIALOG_BUTTON, DialogActions } from "./assistant-settings-dialog";
 import { SizeCounter, RulesTextarea } from "./rules-text-fields";
@@ -81,7 +84,11 @@ export function ManagerRulesDialog({ projectName, onClose }: { projectName: stri
 
   const original = rules ? rules.accepted ?? rules.approved ?? "" : "";
   const bytes = utf8Bytes(text);
-  const tooBig = bytes > RULES_FILE_MAX_BYTES;
+  // With the agent org chart on these rules are also one layer of every agent's rules, held to a
+  // layer's limit; text already over it may still be shortened.
+  const orgOn = useOrgEnabled(projectName);
+  const limit = orgOn ? ORG_RULES_LAYER_MAX_BYTES : RULES_FILE_MAX_BYTES;
+  const tooBig = bytes > limit && (!orgOn || bytes > utf8Bytes(original));
 
   const run = async (work: () => Promise<ManagerRulesView>, done: string, close: boolean) => {
     setBusy(true);
@@ -113,7 +120,7 @@ export function ManagerRulesDialog({ projectName, onClose }: { projectName: stri
               onAdd={() => void run(() => putManagerRules(projectName, withManagerDelegateRule(original)), "Rule added", false)} />
           )}
           <RulesTextarea label=".ppm/manager.md" value={text} disabled={busy} onChange={setText} />
-          <SizeCounter bytes={bytes} />
+          <SizeCounter bytes={bytes} max={limit} />
           {rules.addedSince.length > 0 && (
             <div className="space-y-1">
               <p className="text-xs font-medium text-text-subtle">Added by the manager since</p>
@@ -132,6 +139,12 @@ export function ManagerRulesDialog({ projectName, onClose }: { projectName: stri
             </div>
           )}
           <DialogActions>
+            {orgOn && (
+              <Button type="button" variant="ghost" className={`${DIALOG_BUTTON} mr-auto gap-1`} data-testid="manager-rules-view-layers"
+                onClick={() => { openOrgRules({ project: projectName }); onClose(); }}>
+                <Layers className="size-3.5" />View all layers
+              </Button>
+            )}
             <Button type="button" variant="outline" onClick={onClose} className={DIALOG_BUTTON}>Cancel</Button>
             <Button type="button" disabled={busy || tooBig || text === original} className={DIALOG_BUTTON}
               onClick={() => void run(() => putManagerRules(projectName, text), "Rules saved", true)}>

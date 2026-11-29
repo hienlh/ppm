@@ -149,6 +149,11 @@ const TAB_COMPONENTS: Record<TabType, React.LazyExoticComponent<React.ComponentT
       default: m.SchedulesTab,
     })),
   ),
+  "org-chart": lazy(() =>
+    import("@/components/org-chart/org-chart-tab").then((m) => ({
+      default: m.OrgChartTab,
+    })),
+  ),
   assistant: lazy(() =>
     import("@/components/assistant/assistant-tab").then((m) => ({
       default: m.AssistantTab,
@@ -157,6 +162,11 @@ const TAB_COMPONENTS: Record<TabType, React.LazyExoticComponent<React.ComponentT
   task: lazy(() =>
     import("@/components/ppm-tasks/task-tab").then((m) => ({
       default: m.TaskTab,
+    })),
+  ),
+  "org-rules": lazy(() =>
+    import("@/components/org-rules/org-rules-tab").then((m) => ({
+      default: m.OrgRulesTab,
     })),
   ),
 };

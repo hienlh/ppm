@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { ChevronDown, ChevronUp, GitBranch, Pin, PinOff, Search, X } from "@/lib/icons";
 import { createdByText } from "./spawned-session-badge";
 import { ManagerChatBadge } from "./manager-chat-badge";
+import { OrgAgentBadge } from "./org-agent-badge";
 import { api, projectUrl } from "@/lib/api-client";
 import { formatRelativeDate } from "@/lib/format-date";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
@@ -199,6 +200,7 @@ function SessionRow({ session, projectName, projectTags, onSelect, onTogglePin, 
           {session.title || "Untitled"}
         </span>
         <ManagerChatBadge session={session} />
+        <OrgAgentBadge session={session} />
         {session.updatedAt && (
           <span className="text-[10px] text-text-subtle shrink-0">
             {formatRelativeDate(session.updatedAt)}

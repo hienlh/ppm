@@ -153,6 +153,8 @@ export interface AssistantCardPayload {
   options?: CardOption[];
   /** Digest cards before the digest was put together by PPM: one manager's items. */
   items?: string[];
+  /** Rules notes: a button opens the agent org chart's Rules screen for this project. */
+  openRules?: { project: string };
   /** Digest cards: the user's local date the digest belongs to ("YYYY-MM-DD"). */
   date?: string;
   /** Digest cards: one section per project that was asked, in the order they were asked. */
@@ -232,6 +234,12 @@ export interface AssistantCardPayload {
   rulesComplete?: boolean;
   rulesHash?: string;
   rulesReason?: string;
+  /**
+   * A held change of a layer of the agent org chart's rules other than a managed project's: the
+   * layer its buttons decide (`/api/org/rules/layer/decision`). Absent on a manager's own change,
+   * which is decided through the project.
+   */
+  rulesScope?: { kind: string; id: string };
   /** Budget cards: the Assistant session that paused. */
   assistantSessionId?: string;
   /** Failed cards PPM raised: how the turn ended. */

@@ -9,10 +9,14 @@ import { ppmToolOn } from "../../shared/ppm-tools.ts";
 import { REPORT_WITHDRAW_TOOL } from "../../shared/card-withdraw.ts";
 import { ppmTasksAttachFor } from "../ppm-tasks/tools/ppm-task-tool-caller.ts";
 import { RULES_FILE_MAX_BYTES } from "../../shared/assistant-limits.ts";
+import { isOrgEnabled } from "../org/org-settings.ts";
+import { orgEntryCarriesRules } from "../org-rules/org-rules-entry.ts";
+import { projectRulesLimitProblem } from "../org-rules/org-rules-project-limits.ts";
+import { HELD_BASE_CHANGED_MESSAGE, heldBaseChanged } from "../org-rules/org-rules-proposal-hash.ts";
 import { managerChats, ManagerChatError } from "./manager-chats.service.ts";
 import { managerContextEntry } from "./manager-context-entry.ts";
 import { managerRulesTemplate } from "./manager-rules-default-template.ts";
-import { addedLinesWithHeading, linesAddedSince, linesRemovedSince } from "./manager-rules-diff.ts";
+import { addedLinesWithHeading, linesAddedSince, linesRemovedSince } from "../org-rules/org-rules-diff.ts";
 import { rulesFileTracked } from "./manager-rules-file.ts";
 import { approveHeldManagerRules, clearHeldManagerRules, getManagerRules, setManagerRulesByUser, type ManagerRules } from "./manager-rules-db.ts";
 import { managerRulesGuard, UNTRACK_MESSAGE, type ManagerRulesGuard, type RulesTarget } from "./manager-rules-guard.ts";
@@ -44,7 +48,9 @@ function targetFor(projectName: string): RulesTarget {
  * The shared-context entry for a manager chat's turn, after the file was checked; undefined for
  * any other chat. A failed check never fails the turn: the stored rules are sent as they are.
  */
-export async function managerRulesEntryFor(sessionId: string, guard: ManagerRulesGuard = managerRulesGuard): Promise<string | undefined> {
+export async function managerRulesEntryFor(
+  sessionId: string, guard: ManagerRulesGuard = managerRulesGuard, orgOn: boolean = isOrgEnabled(),
+): Promise<string | undefined> {
   const row = managerChats.forSession(sessionId);
   if (!row) return undefined;
   const target: RulesTarget = { projectKey: row.projectKey, projectPath: row.projectPath, projectName: row.projectName, sessionId: row.sessionId };
@@ -59,6 +65,9 @@ export async function managerRulesEntryFor(sessionId: string, guard: ManagerRule
   return managerContextEntry(row.projectName, approved, rules?.accepted ?? approved, {
     tasks: managerTasksOn(row.projectPath),
     withdraw: ppmToolOn(configService.get("ai") ?? {}, REPORT_WITHDRAW_TOOL),
+    // The agent org chart sends the rules (this project's layer among them) in its own entry,
+    // unless that entry cannot be built: then the manager keeps them here.
+    rules: !orgEntryCarriesRules(row.sessionId, undefined, orgOn),
   });
 }
 
@@ -95,16 +104,29 @@ export async function setManagerRulesText(projectName: string, text: string, fet
   if (Buffer.byteLength(text) > RULES_FILE_MAX_BYTES) throw new ManagerChatError(`Rules must be at most ${RULES_FILE_MAX_BYTES / 1024} KB`);
   const target = targetFor(projectName);
   await guard.withLock(target.projectKey, async () => {
+    refuseOverOrgLimits(target.projectKey, text);
     await refuseTracked(target);
-    const before = getManagerRules(target.projectKey)?.accepted ?? "";
+    const was = getManagerRules(target.projectKey);
+    const before = was?.accepted ?? "";
     if (!(await guard.write(target, text))) throw new Error("Could not write .ppm/manager.md");
     setManagerRulesByUser(target.projectKey, text, Date.now());
+    // The user's own text drops a change held against the old one: its card has nothing left to decide.
+    if (was?.pendingHash) managerRulesEvents.emit({ type: "rules_change_withdrawn", layer: `Project ${target.projectName}`, hash: was.pendingHash, why: "edited" });
     managerRulesEvents.emit({
       projectKey: target.projectKey, projectName: target.projectName, sessionId: target.sessionId,
       type: "rules_edited", added: linesAddedSince(before, text), removed: linesRemovedSince(before, text), fetchSite,
     });
   });
   await announce(target.projectName);
+}
+
+/**
+ * While the agent org chart is on, the project's rules are also one layer of every agent's rules:
+ * the layer and per-chat size limits apply to them as to any other layer.
+ */
+function refuseOverOrgLimits(projectKey: string, text: string): void {
+  const problem = projectRulesLimitProblem(projectKey, text);
+  if (problem) throw new ManagerChatError(problem);
 }
 
 /** A file git tracks is the repository's: PPM neither reads it as rules nor writes over it. */
@@ -129,6 +151,8 @@ export async function decideManagerRules(projectName: string, action: "approve" 
       if (Buffer.byteLength(held.proposed) > RULES_FILE_MAX_BYTES) {
         throw new ManagerChatError(`That change is larger than ${RULES_FILE_MAX_BYTES / 1024} KB; shorten it in Settings instead`);
       }
+      if (heldBaseChanged(`project/${target.projectKey}`, held)) throw new ManagerChatError(HELD_BASE_CHANGED_MESSAGE);
+      refuseOverOrgLimits(target.projectKey, held.proposed);
       await refuseTracked(target);
       const text = approveHeldManagerRules(target.projectKey, hash, Date.now());
       if (text === null) throw new ManagerChatError("That rules change is no longer waiting");

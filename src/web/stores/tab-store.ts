@@ -32,8 +32,10 @@ export type TabType =
   | "web-browser"
   | "logs"
   | "schedules"
+  | "org-chart"
   | "assistant"
-  | "task";
+  | "task"
+  | "org-rules";
 
 export interface Tab {
   id: string;

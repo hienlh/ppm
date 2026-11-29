@@ -1,5 +1,5 @@
 /**
- * How a change to a project's `.ppm/manager.md` is judged before anything else looks at it. Pure.
+ * How a change to a layer of rules (a project's `.ppm/manager.md`, or any layer of the agent org chart) is judged before anything else looks at it. Pure.
  *
  * "Only additions" is not the same as "only tightening": a comment opened above an old rule, a
  * heading moved over it or an "Exception: …" line are all pure additions that loosen. So the diff

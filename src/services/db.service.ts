@@ -12,12 +12,14 @@ import { widenCheckConstraint } from "./db-widen-check-constraint.ts";
 import { backfillScheduleCreators } from "./schedule-creator-backfill.ts";
 import { applyPpmTasksSchema, applyPpmTasksSnoozeSchema } from "./ppm-tasks/ppm-tasks-schema.ts";
 import { applyPeerConnectionsSchema } from "./peer-connections/peer-connections-schema.ts";
+import { applyOrgSchema } from "./org/org-schema.ts";
+import { copyManagerRulesToOrgRules } from "./org-rules/org-rules-manager-import.ts";
 
 const log = createLogger("db");
 const proxyLog = createLogger("proxy");
 // Must equal the last `PRAGMA user_version` below: the pre-migration snapshot is skipped for
 // any database already at this version, so a stale value silently drops that backup.
-export const CURRENT_SCHEMA_VERSION = 83;
+export const CURRENT_SCHEMA_VERSION = 88;
 
 let db: Database | null = null;
 let dbProfile: string | null = null;
@@ -1741,6 +1743,23 @@ export function runMigrations(database: Database): void {
     // transports. Only adds tables (`peer-connections/peer-connections-schema.ts`).
     applyPeerConnectionsSchema(database);
     database.exec(`PRAGMA user_version = 83;`);
+  }
+
+  // 84-86 are held by the cross-machine chat branches, which are still open; they must reach main
+  // first, or take numbers after this one, since a database at 87 never runs a step below it.
+  if (current < 87) {
+    // The agent org chart (`src/services/org/`): members, departments, layered rules and their
+    // history. Only adds tables; nothing existing is read or changed.
+    applyOrgSchema(database);
+    database.exec(`PRAGMA user_version = 87;`);
+  }
+
+  if (current < 88) {
+    // Each project's manager rules are copied into the `project/<projectKey>` layer of the org
+    // rules and checked. A project whose copy differs stops the migration; the transaction takes
+    // the whole copy back, the database stays at 87 and the old columns are never touched.
+    database.transaction(() => { copyManagerRulesToOrgRules(database, Date.now(), (m) => log.warn(m)); })();
+    database.exec(`PRAGMA user_version = 88;`);
   }
 }
 

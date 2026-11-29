@@ -9,6 +9,9 @@ import { tabButtonClass } from "@/lib/tab-bar-style";
 import { isDbTabDirty } from "@/lib/db-tabs";
 import { isPreviewTab } from "@/lib/ppm-tasks/task-tab-preview";
 import { keepTaskTab } from "@/lib/ppm-tasks/keep-task-tab";
+import { tabSessionId } from "@/lib/tab-session-id";
+import { useOrgAgent } from "@/stores/org-store";
+import { orgIconComponent } from "@/components/org-chart/org-icons";
 import { tabUnsavedRows, useUnsavedGridRows } from "@/stores/unsaved-grid-rows-store";
 import {
   ContextMenu,
@@ -67,6 +70,9 @@ export function DraggableTab({
   const inputRef = useRef<HTMLInputElement>(null);
   const editorTabStyle = useSettingsStore((s) => s.editorTabStyle);
   const unsavedRows = useUnsavedGridRows((s) => tabUnsavedRows(s, tab.id));
+  // A chat that holds a role on the agent team shows the role's icon instead of its provider's logo.
+  const agentMark = useOrgAgent(tab.type === "chat" ? tabSessionId(tab) : null);
+  const AgentIcon = agentMark && !agentMark.archived && !agentMark.manager ? orgIconComponent(agentMark.icon) : null;
 
   useEffect(() => {
     if (editing) {
@@ -133,7 +139,7 @@ export function DraggableTab({
          * change of shape — deliberately so: the dots can no more sit on a logo
          * than they could sit on `chat`'s message lines.
          */}
-        {isStreaming ? <MessageCircle className="size-4" /> : <Icon className="size-4" />}
+        {isStreaming ? <MessageCircle className="size-4" /> : AgentIcon ? <AgentIcon className="size-4" data-org-agent-tab-icon="" /> : <Icon className="size-4" />}
         {isStreaming ? (
           // Messenger-style typing dots inside chat bubble — inherits current icon color (amber while streaming)
           <span aria-hidden className="absolute inset-0 flex items-center justify-center gap-[1.5px]">

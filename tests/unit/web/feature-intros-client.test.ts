@@ -26,8 +26,12 @@ describe("parseFeatureIntrosView", () => {
 
 describe("featureIntroSettingsLink", () => {
   it("sends each kind of feature to the pane where it is decided", () => {
-    expect(featureIntroSettingsLink({ setting: "voice_messages" }).category).toBe("voice");
-    expect(featureIntroSettingsLink({ setting: "assistant_permission_mode" }).category).toBe("assistant");
-    expect(featureIntroSettingsLink({}).category).toBe("tools");
+    expect(featureIntroSettingsLink({ setting: "voice_messages" })?.category).toBe("voice");
+    expect(featureIntroSettingsLink({ setting: "assistant_permission_mode" })?.category).toBe("assistant");
+    expect(featureIntroSettingsLink({})?.category).toBe("tools");
+  });
+
+  it("offers no pane for the org chart, which has none yet", () => {
+    expect(featureIntroSettingsLink({ setting: "agent_org" })).toBeNull();
   });
 });
