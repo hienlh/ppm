@@ -416,6 +416,28 @@ JSON responses are wrapped: `{ "ok": true, "data": … }` or `{ "ok": false, "er
 - `DELETE /api/notifications/ntfy`
 - `POST   /api/notifications/ntfy/test`
 
+## /api/org
+
+- `GET    /api/org`
+- `PUT    /api/org/settings`
+- `POST   /api/org/members`
+- `POST   /api/org/agents`
+- `PATCH  /api/org/members/:sessionId`
+- `POST   /api/org/members/:sessionId/archive`
+- `POST   /api/org/members/:sessionId/restore`
+- `DELETE /api/org/members/:sessionId`
+- `POST   /api/org/departments`
+- `PATCH  /api/org/departments/:id`
+- `DELETE /api/org/departments/:id`
+
+## /api/org/rules
+
+- `GET    /api/org/rules/merged`
+- `GET    /api/org/rules/layer`
+- `PUT    /api/org/rules/layer`
+- `POST   /api/org/rules/layer/decision`
+- `GET    /api/org/rules/history`
+
 ## /api/preview
 
 - `POST   /api/preview/tunnel`
@@ -934,4 +956,4 @@ Authenticate with `?token=<token>` (see Authentication).
 - `/ws/android`
 - `/ws/project/<project>/<type>/<id>` — `<type>`: `terminal`, `chat`, `group`, `lsp` (for `chat`, `<id>` is the session id)
 
-<!-- Generated from src/server/routes/ for PPM v0.26.47 -->
+<!-- Generated from src/server/routes/ for PPM v0.26.48 -->
