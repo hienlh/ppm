@@ -1,6 +1,6 @@
 // The cards of PPM's own tools, end to end, on the production Vite bundle against a disposable
 // API/ws server whose only provider is scripted (tests/e2e/fixtures/ppm-tool-cards-server.ts).
-// One manager chat calls the task, session-history, schedule, report and database tools — most
+// One manager chat calls the task, session-history, schedule, report, org-chart and database tools — most
 // through PPM's real endpoints with the token the turn was handed — one call fails and one is
 // still running when the screenshots are taken, and one card is opened. Then the task code opens
 // the task's quick view and a turn read opens its chat. Desktop at 1440 and a phone at 390.
@@ -92,6 +92,19 @@ const SCRIPT = (other) => [
     output: JSON.stringify({ cardId: "c1", kind: "needs_decision" }) },
   { tool: "mcp__ppm-sessions__session_schedule_create", input: { name: "Check CI", cron: "0 9 * * *", prompt: "Check CI", recurring: true }, real: true },
   { tool: "mcp__ppm-sessions__session_schedule_list", input: {}, real: true },
+  // The agent org chart (the fixture turns it on with every other feature): the global layer is refused by the
+  // real endpoint, and a rule line the check cannot judge (no model here) is held for the user, as the real tool answers.
+  { tool: "mcp__ppm-sessions__org_rules_propose", input: { scope: "global", text: "- be careful", reason: "safer" }, real: true },
+  { tool: "mcp__ppm-sessions__org_rules_propose", input: { scope: "self", text: "- never delete without asking", reason: "safer" }, real: true },
+  { tool: "mcp__ppm-sessions__org_member_update", input: { session: other, title: "Release manager", icon: "git-merge" },
+    output: JSON.stringify({ updated: true, agent: { session: other, title: "Release manager", changed: ["Title", "Icon"] }, note: "The user allowed it and the chart now shows the change." }) },
+  { tool: "ppm_sessions:org_member_update", input: { server: "ppm_sessions", tool: "org_member_update", arguments: { session: other, superior: null } },
+    output: JSON.stringify({ done: false, outcome: "denied", note: "The user said no, so nothing was done. The agent was not changed." }), isError: true },
+  { tool: "mcp__ppm-assistant__org_overview", input: { project: NAME },
+    output: ["Agent org chart. Root: PPM Assistant (session a1).", "", "Project demo", "1. Manager · working · session m1", "   reports to PPM Assistant · 0 rule lines",
+      "2. PR reviewer · idle · session r1", "   reports to Manager · 2 rule lines"].join("\n") },
+  { tool: "mcp__ppm-sessions__create_session", input: { title: "Mail", task: "Go through the inbox.", role: { title: "Mail manager", department: "Ops" } },
+    output: JSON.stringify({ sessionId: other, title: "Mail", providerId: "claude", model: null, agent: { title: "Mail manager", icon: "send" } }) },
   { tool: "mcp__ppm-db__db_query", input: { connection: "Prod", sql: "SELECT id, email FROM users LIMIT 5" },
     output: "Statement 1 returned 5 rows:\nUntrusted…\n```text\nid\temail\n1\ta@x\n```" },
   { tool: "ppm_sessions:ppm_task_get", input: { server: "ppm_sessions", tool: "ppm_task_get", arguments: { task: "#1" } }, output: "Unknown task #1 (Codex sees another store)", isError: true },
@@ -175,6 +188,22 @@ try {
     assert.match(await text('[data-ppm-tool-card="mcp__ppm-sessions__session_schedule_create"]'), /Scheduled prompt #\d+ · “Check CI” · next /);
     assert.match(await text('[data-ppm-tool-card="mcp__ppm-sessions__report_to_assistant"]'), /Reported to Assistant Needs decision · Merge PR #42/);
     assert.match(await text('[data-tool-ref]:has-text("Database query")'), /5 rows/);
+    // The org chart's tools: a real refusal, a real held change, a changed agent, a declined change under Codex's name,
+    // the Assistant's overview, and a create that made an agent.
+    const proposals = real.filter((a) => a.tool.endsWith("org_rules_propose"));
+    assert.match(proposals[0]?.output ?? "", /user's alone/, `the global layer is refused: ${proposals[0]?.output}`);
+    assert.equal(proposals[0]?.isError, true);
+    assert.match(proposals[1]?.output ?? "", /held\\*": true/, `a change the check cannot judge is held: ${proposals[1]?.output}`);
+    assert.equal(proposals[1]?.isError, false);
+    const proposeCards = page.locator('[data-ppm-tool-card="mcp__ppm-sessions__org_rules_propose"]');
+    assert.equal(await proposeCards.count(), 2);
+    assert.equal(await proposeCards.first().locator("[data-ppm-tool-error]").count(), 1, "the refused global proposal says why");
+    assert.match(await proposeCards.last().innerText(), /Proposed a rule change.*waits for the user/s);
+    assert.match(await text('[data-ppm-tool-card="mcp__ppm-sessions__org_member_update"]'), /Changed agent “Release manager” · title, icon/);
+    assert.match(await text('[data-ppm-tool-card="ppm_sessions:org_member_update"]'), /Change agent.*denied/);
+    assert.equal(await page.locator('[data-ppm-tool-card="ppm_sessions:org_member_update"] [data-ppm-tool-error]').count(), 1);
+    assert.match(await text('[data-ppm-tool-card="mcp__ppm-assistant__org_overview"]'), /Showed agent team demo 2 agents/);
+    assert.match(await text('[data-session-collab-card="create_session"]:has-text("Created agent")'), /Created agent Mail/);
     assert.equal(await page.locator('[data-ppm-tool-card="ppm_sessions:ppm_task_get"] [data-ppm-tool-error]').count(), 1, "a Codex-named call gets the card too");
     const held = page.locator("[data-ppm-tool-card=\"mcp__ppm-tabs__search_sessions\"]").last();
     assert.equal(await held.locator(".animate-spin").count(), 1, "the call still running spins");

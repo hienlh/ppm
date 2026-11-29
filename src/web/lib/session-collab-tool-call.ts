@@ -20,9 +20,16 @@ const TOOL_NAME = new RegExp(
 );
 
 export type SessionCollabToolCall =
-  | { tool: typeof CREATE_SESSION_TOOL; title: string; task: string; provider?: string; model?: string; wait: boolean }
+  | { tool: typeof CREATE_SESSION_TOOL; title: string; task: string; provider?: string; model?: string; wait: boolean; role?: CreateRole }
   | { tool: typeof SEND_TO_SESSION_TOOL; sessionId: string; message: string; wait: boolean }
   | { tool: typeof SESSION_STATUS_TOOL; sessionIds: string[] };
+
+/** The role a create asked for: the chat becomes an agent of the project's team. */
+export interface CreateRole {
+  title: string;
+  department?: string;
+  rules?: string;
+}
 
 /** What the tool answered, when its output is the JSON the server writes. */
 export interface SessionCollabToolResult {
@@ -37,6 +44,10 @@ export interface SessionCollabToolResult {
   sessions?: SessionStatus[];
   /** The session's project, when it is not the caller's (the PPM Assistant's calls). */
   project?: string;
+  /** A create with a role: the agent the chat became. Absent when the role did not go through. */
+  agent?: { title: string };
+  /** What did not go through (the role, its rules), as the server told the AI. */
+  note?: string;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -57,8 +68,9 @@ export function sessionCollabToolCall(toolName: string, input: unknown): Session
   if (tool === CREATE_SESSION_TOOL) {
     const provider = text(args.provider);
     const model = text(args.model);
+    const role = readRole(args.role);
     return { tool, title: text(args.title) ?? "New session", task: typeof args.task === "string" ? args.task : "", wait,
-      ...(provider ? { provider } : {}), ...(model ? { model } : {}) };
+      ...(provider ? { provider } : {}), ...(model ? { model } : {}), ...(role ? { role } : {}) };
   }
   if (tool === SEND_TO_SESSION_TOOL) {
     const sessionId = text(args.session_id);
@@ -66,6 +78,13 @@ export function sessionCollabToolCall(toolName: string, input: unknown): Session
   }
   const ids = Array.isArray(args.session_ids) ? args.session_ids.filter((id): id is string => typeof id === "string" && !!id.trim()) : [];
   return { tool, sessionIds: ids };
+}
+
+function readRole(v: unknown): CreateRole | undefined {
+  if (!isObj(v)) return undefined;
+  const title = text(v.title);
+  if (!title) return undefined;
+  return { title, ...(text(v.department) ? { department: v.department as string } : {}), ...(text(v.rules) ? { rules: v.rules as string } : {}) };
 }
 
 function readStatus(v: unknown): SessionStatus | undefined {
@@ -151,6 +170,8 @@ export function sessionCollabToolResult(output: string): SessionCollabToolResult
     ...(reply ? { reply } : {}),
     ...(sessions ? { sessions } : {}),
     ...(text(parsed.project) ? { project: parsed.project as string } : {}),
+    ...(isObj(parsed.agent) && text(parsed.agent.title) ? { agent: { title: parsed.agent.title as string } } : {}),
+    ...(text(parsed.note) ? { note: parsed.note as string } : {}),
   };
   return Object.keys(result).length > 0 ? result : null;
 }
