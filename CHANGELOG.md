@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.26.48] - 2026-11-29
+
+### Added
+
+- **Agent team chart (off by default; PPM asks once whether to turn it on)**: give a chat a lasting role with a title, an icon and someone it reports to, and see every project's agents, departments and the chats they started in one chart.
+- **The chart opens from the rail, the phone drawer's Team tile or the palette**: a window on desktop with zoom, pan and drag-to-change-superior, a level-by-level list on a phone.
+- **Add agent** makes a new chat or takes an existing one; **Turn into agent** is in a chat's menu, and agents carry an Agent badge and their own icon in chat lists and tabs.
+- **Layered rules**: global, project, department and agent layers merge into the rules a chat receives, with a Rules screen showing the merged text, an editor, held changes and history per layer.
+- **Each project's manager rules are copied into its project layer** on upgrade and stay in step with the manager rules dialog.
+- **Agents can propose rules for their own layers**: a cautious line applies at once and is marked as AI-added; anything else waits for your approval.
+- **Team chats can create and change agents** through `create_session` with a role and `org_member_update`, and every such change asks on a card that also reaches Telegram.
+- **The PPM Assistant can read the whole team** with `org_overview`.
+- **`/team` on Telegram**: a read-only, paged list of the agent team with a filter and each agent's card.
+
 ## [0.26.47] - 2026-11-28
 
 ### Added
