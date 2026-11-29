@@ -21,6 +21,7 @@ import { OrgPhoneLevels } from "./org-phone-levels";
 import { OrgTreeCanvas } from "./org-tree-canvas";
 import { ORG_CHART_REQUEST_EVENT, takeOrgChartRequest } from "./open-org-chart";
 import { useOrgActions } from "./use-org-actions";
+import { useOrgReparent } from "./use-org-reparent";
 
 const PROJECT_KEY = "ppm:org-chart-project";
 
@@ -72,6 +73,7 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
     [view, full, effectiveProject, showArchived],
   );
   const agentIds = useMemo(() => new Set(view?.projects.flatMap((p) => p.members.map((m) => m.sessionId)) ?? []), [view]);
+  const reparent = useOrgReparent(shown);
   const selected = selectedId && shown ? shown.nodes.get(selectedId) ?? null : null;
 
   const chooseProject = (name: string | null) => {
@@ -105,7 +107,7 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
     return (
       <div className="flex min-h-0 flex-1 border-t border-border">
         <OrgTreeCanvas model={shown} showChats={showChats} selectedId={selectedId} onSelect={setSelectedId}
-          fitKey={`${effectiveProject ?? "*"}|${showArchived}|${showChats}`} />
+          fitKey={`${effectiveProject ?? "*"}|${showArchived}|${showChats}`} dragPropsFor={reparent.dragPropsFor} />
         {selected && (
           <aside data-org-panel="" className="w-[340px] shrink-0 overflow-y-auto border-l border-border bg-bg p-3.5">
             <OrgNodeDetail key={selected.id} node={selected} model={full} actions={actions} onDialog={setDialog} onSelect={setSelectedId} />

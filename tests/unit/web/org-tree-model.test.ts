@@ -8,6 +8,7 @@ import type { OrgChatInfo, OrgChildChat, OrgDepartment, OrgMemberView, OrgProjec
 import { ASSISTANT_NODE_ID, buildOrgTree, countTree, descendantIds, groupReports, projectChips } from "../../../src/web/lib/org/org-tree";
 import { ascend, descend, hasLevelBelow, levelAt } from "../../../src/web/lib/org/org-levels";
 import { validSuperiors } from "../../../src/web/lib/org/org-superiors";
+import { canDragNode, dropSuperior } from "../../../src/web/lib/org/org-reparent";
 
 const info = (sessionId: string, over: Partial<OrgChatInfo> = {}): OrgChatInfo => ({
   sessionId, providerId: "claude", chatTitle: null, state: "idle", schedules: 0, currentTask: null, ...over,
@@ -214,5 +215,45 @@ describe("validSuperiors", () => {
     const m = buildOrgTree(v, { showArchived: true });
     expect(values(validSuperiors(m, { projectName: "ppm" }))).not.toContain("solo");
     expect(values(validSuperiors(m, { projectName: "ppm" }))).not.toContain("mail");
+  });
+});
+
+describe("drag to reparent", () => {
+  const model = buildOrgTree(team());
+
+  it("only an active agent can be dragged", () => {
+    expect(canDragNode(model.nodes.get("rel")!)).toBe(true);
+    expect(canDragNode(model.nodes.get("mgr")!)).toBe(false);
+    expect(canDragNode(model.nodes.get("c1")!)).toBe(false);
+    expect(canDragNode(model.root)).toBe(false);
+    const v = team();
+    v.projects[0]!.members.find((x) => x.sessionId === "rel")!.archivedAt = 3;
+    expect(canDragNode(buildOrgTree(v, { showArchived: true }).nodes.get("rel")!)).toBe(false);
+  });
+
+  it("allows a drop on a valid superior and answers the id to store", () => {
+    expect(dropSuperior(model, "rel", "rev")).toBe("rev");
+    expect(dropSuperior(model, "sub", "mgr")).toBe("mgr");
+    expect(dropSuperior(model, "rel", ASSISTANT_NODE_ID)).toBe("asst");
+  });
+
+  it("refuses a drop on itself, on its own report, on a chat, or on its current superior", () => {
+    expect(dropSuperior(model, "rev", "rev")).toBeNull();
+    expect(dropSuperior(model, "rev", "sub")).toBeNull();
+    expect(dropSuperior(model, "rel", "c1")).toBeNull();
+    expect(dropSuperior(model, "sub", "rev")).toBeNull();
+    expect(dropSuperior(model, "rel", "mgr")).toBeNull();
+  });
+
+  it("refuses a drop on another project's node and on anything that does not exist", () => {
+    expect(dropSuperior(model, "rel", "mail")).toBeNull();
+    expect(dropSuperior(model, "rel", "ghost")).toBeNull();
+    expect(dropSuperior(model, "ghost", "rev")).toBeNull();
+  });
+
+  it("cannot drop on the Assistant while no Assistant session is set", () => {
+    const v = team();
+    v.assistant.sessionId = null;
+    expect(dropSuperior(buildOrgTree(v), "rel", ASSISTANT_NODE_ID)).toBeNull();
   });
 });
