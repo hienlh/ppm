@@ -16,6 +16,7 @@ import {
 } from "../../shared/org.ts";
 import { listOrgDepartmentRows, listOrgMemberRows, type OrgMemberRow } from "./org-db.ts";
 import { isOrgEnabled } from "./org-settings.ts";
+import { resolveReportsTo } from "./org-reports-to.ts";
 
 export interface OrgViewEnv {
   enabled(): boolean;
@@ -153,21 +154,16 @@ export function buildOrgView(env: OrgViewEnv, filter?: { project?: string }): Or
   };
 
   const assistantId = env.mainAssistantSession();
-  const reportsTo = (member: OrgMemberRow, k: string, active: Set<string>): OrgReportsTo => {
-    const manager = managers.get(k)?.sessionId ?? null;
-    const chosen = member.superiorSessionId ? env.resolve(member.superiorSessionId) : null;
-    // The manager reports only to the Assistant, whatever its row kept from before it was manager.
-    if (member.sessionId === manager) {
-      return { kind: "assistant", sessionId: chosen && env.isAssistantSession(chosen) ? chosen : assistantId };
-    }
-    if (chosen && chosen !== member.sessionId) {
-      if (active.has(chosen)) return { kind: "member", sessionId: chosen };
-      if (chosen === manager) return { kind: "manager", sessionId: chosen };
-      if (env.isAssistantSession(chosen)) return { kind: "assistant", sessionId: chosen };
-    }
-    if (manager && manager !== member.sessionId) return { kind: "manager", sessionId: manager };
-    return { kind: "assistant", sessionId: assistantId };
-  };
+  const reportsTo = (member: OrgMemberRow, k: string, active: Set<string>): OrgReportsTo => resolveReportsTo(
+    member.sessionId, member.superiorSessionId,
+    {
+      manager: managers.get(k)?.sessionId ?? null,
+      assistantId,
+      isActiveMember: (id) => active.has(id),
+      isAssistantSession: env.isAssistantSession,
+      resolve: env.resolve,
+    },
+  );
 
   const views: OrgProjectView[] = wanted.map((k) => {
     const name = nameOfKey(k);
