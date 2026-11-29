@@ -82,6 +82,10 @@ function departmentArg(env: CollabEnv, member: OrgMemberFacts, asked: unknown): 
     : `${member.projectName} has no departments yet; the user makes them.`;
 }
 
+/** Whether the agent is as it was when the card was built: two writes in one millisecond share a stamp, so the fields are compared too. */
+const sameMember = (a: OrgMemberFacts, b: OrgMemberFacts): boolean =>
+  a.updatedAt === b.updatedAt && a.title === b.title && a.icon === b.icon && a.superiorSessionId === b.superiorSessionId && a.departmentId === b.departmentId;
+
 export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, args: Json, signal: AbortSignal): Promise<Json> {
   const org = env.org;
   if (!org || !org.enabled()) return fail(ORG_OFF_MESSAGE);
@@ -145,7 +149,7 @@ export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, 
 
   // The card showed one state of the agent; a change made while it waited is not the one approved.
   const now = org.member(memberId);
-  if (!now || now.archived || now.updatedAt !== member.updatedAt) {
+  if (!now || now.archived || !sameMember(now, member)) {
     return json({ done: false, outcome: "stale", note: "The agent changed (or went) while the card waited. Nothing was done; look at it again and ask again if it is still wanted." }, true);
   }
   try {
