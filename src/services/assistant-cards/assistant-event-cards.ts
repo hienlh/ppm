@@ -35,6 +35,7 @@ const HELD_TEXT: Record<string, string> = {
   relaxes_or_unclear: "The check did not call every added line a restriction.",
   check_failed: "The check could not run, so the change waits for you.",
   over_org_limit: "The change is over a size limit of the agent rules.",
+  duty: "An added line orders an action, and these rules are read by other chats as PPM's own.",
 };
 
 const MAX_LINE = 500;
@@ -56,14 +57,21 @@ export function heldChangePayload(diff: readonly RulesChangeLine[] | null): { ch
 const ACTION_TEXT = { edit: "edited", approve: "approved a change to", keep: "kept the rules against a change to" } as const;
 
 /** The agent's own reason for a change it proposed, quoted on the card after PPM's words. */
-const withNote = (body: string, note: string | undefined): string => (note ? `${body} Its reason: “${cleanCardBody(note, 300)}”` : body);
+const withNote = (body: string, note: string | undefined): string => (note ? `${body} Its reason: “${cleanCardBody(note, 400)}”` : body);
 
 const byWords = (by: string): string => (by === "manager" ? "A manager" : "An agent");
 
-type LayerEvent = Extract<ManagerRulesEvent, { type: "rules_layer_tightened" | "rules_layer_pending" | "rules_layer_decided" }>;
+type LayerEvent = Extract<ManagerRulesEvent, { type: "rules_layer_tightened" | "rules_layer_pending" | "rules_layer_decided" | "rules_change_withdrawn" }>;
 
 /** The events about a layer other than a managed project's (that one has a manager and events of its own). */
 function layerEventCard(deps: EventCardsDeps, e: LayerEvent): void {
+  if (e.type === "rules_change_withdrawn") {
+    const note = e.why === "replaced" ? "Replaced by a newer proposal" : "The rules were edited, so there is nothing left to decide";
+    for (const row of deps.openBy("rules_change", "rulesHash", e.hash)) {
+      deps.cards.transition(row.id, "resolved", { by: "ppm", channel: "ppm", at: deps.now(), note });
+    }
+    return;
+  }
   if (e.type === "rules_layer_decided") {
     for (const row of deps.openBy("rules_change", "rulesHash", e.hash)) {
       deps.cards.transition(row.id, "answered", { by: "user", channel: "ppm", at: deps.now(), note: e.action === "approve" ? "Change approved" : "Change reverted" });
@@ -92,7 +100,7 @@ function layerEventCard(deps: EventCardsDeps, e: LayerEvent): void {
 }
 
 export function rulesEventCard(deps: EventCardsDeps, e: ManagerRulesEvent): void {
-  if (e.type === "rules_layer_tightened" || e.type === "rules_layer_pending" || e.type === "rules_layer_decided") {
+  if (e.type === "rules_layer_tightened" || e.type === "rules_layer_pending" || e.type === "rules_layer_decided" || e.type === "rules_change_withdrawn") {
     layerEventCard(deps, e);
     return;
   }

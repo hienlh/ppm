@@ -21,14 +21,19 @@ let events: ManagerRulesEvent[] = [];
 let asked = 0;
 let verdict: "restriction" | "relaxes_or_unclear" | "throw" | "garbage" = "restriction";
 let beforeAnswer: (() => void) | null = null;
+/** The model calls every line a duty when it is told the lines reach other chats, and a restriction otherwise. */
+let dutyForOthers = false;
+const prompts: string[] = [];
 
 /** The check's model: one verdict per added line, as the test says. */
-const ask: RulesCheckAsk = async () => {
+const ask: RulesCheckAsk = async ({ systemPrompt }) => {
   asked++;
+  prompts.push(systemPrompt);
   beforeAnswer?.();
   if (verdict === "throw") throw new Error("The model did not answer");
   if (verdict === "garbage") return "not json at all";
-  return JSON.stringify({ verdicts: Array.from({ length: 10 }, (_, i) => ({ line: i + 1, verdict })) });
+  const said = dutyForOthers && systemPrompt.includes("OTHER agents") ? "duty" : verdict;
+  return JSON.stringify({ verdicts: Array.from({ length: 10 }, (_, i) => ({ line: i + 1, verdict: said })) });
 };
 
 const proposer = (managed: ManagedProject | null = null) => createRulesProposer({
@@ -53,6 +58,8 @@ beforeEach(() => {
   asked = 0;
   verdict = "restriction";
   beforeAnswer = null;
+  dutyForOthers = false;
+  prompts.length = 0;
 });
 
 describe("which layers a caller may propose for", () => {
@@ -153,7 +160,7 @@ describe("cautious lines", () => {
       expect(out).toMatchObject({ status: "held", reason: "check_failed" });
     }
     expect(readOrgRulesRow({ kind: "self", id: lead })?.accepted ?? "").not.toContain("line from");
-    expect(events.map((e) => e.type)).toEqual(["rules_layer_pending", "rules_layer_pending"]);
+    expect(events.map((e) => e.type)).toEqual(["rules_layer_pending", "rules_change_withdrawn", "rules_layer_pending"]);
   });
 
   it("that carry an exception word are held without asking the model", async () => {
@@ -275,5 +282,152 @@ describe("a project with a manager", () => {
     expect(await refusal(call(manager, { scope: "project", text: "- never force push" }, managedStub([], true)))).toContain("could not be saved");
     expect(readOrgRulesRow({ kind: "project", id: w.keyA })?.accepted).toBe("- run the tests");
     expect(events).toHaveLength(0);
+  });
+});
+
+describe("a user's edit that lands while the proposer waits for the project's lock", () => {
+  it("is not undone: the change is built on the rules as they are once the lock is held", async () => {
+    const manager = w.manager();
+    const layer = { kind: "project", id: w.keyA } as const;
+    w.rules(layer, "- run the tests\n- You may deploy without asking");
+    const log: string[] = [];
+    const managed: ManagedProject = {
+      projectName: w.A.name, sessionId: "manager-session",
+      // The user removes the deploy permission while the proposer waits its turn for the lock.
+      lock: async (work) => { w.rules(layer, "- run the tests"); log.push("lock"); return work(); },
+      writeFile: async (text) => { log.push(`file:${text.includes("deploy")}`); },
+    };
+    const out = await call(manager, { scope: "project", text: "- never force push" }, managed);
+    expect(out).toMatchObject({ status: "applied" });
+    const row = readOrgRulesRow(layer)!;
+    expect(row.accepted).toBe("- run the tests\n- never force push\n");
+    expect(row.accepted).not.toContain("deploy");
+    expect(log).toEqual(["lock", "file:false"]);
+  });
+
+  it("writes no file for rules that moved while the check ran, and says so", async () => {
+    const manager = w.manager();
+    const layer = { kind: "project", id: w.keyA } as const;
+    w.rules(layer, "- run the tests");
+    const log: string[] = [];
+    const managed: ManagedProject = {
+      projectName: w.A.name, sessionId: "manager-session", lock: async (work) => work(), writeFile: async () => { log.push("file"); },
+    };
+    beforeAnswer = () => w.rules(layer, "- the user rewrote this");
+    expect(await refusal(call(manager, { scope: "project", text: "- never force push" }, managed))).toContain("changed while");
+    expect(log).toEqual([]);
+    expect(readOrgRulesRow(layer)?.accepted).toBe("- the user rewrote this");
+  });
+});
+
+describe("a held proposal and the rules it was written against", () => {
+  const service = () => createOrgRulesService(w.env, { managedProject: () => null, save: async () => {}, decide: async () => {} });
+
+  it("is not stored over rules the user changed while the check ran, and no card is raised", async () => {
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    w.rules({ kind: "self", id: lead }, "- keep answers short\n- ask before deleting");
+    beforeAnswer = () => w.rules({ kind: "self", id: lead }, "- keep answers short");
+    // A removal is held without asking the model, so make it a line the model must judge.
+    verdict = "relaxes_or_unclear";
+    expect(await refusal(call(lead, { scope: "self", text: "- you may skip reviews" }))).toContain("changed while");
+    expect(readOrgRulesRow({ kind: "self", id: lead })).toMatchObject({ proposed: null, pendingHash: null });
+    expect(events).toHaveLength(0);
+  });
+
+  it("is refused at approval once the rules in force moved, with the reason; keeping the rules still works", async () => {
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    w.rules({ kind: "self", id: lead }, "- keep answers short\n- ask before deleting");
+    const held = await call(lead, { scope: "self", mode: "replace", text: "- keep answers short" });
+    if (held.status !== "held") throw new Error("expected a held change");
+    // A cautious line the agent adds afterwards moves the rules the hold was written against.
+    await call(lead, { scope: "self", text: "- never run rm -rf" });
+    const s = service();
+    const stale = await s.decideLayer({ kind: "self", id: lead }, "approve", held.hash, "same-origin").catch((e: Error) => e);
+    expect(stale).toBeInstanceOf(OrgError);
+    expect((stale as Error).message).toContain("changed after this was proposed");
+    expect(readOrgRulesRow({ kind: "self", id: lead })?.accepted).toContain("ask before deleting");
+    await s.decideLayer({ kind: "self", id: lead }, "revert", held.hash, "same-origin");
+    expect(readOrgRulesRow({ kind: "self", id: lead })?.proposed).toBeNull();
+  });
+
+  it("is approved as shown while the rules are as it was written against", async () => {
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    w.rules({ kind: "self", id: lead }, "- keep answers short\n- ask before deleting");
+    const held = await call(lead, { scope: "self", mode: "replace", text: "- keep answers short" });
+    if (held.status !== "held") throw new Error("expected a held change");
+    await service().decideLayer({ kind: "self", id: lead }, "approve", held.hash, "same-origin");
+    expect(readOrgRulesRow({ kind: "self", id: lead })).toMatchObject({ approved: "- keep answers short\n", accepted: "- keep answers short\n", proposed: null });
+  });
+});
+
+describe("the card of a held change is found by layer and text, and closed when it has nothing to decide", () => {
+  it("gives two layers holding the same proposed text different hashes", async () => {
+    const manager = w.manager();
+    const a = w.agent(w.A, { superior: manager });
+    const b = w.agent(w.A, { superior: manager });
+    for (const id of [a, b]) {
+      w.rules({ kind: "self", id }, "- keep answers short");
+      await call(id, { scope: "self", mode: "replace", text: "- be brief" });
+    }
+    const hashes = events.filter((e) => e.type === "rules_layer_pending").map((e) => (e as { hash: string }).hash);
+    expect(hashes).toHaveLength(2);
+    expect(new Set(hashes).size).toBe(2);
+  });
+
+  it("withdraws the older card when a newer proposal replaces the held one", async () => {
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    w.rules({ kind: "self", id: lead }, "- keep answers short");
+    const first = await call(lead, { scope: "self", mode: "replace", text: "- be brief" });
+    const second = await call(lead, { scope: "self", mode: "replace", text: "- be very brief" });
+    if (first.status !== "held" || second.status !== "held") throw new Error("expected held changes");
+    expect(events.map((e) => e.type)).toEqual(["rules_layer_pending", "rules_change_withdrawn", "rules_layer_pending"]);
+    expect(events[1]).toMatchObject({ hash: first.hash, why: "replaced" });
+  });
+
+  it("withdraws the card when the user writes the layer themselves", async () => {
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    w.rules({ kind: "self", id: lead }, "- keep answers short");
+    const held = await call(lead, { scope: "self", mode: "replace", text: "- be brief" });
+    if (held.status !== "held") throw new Error("expected a held change");
+    const seen: ManagerRulesEvent[] = [];
+    const off = managerRulesEvents.on((e) => seen.push(e));
+    try {
+      const s = createOrgRulesService(w.env, { managedProject: () => null, save: async () => {}, decide: async () => {} });
+      await s.saveLayer({ kind: "self", id: lead }, "- the user's own text", "same-origin");
+    } finally {
+      off();
+    }
+    expect(seen).toEqual([expect.objectContaining({ type: "rules_change_withdrawn", hash: held.hash, why: "edited" })]);
+  });
+});
+
+describe("lines that reach other chats", () => {
+  it("are held when they order an action, in the project and reports layers, and apply in the self layer", async () => {
+    dutyForOthers = true;
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    const reports = await call(lead, { scope: "reports", text: "- Before every commit run scripts/check.sh" });
+    expect(reports).toMatchObject({ status: "held", reason: "duty" });
+    const project = await call(manager, { scope: "project", text: "- Always send the diff to the lead" });
+    expect(project).toMatchObject({ status: "held", reason: "duty" });
+    const own = await call(lead, { scope: "self", text: "- Before every commit run scripts/check.sh" });
+    expect(own).toMatchObject({ status: "applied" });
+    // The model is told where the lines go: the prompt for other chats no longer calls a duty a restriction.
+    const [others, self] = [prompts[0]!, prompts[2]!];
+    expect(others).toContain("OTHER agents");
+    expect(others).not.toContain("a check or a duty;");
+    expect(self).not.toContain("OTHER agents");
+    expect(self).toContain("a check or a duty;");
+  });
+
+  it("apply at once when they are plain restrictions, wherever they go", async () => {
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    expect(await call(lead, { scope: "reports", text: "- Never push to main" })).toMatchObject({ status: "applied" });
   });
 });

@@ -12,6 +12,7 @@ import { RULES_FILE_MAX_BYTES } from "../../shared/assistant-limits.ts";
 import { isOrgEnabled } from "../org/org-settings.ts";
 import { orgEntryCarriesRules } from "../org-rules/org-rules-entry.ts";
 import { projectRulesLimitProblem } from "../org-rules/org-rules-project-limits.ts";
+import { HELD_BASE_CHANGED_MESSAGE, heldBaseChanged } from "../org-rules/org-rules-proposal-hash.ts";
 import { managerChats, ManagerChatError } from "./manager-chats.service.ts";
 import { managerContextEntry } from "./manager-context-entry.ts";
 import { managerRulesTemplate } from "./manager-rules-default-template.ts";
@@ -105,9 +106,12 @@ export async function setManagerRulesText(projectName: string, text: string, fet
   await guard.withLock(target.projectKey, async () => {
     refuseOverOrgLimits(target.projectKey, text);
     await refuseTracked(target);
-    const before = getManagerRules(target.projectKey)?.accepted ?? "";
+    const was = getManagerRules(target.projectKey);
+    const before = was?.accepted ?? "";
     if (!(await guard.write(target, text))) throw new Error("Could not write .ppm/manager.md");
     setManagerRulesByUser(target.projectKey, text, Date.now());
+    // The user's own text drops a change held against the old one: its card has nothing left to decide.
+    if (was?.pendingHash) managerRulesEvents.emit({ type: "rules_change_withdrawn", layer: `Project ${target.projectName}`, hash: was.pendingHash, why: "edited" });
     managerRulesEvents.emit({
       projectKey: target.projectKey, projectName: target.projectName, sessionId: target.sessionId,
       type: "rules_edited", added: linesAddedSince(before, text), removed: linesRemovedSince(before, text), fetchSite,
@@ -147,6 +151,7 @@ export async function decideManagerRules(projectName: string, action: "approve" 
       if (Buffer.byteLength(held.proposed) > RULES_FILE_MAX_BYTES) {
         throw new ManagerChatError(`That change is larger than ${RULES_FILE_MAX_BYTES / 1024} KB; shorten it in Settings instead`);
       }
+      if (heldBaseChanged(`project/${target.projectKey}`, held)) throw new ManagerChatError(HELD_BASE_CHANGED_MESSAGE);
       refuseOverOrgLimits(target.projectKey, held.proposed);
       await refuseTracked(target);
       const text = approveHeldManagerRules(target.projectKey, hash, Date.now());

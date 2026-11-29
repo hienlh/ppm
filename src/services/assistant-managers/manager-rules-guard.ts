@@ -13,6 +13,7 @@ import { createLogger } from "../logger.ts";
 import { managerChats } from "./manager-chats.service.ts";
 import { askClaudeForRulesCheck, type RulesCheckAsk } from "../org-rules/org-rules-check.ts";
 import { judgeRulesChange } from "../org-rules/org-rules-judge.ts";
+import { isOrgEnabled } from "../org/org-settings.ts";
 import { classifyRulesChange, heldChangeLines } from "../org-rules/org-rules-diff.ts";
 import { ensureRulesGitignore, readRulesFile, rulesFileTracked, writeRulesFile, type RulesFileUnsafe } from "./manager-rules-file.ts";
 import { acceptManagerRules, getManagerRules, holdManagerRules, seedManagerRules, type ManagerRules } from "./manager-rules-db.ts";
@@ -214,7 +215,7 @@ export function createManagerRulesGuard(overrides: Partial<RulesGuardEnv> = {}) 
     }
     if (!change) await hold(t, rules, read.text, hash, "too_large", []);
     else {
-      const judged = await judgeRulesChange({ approved: rules.approved ?? "", accepted, next: read.text, ask: env.ask, timeoutMs: env.checkTimeoutMs });
+      const judged = await judgeRulesChange({ approved: rules.approved ?? "", accepted, next: read.text, ask: env.ask, timeoutMs: env.checkTimeoutMs, reachesOthers: isOrgEnabled() });
       if (judged.kind === "hold") await hold(t, rules, read.text, hash, judged.reason, judged.lines, judged.detail);
       else if (judged.kind === "accept") {
         // With the agent org chart on, the file is also one layer of every agent's rules: text that

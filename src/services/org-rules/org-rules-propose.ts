@@ -15,7 +15,6 @@
  * runs in the project's rules queue and puts the file in step first; otherwise the manager's next
  * turn would read the old file as an edit of its own and hold it.
  */
-import { createHash } from "node:crypto";
 import { OrgError } from "../org/org-checks.ts";
 import { findOrgDepartmentByName, getOrgDepartmentRow } from "../org/org-db.ts";
 import { ORG_PROPOSE_REASON_MAX, ORG_PROPOSE_SCOPES, ORG_PROPOSE_TEXT_MAX_BYTES } from "../../shared/org-tools.ts";
@@ -28,7 +27,9 @@ import { judgeRulesChange } from "./org-rules-judge.ts";
 import { layerLabel, layerInput, projectNameOfKey } from "./org-rules-compose.ts";
 import { subjectOf, type OrgRulesEnv } from "./org-rules-layers.ts";
 import { checkOrgRulesLimits, OrgRulesLimitError } from "./org-rules-limits.ts";
-import { readOrgRulesRow, readProjectRules, writeOrgRules, type OrgRulesValues } from "./org-rules-store.ts";
+import { readOrgRulesRow, readProjectRules, scopeKey, writeOrgRules, type OrgRulesValues } from "./org-rules-store.ts";
+import { EMPTY_RULES } from "./org-rules-manager-columns.ts";
+import { baseOf, proposalHash } from "./org-rules-proposal-hash.ts";
 import { createOrgRulesService } from "./org-rules.service.ts";
 
 /** A proposal refused before anything was stored: the message is for the AI, in words it can act on. */
@@ -75,8 +76,6 @@ export interface ProposeDeps {
   emit(event: ManagerRulesEvent): void;
   managed(projectKey: string): ManagedProject | null;
 }
-
-const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 const KINDS: readonly string[] = ORG_PROPOSE_SCOPES;
 
@@ -156,38 +155,47 @@ export function createRulesProposer(deps: ProposeDeps) {
         throw new ProposeRefusal(e instanceof OrgError ? e.message : "That layer cannot hold rules.");
       }
       const { text, reason, mode } = parseText(args);
-      const label = layerLabel(env, scope).label;
-      const input = layerInput(env, scope);
-      const next = mode === "replace" ? (text.endsWith("\n") ? text : `${text}\n`) : appended(input.accepted, text);
-      if (next === null || next.trim() === input.accepted.trim()) return { status: "unchanged", layer: label };
-      // Over a size limit the change could not be approved later either: say so now, instead of raising a card nobody can use.
-      try {
-        checkOrgRulesLimits(env, scope, next);
-      } catch (e) {
-        if (e instanceof OrgRulesLimitError) throw new ProposeRefusal(`${e.message} Nothing was changed.`);
-        throw e;
-      }
       const managed = scope.kind === "project" ? deps.managed(scope.id) : null;
-      const work = () => decide({ scope, projectKey, actor, label, input, next, reason, managed });
+      const work = () => decide({ scope, projectKey, actor, label: layerLabel(env, scope).label, text, reason, mode, managed });
       return managed ? managed.lock(work) : work();
     },
   };
 
+  /**
+   * Everything that reads the layer happens here, inside the project's lock when it has one: the text
+   * the change is built on, the check, and the write. Built outside, a user's edit landing while the
+   * proposer waited for the lock would be undone by it — a removed permission put back with no card.
+   * The writes still compare the layer with what was read, for a layer with no lock to wait for.
+   */
   async function decide(c: {
-    scope: OrgRuleScope; projectKey: string | null; actor: string; label: string;
-    input: ReturnType<typeof layerInput>; next: string; reason: string; managed: ManagedProject | null;
+    scope: OrgRuleScope; projectKey: string | null; actor: string; label: string; text: string; reason: string;
+    mode: "append" | "replace"; managed: ManagedProject | null;
   }): Promise<ProposeOutcome> {
-    const { scope, next, managed } = c;
+    const { scope, managed } = c;
     const before = storedOf(scope);
+    const input = layerInput(env, scope);
+    const next = c.mode === "replace" ? (c.text.endsWith("\n") ? c.text : `${c.text}\n`) : appended(input.accepted, c.text);
+    if (next === null || next.trim() === input.accepted.trim()) return { status: "unchanged", layer: c.label };
+    // Over a size limit the change could not be approved later either: say so now, instead of raising a card nobody can use.
+    try {
+      checkOrgRulesLimits(env, scope, next);
+    } catch (e) {
+      if (e instanceof OrgRulesLimitError) throw new ProposeRefusal(`${e.message} Nothing was changed.`);
+      throw e;
+    }
+    // Lines that reach other chats are held when they order an action, not only when they loosen (`judgeRulesChange`).
     const judged = await judgeRulesChange({
-      approved: c.input.approved, accepted: c.input.accepted, next, ask: deps.ask, timeoutMs: deps.checkTimeoutMs ?? RULES_CHECK_TIMEOUT_MS,
+      approved: input.approved, accepted: input.accepted, next, ask: deps.ask, timeoutMs: deps.checkTimeoutMs ?? RULES_CHECK_TIMEOUT_MS,
+      reachesOthers: env.enabled() && scope.kind !== "self",
     });
     if (judged.kind === "same") return { status: "unchanged", layer: c.label };
     const projectName = c.projectKey ? projectNameOfKey(env, c.projectKey) : null;
+    const changedMeanwhile = () => new ProposeRefusal("The layer was changed while your lines were being checked. Read your rules again and propose again.");
 
     if (judged.kind === "accept") {
-      // The file first: were it written second and fail, the stored rules would be ahead of it and
-      // the manager's next turn would hold the old file as an edit of its own.
+      // Checked before the file is touched: a file written for rules that then turn out to have moved
+      // would be read as an edit of the manager's own at its next turn.
+      if (!unchangedStored(storedOf(scope) ?? EMPTY_RULES, before)) throw changedMeanwhile();
       if (managed) {
         try { await managed.writeFile(next); } catch (e) { throw new ProposeRefusal(`The rules could not be saved: ${(e as Error).message}`); }
       }
@@ -195,7 +203,10 @@ export function createRulesProposer(deps: ProposeDeps) {
         scope, change: "ai_added", actor: c.actor,
         next: (cur) => (unchangedStored(cur, before) ? { ...cur, accepted: next } : null),
       });
-      if (!stored) throw new ProposeRefusal("The layer was changed while your lines were being checked. Read your rules again and propose again.");
+      if (!stored) {
+        if (managed) await managed.writeFile(input.accepted).catch(() => {});
+        throw changedMeanwhile();
+      }
       if (managed) {
         deps.emit({ type: "rules_tightened", projectKey: c.projectKey!, projectName: managed.projectName, sessionId: managed.sessionId, lines: judged.lines });
       } else {
@@ -204,13 +215,25 @@ export function createRulesProposer(deps: ProposeDeps) {
       return { status: "applied", layer: c.label, lines: judged.lines };
     }
 
-    const hash = sha256(next);
+    const hash = proposalHash(scopeKey(scope), baseOf(before), next);
+    let moved = false;
+    let replaced: string | null = null;
     const held = writeOrgRules({
       scope, change: "ai_proposed", actor: c.actor,
-      next: (cur) => (cur.pendingHash === hash ? null : { ...cur, proposed: next, pendingHash: hash }),
+      next: (cur) => {
+        if (!unchangedStored(cur, before)) { moved = true; return null; }
+        if (cur.pendingHash === hash) return null;
+        replaced = cur.pendingHash;
+        return { ...cur, proposed: next, pendingHash: hash };
+      },
     });
-    if (!held) return { status: "already_held", layer: c.label };
-    const diff: RulesChangeLine[] | null = heldChangeLines(c.input.accepted, next);
+    if (!held) {
+      if (moved) throw changedMeanwhile();
+      return { status: "already_held", layer: c.label };
+    }
+    // A newer proposal replaces the one waiting: the older card's buttons would decide nothing.
+    if (replaced) deps.emit({ type: "rules_change_withdrawn", layer: c.label, hash: replaced, why: "replaced" });
+    const diff: RulesChangeLine[] | null = heldChangeLines(input.accepted, next);
     if (managed) {
       deps.emit({
         type: "rules_loosen_pending", projectKey: c.projectKey!, projectName: managed.projectName, sessionId: managed.sessionId,

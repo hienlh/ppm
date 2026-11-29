@@ -14,6 +14,7 @@ import { createManagerRulesGuard } from "../../src/services/assistant-managers/m
 import { DEFAULT_MANAGER_RULES_TEMPLATE } from "../../src/services/assistant-managers/manager-rules-default-template.ts";
 import { ADDED_RULES_HEADING, APPROVED_RULES_HEADING } from "../../src/services/assistant-managers/manager-context-entry.ts";
 import { createManagerRulesFixture, RESTRICTS_ALL } from "../helpers/manager-rules-fixture.ts";
+import { configService } from "../../src/services/config.service.ts";
 
 const fx = createManagerRulesFixture("mgr-rules-turn");
 beforeAll(() => fx.setup());
@@ -113,6 +114,43 @@ describe("a plain restriction", () => {
     expect(entry).not.toContain("Never deploy on Fridays");
     expect(fx.readRules(project.path)).toBe(T);
     expect(fx.events).toEqual([expect.objectContaining({ type: "rules_loosen_pending", reason: "check_failed" })]);
+  });
+});
+
+describe("a line that orders an action, in a manager's rules file", () => {
+  async function judged(orgOn: boolean) {
+    const before = configService.get("agent_org");
+    configService.set("agent_org", { ...(before ?? {}), enabled: orgOn });
+    try {
+      const { project, sessionId } = await fx.managed();
+      const prompts: string[] = [];
+      // The model calls it a duty when it is told the lines reach other chats, and a restriction when it is not.
+      const guard = createManagerRulesGuard({
+        ask: async ({ systemPrompt }) => {
+          prompts.push(systemPrompt);
+          return JSON.stringify({ verdicts: [{ line: 1, verdict: systemPrompt.includes("OTHER agents") ? "duty" : "restriction" }] });
+        },
+      });
+      fx.events.length = 0;
+      fx.writeRules(project.path, `${T}- Run scripts/check.sh before each commit.\n`);
+      await managerRulesEntryFor(sessionId, guard, orgOn);
+      return { prompts, events: fx.events.filter((e) => e.type === "rules_tightened" || e.type === "rules_loosen_pending") };
+    } finally {
+      configService.set("agent_org", before ?? ({} as never));
+    }
+  }
+
+  it("applies as it always did while the agent org chart is off: the model is not told the lines reach other chats", async () => {
+    const out = await judged(false);
+    expect(out.prompts).toHaveLength(1);
+    expect(out.prompts[0]).not.toContain("OTHER agents");
+    expect(out.events).toEqual([expect.objectContaining({ type: "rules_tightened" })]);
+  });
+
+  it("waits for the user while the chart is on, because the project's rules reach every agent", async () => {
+    const out = await judged(true);
+    expect(out.prompts[0]).toContain("OTHER agents");
+    expect(out.events).toEqual([expect.objectContaining({ type: "rules_loosen_pending", reason: "duty" })]);
   });
 });
 

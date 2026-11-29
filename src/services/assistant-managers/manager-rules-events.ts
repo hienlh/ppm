@@ -22,7 +22,7 @@ export interface RulesChangeLine {
 
 export type RulesHeldReason =
   | "existing_file" | "removed" | "structural" | "keyword" | "too_complex" | "too_large"
-  | "relaxes_or_unclear" | "check_failed" | "over_org_limit";
+  | "relaxes_or_unclear" | "duty" | "check_failed" | "over_org_limit";
 
 export type ManagerRulesEvent =
   /** The manager added lines PPM let through, quoted verbatim. */
@@ -67,6 +67,11 @@ export type ManagerRulesEvent =
     type: "rules_layer_pending"; layer: string; by: string; projectName: string | null; projectKey: string | null;
     scope: { kind: string; id: string }; hash: string; reason: RulesHeldReason; lines: string[]; diff: RulesChangeLine[] | null; detail?: string; note?: string;
   }
+  /**
+   * A held change's card no longer has anything to decide: a newer proposal took its place, or the
+   * user wrote the layer themselves. Closes the layer's open card for that hash.
+   */
+  | { type: "rules_change_withdrawn"; layer: string; hash: string; why: "replaced" | "edited" }
   /** A held change of such a layer was approved or kept out, from any surface: its card is closed. */
   | { type: "rules_layer_decided"; layer: string; action: "approve" | "revert"; hash: string };
 

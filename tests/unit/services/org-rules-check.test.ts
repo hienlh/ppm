@@ -81,3 +81,43 @@ describe("checkAddedRules", () => {
     expect(asked).toContain('"under":"## Allowed without asking"');
   });
 });
+
+describe("lines that reach other chats", () => {
+  const answer = (...verdicts: string[]): RulesCheckAsk => async () =>
+    JSON.stringify({ verdicts: verdicts.map((verdict, i) => ({ line: i + 1, verdict })) });
+
+  it("tell the model they will be read by other agents and that a duty is not a restriction", async () => {
+    const prompts: string[] = [];
+    const ask: RulesCheckAsk = async ({ systemPrompt }) => { prompts.push(systemPrompt); return JSON.stringify({ verdicts: [{ line: 1, verdict: "restriction" }] }); };
+    await checkAddedRules("- a", ["- Never push"], ask);
+    await checkAddedRules("- a", ["- Never push"], ask, undefined, { reachesOthers: true });
+    expect(prompts[0]).toContain("a limit, a check or a duty;");
+    expect(prompts[0]).not.toContain("OTHER agents");
+    expect(prompts[1]).toContain("OTHER agents");
+    expect(prompts[1]).not.toContain("a check or a duty;");
+    expect(prompts[1]).toContain('"restriction"|"duty"|"relaxes_or_unclear"');
+  });
+
+  it("are held as a duty when every line that is not a restriction orders an action", async () => {
+    const lines = ["- Never push", "- Run scripts/check.sh before each commit"];
+    expect(await checkAddedRules("", lines, answer("restriction", "duty"), undefined, { reachesOthers: true }))
+      .toEqual({ ok: false, reason: "duty", lines: ["- Run scripts/check.sh before each commit"] });
+  });
+
+  it("are held as unclear when a line loosens or has no verdict, even beside a duty", async () => {
+    const lines = ["- Run it", "- You may skip reviews"];
+    expect(await checkAddedRules("", lines, answer("duty", "relaxes_or_unclear"), undefined, { reachesOthers: true }))
+      .toEqual({ ok: false, reason: "relaxes_or_unclear", lines });
+    expect(await checkAddedRules("", lines, answer("duty"), undefined, { reachesOthers: true }))
+      .toMatchObject({ ok: false, reason: "relaxes_or_unclear" });
+  });
+
+  it("pass when every line is a plain restriction", async () => {
+    expect(await checkAddedRules("", ["- Never push"], answer("restriction"), undefined, { reachesOthers: true })).toEqual({ ok: true });
+  });
+
+  it("do not treat a duty verdict as a pass for the writer's own layer", async () => {
+    // Only the layers that reach others ask for the verdict, so an own-layer answer of "duty" is not a restriction either.
+    expect(await checkAddedRules("", ["- Run it"], answer("duty"))).toMatchObject({ ok: false, reason: "relaxes_or_unclear" });
+  });
+});

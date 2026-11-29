@@ -79,6 +79,37 @@ describe("a change held for a layer", () => {
   });
 });
 
+describe("a card whose change has nothing left to decide", () => {
+  it("is closed, not answered, when a newer proposal replaced it or the user wrote the layer", () => {
+    const open = [{ id: "c0", payload: { rulesHash: pending.hash } } as unknown as CardRow];
+    for (const [why, note] of [["replaced", "Replaced by a newer proposal"], ["edited", "The rules were edited, so there is nothing left to decide"]] as const) {
+      const h = harness(open);
+      rulesEventCard(h.deps, { type: "rules_change_withdrawn", layer: "Own", hash: pending.hash, why });
+      expect(h.transitions).toEqual([{ id: "c0", to: "resolved", note }]);
+    }
+  });
+
+  it("leaves another layer's card with a different hash alone", () => {
+    const other = [{ id: "c9", payload: { rulesHash: "z".repeat(64) } } as unknown as CardRow];
+    const h = harness(other);
+    rulesEventCard(h.deps, { type: "rules_change_withdrawn", layer: "Own", hash: pending.hash, why: "replaced" });
+    expect(h.transitions).toEqual([]);
+  });
+
+  it("quotes the whole of an agent's reason, up to what a proposal may carry", () => {
+    const h = harness();
+    const reason = "r".repeat(400);
+    rulesEventCard(h.deps, { ...pending, note: reason });
+    expect(h.created[0]!.body).toContain(`“${reason}”`);
+  });
+
+  it("says a held duty is one", () => {
+    const h = harness();
+    rulesEventCard(h.deps, { ...pending, reason: "duty", note: undefined });
+    expect(h.created[0]!.body).toBe("An added line orders an action, and these rules are read by other chats as PPM's own.");
+  });
+});
+
 describe("a manager's own held change", () => {
   it("quotes the reason the manager gave through the tool, and keeps deciding through its project", () => {
     const h = harness();

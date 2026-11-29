@@ -29,6 +29,13 @@ export interface JudgeRulesInput {
   next: string;
   ask?: RulesCheckAsk;
   timeoutMs?: number;
+  /**
+   * The layer is read by chats other than the writer (a project's, a department's or a `reports`
+   * layer, while the agent org chart is on): a line that orders an action waits for the user like a
+   * loosening, and only plain restrictions apply at once. Off for the writer's own layer, and for
+   * a manager's rules file while the chart is off, which judge exactly as they always have.
+   */
+  reachesOthers?: boolean;
 }
 
 export async function judgeRulesChange(input: JudgeRulesInput): Promise<RulesJudgement> {
@@ -38,8 +45,9 @@ export async function judgeRulesChange(input: JudgeRulesInput): Promise<RulesJud
   // Each line with the heading it lands under: where it sits decides what it means.
   const verdict = await checkAddedRules(
     input.approved, addedLinesWithHeading(input.accepted, input.next), input.ask ?? askClaudeForRulesCheck, input.timeoutMs ?? RULES_CHECK_TIMEOUT_MS,
+    { reachesOthers: input.reachesOthers === true },
   );
   if (verdict.ok) return { kind: "accept", lines: change.lines };
-  if (verdict.reason === "relaxes_or_unclear") return { kind: "hold", reason: verdict.reason, lines: verdict.lines };
+  if (verdict.reason === "relaxes_or_unclear" || verdict.reason === "duty") return { kind: "hold", reason: verdict.reason, lines: verdict.lines };
   return { kind: "hold", reason: verdict.reason, lines: change.lines, detail: verdict.detail };
 }

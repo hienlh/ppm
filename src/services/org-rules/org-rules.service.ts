@@ -23,6 +23,7 @@ import {
   childOf, isOrgChat, keyOfProjectName, layerScopes, listOrgChats, liveOrgRulesEnv, subjectOf, type OrgRulesEnv, type RulesSubject,
 } from "./org-rules-layers.ts";
 import { checkOrgRulesLimits, OrgRulesLimitError } from "./org-rules-limits.ts";
+import { HELD_BASE_CHANGED_MESSAGE, heldBaseChanged } from "./org-rules-proposal-hash.ts";
 import { readOrgRulesHistory, readOrgRulesRow, readProjectRules, scopeKey, writeOrgRules } from "./org-rules-store.ts";
 
 const log = createLogger("org-rules");
@@ -194,7 +195,9 @@ export function createOrgRulesService(env: OrgRulesEnv = liveOrgRulesEnv, writer
       requireEnabled();
       const scope = checkScope(raw);
       if (typeof text !== "string") throw new OrgError("text is required");
-      const before = layerView(scope).accepted;
+      const beforeView = layerView(scope);
+      const before = beforeView.accepted;
+      const heldBefore = beforeView.held?.hash ?? null;
       let managed: string | null = null;
       try {
         checkOrgRulesLimits(env, scope, text);
@@ -210,6 +213,8 @@ export function createOrgRulesService(env: OrgRulesEnv = liveOrgRulesEnv, writer
       } catch (e) {
         throw asOrgError(e);
       }
+      // Writing the layer drops what was held against it: that card has nothing left to decide.
+      if (heldBefore) managerRulesEvents.emit({ type: "rules_change_withdrawn", layer: layerLabel(env, scope).label, hash: heldBefore, why: "edited" });
       log.info(`rules of ${scope.kind}/${scopeLogId(scope)} set by the user (${countRuleLines(text)} lines, fetch-site=${fetchSite ?? "none"})`);
       // A managed project's own path already files a note for every edit; any other layer is said only when the request was not the page's.
       if (!managed) announceForeign(scope, "edit", fetchSite, linesAddedSince(before, text), linesRemovedSince(before, text));
@@ -250,9 +255,12 @@ export function createOrgRulesService(env: OrgRulesEnv = liveOrgRulesEnv, writer
       const now = Date.now();
       const done = writeOrgRules({
         scope, change: "approved", actor: "user", now,
-        next: (cur) => cur.pendingHash === hash && cur.proposed !== null
-          ? { approved: cur.proposed, accepted: cur.proposed, proposed: null, pendingHash: null, approvedAt: now }
-          : null,
+        next: (cur) => {
+          if (cur.pendingHash !== hash || cur.proposed === null) return null;
+          // The card's diff was drawn against rules that have since changed: approving would undo that change unseen.
+          if (heldBaseChanged(scopeKey(scope), cur)) throw new OrgError(HELD_BASE_CHANGED_MESSAGE, 409);
+          return { approved: cur.proposed, accepted: cur.proposed, proposed: null, pendingHash: null, approvedAt: now };
+        },
       });
       if (!done) throw gone();
       layerDecided(scope, "approve", hash);
