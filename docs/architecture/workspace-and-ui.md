@@ -585,6 +585,70 @@ task's tab once the project is open, then removes the parameter so a reload does
 Checked end to end by `tests/e2e/ppm-tasks-e2e.mjs`
 ([PPM Assistant → Verify](ppm-assistant.md#verify)).
 
+## Agent org chart
+
+The team chart shows which chats hold a lasting role (agents) in each project, who reports to
+whom, and the departments. It is off until the user turns it on, and nothing is shown while it is
+off except the Turn on button. Data and rules: [data-and-storage.md](data-and-storage.md) → Agent
+org chart store and Layered rules store.
+
+**Opening.** The rail's footer button (shown only while the chart is on; its red count is the
+chats waiting on the user in the team), the phone drawer's Team tile, and the palette's Open Org
+Chart. On a desktop it is the `org-chart` window, one instance; on a phone it is the `org-chart`
+tab. `open-org-chart.ts` opens it and carries a request made while it was closed ("Show on chart"
+and "Turn into agent" from a chat's menu).
+
+**Desktop.** The tree draws the Assistant at the top, then each project's manager, then the
+agents under whoever they report to, grouped into department zones (one zone per parent, so a
+department can appear twice when its agents report to different superiors). Child chats are drawn
+under their creator and shown by the **Chats** toggle; **Archived** shows archived agents. Project
+chips filter the tree, and the choice is kept on this device. The canvas fits the whole tree when it
+opens and when the project changes, never on a plain re-render. Zoom buttons, ctrl/cmd + wheel
+around the pointer, and drag to pan. Each node shows its state: working, waiting on the user, or
+idle.
+
+**Phone.** One level at a time: a breadcrumb with an up button, rows that descend into the level
+below or open the detail sheet, and an **Agents | With chats** toggle. The levels never scroll
+sideways.
+
+**Detail.** A side panel on desktop, a bottom sheet on a phone. It shows the agent's state, who it
+reports to, its department, its current task (opens the task), its schedules, who created it and
+the chats it started. Actions: Open chat, Add subordinate, Turn into agent (for a chat node), edit
+title and icon, change superior or department, archive or restore, remove the role (with
+confirmation), and **View merged rules**, which opens the Rules screen on that chat.
+
+**Forms.** Add agent makes a new chat (provider chips and an optional first message) or takes an
+existing chat; it sets the title, icon, superior (only valid choices are offered) and department.
+Departments: create, rename, set the head, delete (with confirmation). Forms are dialogs on a
+desktop and bottom sheets below `md`.
+
+**Drag to change a superior.** On a desktop, drag an active agent onto another node. Valid targets
+glow and an invalid drop does nothing. The chart changes only when the server confirms; a refusal
+shows its reason in a toast.
+
+**Agent mark.** An agent carries an Agent badge and its own icon in the three session lists, its
+icon in the chat tab in place of the provider logo, and an Agent row in the chat's ··· menu. The
+session context menu and the chat's menu offer **Turn into agent**, hidden for design chats, the
+Assistant, a manager chat and an agent already on the chart.
+
+**Live.** The chart re-reads on `org:changed` and on `assistant:managers_changed`, and again (at
+most every two seconds) when a chat's run or an approval changes, so state dots and waiting counts
+stay current. A reconnect of `/ws/global` re-reads everything.
+
+**Rules screen.** One `org-rules` tab, which moves into a floating window on a desktop and stays a
+tab below `md`. It shows the merged rules a chat receives, one running line number and a colour bar
+per layer, with the AI-added lines badged. A held change from an agent shows an Approve / Keep
+rules card. Each layer has an editor (diff, size counter, who receives it) and a History page.
+On a desktop the layers sit in a rail beside the text; on a phone a row of filter chips does that
+job, and the editor and held change are bottom sheets. The screen is opened by `openOrgRules`
+(`src/web/components/org-rules/open-org-rules.ts`) from the chart, the Settings manager rules
+dialog ("View all layers") and the turn-on card. It re-reads on focus and after its own saves.
+
+Source: `src/web/components/org-chart/`, `src/web/lib/org/`, `src/web/stores/org-store.ts`,
+`src/web/components/org-rules/`, `src/web/components/chat/org-agent-badge.tsx`. E2e:
+`PPM_PLAYWRIGHT_MODULE=<playwright>/index.mjs node tests/e2e/org-chart-e2e.mjs` and
+`node tests/e2e/org-rules-e2e.mjs` (desktop 1440 and phone 390).
+
 ## File Service & Filtering (Lazy-Load Tree, Palette Index)
 
 **Component:** FileFilterService + API endpoints `/files/list`, `/files/index`, settings endpoints

@@ -1071,6 +1071,57 @@ written by canonical id.
 - As with the turn tools, an agent running in bypass mode can still reach other sessions' files
   with its own shell; the boundary is what PPM's tools allow, not the OS.
 
+### Agent org tools
+
+With the agent org chart on (`agent_org.enabled`, [workspace-and-ui.md](workspace-and-ui.md) →
+Agent org chart), the session tools gain three tools, and `org_overview` goes to the PPM Assistant
+(see [ppm-assistant.md](ppm-assistant.md) → Agent org chart). They follow the chart's switch and
+not Settings → Tools (`collab-org-tool-gate.ts`):
+
+| Chat | Gets |
+|---|---|
+| Team chat (a manager, or an active agent) | `create_session` with `role`, `org_member_update`, `org_rules_propose` |
+| PPM Assistant | `org_member_update`, `org_overview` |
+| Ordinary and child chats | none (their descriptions stay out of the list) |
+
+The sessions server is attached to every chat's turn while the chart is on (`chat.service.ts`), so
+these tools reach team chats even with every session tool switched off. A chat already running
+keeps the tools it started with.
+
+**Changes always ask.** `create_session` with `role`, and `org_member_update`, put an `org` card in
+the asking chat, which shows the whole change. Settings, "allow for this session", remembered
+approvals and Full mode cannot skip it, and the card offers only "allow once" or "deny". `org` cards are never remembered
+(`collabPattern` returns null for them). The cards also reach Telegram, and one answer there settles
+the card in PPM too.
+
+- **`create_session { role: { title, icon?, department?, rules? } }`** (`collab-create-role.ts`).
+  The chat becomes an agent of the caller's project, reporting to the caller. When the PPM Assistant
+  is the caller, it reports to the project's manager, or to the Assistant when the project has none.
+  The chart's checks run before the card and again after
+  it. `rules` (at most 4 KB, one rule per line) become the agent's own layer once the user approves
+  the card; for a new Codex chat they are saved after its id settles. `role` is refused with
+  `manager` or `design`.
+- **`org_member_update { session, title?, icon?, superior?, department? }`**
+  (`collab-org-tools.ts`). The caller must oversee the agent (a chat above it, or the Assistant). An
+  agent may change only its own title and icon. `superior: null` reports to the project's manager.
+  The change is checked against the agent's current fields, not only its timestamp, so a change made
+  while the card waited is seen and the card fails as stale. Refused in an unattended turn.
+- **`org_rules_propose { scope, text, reason, department?, mode? }`** (`org-rules-propose.ts`).
+  `scope` is `project` (the project's manager layer), `dept` (its head's department), `reports` or
+  `self` (the caller's own layers). `global` is refused by name, and so is any proposal from the
+  Assistant or a child chat. `mode` is `append` (default: `text` is added after the layer's rules)
+  or `replace` (`text` is the whole new layer; any line it drops or changes waits for the user). The
+  proposal is read and judged under the project's lock, and its base is checked again when it is
+  written. A cautious line (a restriction) applies at once, recorded as an AI-added line. Anything
+  else (a removal, a loosening, or a duty when the layer reaches other chats) is held and raises a
+  `rules_change` card with `payload.rulesScope`, decided through `POST /api/org/rules/layer/decision`.
+  The judgement is the same one the manager guard uses (`org-rules-judge.ts`: a Haiku check through
+  `completeOnce`), and it fails closed: an error, a timeout or an unreadable answer holds the change.
+
+**Card kinds.** `org` for the two change tools and `rules_change` for a held proposal, with its
+scope. The tool cards read through `src/web/lib/ppm-tool-summaries-org.ts` (chip `org`), so a
+created or changed agent is named in the chat rather than shown as a raw tool call.
+
 ### Session schedules
 
 The same server carries three tools with which a chat's AI schedules prompts into **its own**
