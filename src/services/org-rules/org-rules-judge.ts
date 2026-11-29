@@ -48,6 +48,6 @@ export async function judgeRulesChange(input: JudgeRulesInput): Promise<RulesJud
     { reachesOthers: input.reachesOthers === true },
   );
   if (verdict.ok) return { kind: "accept", lines: change.lines };
-  if (verdict.reason === "relaxes_or_unclear" || verdict.reason === "duty") return { kind: "hold", reason: verdict.reason, lines: verdict.lines };
-  return { kind: "hold", reason: verdict.reason, lines: change.lines, detail: verdict.detail };
+  if (verdict.reason === "check_failed") return { kind: "hold", reason: verdict.reason, lines: change.lines, detail: verdict.detail };
+  return { kind: "hold", reason: verdict.reason, lines: verdict.lines };
 }
