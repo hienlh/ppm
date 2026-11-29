@@ -17,6 +17,7 @@ import { SessionContextMenu } from "./session-context-menu";
 import { ProviderBadge } from "./provider-selector";
 import { SpawnedSessionBadge } from "./spawned-session-badge";
 import { ManagerChatBadge } from "./manager-chat-badge";
+import { OrgAgentBadge } from "./org-agent-badge";
 import { formatRelativeDate } from "@/lib/format-date";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { projectCacheId } from "@/lib/browser-cache/cache-keys";
@@ -402,6 +403,7 @@ export function ChatHistoryPanel({ tabId, projectName, sessionId, onSelectSessio
                               : session.title || "Untitled"}
                           </span>
                           <ManagerChatBadge session={session} />
+                          <OrgAgentBadge session={session} />
                         </button>
                         <button
                           onClick={(e) => togglePin(e, session)}

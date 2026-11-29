@@ -1585,6 +1585,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             teamActivity={teamActivity}
             teamMessages={teamMessages}
             onTeamOpen={markTeamRead}
+            canBeAgent={!designSlug && !assistant}
           />
         </div>
 

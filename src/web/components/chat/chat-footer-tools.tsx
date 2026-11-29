@@ -25,6 +25,9 @@ import { openSettings } from "@/components/settings/open-settings";
 import { AddAccountDialog } from "@/components/settings/accounts/account-add-dialog";
 import { CodexSignInAgainDialog } from "@/components/settings/accounts/codex-sign-in-again-dialog";
 import { openLogs } from "@/components/logs/open-logs";
+import { openOrgChart } from "@/components/org-chart/open-org-chart";
+import { useOrgFeed, useOrgStore } from "@/stores/org-store";
+import { canTurnIntoAgent } from "@/lib/org/org-agent-index";
 import { useSwitchAccounts } from "@/hooks/use-switch-accounts";
 import { percent } from "@/lib/chat-account-switch";
 import { bucketResetsAt, formatResetCountdown } from "@/components/settings/accounts/account-usage-format";
@@ -80,12 +83,18 @@ export interface ChatFooterToolsProps {
   teamActivity?: TeamActivityState;
   teamMessages?: TeamMessageItem[];
   onTeamOpen?: () => void;
+  /** False for a design or Assistant chat, which can never be an agent. */
+  canBeAgent?: boolean;
 }
 
 export function ChatFooterTools({
   tabId, projectName, usageInfo, usageLoading, lastFetchedAt, onRefreshUsage, sessionId, providerId, pickedAccountLabel, pickedAccountId, onSelectAccount,
-  onSelectSession, historyFilter, isConnected, onReload, connectionTrouble, teamActivity, teamMessages, onTeamOpen,
+  onSelectSession, historyFilter, isConnected, onReload, connectionTrouble, teamActivity, teamMessages, onTeamOpen, canBeAgent = true,
 }: ChatFooterToolsProps) {
+  useOrgFeed();
+  const orgView = useOrgStore((s) => s.view);
+  const orgAgents = useOrgStore((s) => s.agents);
+  const agentMark = sessionId ? orgAgents.get(sessionId) ?? null : null;
   const [panel, setPanel] = useState<Panel>(null);
   const [moreView, setMoreView] = useState<"main" | "accounts">("main");
   /** Back from Switch account: the main view slides in from the left rather than just appearing. */
@@ -248,6 +257,8 @@ export function ChatFooterTools({
               onSwitchAccount={hasAccounts ? () => setMoreView("accounts") : undefined}
               providerId={providerId}
               onOpenAISettings={() => setPanel("config")}
+              agent={agentMark && !agentMark.archived && !agentMark.manager && sessionId ? { title: agentMark.title, onShow: () => { close(); openOrgChart({ select: sessionId }); } } : null}
+              onTurnIntoAgent={sessionId && canTurnIntoAgent(orgView, orgAgents, { sessionId, design: !canBeAgent }) ? () => { close(); openOrgChart({ addAgent: { project: projectName, sessionId } }); } : undefined}
               team={teamActivity?.hasTeams ? { unread: teamActivity.unreadCount ?? 0, onOpen: () => { setPanel("team"); onTeamOpen?.(); } } : null}
               isConnected={isConnected}
               onReload={onReload ? () => { close(); onReload(); } : undefined}

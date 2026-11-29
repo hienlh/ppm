@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { Bot, Check, Pin, PinOff, Pencil, Trash2, Tag, Circle, X } from "@/lib/icons";
+import { Bot, Check, Pin, PinOff, Pencil, Trash2, Tag, Circle, UserPlus, X } from "@/lib/icons";
 import {
   ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem,
   ContextMenuSub, ContextMenuSubTrigger, ContextMenuSubContent,
@@ -10,6 +10,9 @@ import { useNotificationStore } from "@/stores/notification-store";
 import { commitOptimistic } from "@/stores/session-list-store";
 import { projectRefForName } from "@/stores/session-list-sync-triggers";
 import { useIsManagerChat } from "@/hooks/use-manager-chats";
+import { useOrgFeed, useOrgStore } from "@/stores/org-store";
+import { canTurnIntoAgent } from "@/lib/org/org-agent-index";
+import { openOrgChart } from "@/components/org-chart/open-org-chart";
 import { toast } from "sonner";
 import { canOfferManagerRole } from "../../../shared/assistant-managers";
 import { managersUrl, SetManagerChatDialog } from "./set-manager-chat-dialog";
@@ -37,6 +40,11 @@ export function SessionContextMenu({
   const markUnread = useNotificationStore((s) => s.markUnread);
   const isUnread = useNotificationStore((s) => s.notifications.has(session.id));
   const isManager = useIsManagerChat(session);
+  useOrgFeed();
+  const orgView = useOrgStore((s) => s.view);
+  const orgAgents = useOrgStore((s) => s.agents);
+  // A manager chat keeps its own role; any other chat that is not a design chat or an agent can join the team.
+  const canJoinTeam = !isManager && canTurnIntoAgent(orgView, orgAgents, { sessionId: session.id, design: !!session.designSlug });
   const [assigning, setAssigning] = useState(false);
   // Optimistic: the row shows the new tag before the request goes out. A refused change
   // puts the previous tag back in the lists this menu was opened from, and
@@ -85,6 +93,12 @@ export function SessionContextMenu({
             >
               <Pencil className="size-3.5 mr-2" />
               Rename
+            </ContextMenuItem>
+          )}
+          {canJoinTeam && (
+            <ContextMenuItem onClick={() => openOrgChart({ addAgent: { project: projectName, sessionId: session.id } })}>
+              <UserPlus className="size-3.5 mr-2" />
+              Turn into agent
             </ContextMenuItem>
           )}
           {isManager ? (
