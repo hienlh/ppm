@@ -24,8 +24,16 @@ use windows::Win32::System::Pipes::{
 
 /// SYSTEM only.
 pub const SDDL_SYSTEM_ONLY: &str = "D:P(A;;GA;;;SY)";
-/// SYSTEM and Administrators full; any interactive or authenticated user may write (to send `off`).
-pub const SDDL_CONTROL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GW;;;IU)(A;;GW;;;AU)";
+/// SYSTEM and Administrators full. Signed-in users get exactly what a client needs to open the pipe
+/// for writing and send `off`, and nothing that lets them serve it:
+/// `0x120192` = SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+/// FILE_WRITE_EA | FILE_WRITE_DATA.
+/// - Generic write (`GW`) is not enough: opening for writing also needs FILE_READ_ATTRIBUTES, and
+///   without it every `off` from a normal user was "Access is denied" (measured, HIEN-PC 29/11).
+/// - Generic write also carries FILE_APPEND_DATA, which on a pipe is FILE_CREATE_PIPE_INSTANCE, and
+///   with read access a user could add a server instance of their own and swallow `off`. Neither
+///   bit is granted (the tests below check both).
+pub const SDDL_CONTROL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x120192;;;IU)(A;;0x120192;;;AU)";
 
 const BUFFER: u32 = 1024 * 1024;
 const MAX_CONTROL_READERS: usize = 8;
@@ -229,6 +237,67 @@ mod tests {
         }
         assert_eq!(signal.reason(), Some(StopReason::OffCommand));
         drop(idle);
+    }
+
+    /// The control pipe's real DACL, opened by this test's own (non-elevated) user, exactly as
+    /// `send_off` opens it.
+    #[test]
+    fn a_normal_user_can_send_off_through_the_control_dacl() {
+        let name = unique("dacl");
+        let signal = StopSignal::new();
+        let first = bind_control(&name, SDDL_CONTROL).unwrap();
+        let (n, s) = (name.clone(), signal.clone());
+        std::thread::spawn(move || serve_control(first, &n, SDDL_CONTROL, s, |_| {}));
+        std::thread::sleep(Duration::from_millis(200));
+        let sent = send_off(&name);
+        assert!(sent.is_ok(), "send_off through the control DACL: {sent:?}");
+        assert!(signal.wait(Duration::from_secs(3)));
+    }
+
+    fn is_elevated() -> bool {
+        // Any admin-only path works as the probe: the PPM dir test below only means something for
+        // a normal (non-elevated) user, which is how these tests are run.
+        std::fs::read_dir(r"C:\Windows\System32\config\systemprofile").is_ok()
+    }
+
+    /// Under the control DACL a normal user can open the pipe but cannot add a server instance of
+    /// either direction next to the live one, so they cannot answer `off` themselves.
+    #[test]
+    fn a_normal_user_cannot_add_an_instance_of_the_control_pipe() {
+        if is_elevated() {
+            return;
+        }
+        let name = unique("instance");
+        let _live = bind_control(&name, SDDL_CONTROL).unwrap();
+        assert!(open_client(&name, Direction::Inbound).is_ok(), "the client end opens");
+        for dir in [Direction::Inbound, Direction::Outbound] {
+            let squat = create_server(&name, SDDL_CONTROL, dir, false, PIPE_UNLIMITED_INSTANCES);
+            assert_eq!(squat.err().and_then(|e| e.raw_os_error()), Some(5), "a second instance must be refused");
+        }
+    }
+
+    /// Generic write+read, the obvious "make it open" fix, would let a normal user add an inbound
+    /// instance: the reason the control DACL lists exact rights.
+    #[test]
+    fn generic_read_write_would_let_a_user_add_an_instance() {
+        if is_elevated() {
+            return;
+        }
+        let name = unique("generic");
+        let _live = create_server(&name, "D:P(A;;GWGR;;;AU)", Direction::Inbound, true, PIPE_UNLIMITED_INSTANCES).unwrap();
+        assert!(create_server(&name, "D:P(A;;GWGR;;;AU)", Direction::Inbound, false, PIPE_UNLIMITED_INSTANCES).is_ok());
+    }
+
+    /// Only administrators may create a name under ProtectedPrefix\Administrators, so a normal user
+    /// cannot take the control pipe's name before the service starts.
+    #[test]
+    fn a_normal_user_cannot_create_a_pipe_under_the_protected_prefix() {
+        if is_elevated() {
+            return;
+        }
+        let name = format!(r"\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-test-{}", unique("pp").rsplit('-').next().unwrap());
+        let r = create_server(&name, SDDL_TEST, Direction::Inbound, true, 1);
+        assert!(r.is_err(), "a normal user created {name}");
     }
 
     #[test]
