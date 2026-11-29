@@ -37,12 +37,30 @@ export function countNeeds(view: OrgView): number {
   return n;
 }
 
+/**
+ * A response read as the chart: anything without a projects list (an older server, a proxy's
+ * page) is a chart that is off, so it is drawn as empty instead of failing every reader and
+ * being read again each time one mounts.
+ */
+export function normalizeOrgView(raw: unknown): OrgView {
+  const value = raw as Partial<OrgView> | null | undefined;
+  if (!value || typeof value !== "object" || !Array.isArray(value.projects)) {
+    return { enabled: false, assistant: { sessionId: null }, projects: [] };
+  }
+  return value as OrgView;
+}
+
 /** What a read changes in the state: the view and everything derived from it. Pure. */
-export function reduceOrgView(view: OrgView): Pick<OrgState, "view" | "agents" | "needs" | "loaded" | "error"> {
+export function reduceOrgView(raw: OrgView): Pick<OrgState, "view" | "agents" | "needs" | "loaded" | "error"> {
+  const view = normalizeOrgView(raw);
   return { view, agents: indexAgents(view), needs: countNeeds(view), loaded: true, error: null };
 }
 
 let inFlight: Promise<void> | null = null;
+/** When the last read landed. While anything shows the chart, events keep it current. */
+let lastReadAt = 0;
+/** A view read this recently is reused when a reader mounts again, as the session list does. */
+export const ORG_REUSE_MS = 15_000;
 /** A change arrived while a read was out: that read may predate it, so read again when it lands. */
 let dirty = false;
 
@@ -56,7 +74,7 @@ export const useOrgStore = create<OrgState>((set, get) => ({
     // Several events in a burst (a write and its broadcast) share one read, then one more after it.
     if (inFlight) { dirty = true; return inFlight; }
     inFlight = api.get<OrgView>("/api/org")
-      .then((view) => set(reduceOrgView(view)))
+      .then((view) => { lastReadAt = Date.now(); set(reduceOrgView(view)); })
       .catch((e) => { if (!get().loaded) set({ error: e instanceof Error ? e.message : "Could not read the team" }); })
       .finally(() => {
         inFlight = null;
@@ -94,8 +112,10 @@ export function refreshOrgLive(): void {
 }
 
 function startFeed(): () => void {
-  const { refetch } = useOrgStore.getState();
-  void refetch();
+  const { refetch, loaded } = useOrgStore.getState();
+  // Remounting a list of agent marks right after a read must not read again; an older view, or
+  // none, is read now. Events cover every change while the feed is up.
+  if (!loaded || Date.now() - lastReadAt > ORG_REUSE_MS) void refetch();
   const onChanged = () => { void refetch(); };
   window.addEventListener(ORG_CHANGED_EVENT, onChanged);
   window.addEventListener(MANAGERS_CHANGED_EVENT, onChanged);

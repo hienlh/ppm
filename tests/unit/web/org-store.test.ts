@@ -47,6 +47,16 @@ describe("reduceOrgView", () => {
   });
 });
 
+describe("normalizeOrgView", () => {
+  it("reads a response without a projects list as a chart that is off, so it is not read again on every mount", () => {
+    for (const raw of [null, undefined, "<html>", { sessions: [] }, { projects: "x" }]) {
+      const state = reduceOrgView(raw as never);
+      expect(state).toMatchObject({ loaded: true, needs: 0, view: { enabled: false, projects: [] } });
+      expect(state.agents.size).toBe(0);
+    }
+  });
+});
+
 describe("indexAgents", () => {
   it("marks archived agents as archived and the manager's own row as the manager", () => {
     const marks = indexAgents(view());
