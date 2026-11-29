@@ -56,7 +56,8 @@ impl StopSignal {
         if guard.is_some() {
             return true;
         }
-        let (guard, _) = cvar.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
+        // wait_timeout_while keeps waiting through spurious wake-ups until a stop or the timeout.
+        let (guard, _) = cvar.wait_timeout_while(guard, timeout, |r| r.is_none()).unwrap_or_else(|e| e.into_inner());
         guard.is_some()
     }
 }
@@ -81,6 +82,14 @@ pub fn run_until_stopped(signal: &StopSignal, run_for: Duration) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_lasts_its_full_timeout_when_nothing_stops_it() {
+        let s = StopSignal::new();
+        let started = Instant::now();
+        assert!(!s.wait(Duration::from_millis(400)));
+        assert!(started.elapsed() >= Duration::from_millis(390), "{:?}", started.elapsed());
+    }
 
     #[test]
     fn first_reason_wins() {

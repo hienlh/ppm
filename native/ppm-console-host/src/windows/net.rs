@@ -25,6 +25,43 @@ const PAGE_JS: &str = include_str!("../../assets/spike-page.js");
 /// Connections handled at once; more are closed straight away (before any `whois` or TLS).
 const MAX_CONNECTIONS: usize = 8;
 
+/// Waiting for Tailscale: the wait doubles from the given minimum up to a minute, an authorisation
+/// refusal (401/403) waits the full minute at once, and a line identical to the previous one is
+/// counted instead of written again.
+#[derive(Default)]
+struct RetryBackoff {
+    last_wait: u64,
+    last_line: String,
+    repeats: u32,
+}
+
+impl RetryBackoff {
+    fn failed(&mut self, line: &str, minimum: u64) -> u64 {
+        if line == self.last_line {
+            self.repeats += 1;
+        } else {
+            self.flush();
+            log::line(line);
+            self.last_line = line.to_string();
+        }
+        let refused = line.contains("answered 401") || line.contains("answered 403");
+        self.last_wait = if refused { 60 } else { (self.last_wait * 2).clamp(minimum, 60) };
+        self.last_wait
+    }
+
+    fn succeeded(&mut self) {
+        self.flush();
+        self.last_wait = 0;
+    }
+
+    fn flush(&mut self) {
+        if self.repeats > 0 {
+            log::line(&format!("(the line above repeated {} more times)", self.repeats));
+            self.repeats = 0;
+        }
+    }
+}
+
 /// Frees a slot (connection count or the single viewer) however the thread holding it ends.
 struct Slot<'a>(&'a dyn Fn());
 impl Drop for Slot<'_> {
@@ -56,6 +93,7 @@ fn tls_config(me: &SelfInfo) -> Result<Arc<ServerConfig>, String> {
 
 /// Wait for Tailscale (it may start after us at boot), then serve until stopped.
 pub fn serve(cfg: NetConfig, hub: Hub, signal: StopSignal) {
+    let mut backoff = RetryBackoff::default();
     let (me, tls) = loop {
         if signal.is_stopped() {
             return;
@@ -66,26 +104,17 @@ pub fn serve(cfg: NetConfig, hub: Hub, signal: StopSignal) {
         let wait = match tailscale_pipe::status() {
             Ok(me) if me.running && me.ipv4().is_some() && me.cert_domains.contains(&me.dns_name) => match tls_config(&me) {
                 Ok(tls) => break (me, tls),
-                Err(e) => {
-                    log::line(&format!("no HTTPS certificate yet: {e}"));
-                    60
-                }
+                Err(e) => backoff.failed(&format!("no HTTPS certificate yet: {e}"), 60),
             },
             Ok(me) if me.running && !me.cert_domains.contains(&me.dns_name) => {
-                log::line("HTTPS certificates are not enabled for this machine's name in the tailnet");
-                60
+                backoff.failed("HTTPS certificates are not enabled for this machine's name in the tailnet", 60)
             }
-            Ok(_) => {
-                log::line("Tailscale is not running yet");
-                5
-            }
-            Err(e) => {
-                log::line(&format!("Tailscale LocalAPI: {e}"));
-                5
-            }
+            Ok(_) => backoff.failed("Tailscale is not running yet", 5),
+            Err(e) => backoff.failed(&format!("Tailscale LocalAPI: {e}"), 5),
         };
         signal.wait(Duration::from_secs(wait));
     };
+    backoff.succeeded();
     let addr = SocketAddr::new(me.ipv4().expect("checked above"), cfg.port);
     let listener = match TcpListener::bind(addr) {
         Ok(l) => l,
@@ -191,5 +220,28 @@ fn route(head: RequestHead, mut s: StreamOwned<ServerConnection, TcpStream>, pee
             }
         }
         _ => reply(&mut s, http::response("404 Not Found", "text/plain", b"not found")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RetryBackoff;
+
+    #[test]
+    fn a_refusal_waits_a_full_minute_every_time() {
+        let mut b = RetryBackoff::default();
+        let line = "Tailscale LocalAPI: LocalAPI /localapi/v0/status?peers=false answered 401 : authentication failed";
+        assert_eq!(b.failed(line, 5), 60);
+        assert_eq!(b.failed(line, 5), 60);
+        assert_eq!(b.repeats, 1, "the second identical line is counted, not written");
+    }
+
+    #[test]
+    fn other_failures_back_off_from_the_minimum_to_a_minute() {
+        let mut b = RetryBackoff::default();
+        let waits: Vec<u64> = (0..7).map(|_| b.failed("Tailscale is not running yet", 5)).collect();
+        assert_eq!(waits, vec![5, 10, 20, 40, 60, 60, 60]);
+        b.succeeded();
+        assert_eq!(b.failed("Tailscale is not running yet", 5), 5);
     }
 }

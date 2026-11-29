@@ -4,9 +4,28 @@
 use crate::tailscale_api::{self, SelfInfo, WhoIs};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::os::windows::fs::OpenOptionsExt;
 
 const LOCALAPI_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled";
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// `SECURITY_IDENTIFICATION` (SecurityIdentification << 16). Rust adds `SECURITY_SQOS_PRESENT`.
+const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+
+/// How to open tailscaled's pipe: read/write, with an explicit security quality of service at
+/// Identification level, exactly like Tailscale's own client (`winio.DialPipeAccessImpLevel(...,
+/// PipeImpLevelIdentification)` in `safesocket/pipe_windows.go`).
+///
+/// tailscaled reads the caller's token as soon as it accepts the connection, before it has read
+/// any request bytes (`ConnContext` in `ipn/ipnserver/server.go`). Opened without an explicit
+/// quality of service, as `OpenOptions` does by default, the pipe carries the caller's security
+/// context with each message instead, so at accept time there is nothing to impersonate yet and
+/// tailscaled answers 401 "Unable to impersonate using a named pipe until data has been read from
+/// that pipe". Identification also means tailscaled may look at who we are but never act as us.
+pub(crate) fn localapi_open_options() -> std::fs::OpenOptions {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION);
+    opts
+}
 
 /// A LocalAPI call that does not answer within 5 seconds is given up on (the thread doing the
 /// read is left to finish on its own; the connection cap in `net.rs` bounds how many can wait).
@@ -21,11 +40,7 @@ fn get(path_and_query: &str) -> Result<Vec<u8>, String> {
 }
 
 fn get_blocking(path_and_query: &str) -> Result<Vec<u8>, String> {
-    let mut pipe = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(LOCALAPI_PIPE)
-        .map_err(|e| format!("open tailscaled LocalAPI: {e}"))?;
+    let mut pipe = localapi_open_options().open(LOCALAPI_PIPE).map_err(|e| format!("open tailscaled LocalAPI: {e}"))?;
     pipe.write_all(tailscale_api::request(path_and_query).as_bytes()).map_err(|e| format!("LocalAPI write: {e}"))?;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
@@ -68,4 +83,56 @@ pub fn cert_pair(domain: &str) -> Result<(String, String), String> {
         return Err(format!("refusing an odd certificate domain: {domain}"));
     }
     tailscale_api::split_cert_pair(&get(&format!("/localapi/v0/cert/{domain}?type=pair"))?)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Reproduces the 401 seen on HIEN-PC on 29/11 without tailscaled: a pipe server that, like
+    //! tailscaled, impersonates its client right after the connection and before reading anything.
+    use super::localapi_open_options;
+    use crate::windows::pipes::{create_server, wait_for_client, Direction};
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::RevertToSelf;
+    use windows::Win32::System::Pipes::ImpersonateNamedPipeClient;
+
+    const ERROR_CANNOT_IMPERSONATE: i32 = 1368;
+
+    fn impersonate_before_reading(open: impl FnOnce(&str) -> std::fs::File + Send + 'static) -> Result<(), i32> {
+        let mut nonce = [0u8; 8];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let name = format!(r"\\.\pipe\ppm-console-host-test-imp-{}", nonce.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let server = create_server(&name, "D:P(A;;GA;;;WD)", Direction::Inbound, true, 1).unwrap();
+        let n = name.clone();
+        let client = std::thread::spawn(move || {
+            let mut c = open(&n);
+            use std::io::Write;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = c.write_all(b"GET / HTTP/1.0\r\n\r\n");
+            c
+        });
+        wait_for_client(&server).unwrap();
+        let result = unsafe { ImpersonateNamedPipeClient(HANDLE(server.as_raw_handle())) };
+        let outcome = match result {
+            Ok(()) => {
+                unsafe { RevertToSelf().unwrap() };
+                Ok(())
+            }
+            Err(e) => Err(e.code().0 & 0xFFFF),
+        };
+        drop(client.join());
+        outcome
+    }
+
+    #[test]
+    fn default_open_options_cannot_be_impersonated_at_accept_time() {
+        let outcome = impersonate_before_reading(|name| std::fs::OpenOptions::new().write(true).open(name).unwrap());
+        assert_eq!(outcome, Err(ERROR_CANNOT_IMPERSONATE));
+    }
+
+    #[test]
+    fn the_localapi_options_can_be_identified_at_accept_time() {
+        let outcome = impersonate_before_reading(|name| localapi_open_options().read(false).open(name).unwrap());
+        assert_eq!(outcome, Ok(()));
+    }
 }
