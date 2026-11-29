@@ -419,6 +419,8 @@ app.route("/api/tasks", ppmTasksRoutes);
 // The agent org chart: members, departments, and the chart read whole
 import { orgRoutes } from "./routes/org.ts";
 app.route("/api/org", orgRoutes);
+import { orgRulesRoutes } from "./routes/org-rules.ts";
+app.route("/api/org/rules", orgRulesRoutes);
 
 // Session trace — browser logs in, a session's timeline out
 import { traceRoutes } from "./routes/trace.ts";
