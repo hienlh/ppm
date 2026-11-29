@@ -217,6 +217,25 @@ describe("create_session with a role", () => {
     expect(getOrgMemberRow([result.sessionId])?.departmentId).toBe("dept-1");
   });
 
+  it("refuses a role together with manager, as with design, before anything is asked", async () => {
+    const assistant = sessionId("assistant");
+    assistants.add(assistant);
+    const w = world({ answers: ["allow_once"] });
+    w.sessions[assistant] = { providerId: "claude", projectPath: "/ppm/assistant", title: "Ops" };
+    const out = await createSessionTool(w.env, w.callerOf(assistant), { manager: true, project: "app", role: { title: "Mail manager" } }, signal());
+    expect(out.isError).toBe(true);
+    expect(textOf(out)).toContain("`role` and `manager` cannot go together");
+    expect(w.asked).toHaveLength(0);
+    expect(w.created).toHaveLength(0);
+  });
+
+  it("says the new agent reports to the project's manager chat when the manager itself creates it", async () => {
+    const w = world({ answers: ["allow_once"] });
+    const lead = w.manager();
+    await createSessionTool(w.env, w.callerOf(lead), { title: "Mail", task: "Go.", role: { title: "Mail manager" } }, signal());
+    expect(fact(w.asked[0]!, "Reports to")).toBe("The project's manager chat");
+  });
+
   it("keeps a plain create_session exactly as it was: no role, no org card", async () => {
     const w = world({ settings: { askBeforeCreate: false } });
     const lead = w.manager();

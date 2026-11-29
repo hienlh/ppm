@@ -5,6 +5,7 @@ import { ASSISTANT_TOOLS, CLAUDE_ASSISTANT_MCP_PREFIX, CLAUDE_ASSISTANT_MCP_SERV
 import { CLAUDE_SESSION_COLLAB_MCP_SERVER, SESSION_COLLAB_TOOLS } from "../../shared/session-collab.ts";
 import { VAULT_TOOLS } from "../../shared/vault.ts";
 import { PPM_TASK_TOOLS } from "../../shared/ppm-task-tools.ts";
+import { ORG_SESSION_TOOLS } from "../../shared/org-tools.ts";
 import { assistantPrivateScope, isAssistantPrivatePath, privateRootWithin, type AssistantPrivateScope } from "./assistant-private-paths.ts";
 import { assistantReadRoots } from "./readonly-shell/readonly-path-check.ts";
 
@@ -66,6 +67,8 @@ const OWN_MCP_TOOLS: ReadonlySet<string> = new Set([
   ...VAULT_TOOLS.map((tool) => `mcp__${CLAUDE_SESSION_COLLAB_MCP_SERVER}__${tool}`),
   // PPM's task store, whose every change is recorded, undoable and (unattended) put on a card.
   ...PPM_TASK_TOOLS.map((tool) => `mcp__${CLAUDE_SESSION_COLLAB_MCP_SERVER}__${tool}`),
+  // The agent org chart's tools, whose endpoint asks on a card before every change of an agent.
+  ...ORG_SESSION_TOOLS.map((tool) => `mcp__${CLAUDE_SESSION_COLLAB_MCP_SERVER}__${tool}`),
 ]);
 
 /** Tool → the input field naming its target; Glob and Grep default to the working directory. */

@@ -79,9 +79,10 @@ export function parseRole(env: CollabEnv, caller: CollabCaller, project: { name:
     if (e instanceof OrgError) return `An agent cannot be created: ${e.message}.`;
     throw e;
   }
+  const managerId = env.managerOf?.(project.path) ?? null;
   const reportsTo = assistant
-    ? (env.managerOf?.(project.path) ? "The project's manager chat" : "PPM Assistant")
-    : org.member(caller.sessionId)?.title ?? caller.title;
+    ? (managerId ? "The project's manager chat" : "PPM Assistant")
+    : managerId === caller.sessionId ? "The project's manager chat" : org.member(caller.sessionId)?.title ?? caller.title;
   return {
     title, icon, departmentId, departmentName, rules, superiorSessionId, reportsTo,
     createdBy: { kind: assistant ? "assistant" : "session", sessionId: caller.sessionId },

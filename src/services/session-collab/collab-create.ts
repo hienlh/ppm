@@ -95,6 +95,7 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
   if (args.manager !== undefined && typeof args.manager !== "boolean") return textResult("`manager` must be true or false.", true);
   if (args.manager === true) {
     if (args.design !== undefined) return textResult("`design` and `manager` cannot go together.", true);
+    if (args.role !== undefined) return textResult("`role` and `manager` cannot go together: an agent is an ordinary chat, a manager chat is made with `manager` alone.", true);
     return createManagerFromArgs(env, caller, args, signal);
   }
   const assistant = caller.kind === "assistant";
