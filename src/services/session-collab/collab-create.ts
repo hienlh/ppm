@@ -1,10 +1,11 @@
 import { VALID_PERMISSION_MODES } from "../../types/config.ts";
 import { isValidDesignSlug } from "../design/design-slug.ts";
-import type { CreateSessionResult, SessionCollabCreateApproval } from "../../shared/session-collab.ts";
+import type { CreateSessionResult, SessionCollabApprovalInput } from "../../shared/session-collab.ts";
 import { textResult, type Json } from "../mcp-http-endpoint.ts";
 import { effectivePermissionMode, projectFor, sanitizeTitle, type CollabCaller, type CollabEnv } from "./collab-context.ts";
 import { deliverAndWait } from "./collab-deliver.ts";
 import { createManagerSessionTool } from "./collab-create-manager.ts";
+import { becomeAgent, parseRole, roleCard, roleStillFits, saveRoleRules, type BecameAgent, type RolePlan } from "./collab-create-role.ts";
 import { jsonResult, noteAiTextRead, statusOf } from "./collab-status.ts";
 import { collabTextTooLarge, MAX_COLLAB_TITLE_CHARS } from "./session-collab-tool.ts";
 
@@ -31,6 +32,10 @@ import { collabTextTooLarge, MAX_COLLAB_TITLE_CHARS } from "./session-collab-too
  * design tool policy, `design_check` and the turn snapshot). It still runs in the creator's mode,
  * never the provider default a Design tab would take, so it is never more permissive than its
  * creator. It cannot call the session tools itself; its answer is what a wait hands back.
+ *
+ * With `role: { title, icon?, department?, rules? }` the chat becomes an agent of the project's team
+ * (`collab-create-role.ts`). That always asks, whatever Settings say, on a card that states the whole
+ * role and offers no "allow for this session".
  */
 
 const isMode = (mode: string | null): mode is string =>
@@ -47,6 +52,8 @@ interface CreatePlan {
   project: { name: string; path: string };
   /** A Design chat for this existing design. */
   design: { slug: string; title: string } | null;
+  /** The chat becomes an agent. */
+  role: RolePlan | null;
 }
 
 /** The design a create names, checked to exist in the project; a message for the AI when it cannot be used. */
@@ -107,8 +114,11 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
   if (args.model !== undefined && (typeof args.model !== "string" || !args.model.trim() || args.model.length > 100)) {
     return textResult("`model` must be a model name.", true);
   }
+  if (args.role !== undefined && args.design !== undefined) return textResult("`role` and `design` cannot go together: an agent is an ordinary chat.", true);
   const design = await designFor(env, args.design, providerId, project);
   if (typeof design === "string") return textResult(design, true);
+  const role = args.role === undefined ? null : parseRole(env, caller, project, args.role);
+  if (typeof role === "string") return textResult(role, true);
   const callerModel = assistant ? null : env.live(caller.sessionId)?.model ?? env.storedModel(caller.sessionId);
   const model = typeof args.model === "string" ? args.model.trim() : providerId === caller.providerId ? callerModel : null;
 
@@ -131,7 +141,7 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
   const release = env.reserveSpawnSlot(project.name);
   try {
     return await createReserved(env, caller, {
-      title, task, providerId: providerId as "claude" | "codex", model, depth, permissionMode, wait: args.wait === true, project, design,
+      title, task, providerId: providerId as "claude" | "codex", model, depth, permissionMode, wait: args.wait === true, project, design, role,
     }, release, signal);
   } finally {
     // Refused, failed or done: the slot goes back (a no-op once the created session took it over).
@@ -140,20 +150,23 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
 }
 
 async function createReserved(env: CollabEnv, caller: CollabCaller, plan: CreatePlan, releaseSlot: () => void, signal: AbortSignal): Promise<Json> {
-  const { title, task, providerId, model, depth, permissionMode, project, design } = plan;
+  const { title, task, providerId, model, depth, permissionMode, project, design, role } = plan;
   const assistant = caller.kind === "assistant";
-  if (assistant || (env.settings().askBeforeCreate && !env.pairs.canCreateWithoutAsking(caller.sessionId))) {
-    const card: SessionCollabCreateApproval = {
+  // An agent is a standing change to the team: asked whatever Settings say, and never for the whole session.
+  if (assistant || role || (env.settings().askBeforeCreate && !env.pairs.canCreateWithoutAsking(caller.sessionId))) {
+    const card: SessionCollabApprovalInput = role ? roleCard(caller, role, project, { providerId, permissionMode, task }) : {
       kind: "create", title, providerId, model, task, depth,
       ...(assistant ? { askedBy: "assistant" as const, projectName: project.name, permissionMode, modeSource: "provider-default" as const } : {}),
       ...(design ? { design: { slug: design.slug, title: design.title }, ...(assistant ? {} : { permissionMode }) } : {}),
     };
     const answer = await env.approve(caller.sessionId, card, signal);
     if (!answer.allowed) return textResult(`The session was not created. ${answer.message}`, true);
-    if (answer.answer === "allow_session" && !assistant) env.pairs.setAllowCreate(caller.sessionId);
+    if (answer.answer === "allow_session" && !assistant && !role) env.pairs.setAllowCreate(caller.sessionId);
     // Time passed while the user read the card; this create's own slot is still held.
     const nowBusy = runningLimitHit(env, project.name, 1);
     if (nowBusy) return textResult(nowBusy, true);
+    const unfit = role ? roleStillFits(env, project, role) : null;
+    if (unfit) return textResult(unfit, true);
   }
   if (signal.aborted) return textResult("The call was cancelled, so no session was created.", true);
 
@@ -170,6 +183,9 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
   env.markStarting(childId, project.name);
   releaseSlot();
   env.persistChild(childId, { title, permissionMode, model, projectName: project.name, projectPath: project.path });
+  // An agent from its first moment, so its first turn already carries the team's rules. A chat whose
+  // id may still change (a new Codex chat is renamed during its first turn) gets its own rules after.
+  const agent: BecameAgent | null = role ? becomeAgent(env, { role, project }, childId, providerId, providerId === "claude") : null;
   if (assistant) {
     // A chat the user allowed the Assistant to open is the user's chat, as if opened by hand: not
     // AI-created (so it notifies, and leaves the running limit once its first turn ends) and not
@@ -196,19 +212,27 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
   const out = await deliverAndWait(env, {
     caller, target, body: task, wait: plan.wait, signal, permissionMode, turnRefs: turnRef ? [turnRef] : null,
   });
+  const rulesPending = !!role?.rules && !!agent?.ok && providerId !== "claude";
   if (!out.ok) {
-    return textResult(`Session ${childId} ("${title}") was created, but its task was not delivered: ${out.message} Send it again with send_to_session.`, true);
+    const rules = rulesPending ? " Its rules were not saved yet: the user can write them on the Rules screen." : "";
+    return textResult(`Session ${childId} ("${title}") was created, but its task was not delivered: ${out.message} Send it again with send_to_session.${rules}`, true);
   }
   env.nameInProvider(childId, providerId, title, project.path, out.clientMessageId);
   // The id the chat keeps, so the one the Assistant is told is the one its later news names.
-  const settled = assistant ? env.settledSessionId?.(childId, providerId) : undefined;
+  const settled = assistant || rulesPending ? env.settledSessionId?.(childId, providerId) : undefined;
   const sessionId = settled ? await settled.catch(() => childId) : childId;
-  const result: CreateSessionResult & { project?: string; design?: string } = {
+  const rules = rulesPending && role ? saveRoleRules(env, role, sessionId) : null;
+  const problems = [agent?.problem, rules?.problem].filter((p): p is string => !!p);
+  const result: CreateSessionResult & {
+    project?: string; design?: string; agent?: { title: string; icon: string; department: string | null; reportsTo: string }; note?: string;
+  } = {
     sessionId, title, providerId, model,
     status: statusOf(env, sessionId, providerId, caller.sessionId, !!out.reply),
     ...(out.reply ? { reply: out.reply } : {}),
     ...(assistant ? { project: project.name } : {}),
     ...(design ? { design: design.slug } : {}),
+    ...(role && agent?.ok ? { agent: { title: role.title, icon: role.icon, department: role.departmentName, reportsTo: role.reportsTo } } : {}),
+    ...(problems.length > 0 ? { note: problems.join(" ") } : {}),
   };
   noteAiTextRead(env, caller, [result.status], out.reply);
   return jsonResult(result);

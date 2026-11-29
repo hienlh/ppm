@@ -37,6 +37,7 @@ import { transcriptRedactor } from "./vault/transcript-redactor.ts";
 import { aiConnections } from "./db-ai-tools/db-ai-connections.ts";
 import { DB_TOOLS } from "../shared/db-ai-tools.ts";
 import { anyPpmToolOn, ppmToolOn, SESSION_TOOLS, TAB_TOOLS } from "../shared/ppm-tools.ts";
+import { isOrgEnabled } from "./org/org-settings.ts";
 import { PPM_TASK_LIST_TOOL } from "../shared/ppm-task-tools.ts";
 import { VAULT_TOOLS } from "../shared/vault.ts";
 import { sessionCollabMcpAccessFor, sessionCollabMcpTokens } from "./session-collab/session-collab-tokens.ts";
@@ -583,7 +584,7 @@ class ChatService {
       }
     }
     const sessionCollabMcp = (ppmTools || assistantSessionTools)
-      && (manager || assistantSessionTools || anyPpmToolOn(ai, SESSION_TOOLS) || (!bound && anyPpmToolOn(ai, VAULT_TOOLS)) || taskTools)
+      && (manager || assistantSessionTools || anyPpmToolOn(ai, SESSION_TOOLS) || (!bound && anyPpmToolOn(ai, VAULT_TOOLS)) || taskTools || isOrgEnabled())
       ? sessionCollabMcpAccessFor(sessionId) : null;
     const key = `${providerId}:${sessionId}`;
     // The user's shared instructions and memories belong to their own chats: an Assistant

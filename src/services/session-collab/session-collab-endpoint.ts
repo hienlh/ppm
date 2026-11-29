@@ -15,6 +15,9 @@ import { reportWithdrawCall } from "../assistant-cards/report-withdraw-tool.ts";
 import { REPORT_WITHDRAW_TOOL } from "../../shared/card-withdraw.ts";
 import type { CallLimiter } from "../tab-tools-mcp/session-history-rate-limit.ts";
 import { collabToolPolicy } from "./collab-caller-policy.ts";
+import { isOrgSessionTool, ORG_OFF_MESSAGE, ORG_RULES_PROPOSE_TOOL } from "../../shared/org-tools.ts";
+import { orgToolOnFor } from "./collab-org-tool-gate.ts";
+import { orgMemberUpdateTool, orgRulesProposeTool } from "./collab-org-tools.ts";
 import { isVaultTool } from "../../shared/vault.ts";
 import { boundToExtension, vaultTools } from "../vault/vault-tools.ts";
 import { turnSecretScrubber } from "../vault/turn-secret-scrubber.ts";
@@ -74,6 +77,7 @@ export function createSessionCollabMcpHandler(deps: {
       if (deps.enabled(name, sessionId)) return null;
       if (name === REPORT_TO_ASSISTANT_TOOL) return NOT_A_MANAGER;
       if (name === REPORT_WITHDRAW_TOOL && !isReportingManager(sessionId)) return NOT_A_MANAGER;
+      if (isOrgSessionTool(name)) return ORG_OFF_MESSAGE;
       if (isPpmTaskTool(name)) return deps.taskOff?.(name, sessionId) ?? ppmToolOffMessage(name);
       return ppmToolOffMessage(name);
     },
@@ -105,6 +109,19 @@ export function createSessionCollabMcpHandler(deps: {
       if (name === REPORT_WITHDRAW_TOOL) {
         if (caller.value.kind === "assistant") return textResult(NOT_A_MANAGER, true);
         return withdraw(caller.value.sessionId, rawArgs);
+      }
+      // The agent org chart's tools: rules proposals answer at once, a member change waits on a card.
+      if (isOrgSessionTool(name)) {
+        const slot = limiter.acquire(caller.value.sessionId, {});
+        if (!slot.ok) return textResult(slot.message, true);
+        try {
+          const orgArgs = isObj(rawArgs) ? rawArgs : {};
+          return name === ORG_RULES_PROPOSE_TOOL
+            ? await orgRulesProposeTool(env, caller.value, orgArgs)
+            : await orgMemberUpdateTool(env, caller.value, orgArgs, signal);
+        } finally {
+          slot.release();
+        }
       }
       // The vault decides by itself who may open what (the turn's origin, one card per chat).
       if (isVaultTool(name)) {
@@ -141,6 +158,7 @@ let collabEnvRef: CollabEnv | null = null;
  * other chat. A manager chat always has the server attached.
  */
 export function sessionToolOnFor(tool: string, sessionId: string): boolean {
+  if (isOrgSessionTool(tool)) return orgToolOnFor(tool, sessionId);
   if (tool === REPORT_TO_ASSISTANT_TOOL) return isReportingManager(sessionId);
   // A manager's, and only while the user has card withdrawal on.
   if (tool === REPORT_WITHDRAW_TOOL) return isReportingManager(sessionId) && ppmToolOn(configService.get("ai"), REPORT_WITHDRAW_TOOL);

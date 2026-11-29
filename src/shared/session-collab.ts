@@ -13,6 +13,7 @@ import type { ApprovalSummary } from "./assistant-approval.ts";
 import { SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
 import { VAULT_TOOLS } from "./vault.ts";
 import { PPM_TASK_TOOLS } from "./ppm-task-tools.ts";
+import { ORG_SESSION_TOOLS } from "./org-tools.ts";
 
 export const CREATE_SESSION_TOOL = "create_session";
 export const SEND_TO_SESSION_TOOL = "send_to_session";
@@ -32,7 +33,7 @@ export const isSessionCollabTool = (name: unknown): name is SessionCollabTool =>
 export const REPORT_TO_ASSISTANT_TOOL = "report_to_assistant";
 /** Every tool the session tools' server can serve. */
 export const SESSION_SERVER_TOOLS = [
-  ...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS,
+  ...SESSION_COLLAB_TOOLS, ...SESSION_SCHEDULE_TOOLS, REPORT_TO_ASSISTANT_TOOL, ...CARD_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS,
 ] as const;
 
 export const CLAUDE_SESSION_COLLAB_MCP_SERVER = "ppm-sessions";
@@ -46,7 +47,7 @@ export const CODEX_SESSION_COLLAB_MCP_SERVER = "ppm_sessions";
  */
 export const SESSION_COLLAB_APPROVAL = "ppm:session_collab";
 
-export type SessionCollabApprovalKind = "create" | "pair_limit" | "escalation" | "message" | "schedule";
+export type SessionCollabApprovalKind = "create" | "pair_limit" | "escalation" | "message" | "schedule" | "org";
 
 /** Where the mode a message or a new chat runs in came from, as a card states it. */
 export type SessionCollabModeSource = "running" | "stored" | "live" | "provider-default";
@@ -164,6 +165,19 @@ export interface SessionCollabScheduleApproval {
 }
 
 /**
+ * A chat's AI asks to change the agent org chart: create a chat as an agent (`create_session` with
+ * a `role`) or change an agent's title, icon, superior or department. Shown in the asking chat; the
+ * summary is built by the server from what it checked, and states the whole change. Answered once or
+ * not at all, whatever Settings say about creating chats: an agent is a lasting role, so the user
+ * is always asked.
+ */
+export interface SessionCollabOrgApproval {
+  kind: "org";
+  action: "create_agent" | "update_member";
+  summary: ApprovalSummary;
+}
+
+/**
  * A chat's AI asks to drive PPM's own web browser (a Chrome on the host, shown in a PPM window);
  * shown in the asking chat at its first browser call. Allowing for this chat lasts until PPM
  * restarts; the user can take the browser back in its window at any time.
@@ -180,6 +194,7 @@ export type SessionCollabApprovalInput =
   | SessionCollabEscalationApproval
   | SessionCollabMessageApproval
   | SessionCollabScheduleApproval
+  | SessionCollabOrgApproval
   | SessionCollabBrowserApproval;
 
 /** The approval event held in the asking session's one approval slot. */
@@ -206,7 +221,7 @@ export const isSessionCollabAnswer = (value: unknown): value is SessionCollabAns
 export function sessionCollabApprovalInput(tool: string, input: unknown): SessionCollabApprovalInput | null {
   if (tool !== SESSION_COLLAB_APPROVAL || !input || typeof input !== "object") return null;
   const kind = (input as { kind?: unknown }).kind;
-  if (kind === "schedule") {
+  if (kind === "schedule" || kind === "org") {
     const summary = (input as { summary?: unknown }).summary;
     return summary && typeof summary === "object" && typeof (summary as { headline?: unknown }).headline === "string"
       ? input as SessionCollabApprovalInput : null;
@@ -223,8 +238,8 @@ const ONCE_OR_DENY: readonly SessionCollabAnswer[] = ["allow_once", "deny"];
  * write into chats unasked from then on.
  */
 export function sessionCollabAnswersFor(card: SessionCollabApprovalKind | SessionCollabApprovalInput): readonly SessionCollabAnswer[] {
-  if (typeof card === "string") return card === "pair_limit" || card === "message" || card === "schedule" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
-  if (card.kind === "pair_limit" || card.kind === "message" || card.kind === "schedule") return ONCE_OR_DENY;
+  if (typeof card === "string") return card === "pair_limit" || card === "message" || card === "schedule" || card === "org" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
+  if (card.kind === "pair_limit" || card.kind === "message" || card.kind === "schedule" || card.kind === "org") return ONCE_OR_DENY;
   return card.kind === "create" && card.askedBy === "assistant" ? ONCE_OR_DENY : SESSION_COLLAB_ANSWERS;
 }
 

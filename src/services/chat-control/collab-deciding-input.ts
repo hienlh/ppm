@@ -36,7 +36,7 @@ function modeFacts(mode: string | undefined, source: SessionCollabModeSource | u
 }
 
 export function collabDecidingParts(input: SessionCollabApprovalInput): CollabDecidingParts {
-  if (input.kind === "schedule") {
+  if (input.kind === "schedule" || input.kind === "org") {
     const s = input.summary;
     return {
       title: s.headline,

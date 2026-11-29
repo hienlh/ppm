@@ -1,0 +1,123 @@
+/**
+ * What the session tools need from the agent org chart: creating a chat as an agent
+ * (`create_session` with a `role`), `org_member_update` and `org_rules_propose`. One object, so the
+ * tools' rules are tested against a real database with a fake switch and no server; the production
+ * one is {@link liveOrgCollabHooks}. Every method that refuses throws an `OrgError` (or a
+ * `ProposeRefusal`) whose message is written for the AI.
+ */
+import { orgService, type AddMemberInput, type OrgService, type UpdateMemberInput } from "../org/org.service.ts";
+import { OrgError } from "../org/org-checks.ts";
+import { listOrgDepartmentRows, type OrgMemberPatch } from "../org/org-db.ts";
+import { isOrgEnabled } from "../org/org-settings.ts";
+import { managerChats } from "../assistant-managers/manager-chats.service.ts";
+import { managerRulesGuard, UNTRACK_MESSAGE } from "../assistant-managers/manager-rules-guard.ts";
+import { managerRulesEvents } from "../assistant-managers/manager-rules-events.ts";
+import { rulesFileTracked } from "../assistant-managers/manager-rules-file.ts";
+import { liveOrgRulesEnv, subjectOf, type OrgRulesEnv } from "../org-rules/org-rules-layers.ts";
+import { checkOrgRulesLimits, OrgRulesLimitError } from "../org-rules/org-rules-limits.ts";
+import { createRulesProposer, type ProposeArgs, type ProposeCaller, type ProposeOutcome, type RulesProposer } from "../org-rules/org-rules-propose.ts";
+import { writeOrgRules } from "../org-rules/org-rules-store.ts";
+
+/** An agent's row as the tools read it. */
+export interface OrgMemberFacts {
+  sessionId: string;
+  title: string;
+  icon: string;
+  projectKey: string;
+  projectName: string;
+  superiorSessionId: string | null;
+  departmentId: string | null;
+  updatedAt: number;
+  archived: boolean;
+}
+
+export interface OrgCollabHooks {
+  /** The agent org chart's switch. */
+  enabled(): boolean;
+  /** Throws when an agent with these details would be refused (headcount, title, icon, superior, department). */
+  checkNewAgent(input: { project: string; title: unknown; icon?: unknown; superiorSessionId: string | null; departmentId: string | null }): void;
+  addMember(input: AddMemberInput): void;
+  /** The project's active departments, by project key. */
+  departments(projectKey: string): Array<{ id: string; name: string }>;
+  member(sessionId: string): OrgMemberFacts | null;
+  /** The changes `updateMember` would make, every check run and nothing written. */
+  planMemberUpdate(sessionId: string, input: UpdateMemberInput): { member: OrgMemberFacts; patch: OrgMemberPatch };
+  updateMember(sessionId: string, input: UpdateMemberInput): void;
+  /** Whether `caller` stands above `target` in the chart (any superior, up to the PPM Assistant). */
+  oversees(caller: string, target: string): boolean;
+  /** Writes `text` as the chat's own rules layer, as the user approved it on a card. Throws with the reason when it cannot. */
+  saveOwnRules(sessionId: string, text: string): void;
+  propose(caller: ProposeCaller, args: ProposeArgs): Promise<ProposeOutcome>;
+}
+
+export function createOrgCollabHooks(deps: { org: OrgService; rulesEnv: OrgRulesEnv; proposer: () => RulesProposer; enabled: () => boolean }): OrgCollabHooks {
+  const { org, rulesEnv } = deps;
+  const factsOf = (row: NonNullable<ReturnType<OrgService["member"]>>): OrgMemberFacts => ({
+    sessionId: row.sessionId, title: row.title, icon: row.icon, projectKey: row.projectKey, projectName: org.nameForKey(row.projectKey),
+    superiorSessionId: row.superiorSessionId, departmentId: row.departmentId, updatedAt: row.updatedAt, archived: row.archivedAt !== null,
+  });
+  return {
+    enabled: deps.enabled,
+    checkNewAgent: (input) => { org.checkNewAgent(input); },
+    addMember: (input) => { org.addMember(input); },
+    departments: (projectKey) =>
+      listOrgDepartmentRows().filter((d) => d.projectKey === projectKey && d.archivedAt === null).map((d) => ({ id: d.id, name: d.name })),
+    member: (sessionId) => {
+      const row = org.member(sessionId);
+      return row ? factsOf(row) : null;
+    },
+    planMemberUpdate: (sessionId, input) => {
+      const { row, patch } = org.planMemberUpdate(sessionId, input);
+      return { member: factsOf(row), patch };
+    },
+    updateMember: (sessionId, input) => { org.updateMember(sessionId, input); },
+    oversees: (caller, target) => {
+      const subject = subjectOf(rulesEnv, rulesEnv.resolve(target));
+      return !!subject && subject.superiors.includes(rulesEnv.resolve(caller));
+    },
+    saveOwnRules: (sessionId, text) => {
+      const scope = { kind: "self" as const, id: rulesEnv.resolve(sessionId) };
+      try {
+        checkOrgRulesLimits(rulesEnv, scope, text);
+      } catch (e) {
+        throw e instanceof OrgRulesLimitError ? new OrgError(e.message) : e;
+      }
+      const now = Date.now();
+      writeOrgRules({
+        scope, change: "approved", actor: "user", now,
+        next: () => ({ approved: text, accepted: text, proposed: null, pendingHash: null, approvedAt: now }),
+      });
+    },
+    propose: (caller, args) => deps.proposer().propose(caller, args),
+  };
+}
+
+let proposer: RulesProposer | null = null;
+
+/** The proposer for this process: manager rules files are kept in step through the guard's queue. */
+function liveProposer(): RulesProposer {
+  proposer ??= createRulesProposer({
+    env: liveOrgRulesEnv,
+    emit: (event) => managerRulesEvents.emit(event),
+    managed: (key) => {
+      const row = managerChats.list().find((r) => r.projectKey === key);
+      if (!row) return null;
+      const target = { projectKey: row.projectKey, projectPath: row.projectPath, projectName: row.projectName, sessionId: row.sessionId };
+      return {
+        projectName: row.projectName,
+        sessionId: row.sessionId,
+        lock: (work) => managerRulesGuard.withLock(key, work),
+        writeFile: async (text) => {
+          // A file git tracks is the repository's: PPM neither reads it as rules nor writes over it.
+          if ((await rulesFileTracked(row.projectPath)) !== "untracked") throw new Error(UNTRACK_MESSAGE);
+          if (!(await managerRulesGuard.write(target, text))) throw new Error("Could not write .ppm/manager.md");
+        },
+      };
+    },
+  });
+  return proposer;
+}
+
+export const liveOrgCollabHooks: OrgCollabHooks = createOrgCollabHooks({
+  org: orgService, rulesEnv: liveOrgRulesEnv, proposer: liveProposer, enabled: isOrgEnabled,
+});

@@ -1,5 +1,6 @@
 import { SESSION_COLLAB_LIMITS } from "../../shared/session-collab-settings.ts";
 import { designShotToolDefinition } from "./collab-design-shot.ts";
+import { ORG_ICONS } from "../../shared/org.ts";
 import {
   CREATE_SESSION_TOOL, MAX_COLLAB_TITLE_CHARS, SEND_TO_SESSION_TOOL, SESSION_STATUS_TOOL,
 } from "../../shared/session-collab.ts";
@@ -98,7 +99,10 @@ export function sessionCollabToolDefinitions() {
         + "next step needs its answer at once. With `design` it opens a Design chat for an existing design "
         + "of the project instead (the chat the user gets from that design's tab, with its design instructions and canvas "
         + "check): give it the brief as `task`. A Design chat cannot call these tools, so its answer to your message is its "
-        + "reply: use wait: true, and send follow-ups with send_to_session.",
+        + "reply: use wait: true, and send follow-ups with send_to_session. With `role` the new chat becomes an agent: a "
+        + "lasting role in this project's team (when the user has the agent org chart on), with a title, a place in "
+        + "the chart under you and rules of its own. Use it for a standing job (\"Mail manager\"), not for a one-off task; "
+        + "it always asks the user first, on a card that shows the whole role, and the user can refuse.",
       inputSchema: {
         type: "object",
         properties: {
@@ -112,6 +116,20 @@ export function sessionCollabToolDefinitions() {
             description: "A session always creates in its own project: leave this out, or give that project's name. The PPM "
               + "Assistant must name the registered project to open the chat in (see projects_list); its chat starts in "
               + "the provider's default mode and model, and the user is always asked first.",
+          },
+          role: {
+            type: "object",
+            description: "Make the new chat an agent of this project's team, reporting to you (or, for the PPM Assistant, to the "
+              + "project's manager). Only while the agent org chart is on. The user is always asked, whatever their settings say. "
+              + "Not with `design` or `manager`.",
+            properties: {
+              title: { type: "string", description: "The agent's job in a few words, one line (\"Mail manager\"). Shown in the chart and the chat list." },
+              icon: { type: "string", enum: [...ORG_ICONS], description: "The icon its node carries (default bot)." },
+              department: { type: "string", description: "The name of one of the project's departments. The user makes departments; leave this out when there are none." },
+              rules: { type: "string", description: "Rules the agent starts with in its own layer, one per line (at most 4 KB). The user reads them on the card. Rules you add later go through org_rules_propose." },
+            },
+            required: ["title"],
+            additionalProperties: false,
           },
           design: {
             type: "string",

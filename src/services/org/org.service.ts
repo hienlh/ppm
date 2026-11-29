@@ -173,7 +173,12 @@ export function createOrgService(env: OrgEnv = realEnv) {
       return row;
     },
 
-    updateMember(sessionId: string, input: UpdateMemberInput): OrgMemberRow {
+    /**
+     * What `updateMember` would store for this input, every check made and nothing written: the
+     * member as it stands and the normalised changes. Lets a card show the exact change before the
+     * user is asked; `updateMember` applies it.
+     */
+    planMemberUpdate(sessionId: string, input: UpdateMemberInput): { row: OrgMemberRow; patch: OrgMemberPatch } {
       requireEnabled();
       const row = requireMember(sessionId);
       const self = env.resolve(row.sessionId);
@@ -184,11 +189,21 @@ export function createOrgService(env: OrgEnv = realEnv) {
         patch.superiorSessionId = checkSuperior(self, row.projectKey, input.superiorSessionId, env.managerOf(row.projectKey) === self);
       }
       if (input.departmentId !== undefined) patch.departmentId = checkDepartment(row.projectKey, input.departmentId);
+      return { row, patch };
+    },
+
+    updateMember(sessionId: string, input: UpdateMemberInput): OrgMemberRow {
+      const { row, patch } = this.planMemberUpdate(sessionId, input);
       if (Object.keys(patch).length > 0) {
         patchOrgMemberRow(row.sessionId, patch, env.now());
         env.changed([nameForKey(row.projectKey)]);
       }
-      return memberOf(self)!;
+      return memberOf(env.resolve(row.sessionId))!;
+    },
+
+    /** The chat's member row, archived or not, under any of its ids; null for a chat that is no agent. */
+    member(sessionId: string): OrgMemberRow | null {
+      return memberOf(sessionId);
     },
 
     /** Keeps the agent's row and chat but takes it off the active team; its reports move up. */

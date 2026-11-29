@@ -32,6 +32,7 @@ import { assistantSendGuards } from "./assistant-send-guards-live.ts";
 import { assistantWakeQueue } from "../assistant-wake/assistant-wake-queue.ts";
 import { restartTextCarried } from "../restart-news/restart-news-source.ts";
 import { collabApprovalBroker } from "./collab-approval-broker.ts";
+import { liveOrgCollabHooks } from "./collab-org-hooks.ts";
 import type { CollabCaller, CollabEnv } from "./collab-context.ts";
 import { collabWaits } from "./collab-waits.ts";
 import { collabUnread } from "./collab-unread.ts";
@@ -206,4 +207,5 @@ export const collabEnv: CollabEnv = {
   announceCreated: announceSessionCreated,
   announceLinks: announceSessionLinkChanged,
   unread: collabUnread,
+  org: liveOrgCollabHooks,
 };

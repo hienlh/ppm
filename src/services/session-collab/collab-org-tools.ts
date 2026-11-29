@@ -1,0 +1,162 @@
+/**
+ * `org_rules_propose` and `org_member_update`, for the chat the token names (or the PPM Assistant,
+ * for the second). Both are inert while the agent org chart is off.
+ *
+ * - `org_rules_propose` never waits on the user: cautious lines are in force at once, anything else
+ *   is held and the user is told on a card (`org-rules-propose.ts`), and the call answers which.
+ * - `org_member_update` always waits on a card in the asking chat, whatever Settings say, then
+ *   applies exactly what the card showed — unless the agent changed while the card waited.
+ */
+import { textResult, type Json } from "../mcp-http-endpoint.ts";
+import { createLogger } from "../logger.ts";
+import { UNATTENDED_TURN_REFUSAL } from "../chat-control/chat-control.ts";
+import { ORG_OFF_MESSAGE } from "../../shared/org-tools.ts";
+import { ORG_DEFAULT_ICON } from "../../shared/org.ts";
+import { OrgError } from "../org/org-checks.ts";
+import type { UpdateMemberInput } from "../org/org.service.ts";
+import { updateMemberSummary, type MemberChange } from "../org/org-agent-cards.ts";
+import { ProposeRefusal, type ProposeOutcome } from "../org-rules/org-rules-propose.ts";
+import type { CollabCaller, CollabEnv } from "./collab-context.ts";
+import type { CollabApprovalOutcome } from "./collab-approval-broker.ts";
+import type { OrgMemberFacts } from "./collab-org-hooks.ts";
+
+const log = createLogger("org");
+
+const json = (value: unknown, isError = false): Json => textResult(JSON.stringify(value, null, 1), isError);
+const fail = (message: string): Json => textResult(message, true);
+
+function proposeAnswer(o: ProposeOutcome): Json {
+  switch (o.status) {
+    case "applied":
+      return json({
+        applied: true, layer: o.layer, lines: o.lines.length,
+        note: "PPM checked these lines and they only add caution, so they are in force from your next turn. They are listed apart from the rules the user approved, and the user was told.",
+      });
+    case "held":
+      return json({
+        applied: false, held: true, layer: o.layer, reason: o.reason,
+        note: "This change is not in force: PPM could not call every line a restriction, so the user got a card and decides. Carry on under the rules you have; do not propose it again while the card waits.",
+      });
+    case "already_held":
+      return json({ applied: false, held: true, layer: o.layer, note: "This very change already waits for the user's decision. Nothing new was sent." });
+    default:
+      return json({ applied: false, layer: o.layer, note: "That text changes nothing in the layer." });
+  }
+}
+
+export async function orgRulesProposeTool(env: CollabEnv, caller: CollabCaller, args: Json): Promise<Json> {
+  const org = env.org;
+  if (!org || !org.enabled()) return fail(ORG_OFF_MESSAGE);
+  try {
+    return proposeAnswer(await org.propose({ sessionId: caller.sessionId, kind: caller.kind }, args));
+  } catch (e) {
+    if (e instanceof ProposeRefusal || e instanceof OrgError) return fail(e.message);
+    log.warn(`org_rules_propose from ${caller.sessionId} failed: ${(e as Error).message}`);
+    return fail("The rules could not be changed: PPM hit an error. Nothing was changed; tell the user.");
+  }
+}
+
+function notAllowed(outcome: Exclude<CollabApprovalOutcome, { allowed: true }>): Json {
+  return json({ done: false, outcome: outcome.reason, note: `${outcome.message} The agent was not changed.` }, true);
+}
+
+/** Who a chat is, in words a card can show. */
+function nameOf(env: CollabEnv, sessionId: string | null, managerId: string | null): string {
+  if (!sessionId) return managerId ? "The project's manager chat" : "PPM Assistant";
+  const id = env.canonical(sessionId);
+  if (id === managerId) return "The project's manager chat";
+  if (env.isAssistantSession?.(id)) return "PPM Assistant";
+  return env.org?.member(id)?.title ?? env.title(id) ?? `Session ${id.slice(0, 8)}`;
+}
+
+/** The department named `asked` (null for none), or why it cannot be. */
+function departmentArg(env: CollabEnv, member: OrgMemberFacts, asked: unknown): { id: string | null } | string {
+  if (asked === null || asked === "") return { id: null };
+  if (typeof asked !== "string") return "`department` must be a department's name, or null for none.";
+  const wanted = asked.trim().toLowerCase();
+  const all = env.org!.departments(member.projectKey);
+  const found = all.find((d) => d.name.toLowerCase() === wanted);
+  if (found) return { id: found.id };
+  return all.length > 0
+    ? `${member.projectName} has no department "${asked.trim().slice(0, 60)}". Its departments: ${all.map((d) => d.name).join(", ")}.`
+    : `${member.projectName} has no departments yet; the user makes them.`;
+}
+
+export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, args: Json, signal: AbortSignal): Promise<Json> {
+  const org = env.org;
+  if (!org || !org.enabled()) return fail(ORG_OFF_MESSAGE);
+  // Nobody can answer a card in a turn PPM started with nobody in it.
+  if (caller.unattended) return fail(UNATTENDED_TURN_REFUSAL);
+  if (typeof args.session !== "string" || !args.session.trim()) return fail("`session` is required: the agent's session id.");
+  const id = env.canonical(args.session.trim());
+  const member = org.member(id);
+  if (!member || member.archived) return fail("That chat is not an active agent of a team.");
+  const memberId = env.canonical(member.sessionId);
+  if (caller.kind === "session") {
+    const self = memberId === caller.sessionId;
+    if (!self && !org.oversees(caller.sessionId, memberId)) return fail("You may change only agents that report to you, directly or through others, and your own title and icon.");
+    if (self && (args.superior !== undefined || args.department !== undefined)) {
+      return fail("An agent cannot change its own place in the chart: ask the agent it reports to, or tell the user.");
+    }
+  }
+
+  const input: UpdateMemberInput = {};
+  if (args.title !== undefined) input.title = args.title;
+  if (args.icon !== undefined) input.icon = args.icon;
+  if (args.superior !== undefined) {
+    if (args.superior !== null && typeof args.superior !== "string") return fail("`superior` must be a session id, or null.");
+    input.superiorSessionId = typeof args.superior === "string" && args.superior.trim() ? env.canonical(args.superior.trim()) : null;
+  }
+  if (args.department !== undefined) {
+    const dept = departmentArg(env, member, args.department);
+    if (typeof dept === "string") return fail(dept);
+    input.departmentId = dept.id;
+  }
+  if (Object.keys(input).length === 0) return fail("Give at least one of title, icon, superior or department to change.");
+
+  let plan: ReturnType<typeof org.planMemberUpdate>;
+  try {
+    plan = org.planMemberUpdate(memberId, input);
+  } catch (e) {
+    return fail(e instanceof OrgError ? e.message : "The agent could not be changed.");
+  }
+  const managerId = (env.managers?.() ?? []).find((m) => m.projectName === member.projectName)?.sessionId ?? null;
+  const deptName = (deptId: string | null) => (deptId ? org.departments(member.projectKey).find((d) => d.id === deptId)?.name ?? "a department" : "none");
+  const changes: MemberChange[] = [];
+  const { patch } = plan;
+  if (patch.title !== undefined && patch.title !== member.title) changes.push({ label: "Title", from: member.title, to: patch.title });
+  if (patch.icon !== undefined && patch.icon !== member.icon) changes.push({ label: "Icon", from: member.icon || ORG_DEFAULT_ICON, to: patch.icon });
+  if (patch.superiorSessionId !== undefined && (patch.superiorSessionId ? env.canonical(patch.superiorSessionId) : null) !== (member.superiorSessionId ? env.canonical(member.superiorSessionId) : null)) {
+    changes.push({ label: "Reports to", from: nameOf(env, member.superiorSessionId, managerId), to: nameOf(env, patch.superiorSessionId, managerId) });
+  }
+  if (patch.departmentId !== undefined && patch.departmentId !== member.departmentId) {
+    changes.push({ label: "Department", from: deptName(member.departmentId), to: deptName(patch.departmentId) });
+  }
+  if (changes.length === 0) return json({ updated: false, note: "The agent already has exactly that; nothing to change." });
+
+  const outcome = await env.approve(caller.sessionId, {
+    kind: "org", action: "update_member",
+    summary: updateMemberSummary({
+      projectName: member.projectName, agent: member.title, changes,
+      askedBy: caller.kind === "assistant" ? "PPM Assistant" : caller.title,
+    }),
+  }, signal);
+  if (!outcome.allowed) return notAllowed(outcome);
+
+  // The card showed one state of the agent; a change made while it waited is not the one approved.
+  const now = org.member(memberId);
+  if (!now || now.archived || now.updatedAt !== member.updatedAt) {
+    return json({ done: false, outcome: "stale", note: "The agent changed (or went) while the card waited. Nothing was done; look at it again and ask again if it is still wanted." }, true);
+  }
+  try {
+    org.updateMember(memberId, input);
+  } catch (e) {
+    return fail(e instanceof OrgError ? e.message : "The agent could not be changed.");
+  }
+  log.info(`chat ${caller.sessionId} changed agent ${memberId} (${changes.map((c) => c.label).join(", ")}) after the user allowed its card`);
+  return json({
+    updated: true,
+    agent: { session: memberId, title: patch.title ?? member.title, changed: changes.map((c) => c.label) },
+    note: "The user allowed it and the chart now shows the change.",
+  });
+}
