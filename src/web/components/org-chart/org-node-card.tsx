@@ -3,11 +3,11 @@
  * working on. A chat is a smaller dashed card. The red badge counts the chats in the node's
  * subtree that wait on the user, so a collapsed branch still says where attention is needed.
  */
-import type { HTMLAttributes } from "react";
 import { CalendarClock, ListTodo } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import type { OrgNode } from "@/lib/org/org-tree";
 import { OrgAvatar, StateLine } from "./org-node-parts";
+import type { NodeDragProps } from "./org-tree-view";
 
 export function nodeNeeds(node: OrgNode): number {
   return node.kind === "chat" ? (node.state === "needs" ? 1 : 0) : node.needs;
@@ -18,12 +18,15 @@ export function OrgNodeCard({ node, selected, onSelect, dragProps, className }: 
   selected: boolean;
   onSelect: () => void;
   /** Drag-and-drop handlers and the highlight a drop target takes (desktop re-parenting). */
-  dragProps?: HTMLAttributes<HTMLButtonElement> & { draggable?: boolean };
+  dragProps?: NodeDragProps;
   className?: string;
 }) {
   const chat = node.kind === "chat";
   const needs = nodeNeeds(node);
+  // `draggable` sits on a wrapper, not on the button: Firefox does not start a drag from a button.
+  const { className: dropClass, ...wrapper } = dragProps ?? {};
   return (
+    <div {...wrapper} className="relative">
     <button
       type="button"
       data-org-node={node.id}
@@ -32,14 +35,13 @@ export function OrgNodeCard({ node, selected, onSelect, dragProps, className }: 
       aria-pressed={selected}
       aria-label={`${node.name}${node.subtitle ? `, ${node.subtitle}` : ""}`}
       onClick={onSelect}
-      {...dragProps}
       className={cn(
         "relative flex flex-col gap-1.5 rounded-xl border bg-panel p-2 text-left transition-colors cursor-pointer hover:bg-surface-hover",
         chat ? "w-[136px] gap-1 border-dashed bg-transparent px-2 py-1.5" : node.kind === "assistant" ? "w-[196px]" : "w-[150px]",
         selected ? "border-primary ring-[3px] ring-accent-wash" : "border-border",
         node.archived && "opacity-60",
         className,
-        dragProps?.className,
+        dropClass,
       )}
     >
       <span className="flex min-w-0 items-center gap-[7px]">
@@ -72,5 +74,6 @@ export function OrgNodeCard({ node, selected, onSelect, dragProps, className }: 
         </span>
       )}
     </button>
+    </div>
   );
 }

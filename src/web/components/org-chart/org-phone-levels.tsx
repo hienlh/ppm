@@ -4,6 +4,7 @@
  * a level (or opens the node's sheet when nothing is below it), and the breadcrumb climbs back.
  */
 import { CalendarClock, ChevronRight, ExternalLink, Info, MessageSquare, UserPlus, ArrowLeft, FolderTree } from "@/lib/icons";
+import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { ICON_BUTTON, PRIMARY_BUTTON, TEXT_BUTTON } from "@/components/schedules/schedules-ui";
 import { ascend, descend, hasLevelBelow, levelAt } from "@/lib/org/org-levels";
@@ -66,7 +67,7 @@ export function OrgPhoneLevels({ model, path, onPath, showChats, onShowChats, on
             <span key={c.id} className="inline-flex min-w-0 max-w-[45%] items-center gap-1">
               {i > 0 && <ChevronRight aria-hidden className="size-3 shrink-0 text-text-3" />}
               {last ? <b className="truncate font-semibold text-foreground">{c.name}</b>
-                : <button type="button" className="cursor-pointer truncate hover:underline" onClick={() => onPath(level.path.slice(0, i))}>{c.name}</button>}
+                : <button type="button" className={cn("inline-flex cursor-pointer items-center truncate rounded-full px-2 hover:bg-surface-hover", TEXT_CONTROL_HEIGHT)} onClick={() => onPath(level.path.slice(0, i))}>{c.name}</button>}
             </span>
           );
         })}

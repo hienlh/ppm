@@ -112,7 +112,7 @@ try {
   /** Whether the child node is drawn somewhere below the parent node: inside a list item that starts with the parent's card. */
   const isBelow = (childId, parentId) => node(childId).evaluate((el, parent) => {
     const own = el.closest("li");
-    const above = own?.parentElement?.closest(`li:has(> [data-org-node="${parent}"])`);
+    const above = own?.parentElement?.closest(`li:has(> div > [data-org-node="${parent}"])`);
     return !!above && above !== own;
   }, parentId);
   const shot = (name) => page.screenshot({ path: join(artifacts, name) });

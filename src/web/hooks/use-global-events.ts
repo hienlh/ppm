@@ -17,6 +17,7 @@ import { resyncAssistantCards } from "@/stores/assistant-cards-store";
 import { resyncOpenCards } from "@/stores/assistant-open-cards-store";
 import { resyncAssistantWaiting } from "@/stores/assistant-waiting-store";
 import { resyncPpmTasks } from "@/stores/ppm-tasks-store";
+import { refreshOrgLive, resyncOrg } from "@/stores/org-store";
 import { useProjectStore } from "@/stores/project-store";
 import { PROJECTS_CHANGED_EVENT } from "../../shared/projects-events";
 import { SESSIONS_LIST_CHANGED_EVENT, parseRenamedChat } from "../../shared/chat-list-events";
@@ -145,6 +146,7 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         resyncOpenCards();
         resyncAssistantWaiting();
         resyncPpmTasks();
+        resyncOrg();
         notifyGlobalReady();
         return;
       }
@@ -174,6 +176,8 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
       if (type === "session:phase_changed") {
         const d = data as unknown as { sessionId: string; phase: string; projectName?: string };
         useStreamingStore.getState().setStreaming(d.sessionId, d.phase !== "idle", d.projectName);
+        // A turn started or ended: the chart's status dots and waiting counts are read live.
+        refreshOrgLive();
         return;
       }
 
@@ -222,6 +226,8 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
       }
 
       if (type === SESSION_CREATED_EVENT || type === SESSION_LINK_CHANGED_EVENT || type === SESSION_COLLAB_APPROVAL_EVENT) {
+        // A card appeared or cleared, or a chat was started: the chart shows both.
+        refreshOrgLive();
         handleSessionCollabEvent(data as unknown as SessionCollabGlobalEvent);
         window.dispatchEvent(new CustomEvent(type, { detail: data }));
         return;
@@ -244,6 +250,7 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         || type === "agent-activity"
         || type === SESSION_FILE_CHANGES_PUSH
       ) {
+        if (type.startsWith("approvals:")) refreshOrgLive();
         window.dispatchEvent(new CustomEvent(type, { detail: data }));
       }
     });

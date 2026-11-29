@@ -47,7 +47,11 @@ export function useOrgReparent(model: OrgTreeModel | null): { dragPropsFor: (nod
         e.dataTransfer.dropEffect = "move";
         setOver(node.id);
       },
-      onDragLeave: () => setOver((cur) => (cur === node.id ? null : cur)),
+      // Moving onto a child of the card also fires dragleave on it: only leaving the card counts.
+      onDragLeave: (e) => {
+        if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return;
+        setOver((cur) => (cur === node.id ? null : cur));
+      },
       onDrop: (e) => {
         const id = held.current;
         if (!id || !dropSuperior(model, id, node.id)) return;
@@ -72,7 +76,7 @@ export function useOrgReparent(model: OrgTreeModel | null): { dragPropsFor: (nod
       props.className = valid
         ? (over === node.id ? "border-success ring-[3px] ring-success/40" : "border-success/60 ring-2 ring-success/20")
         : node.id === dragging ? "opacity-50" : "";
-      (props as Record<string, unknown>)["data-org-drop"] = valid ? "valid" : "no";
+      props["data-org-drop"] = valid ? "valid" : "no";
     }
     return props;
   }, [model, dragging, over, drop, end]);

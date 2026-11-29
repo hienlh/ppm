@@ -8,7 +8,9 @@ import { useEffect, useMemo, useState } from "react";
 import { Users } from "@/lib/icons";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { PRIMARY_BUTTON } from "@/components/schedules/schedules-ui";
+import { toast } from "sonner";
 import { api } from "@/lib/api-client";
+import { orgErrorText } from "@/lib/org/org-api";
 import { buildOrgTree, countTree, projectChips } from "@/lib/org/org-tree";
 import { useOrgFeed, useOrgStore } from "@/stores/org-store";
 import { OrgAddAgentDialog } from "./org-add-agent-dialog";
@@ -76,15 +78,25 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
   const reparent = useOrgReparent(shown);
   const selected = selectedId && shown ? shown.nodes.get(selectedId) ?? null : null;
 
-  const chooseProject = (name: string | null) => {
+  const saveProject = (name: string | null) => {
     setProject(name);
     setPath([]);
-    setSelectedId(null);
     try { if (name) localStorage.setItem(PROJECT_KEY, name); else localStorage.removeItem(PROJECT_KEY); } catch { /* storage blocked */ }
   };
+  const chooseProject = (name: string | null) => {
+    saveProject(name);
+    setSelectedId(null);
+  };
+  // A node asked for ("Show on chart") that the saved project filter hides: show its project instead.
+  useEffect(() => {
+    if (!selectedId || !full || !shown || shown.nodes.has(selectedId)) return;
+    const hidden = full.nodes.get(selectedId);
+    if (hidden) saveProject(hidden.projectName);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- saveProject only sets state and storage
+  }, [selectedId, full, shown]);
   const turnOn = async () => {
     setEnabling(true);
-    try { await api.put("/api/org/settings", { enabled: true }); } catch { /* the notice stays; the toggle may be refused */ } finally { setEnabling(false); }
+    try { await api.put("/api/org/settings", { enabled: true }); } catch (e) { toast.error(orgErrorText(e)); } finally { setEnabling(false); }
   };
 
   const body = (() => {

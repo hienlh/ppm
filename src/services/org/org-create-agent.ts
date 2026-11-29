@@ -51,12 +51,18 @@ export interface CreateAgentEnv {
 }
 
 const realEnv: CreateAgentEnv = {
-  providerExists: (id) => !!providerRegistry.get(id),
+  // The list the new-chat picker shows: registered providers, the internal mock one left out.
+  providerExists: (id) => providerRegistry.list().some((p) => p.id === id),
   createChat: async ({ providerId, projectName, projectPath, title }) => {
     const session = await createProjectChatSession({ providerId, projectName, projectPath, title, adoptWarmSpare: false });
-    if (!getSessionProjectPath(session.id)) setSessionMetadata(session.id, projectName, projectPath);
-    // A provider names a chat only later, if at all; the chart and the session list read this one.
-    setSessionTitle(session.id, title);
+    try {
+      if (!getSessionProjectPath(session.id)) setSessionMetadata(session.id, projectName, projectPath);
+      // A provider names a chat only later, if at all; the chart and the session list read this one.
+      setSessionTitle(session.id, title);
+    } catch (e) {
+      await realEnv.discardChat(session.providerId, session.id);
+      throw e;
+    }
     return { id: session.id, providerId: session.providerId };
   },
   announceCreated: (input) => {
@@ -68,8 +74,9 @@ const realEnv: CreateAgentEnv = {
       .catch((e) => log.warn(`could not announce a new agent chat: ${(e as Error).message}`));
   },
   discardChat: async (providerId, sessionId) => {
-    await chatService.deleteSession(providerId, sessionId).catch(() => {});
-    try { deleteSessionTitle(sessionId); deleteSessionMetadata(sessionId); } catch { /* nothing more to drop */ }
+    await chatService.deleteSession(providerId, sessionId)
+      .catch((e) => log.warn(`could not remove chat ${sessionId} left by a refused agent: ${(e as Error).message}`));
+    try { deleteSessionTitle(sessionId); deleteSessionMetadata(sessionId); } catch (e) { log.warn(`could not drop the records of chat ${sessionId}: ${(e as Error).message}`); }
   },
   sendFirstMessage: async (sessionId, text, to) => {
     const control = chatControl();
@@ -101,17 +108,23 @@ export async function createOrgAgent(input: CreateAgentInput): Promise<CreateAge
     throw new OrgError(`The chat could not be created: ${(e as Error).message}`, 400);
   }
   let member: OrgMemberRow;
+  let roleGiven = false;
   try {
     member = orgService.addMember({
       project: project.name, sessionId: chat.id, title: input.title, icon: input.icon,
       superiorSessionId: input.superiorSessionId, departmentId: input.departmentId, providerId: chat.providerId,
       createdBy: { kind: "user" },
     });
+    roleGiven = true;
+    env.announceCreated({ sessionId: chat.id, providerId: chat.providerId, projectName: project.name, title });
   } catch (e) {
+    // Anything that goes wrong once the chat exists takes the chat, and its role if it got one, with it.
+    if (roleGiven) {
+      try { orgService.removeMember(chat.id); } catch (removeError) { log.warn(`could not take the role off chat ${chat.id}: ${(removeError as Error).message}`); }
+    }
     await env.discardChat(chat.providerId, chat.id);
     throw e;
   }
-  env.announceCreated({ sessionId: chat.id, providerId: chat.providerId, projectName: project.name, title });
 
   if (!first) return { member, sessionId: chat.id, firstMessage: null };
   const sent = await env.sendFirstMessage(chat.id, first, { projectName: project.name, providerId: chat.providerId });

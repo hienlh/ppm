@@ -9,7 +9,8 @@ import { groupReports, type OrgNode, type OrgTreeModel } from "@/lib/org/org-tre
 import { OrgNodeCard } from "./org-node-card";
 import "./org-chart-tree.css";
 
-export type NodeDragProps = HTMLAttributes<HTMLButtonElement> & { draggable?: boolean };
+/** Drag-and-drop handlers for a node, and the highlight a drop target takes (`className`, `data-org-drop`). */
+export type NodeDragProps = HTMLAttributes<HTMLElement> & { draggable?: boolean; "data-org-drop"?: "valid" | "no" };
 
 interface TreeProps {
   model: OrgTreeModel;

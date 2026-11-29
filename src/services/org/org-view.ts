@@ -105,6 +105,8 @@ export function orgChatState(live: { phase: string; waitingFor: string | null } 
 }
 
 export function buildOrgView(env: OrgViewEnv, filter?: { project?: string }): OrgView {
+  // Off: every client reads this at boot and needs only the switch, so nothing else is built.
+  if (!env.enabled()) return { enabled: false, assistant: { sessionId: env.mainAssistantSession() }, projects: [] };
   const projects = env.projects();
   const nameOfKey = (key: string) => projects.find((p) => projectKey(p.path) === key)?.name ?? basename(key);
   const pathOfKey = (key: string) => projects.find((p) => projectKey(p.path) === key)?.path ?? key;

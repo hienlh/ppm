@@ -223,3 +223,14 @@ describe("what each chat is working on", () => {
     expect(workingTasksForSessions([id]).size).toBe(0);
   });
 });
+
+describe("buildOrgView while the feature is off", () => {
+  it("answers the switch and the Assistant only, with no projects, even when agents exist", () => {
+    const lead = chat();
+    org().addMember({ project: "alpha", sessionId: lead, title: "Lead" });
+    main = "asst-main";
+    const off = buildOrgView({ ...env(), enabled: () => false });
+    expect(off).toEqual({ enabled: false, assistant: { sessionId: "asst-main" }, projects: [] });
+    expect(buildOrgView(env()).projects.length).toBeGreaterThan(0);
+  });
+});

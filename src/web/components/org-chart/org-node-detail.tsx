@@ -39,12 +39,14 @@ function createdBy(node: OrgNode, model: OrgTreeModel): string {
   return "You";
 }
 
-export function OrgNodeDetail({ node, model, actions, onDialog, onSelect }: {
+export function OrgNodeDetail({ node, model, actions, onDialog, onSelect, onViewMergedRules }: {
   node: OrgNode;
   model: OrgTreeModel;
   actions: OrgActions;
   onDialog: (d: OrgDialog) => void;
   onSelect: (id: string) => void;
+  /** Opens the merged rules of the node; the rules screen provides it. Without one the button is off. */
+  onViewMergedRules?: (node: OrgNode) => void;
 }) {
   const member = node.member;
   const parent = node.parentId ? model.nodes.get(node.parentId) : undefined;
@@ -136,7 +138,8 @@ export function OrgNodeDetail({ node, model, actions, onDialog, onSelect }: {
             ? <button type="button" className={TEXT_BUTTON} data-org-action="restore" onClick={() => void actions.restore(node)}><Undo2 />Restore</button>
             : <button type="button" className={TEXT_BUTTON} data-org-action="archive" onClick={() => void actions.archive(node)}><Archive />Archive</button>)}
           <button type="button" className={cn(TEXT_BUTTON, "text-error-ink")} data-org-action="remove-role" onClick={() => onDialog({ kind: "remove", id: node.id })}><Trash2 />Remove role</button>
-          <button type="button" disabled className={TEXT_BUTTON} title="The merged rules view arrives with the rules screen" data-org-action="merged-rules"><ScrollText />View merged rules</button>
+          <button type="button" disabled={!onViewMergedRules} className={TEXT_BUTTON} data-org-action="merged-rules" onClick={() => onViewMergedRules?.(node)}><ScrollText />View merged rules</button>
+          {!onViewMergedRules && <p className="basis-full text-[11px] text-text-3" data-org-merged-rules-note="">The merged rules view arrives with the rules screen.</p>}
         </div>
       )}
     </div>

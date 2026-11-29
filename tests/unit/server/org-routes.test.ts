@@ -116,6 +116,7 @@ describe("POST /agents", () => {
   const sent: Array<{ id: string; text: string }> = [];
   let sendResult: { ok: true } | { ok: false; error: string } = { ok: true };
   let beforeAddHook: ((id: string) => void) | null = null;
+  let announceThrows = false;
 
   const fakeEnv: CreateAgentEnv = {
     providerExists: (id) => id === "claude" || id === "codex",
@@ -127,7 +128,7 @@ describe("POST /agents", () => {
       beforeAddHook?.(id);
       return { id, providerId };
     },
-    announceCreated: (e) => { announced.push(e.sessionId); },
+    announceCreated: (e) => { if (announceThrows) throw new Error("announce failed"); announced.push(e.sessionId); },
     discardChat: async (_provider, id) => { discarded.push(id); },
     sendFirstMessage: async (id, text) => { sent.push({ id, text }); return sendResult; },
   };
@@ -136,6 +137,7 @@ describe("POST /agents", () => {
     made.length = 0; discarded.length = 0; announced.length = 0; sent.length = 0;
     sendResult = { ok: true };
     beforeAddHook = null;
+    announceThrows = false;
     setCreateAgentEnv(fakeEnv);
   });
   afterEach(() => setCreateAgentEnv(null));
@@ -201,5 +203,15 @@ describe("POST /agents", () => {
     expect(res.status).toBe(409);
     expect(discarded).toEqual(made);
     expect(sent).toHaveLength(0);
+  });
+
+  it("removes the chat when anything after creating it throws, not only the role", async () => {
+    announceThrows = true;
+    const res = await send("POST", "/agents", { project: A.name, providerId: "claude", title: "Unlucky" });
+    expect(res.status).toBe(500);
+    expect(discarded).toEqual(made);
+    expect(made).toHaveLength(1);
+    const view = (await json(await send("GET", `/?project=${A.name}`))).data as OrgView;
+    expect(view.projects.flatMap((p) => p.members).some((m) => m.sessionId === made[0])).toBe(false);
   });
 });

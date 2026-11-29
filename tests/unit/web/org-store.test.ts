@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import type { OrgMemberView, OrgView } from "../../../src/shared/org";
-import { countNeeds, reduceOrgView } from "../../../src/web/stores/org-store";
+import { countNeeds, nextLiveDelay, ORG_LIVE_THROTTLE_MS, reduceOrgView } from "../../../src/web/stores/org-store";
 import { canTurnIntoAgent, indexAgents } from "../../../src/web/lib/org/org-agent-index";
 import { ORG_ICON_COMPONENTS, orgIconComponent } from "../../../src/web/components/org-chart/org-icons";
 import { ORG_ICONS } from "../../../src/shared/org";
@@ -77,6 +77,7 @@ describe("canTurnIntoAgent", () => {
     expect(canTurnIntoAgent(v, marks, { sessionId: "plain", assistant: true })).toBe(false);
     expect(canTurnIntoAgent(view(false), indexAgents(view(false)), { sessionId: "plain" })).toBe(false);
     expect(canTurnIntoAgent(null, new Map(), { sessionId: "plain" })).toBe(false);
+    expect(canTurnIntoAgent(v, marks, { sessionId: "plain", manager: true })).toBe(false);
   });
 });
 
@@ -85,5 +86,14 @@ describe("agent icons", () => {
     for (const name of ORG_ICONS) expect(ORG_ICON_COMPONENTS[name]).toBeDefined();
     expect(orgIconComponent("not-an-icon")).toBe(ORG_ICON_COMPONENTS.bot);
     expect(orgIconComponent(null)).toBe(ORG_ICON_COMPONENTS.bot);
+  });
+});
+
+describe("nextLiveDelay", () => {
+  it("waits out the rest of the window since the last live read, and not at all after it", () => {
+    expect(nextLiveDelay(10_000, 0)).toBe(0);
+    expect(nextLiveDelay(10_000, 9_500)).toBe(ORG_LIVE_THROTTLE_MS - 500);
+    expect(nextLiveDelay(10_000, 10_000)).toBe(ORG_LIVE_THROTTLE_MS);
+    expect(nextLiveDelay(10_000, 20_000)).toBe(ORG_LIVE_THROTTLE_MS);
   });
 });

@@ -44,7 +44,7 @@ export function SessionContextMenu({
   const orgView = useOrgStore((s) => s.view);
   const orgAgents = useOrgStore((s) => s.agents);
   // A manager chat keeps its own role; any other chat that is not a design chat or an agent can join the team.
-  const canJoinTeam = !isManager && canTurnIntoAgent(orgView, orgAgents, { sessionId: session.id, design: !!session.designSlug });
+  const canJoinTeam = canTurnIntoAgent(orgView, orgAgents, { sessionId: session.id, design: !!session.designSlug, manager: isManager });
   const [assigning, setAssigning] = useState(false);
   // Optimistic: the row shows the new tag before the request goes out. A refused change
   // puts the previous tag back in the lists this menu was opened from, and

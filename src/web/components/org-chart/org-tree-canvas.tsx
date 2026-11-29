@@ -25,11 +25,14 @@ export function OrgTreeCanvas({ model, showChats, selectedId, onSelect, fitKey, 
   const content = useRef<HTMLDivElement>(null);
   const [t, setT] = useState<CanvasTransform>({ x: 0, y: 0, scale: 1 });
   const fittedFor = useRef<string | null>(null);
+  /** The last fit ran while the canvas had no size (opened or restored minimised): do it again at its first size. */
+  const fitWasEmpty = useRef(false);
 
   const fit = useCallback(() => {
     const v = viewport.current;
     const c = content.current;
     if (!v || !c) return;
+    fitWasEmpty.current = v.clientWidth === 0 || v.clientHeight === 0 || c.offsetWidth === 0;
     setT(fitTransform({ w: c.offsetWidth, h: c.offsetHeight }, { w: v.clientWidth, h: v.clientHeight }));
   }, []);
 
@@ -39,6 +42,14 @@ export function OrgTreeCanvas({ model, showChats, selectedId, onSelect, fitKey, 
     fittedFor.current = fitKey;
     fit();
   }, [fitKey, fit]);
+
+  useEffect(() => {
+    const el = viewport.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => { if (fitWasEmpty.current && el.clientWidth > 0 && el.clientHeight > 0) fit(); });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [fit]);
 
   // A wheel needs a non-passive listener: React's `onWheel` cannot cancel the browser's page zoom.
   useEffect(() => {

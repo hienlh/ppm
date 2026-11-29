@@ -57,13 +57,15 @@ function DepartmentRow({ department, heads, onDone }: {
 }
 
 export function OrgDepartmentsDialog({ model, project: initial, onClose }: { model: OrgTreeModel; project: string; onClose: () => void }) {
-  const [project, setProject] = useState(initial);
+  const [picked, setProject] = useState(initial);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const registered = useProjectStore((s) => s.projects);
   // Registered projects too: one with no manager, agent or department is not in the chart yet.
-  const names = useMemo(() => [...new Set([...registered.map((p) => p.name), ...model.projects.map((p) => p.name), initial])], [registered, model.projects, initial]);
+  const names = useMemo(() => [...new Set([...registered.map((p) => p.name), ...model.projects.map((p) => p.name), initial])].filter(Boolean), [registered, model.projects, initial]);
+  // With no project asked for, the first one: the select never has an empty choice.
+  const project = picked || names[0] || "";
   const info = model.projects.find((p) => p.name === project);
   const departments = info?.departments ?? [];
   const heads = [...model.nodes.values()]

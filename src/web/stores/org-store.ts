@@ -66,8 +66,32 @@ export const useOrgStore = create<OrgState>((set, get) => ({
   },
 }));
 
+/** Live figures (state, task, titles) change without any org write; re-read at most this often. */
+export const ORG_LIVE_THROTTLE_MS = 2000;
+
+/** How long to wait before the next live re-read: zero once the window since the last one has passed. */
+export function nextLiveDelay(now: number, last: number, throttle = ORG_LIVE_THROTTLE_MS): number {
+  return Math.min(throttle, Math.max(0, throttle - (now - last)));
+}
+
 let users = 0;
 let stop: (() => void) | null = null;
+let liveTimer: ReturnType<typeof setTimeout> | null = null;
+let lastLive = 0;
+
+/**
+ * A chat's turn started or ended, or an approval card appeared or cleared: the chart's dots, waiting
+ * counts, current tasks and titles are read live, so read them again — trailing, at most once per
+ * {@link ORG_LIVE_THROTTLE_MS}, and only while something shows the chart and the feature is on.
+ */
+export function refreshOrgLive(): void {
+  if (users === 0 || useOrgStore.getState().view?.enabled !== true || liveTimer) return;
+  liveTimer = setTimeout(() => {
+    liveTimer = null;
+    lastLive = Date.now();
+    if (users > 0) void useOrgStore.getState().refetch();
+  }, nextLiveDelay(Date.now(), lastLive));
+}
 
 function startFeed(): () => void {
   const { refetch } = useOrgStore.getState();
@@ -86,7 +110,11 @@ export function useOrgFeed(): void {
   useEffect(() => {
     if (users++ === 0) stop = startFeed();
     return () => {
-      if (--users === 0) { stop?.(); stop = null; }
+      if (--users === 0) {
+        stop?.();
+        stop = null;
+        if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+      }
     };
   }, []);
 }

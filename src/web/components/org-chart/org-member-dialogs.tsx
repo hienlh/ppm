@@ -7,6 +7,7 @@ import { useState } from "react";
 import { Loader2 } from "@/lib/icons";
 import { PRIMARY_BUTTON, TEXT_BUTTON } from "@/components/schedules/schedules-ui";
 import { orgErrorText, patchOrgMember, removeOrgMember, type MemberPatch } from "@/lib/org/org-api";
+import { validSuperiors } from "@/lib/org/org-superiors";
 import type { OrgNode, OrgTreeModel } from "@/lib/org/org-tree";
 import { cn } from "@/lib/utils";
 import { ORG_DEFAULT_ICON, ORG_TITLE_MAX, type OrgIcon } from "../../../shared/org";
@@ -69,7 +70,10 @@ function ProfileForm({ node, onClose }: { node: OrgNode; onClose: () => void }) 
 }
 
 function SuperiorForm({ node, model, onClose }: { node: OrgNode; model: OrgTreeModel; onClose: () => void }) {
-  const [value, setValue] = useState<string | null>(node.member?.superiorSessionId ?? null);
+  // A stored superior that is no longer a valid choice (archived, say) starts as Default, as the select shows it.
+  const stored = node.member?.superiorSessionId ?? null;
+  const [value, setValue] = useState<string | null>(() =>
+    validSuperiors(model, { projectName: node.projectName ?? "", selfId: node.id, isManager: node.kind === "manager" }).some((c) => c.value === stored) ? stored : null);
   const { busy, error, run } = useWrite(onClose);
   return (
     <Form onSubmit={() => void run(() => patchOrgMember(node.id, { superiorSessionId: value }))}>

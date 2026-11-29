@@ -28,6 +28,7 @@ import { openLogs } from "@/components/logs/open-logs";
 import { openOrgChart } from "@/components/org-chart/open-org-chart";
 import { useOrgFeed, useOrgStore } from "@/stores/org-store";
 import { canTurnIntoAgent } from "@/lib/org/org-agent-index";
+import { useIsManagerChat } from "@/hooks/use-manager-chats";
 import { useSwitchAccounts } from "@/hooks/use-switch-accounts";
 import { percent } from "@/lib/chat-account-switch";
 import { bucketResetsAt, formatResetCountdown } from "@/components/settings/accounts/account-usage-format";
@@ -95,6 +96,7 @@ export function ChatFooterTools({
   const orgView = useOrgStore((s) => s.view);
   const orgAgents = useOrgStore((s) => s.agents);
   const agentMark = sessionId ? orgAgents.get(sessionId) ?? null : null;
+  const isManagerChat = useIsManagerChat({ id: sessionId ?? "" });
   const [panel, setPanel] = useState<Panel>(null);
   const [moreView, setMoreView] = useState<"main" | "accounts">("main");
   /** Back from Switch account: the main view slides in from the left rather than just appearing. */
@@ -258,7 +260,7 @@ export function ChatFooterTools({
               providerId={providerId}
               onOpenAISettings={() => setPanel("config")}
               agent={agentMark && !agentMark.archived && !agentMark.manager && sessionId ? { title: agentMark.title, onShow: () => { close(); openOrgChart({ select: sessionId }); } } : null}
-              onTurnIntoAgent={sessionId && canTurnIntoAgent(orgView, orgAgents, { sessionId, design: !canBeAgent }) ? () => { close(); openOrgChart({ addAgent: { project: projectName, sessionId, providerId } }); } : undefined}
+              onTurnIntoAgent={sessionId && canTurnIntoAgent(orgView, orgAgents, { sessionId, design: !canBeAgent, manager: isManagerChat }) ? () => { close(); openOrgChart({ addAgent: { project: projectName, sessionId, providerId } }); } : undefined}
               team={teamActivity?.hasTeams ? { unread: teamActivity.unreadCount ?? 0, onOpen: () => { setPanel("team"); onTeamOpen?.(); } } : null}
               isConnected={isConnected}
               onReload={onReload ? () => { close(); onReload(); } : undefined}
