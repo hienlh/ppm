@@ -249,6 +249,20 @@ describe("every write to the project's rules reaches both places", () => {
   });
 });
 
+describe("edits made while the chart is off", () => {
+  it("are already in the org layer when it is turned on, so nothing is stale and nothing needs copying again", async () => {
+    const { project, sessionId } = await fx.managed();
+    await context(sessionId);
+    const text = "- Written while off.\n";
+    const put = await fx.call("PUT", `/api/assistant/managers/${project.name}/rules`, { text });
+    expect(put.status).toBe(200);
+    expect(readOrgRulesRow({ kind: "project", id: projectKey(project.path) })).toMatchObject({ approved: text, accepted: text });
+    on();
+    const ctx = await context(sessionId);
+    expect(times(ctx, "- Written while off.")).toBe(1);
+  });
+});
+
 describe("turning the chart off again", () => {
   it("puts the manager back on the old entry with every edit made meanwhile, so nothing is lost", async () => {
     const { project, sessionId } = await fx.managed();
