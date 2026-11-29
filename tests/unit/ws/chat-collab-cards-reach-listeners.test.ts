@@ -123,3 +123,26 @@ it("only names a database change to the listeners, and tells them when it ends",
     done();
   }
 });
+
+it("tells the listeners an agent create's org card too, though nobody watches the asking chat, and settles it once from Telegram", async () => {
+  const { session, done } = await chatWaiting();
+  try {
+    const { createAgentSummary } = await import("../../../src/services/org/org-agent-cards.ts");
+    const org: SessionCollabApprovalInput = {
+      kind: "org", action: "create_agent",
+      summary: createAgentSummary({
+        projectName: "app", title: "Mail manager", icon: "send", department: null, reportsTo: "QL app", askedBy: "QL app",
+        providerId: "claude", permissionMode: "default", task: "Go through the inbox.", rules: null,
+      }),
+    };
+    const outcome = collabApprovalBroker.request(session.id, org, undefined, 60_000);
+    const card = shown.find((s) => s.sessionId === session.id)?.card;
+    expect(card?.tool).toBe("ppm:session_collab");
+    expect(card?.input).toMatchObject({ kind: "org", action: "create_agent" });
+    expect(chatControl()!.answerApproval(session.id, card!.requestId, { approved: true }, "assistant")).toBe("stale");
+    expect(chatControl()!.answerApproval(session.id, card!.requestId, { approved: true }, "telegram")).toBe("answered");
+    expect(await outcome).toEqual({ allowed: true, answer: "allow_once" });
+  } finally {
+    done();
+  }
+});
