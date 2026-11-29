@@ -18,6 +18,8 @@ import { acceptManagerRules, getManagerRules, holdManagerRules, seedManagerRules
 import { managerRulesEvents, type ManagerRulesEvent, type RulesHeldReason } from "./manager-rules-events.ts";
 import { managerRulesTemplate } from "./manager-rules-default-template.ts";
 import { RULES_CHECK_TIMEOUT_MS } from "../../shared/assistant-limits.ts";
+import { ORG_RULES_LAYER_MAX_BYTES } from "../../shared/org-rules.ts";
+import { isOrgEnabled } from "../org/org-settings.ts";
 
 const log = createLogger("manager-rules");
 
@@ -184,7 +186,11 @@ export function createManagerRulesGuard(overrides: Partial<RulesGuardEnv> = {}) 
       await write(t, accepted);
       return rules;
     }
-    if (!change) await hold(t, rules, read.text, hash, "too_large", []);
+    // With the agent org chart on, the file is also one layer of every agent's rules, so a layer
+    // past its size limit is held whole like a file past the file limit.
+    if (!change || (isOrgEnabled() && Buffer.byteLength(read.text) > Math.max(ORG_RULES_LAYER_MAX_BYTES, Buffer.byteLength(accepted)))) {
+      await hold(t, rules, read.text, hash, "too_large", []);
+    }
     else if (change.kind === "hold") await hold(t, rules, read.text, hash, change.reason, change.lines);
     else {
       // Each line with the heading it lands under: where it sits decides what it means.

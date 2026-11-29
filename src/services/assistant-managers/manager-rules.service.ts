@@ -9,6 +9,9 @@ import { ppmToolOn } from "../../shared/ppm-tools.ts";
 import { REPORT_WITHDRAW_TOOL } from "../../shared/card-withdraw.ts";
 import { ppmTasksAttachFor } from "../ppm-tasks/tools/ppm-task-tool-caller.ts";
 import { RULES_FILE_MAX_BYTES } from "../../shared/assistant-limits.ts";
+import { isOrgEnabled } from "../org/org-settings.ts";
+import { liveOrgRulesEnv } from "../org-rules/org-rules-layers.ts";
+import { checkOrgRulesLimits, OrgRulesLimitError } from "../org-rules/org-rules-limits.ts";
 import { managerChats, ManagerChatError } from "./manager-chats.service.ts";
 import { managerContextEntry } from "./manager-context-entry.ts";
 import { managerRulesTemplate } from "./manager-rules-default-template.ts";
@@ -59,6 +62,8 @@ export async function managerRulesEntryFor(sessionId: string, guard: ManagerRule
   return managerContextEntry(row.projectName, approved, rules?.accepted ?? approved, {
     tasks: managerTasksOn(row.projectPath),
     withdraw: ppmToolOn(configService.get("ai") ?? {}, REPORT_WITHDRAW_TOOL),
+    // The agent org chart sends the rules (this project's layer among them) in its own entry.
+    rules: !isOrgEnabled(),
   });
 }
 
@@ -95,6 +100,7 @@ export async function setManagerRulesText(projectName: string, text: string, fet
   if (Buffer.byteLength(text) > RULES_FILE_MAX_BYTES) throw new ManagerChatError(`Rules must be at most ${RULES_FILE_MAX_BYTES / 1024} KB`);
   const target = targetFor(projectName);
   await guard.withLock(target.projectKey, async () => {
+    refuseOverOrgLimits(target.projectKey, text);
     await refuseTracked(target);
     const before = getManagerRules(target.projectKey)?.accepted ?? "";
     if (!(await guard.write(target, text))) throw new Error("Could not write .ppm/manager.md");
@@ -105,6 +111,20 @@ export async function setManagerRulesText(projectName: string, text: string, fet
     });
   });
   await announce(target.projectName);
+}
+
+/**
+ * While the agent org chart is on, the project's rules are also one layer of every agent's rules:
+ * the layer and per-chat size limits apply to them as to any other layer.
+ */
+function refuseOverOrgLimits(projectKey: string, text: string): void {
+  if (!isOrgEnabled()) return;
+  try {
+    checkOrgRulesLimits(liveOrgRulesEnv, { kind: "project", id: projectKey }, text);
+  } catch (e) {
+    if (e instanceof OrgRulesLimitError) throw new ManagerChatError(e.message);
+    throw e;
+  }
 }
 
 /** A file git tracks is the repository's: PPM neither reads it as rules nor writes over it. */
@@ -129,6 +149,7 @@ export async function decideManagerRules(projectName: string, action: "approve" 
       if (Buffer.byteLength(held.proposed) > RULES_FILE_MAX_BYTES) {
         throw new ManagerChatError(`That change is larger than ${RULES_FILE_MAX_BYTES / 1024} KB; shorten it in Settings instead`);
       }
+      refuseOverOrgLimits(target.projectKey, held.proposed);
       await refuseTracked(target);
       const text = approveHeldManagerRules(target.projectKey, hash, Date.now());
       if (text === null) throw new ManagerChatError("That rules change is no longer waiting");

@@ -83,6 +83,16 @@ export function rulesEventCard(deps: EventCardsDeps, e: ManagerRulesEvent): void
       });
       return;
     }
+    case "rules_apply_to_team": {
+      const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+      create({
+        ...base, kind: "rules_note",
+        title: `Project rules of ${e.projectName} (${plural(e.lines, "line")}) now apply to ${plural(e.agents, "agent")} and ${plural(e.childChats, "child chat")}`,
+        body: "Lines meant only for the manager now reach them too. Open the rules to move those lines to the manager's own layer.",
+        payload: { openRules: { project: e.projectName } },
+      });
+      return;
+    }
     case "rules_decided":
       for (const row of deps.openBy("rules_change", "rulesHash", e.hash)) {
         deps.cards.transition(row.id, "answered", { by: "user", channel: "ppm", at: deps.now(), note: e.action === "approve" ? "Change approved" : "Change reverted" });

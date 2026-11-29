@@ -639,6 +639,18 @@ class ChatService {
       managerEntry = await managerRulesEntryFor(sessionId);
       if (managerEntry && this.sharedSnapshots.unchanged(key, "manager", managerEntry)) managerEntry = undefined;
     }
+    // The layered rules of an agent, a manager or a chat one started: PPM's own entry, merged from
+    // the org chart's layers and re-sent like the manager entry. Nothing is built while the agent
+    // org chart is off, and a chat no layer reaches gets none.
+    let orgEntry: string | undefined;
+    if (!slash) {
+      const { isOrgEnabled } = await import("./org/org-settings.ts");
+      if (isOrgEnabled()) {
+        const { orgRulesEntryFor } = await import("./org-rules/org-rules-entry.ts");
+        orgEntry = orgRulesEntryFor(sessionId, this.sharedSnapshots.has(key, "org"));
+        if (orgEntry && this.sharedSnapshots.unchanged(key, "org", orgEntry)) orgEntry = undefined;
+      }
+    }
     // Task changes the manager has not heard of: news once, never compared with a previous entry,
     // and marked told (`told`) only once the message is on its way.
     let taskNews: { text: string; commit(): void } | undefined;
@@ -661,7 +673,7 @@ class ChatService {
     // Cards the user answered themselves since the Assistant's last turn: news once, never compared.
     const cardNotes = design.assistantSession && !slash ? takeCardAnswerNotes(sessionId) : undefined;
     // Every entry is server-built: a caller's own `sharedContext` is dropped here.
-    const sharedContext = joinSharedContextEntries(managerEntry, taskNews?.text, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes);
+    const sharedContext = joinSharedContextEntries(managerEntry, orgEntry, taskNews?.text, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes);
     return {
       opts: {
         ...design, ...bound, ...(tabToolsMcp ? { tabToolsMcp } : {}), ...(dbToolsMcp ? { dbToolsMcp } : {}),
@@ -672,7 +684,7 @@ class ChatService {
         ...(cliHint && !design.assistantSession && !policySession ? { extensionCliHint: cliHint } : {}),
         sharedContext,
       },
-      sent: { shared, ui, manager: managerEntry, managers: managersEntry, notebook: notebookEntry },
+      sent: { shared, ui, manager: managerEntry, org: orgEntry, managers: managersEntry, notebook: notebookEntry },
       ...(taskNews ? { told: taskNews.commit } : {}),
     };
   }

@@ -153,6 +153,8 @@ export interface AssistantCardPayload {
   options?: CardOption[];
   /** Digest cards before the digest was put together by PPM: one manager's items. */
   items?: string[];
+  /** Rules notes: a button opens the agent org chart's Rules screen for this project. */
+  openRules?: { project: string };
   /** Digest cards: the user's local date the digest belongs to ("YYYY-MM-DD"). */
   date?: string;
   /** Digest cards: one section per project that was asked, in the order they were asked. */

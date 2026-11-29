@@ -40,7 +40,12 @@ export type ManagerRulesEvent =
   /** The file cannot be read as rules (a link, not a file, tracked by git…); the stored rules stay in force. */
   | (Base & { type: "rules_unreadable"; reason: string; message: string })
   /** A held change was approved or reverted. */
-  | (Base & { type: "rules_decided"; action: "approve" | "revert"; hash: string });
+  | (Base & { type: "rules_decided"; action: "approve" | "revert"; hash: string })
+  /**
+   * The agent org chart was turned on: the project's rules are now one layer of every agent's rules
+   * too. Said once per project, with how many lines and who they now reach.
+   */
+  | (Base & { type: "rules_apply_to_team"; lines: number; agents: number; childChats: number });
 
 type Listener = (event: ManagerRulesEvent) => void;
 const listeners = new Set<Listener>();

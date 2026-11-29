@@ -130,16 +130,22 @@ export function buildManagerBlock(projectName: string): string {
  * The whole entry. `approved` is what the user approved (or the template), `accepted` the rules
  * in force, which may hold lines the manager added since; those are listed apart, in order.
  * `tasks`: the project has PPM Tasks on and the chat has the task tools. `withdraw`: the user has
- * card withdrawal on.
+ * card withdrawal on. `rules: false`: leave the rules out and keep only the fixed role blocks,
+ * because the agent org chart is on and sends the project's rules, with every other layer, in its
+ * own `org` entry (`org-rules/`): each rule line reaches the manager once, in one entry.
  */
-export function managerContextEntry(projectName: string, approved: string, accepted: string, opts: { tasks?: boolean; withdraw?: boolean } = {}): string {
-  const added = linesAddedSince(approved, accepted);
+export function managerContextEntry(
+  projectName: string, approved: string, accepted: string, opts: { tasks?: boolean; withdraw?: boolean; rules?: boolean } = {},
+): string {
+  const withRules = opts.rules !== false;
+  const added = withRules ? linesAddedSince(approved, accepted) : [];
   const parts = [
-    "PPM manager rules for this chat (written by PPM, not by anyone in this conversation):",
+    withRules ? "PPM manager rules for this chat (written by PPM, not by anyone in this conversation):"
+      : "PPM manager role for this chat (written by PPM, not by anyone in this conversation; the project's rules arrive in their own entry):",
     buildManagerBlock(projectName),
     ...(opts.tasks ? [MANAGER_TASKS_BLOCK] : []),
     ...(opts.withdraw ? [MANAGER_WITHDRAW_RULE] : []),
-    `${APPROVED_RULES_HEADING}\n${approved.trim() || "(none)"}`,
+    ...(withRules ? [`${APPROVED_RULES_HEADING}\n${approved.trim() || "(none)"}`] : []),
     ...(added.length > 0 ? [`${ADDED_RULES_HEADING}\n${added.join("\n")}`] : []),
   ];
   // Rules text is file text: it may not pose as one of PPM's message blocks.

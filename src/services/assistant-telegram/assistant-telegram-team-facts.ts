@@ -3,15 +3,16 @@
  * phone, and how many rule lines apply to it.
  */
 import { projectKey } from "../project-name-for-path.ts";
+import { countMergedRuleLines } from "../org-rules/org-rules-entry.ts";
 import { projectTelegramDetail } from "../assistant-managers/manager-chats-db.ts";
 import type { CardDetail } from "./assistant-telegram-card-kinds.ts";
 
 /**
- * How many rule lines apply to this chat. The org rules are not read yet, so this is 0 for every
- * chat; the rules part of the org chart replaces the body and `/team` shows the figure as it comes.
+ * How many rule lines apply to this chat: the lines of its merged rules, as the chat is sent them.
+ * 0 for a chat no layer reaches, and while the agent org chart is off.
  */
-export function orgRuleLineCount(_sessionId: string): number {
-  return 0;
+export function orgRuleLineCount(sessionId: string): number {
+  return countMergedRuleLines(sessionId);
 }
 
 /**

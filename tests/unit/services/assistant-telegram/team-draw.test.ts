@@ -159,7 +159,7 @@ describe("the detail card", () => {
     expect(drawn.html).toContain("<b>Lead</b>");
   });
 
-  it("reports rule lines as 0 until the rules are read", () => {
+  it("reports 0 rule lines for a chat no rules reach", () => {
     expect(orgRuleLineCount("anything")).toBe(0);
   });
 });
