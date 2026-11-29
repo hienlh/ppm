@@ -345,8 +345,8 @@ try {
 
   await check("agent chats carry the Agent mark in the session list; a plain chat offers Turn into agent", async () => {
     // QL Docs was created by the form and announced to the list; the mark follows the chart.
-    await page.locator(`[data-org-agent-badge="${seeded.docs}"]`).waitFor({ timeout: 15000 });
-    assert.match(await page.locator(`[data-org-agent-badge="${seeded.docs}"]`).innerText(), /Agent/);
+    await page.locator(`[data-org-agent-badge="${seeded.docs}"]`).first().waitFor({ timeout: 15000 });
+    assert.match(await page.locator(`[data-org-agent-badge="${seeded.docs}"]`).first().innerText(), /Agent/);
     await shot("07-desktop-1440-agent-mark-in-list.png");
     await page.getByText("QL Docs", { exact: true }).first().click({ button: "right" });
     await page.getByRole("menuitem", { name: "Delete" }).waitFor();
@@ -367,7 +367,7 @@ try {
     await form.locator('[data-org-submit="add-agent"]').click();
     await form.waitFor({ state: "detached" });
     await until("plain chat is an agent", async () => (await memberOf(seeded.plainA))?.title === "QL Login tests");
-    await page.locator(`[data-org-agent-badge="${seeded.plainA}"]`).waitFor({ timeout: 15000 });
+    await page.locator(`[data-org-agent-badge="${seeded.plainA}"]`).first().waitFor({ timeout: 15000 });
     await until("node on the chart", async () => (await node(seeded.plainA).getAttribute("data-org-kind")) === "agent");
   });
 

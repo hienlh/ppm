@@ -6,7 +6,6 @@
 import type { ReactNode } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { cn } from "@/lib/utils";
 
@@ -22,10 +21,10 @@ export function OrgSheet({ open, onClose, title, wide, testId, children }: {
   if (isMobile) {
     return (
       <BottomSheet open={open} onClose={onClose} className="flex max-h-[88vh] flex-col">
-        <div data-org-sheet={testId} className="flex min-h-0 flex-1 flex-col">
-          <p className="truncate px-3 pb-2 text-center text-sm font-semibold">{title}</p>
-          <ScrollArea className="min-h-0 flex-1 px-3 pb-3">{children}</ScrollArea>
-        </div>
+        <p className="shrink-0 truncate px-3 pb-2 text-center text-sm font-semibold">{title}</p>
+        {/* A plain scroller: the sheet has a maximum height but no fixed one, and a percentage
+            height inside it (what a ScrollArea viewport uses) never resolves, so it would not scroll. */}
+        <div data-org-sheet={testId} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-3">{children}</div>
       </BottomSheet>
     );
   }
