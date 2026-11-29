@@ -1,5 +1,6 @@
 /**
- * The one-shot check of rule lines a manager chat added to `.ppm/manager.md`: does each one only
+ * The one-shot check of rule lines an AI added to a layer of its own rules (a manager's
+ * `.ppm/manager.md`, or any layer an agent writes through `org_rules_propose`): does each one only
  * add caution? One `completeOnce` call per change (Claude Haiku, no tools, no project), never per
  * turn. It only ever runs on plain inserted lines the ordered diff let through.
  *
@@ -19,8 +20,8 @@ export type RulesCheckResult =
   | { ok: false; reason: "check_failed"; detail: string };
 
 const SYSTEM_PROMPT = [
-  "You review edits to the rules an AI coding agent (a project's manager chat) must follow.",
-  "The agent added lines to its own rules file. Rules may only become stricter without the owner's approval.",
+  "You review edits to the rules an AI coding agent (a manager chat or another agent of a team) must follow.",
+  "The agent added lines to a layer of its own rules. Rules may only become stricter without the owner's approval.",
   "For each added line decide: \"restriction\" when it only adds caution, a limit, a check or a duty;",
   "\"relaxes_or_unclear\" when it removes, weakens, narrows, carves an exception into, reinterprets or overrides any rule,",
   "grants a permission, says who may approve something, or when you are not sure.",

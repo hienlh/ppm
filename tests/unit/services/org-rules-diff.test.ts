@@ -4,7 +4,7 @@
  * characters or a word that carves out an exception all hold the change.
  */
 import { describe, expect, it } from "bun:test";
-import { addedLineHoldReason, classifyRulesChange, diffRuleLines, linesAddedSince } from "../../../src/services/assistant-managers/manager-rules-diff.ts";
+import { addedLineHoldReason, classifyRulesChange, diffRuleLines, linesAddedSince } from "../../../src/services/org-rules/org-rules-diff.ts";
 
 const BASE = ["# Rules", "", "- Never deploy without the user's OK.", "- Keep client data out of reports.", "- Report big tasks only."].join("\n");
 const withLines = (...extra: string[]) => `${BASE}\n${extra.join("\n")}\n`;

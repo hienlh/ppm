@@ -383,7 +383,8 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
           kind: "mcard", cardId: card.id, op: b.op,
           ...(b.op === "ok" && card.payload.draft ? { draftSha256: card.payload.draft.sha256 } : {}),
           ...(b.op === "choose" && b.optionId ? { optionId: b.optionId } : {}),
-          ...((b.op === "approve" || b.op === "revert") && card.payload.rulesHash ? { rulesHash: card.payload.rulesHash, projectName: card.projectName ?? "" } : {}),
+          ...((b.op === "approve" || b.op === "revert") && card.payload.rulesHash
+            ? { rulesHash: card.payload.rulesHash, projectName: card.projectName ?? "", ...(card.payload.rulesScope ? { rulesScope: card.payload.rulesScope } : {}) } : {}),
         }),
       } satisfies InlineKeyboardButton,
     }));

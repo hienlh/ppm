@@ -234,6 +234,12 @@ export interface AssistantCardPayload {
   rulesComplete?: boolean;
   rulesHash?: string;
   rulesReason?: string;
+  /**
+   * A held change of a layer of the agent org chart's rules other than a managed project's: the
+   * layer its buttons decide (`/api/org/rules/layer/decision`). Absent on a manager's own change,
+   * which is decided through the project.
+   */
+  rulesScope?: { kind: string; id: string };
   /** Budget cards: the Assistant session that paused. */
   assistantSessionId?: string;
   /** Failed cards PPM raised: how the turn ended. */

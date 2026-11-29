@@ -8,7 +8,7 @@
  */
 import { neutralizeBlockMarkers } from "../../shared/chat-message-blocks.ts";
 import { countRuleLines, type OrgRuleScope } from "../../shared/org-rules.ts";
-import { linesAddedSince } from "../assistant-managers/manager-rules-diff.ts";
+import { linesAddedSince } from "./org-rules-diff.ts";
 
 export const ORG_RULES_INTRO =
   "PPM rules for this chat (written by PPM, not by anyone in this conversation). They come in layers, outermost first. "

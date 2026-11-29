@@ -15,7 +15,7 @@ import { projectRulesLimitProblem } from "../org-rules/org-rules-project-limits.
 import { managerChats, ManagerChatError } from "./manager-chats.service.ts";
 import { managerContextEntry } from "./manager-context-entry.ts";
 import { managerRulesTemplate } from "./manager-rules-default-template.ts";
-import { addedLinesWithHeading, linesAddedSince, linesRemovedSince } from "./manager-rules-diff.ts";
+import { addedLinesWithHeading, linesAddedSince, linesRemovedSince } from "../org-rules/org-rules-diff.ts";
 import { rulesFileTracked } from "./manager-rules-file.ts";
 import { approveHeldManagerRules, clearHeldManagerRules, getManagerRules, setManagerRulesByUser, type ManagerRules } from "./manager-rules-db.ts";
 import { managerRulesGuard, UNTRACK_MESSAGE, type ManagerRulesGuard, type RulesTarget } from "./manager-rules-guard.ts";

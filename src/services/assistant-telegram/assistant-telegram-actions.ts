@@ -37,6 +37,8 @@ export interface ManagerCardPress {
   /** approve/revert: the held change's hash, and the project it belongs to. */
   rulesHash?: string;
   projectName?: string;
+  /** approve/revert: the layer an agent's held change belongs to, when it is not a managed project's. */
+  rulesScope?: { kind: string; id: string };
   /** send_anyway: the reply waiting for the user's confirmation. */
   pendingId?: string;
 }

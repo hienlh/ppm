@@ -16,7 +16,7 @@ import {
   ORG_RULES_HISTORY_LIMIT, countRuleLines,
   type OrgRuleScope, type OrgRulesHeldChange, type OrgRulesLayerDetail, type OrgRulesLayerView, type OrgRulesMergedView,
 } from "../../shared/org-rules.ts";
-import { linesAddedSince, linesRemovedSince } from "../assistant-managers/manager-rules-diff.ts";
+import { linesAddedSince, linesRemovedSince } from "./org-rules-diff.ts";
 import { chatLabel, layerInput, layerLabel, projectNameOfKey, storedRulesLookup } from "./org-rules-compose.ts";
 import { mergeOrgRules, splitLayer } from "./org-rules-merge.ts";
 import {
@@ -255,6 +255,7 @@ export function createOrgRulesService(env: OrgRulesEnv = liveOrgRulesEnv, writer
           : null,
       });
       if (!done) throw gone();
+      layerDecided(scope, "approve", hash);
       return;
     }
     const done = writeOrgRules({
@@ -262,6 +263,12 @@ export function createOrgRulesService(env: OrgRulesEnv = liveOrgRulesEnv, writer
       next: (cur) => cur.pendingHash === hash && cur.proposed !== null ? { ...cur, proposed: null, pendingHash: null } : null,
     });
     if (!done) throw gone();
+    layerDecided(scope, "revert", hash);
+  }
+
+  /** Closes the card an agent's held change raised, whichever surface decided it (the managed project's own path emits its own event). */
+  function layerDecided(scope: OrgRuleScope, action: "approve" | "revert", hash: string): void {
+    managerRulesEvents.emit({ type: "rules_layer_decided", layer: layerLabel(env, scope).label, action, hash });
   }
 }
 

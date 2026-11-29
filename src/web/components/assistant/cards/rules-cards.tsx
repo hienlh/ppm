@@ -9,6 +9,8 @@ import { Check, Layers, ScrollText, Settings, Undo2 } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { decideRulesChange } from "@/lib/assistant-cards-api";
+import { decideRulesLayer } from "@/components/org-rules/org-rules-api";
+import type { OrgRuleScope } from "../../../../shared/org-rules";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton, CardShell, cardTime } from "./card-shell";
 import { useCardAction } from "./use-card-action";
@@ -85,9 +87,12 @@ export function RulesChangeCard({ card, onCard }: Props) {
   const { busy, error, run } = useCardAction(onCard);
   const hash = card.payload.rulesHash;
   const whole = card.payload.rulesComplete === true;
+  const scope = card.payload.rulesScope;
   const decide = (action: "approve" | "revert") => {
-    if (!card.projectName || !hash) return;
-    void run(() => decideRulesChange(card.projectName!, action, hash));
+    if (!hash) return;
+    // A layer other than a managed project's is decided through the org rules; the manager's own change through its project.
+    if (scope) void run(() => decideRulesLayer({ kind: scope.kind as OrgRuleScope["kind"], id: scope.id }, action, hash));
+    else if (card.projectName) void run(() => decideRulesChange(card.projectName!, action, hash));
   };
   return (
     <CardShell

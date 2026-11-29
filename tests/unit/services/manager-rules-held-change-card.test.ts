@@ -5,7 +5,7 @@
  * in Settings.
  */
 import { describe, expect, it } from "bun:test";
-import { heldChangeLines } from "../../../src/services/assistant-managers/manager-rules-diff.ts";
+import { heldChangeLines } from "../../../src/services/org-rules/org-rules-diff.ts";
 import { heldChangePayload } from "../../../src/services/assistant-cards/assistant-event-cards.ts";
 
 const RULES = "# Rules\n\nNever merge to master without the user's OK.\nAsk before emailing a client.\n";

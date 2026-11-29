@@ -11,8 +11,9 @@
 import { createHash } from "node:crypto";
 import { createLogger } from "../logger.ts";
 import { managerChats } from "./manager-chats.service.ts";
-import { checkAddedRules, askClaudeForRulesCheck, type RulesCheckAsk } from "./manager-rules-check.ts";
-import { addedLinesWithHeading, classifyRulesChange, heldChangeLines } from "./manager-rules-diff.ts";
+import { askClaudeForRulesCheck, type RulesCheckAsk } from "../org-rules/org-rules-check.ts";
+import { judgeRulesChange } from "../org-rules/org-rules-judge.ts";
+import { classifyRulesChange, heldChangeLines } from "../org-rules/org-rules-diff.ts";
 import { ensureRulesGitignore, readRulesFile, rulesFileTracked, writeRulesFile, type RulesFileUnsafe } from "./manager-rules-file.ts";
 import { acceptManagerRules, getManagerRules, holdManagerRules, seedManagerRules, type ManagerRules } from "./manager-rules-db.ts";
 import { managerRulesEvents, type ManagerRulesEvent, type RulesHeldReason } from "./manager-rules-events.ts";
@@ -212,21 +213,19 @@ export function createManagerRulesGuard(overrides: Partial<RulesGuardEnv> = {}) 
       return rules;
     }
     if (!change) await hold(t, rules, read.text, hash, "too_large", []);
-    else if (change.kind === "hold") await hold(t, rules, read.text, hash, change.reason, change.lines);
     else {
-      // Each line with the heading it lands under: where it sits decides what it means.
-      const verdict = await checkAddedRules(rules.approved ?? "", addedLinesWithHeading(accepted, read.text!), env.ask, env.checkTimeoutMs);
-      if (verdict.ok) {
+      const judged = await judgeRulesChange({ approved: rules.approved ?? "", accepted, next: read.text, ask: env.ask, timeoutMs: env.checkTimeoutMs });
+      if (judged.kind === "hold") await hold(t, rules, read.text, hash, judged.reason, judged.lines, judged.detail);
+      else if (judged.kind === "accept") {
         // With the agent org chart on, the file is also one layer of every agent's rules: text that
         // would put the layer, or a chat that receives it, past a size limit is held, with the limit as the reason.
         const limit = projectRulesLimitProblem(t.projectKey, read.text);
-        if (limit !== null) await hold(t, rules, read.text, hash, "over_org_limit", change.lines, limit);
+        if (limit !== null) await hold(t, rules, read.text, hash, "over_org_limit", judged.lines, limit);
         else {
           acceptManagerRules(t.projectKey, read.text);
-          env.emit({ ...base(t), type: "rules_tightened", lines: change.lines });
+          env.emit({ ...base(t), type: "rules_tightened", lines: judged.lines });
         }
-      } else if (verdict.reason === "relaxes_or_unclear") await hold(t, rules, read.text, hash, verdict.reason, verdict.lines);
-      else await hold(t, rules, read.text, hash, verdict.reason, change.lines, verdict.detail);
+      }
     }
     return getManagerRules(t.projectKey);
   }

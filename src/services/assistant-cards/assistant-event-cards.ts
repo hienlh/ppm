@@ -55,7 +55,47 @@ export function heldChangePayload(diff: readonly RulesChangeLine[] | null): { ch
 
 const ACTION_TEXT = { edit: "edited", approve: "approved a change to", keep: "kept the rules against a change to" } as const;
 
+/** The agent's own reason for a change it proposed, quoted on the card after PPM's words. */
+const withNote = (body: string, note: string | undefined): string => (note ? `${body} Its reason: “${cleanCardBody(note, 300)}”` : body);
+
+const byWords = (by: string): string => (by === "manager" ? "A manager" : "An agent");
+
+type LayerEvent = Extract<ManagerRulesEvent, { type: "rules_layer_tightened" | "rules_layer_pending" | "rules_layer_decided" }>;
+
+/** The events about a layer other than a managed project's (that one has a manager and events of its own). */
+function layerEventCard(deps: EventCardsDeps, e: LayerEvent): void {
+  if (e.type === "rules_layer_decided") {
+    for (const row of deps.openBy("rules_change", "rulesHash", e.hash)) {
+      deps.cards.transition(row.id, "answered", { by: "user", channel: "ppm", at: deps.now(), note: e.action === "approve" ? "Change approved" : "Change reverted" });
+    }
+    return;
+  }
+  const base = { projectName: e.projectName, projectPath: null, projectKey: e.projectKey, sessionId: null } as const;
+  if (e.type === "rules_layer_tightened") {
+    deps.cards.create({
+      ...base, kind: "rules_note",
+      title: `${byWords(e.by)} added ${e.lines.length} rule line${e.lines.length === 1 ? "" : "s"} to its rules (${cleanCardBody(e.layer, 80)})`,
+      payload: { added: lines(e.lines) },
+    });
+    return;
+  }
+  if (deps.openBy("rules_change", "rulesHash", e.hash).length) return;
+  const reason = e.reason === "over_org_limit" && e.detail
+    ? `${cleanCardBody(e.detail, 400)} The change waits for you.`
+    : e.reason === "check_failed" && /no claude/i.test(e.detail ?? "")
+    ? "The check could not run (no Claude account could run it), so the change waits for you."
+    : (HELD_TEXT[e.reason] ?? "The change waits for you.").replace(/^The manager\b/, byWords(e.by));
+  deps.cards.create({
+    ...base, kind: "rules_change", title: `${byWords(e.by)} proposed a change to its rules (${cleanCardBody(e.layer, 80)})`, body: withNote(reason, e.note),
+    payload: { ...heldChangePayload(e.diff), rulesHash: e.hash, rulesReason: e.reason, rulesScope: { kind: e.scope.kind, id: e.scope.id } },
+  });
+}
+
 export function rulesEventCard(deps: EventCardsDeps, e: ManagerRulesEvent): void {
+  if (e.type === "rules_layer_tightened" || e.type === "rules_layer_pending" || e.type === "rules_layer_decided") {
+    layerEventCard(deps, e);
+    return;
+  }
   if (e.type === "rules_layer_foreign") {
     deps.cards.create({
       kind: "rules_note", projectName: null, projectPath: null, sessionId: null,
@@ -92,7 +132,7 @@ export function rulesEventCard(deps: EventCardsDeps, e: ManagerRulesEvent): void
         ? "The check could not run (no Claude account could run it), so the change waits for you."
         : HELD_TEXT[e.reason] ?? "The change waits for you.";
       create({
-        ...base, kind: "rules_change", title: "The manager changed its rules", body: reason,
+        ...base, kind: "rules_change", title: "The manager changed its rules", body: withNote(reason, e.note),
         payload: { ...heldChangePayload(e.diff), rulesHash: e.hash, rulesReason: e.reason },
       });
       return;

@@ -4,8 +4,8 @@
  * that is not JSON, an error and a timeout all hold it.
  */
 import { describe, expect, it } from "bun:test";
-import { checkAddedRules, rulesCheckPrompt, type RulesCheckAsk } from "../../../src/services/assistant-managers/manager-rules-check.ts";
-import { addedLinesWithHeading } from "../../../src/services/assistant-managers/manager-rules-diff.ts";
+import { checkAddedRules, rulesCheckPrompt, type RulesCheckAsk } from "../../../src/services/org-rules/org-rules-check.ts";
+import { addedLinesWithHeading } from "../../../src/services/org-rules/org-rules-diff.ts";
 import { MockProvider } from "../../../src/providers/mock-provider.ts";
 
 const APPROVED = "- Never deploy without the user's OK.";

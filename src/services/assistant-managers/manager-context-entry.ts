@@ -10,7 +10,7 @@
  */
 import { neutralizeBlockMarkers } from "../../shared/chat-message-blocks.ts";
 import { USER_WORDS_HEADER_OPENING } from "../../shared/user-words-block.ts";
-import { linesAddedSince } from "./manager-rules-diff.ts";
+import { linesAddedSince } from "../org-rules/org-rules-diff.ts";
 
 export const APPROVED_RULES_HEADING = "## Approved rules (authoritative)";
 export const ADDED_RULES_HEADING =
