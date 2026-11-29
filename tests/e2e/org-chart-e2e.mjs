@@ -185,7 +185,7 @@ try {
     for (const want of [/QL Review PR/, /Reviews pull requests/, /Reports to\s+QL Alpha/, /Department\s+Review/, /Review PR #91 of Thang/, /1 schedule/, /Created by\s+You/, /chats it started/i]) {
       assert.match(text, want);
     }
-    assert.equal(await panel.locator('[data-org-action="merged-rules"]').isDisabled(), true, "merged rules waits for the rules screen");
+    assert.equal(await panel.locator('[data-org-action="merged-rules"]').isDisabled(), false, "merged rules opens the rules screen");
     await shot("02-desktop-1440-detail.png");
   });
 

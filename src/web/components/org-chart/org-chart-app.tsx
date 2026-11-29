@@ -24,6 +24,17 @@ import { OrgTreeCanvas } from "./org-tree-canvas";
 import { ORG_CHART_REQUEST_EVENT, takeOrgChartRequest } from "./open-org-chart";
 import { useOrgActions } from "./use-org-actions";
 import { useOrgReparent } from "./use-org-reparent";
+import type { OrgNode } from "@/lib/org/org-tree";
+
+/**
+ * Opens the Rules screen on what this node receives: a chat's merged rules, or, for the Assistant
+ * root, the global layer. Loaded on use so the chart does not pull the rules screen's code.
+ */
+function viewMergedRules(node: OrgNode): void {
+  void import("@/components/org-rules/open-org-rules")
+    .then(({ openOrgRules }) => openOrgRules(node.sessionId && node.kind !== "assistant" ? { sessionId: node.sessionId } : { layer: { kind: "global", id: "*" } }))
+    .catch((e) => toast.error(`Could not open the rules: ${(e as Error).message}`));
+}
 
 const PROJECT_KEY = "ppm:org-chart-project";
 
@@ -122,7 +133,7 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
           fitKey={`${effectiveProject ?? "*"}|${showArchived}|${showChats}`} dragPropsFor={reparent.dragPropsFor} />
         {selected && (
           <aside data-org-panel="" className="w-[340px] shrink-0 overflow-y-auto border-l border-border bg-bg p-3.5">
-            <OrgNodeDetail key={selected.id} node={selected} model={full} actions={actions} onDialog={setDialog} onSelect={setSelectedId} />
+            <OrgNodeDetail key={selected.id} node={selected} model={full} actions={actions} onDialog={setDialog} onSelect={setSelectedId} onViewMergedRules={viewMergedRules} />
           </aside>
         )}
       </div>
@@ -159,7 +170,7 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
       {body}
       {phone && full && (
         <BottomSheet open={!!selected} onClose={() => setSelectedId(null)} className="max-h-[85vh] overflow-y-auto">
-          {selected && <div className="px-3 pb-4"><OrgNodeDetail key={selected.id} node={selected} model={full} actions={actions} onDialog={(d) => { setSelectedId(null); setDialog(d); }} onSelect={setSelectedId} /></div>}
+          {selected && <div className="px-3 pb-4"><OrgNodeDetail key={selected.id} node={selected} model={full} actions={actions} onDialog={(d) => { setSelectedId(null); setDialog(d); }} onSelect={setSelectedId} onViewMergedRules={viewMergedRules} /></div>}
         </BottomSheet>
       )}
       {dialogs}
