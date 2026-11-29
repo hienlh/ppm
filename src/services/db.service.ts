@@ -13,12 +13,13 @@ import { backfillScheduleCreators } from "./schedule-creator-backfill.ts";
 import { applyPpmTasksSchema, applyPpmTasksSnoozeSchema } from "./ppm-tasks/ppm-tasks-schema.ts";
 import { applyPeerConnectionsSchema } from "./peer-connections/peer-connections-schema.ts";
 import { applyOrgSchema } from "./org/org-schema.ts";
+import { copyManagerRulesToOrgRules } from "./org-rules/org-rules-manager-import.ts";
 
 const log = createLogger("db");
 const proxyLog = createLogger("proxy");
 // Must equal the last `PRAGMA user_version` below: the pre-migration snapshot is skipped for
 // any database already at this version, so a stale value silently drops that backup.
-export const CURRENT_SCHEMA_VERSION = 87;
+export const CURRENT_SCHEMA_VERSION = 88;
 
 let db: Database | null = null;
 let dbProfile: string | null = null;
@@ -1751,6 +1752,14 @@ export function runMigrations(database: Database): void {
     // history. Only adds tables; nothing existing is read or changed.
     applyOrgSchema(database);
     database.exec(`PRAGMA user_version = 87;`);
+  }
+
+  if (current < 88) {
+    // Each project's manager rules are copied into the `project/<projectKey>` layer of the org
+    // rules and checked. A project whose copy differs stops the migration; the transaction takes
+    // the whole copy back, the database stays at 87 and the old columns are never touched.
+    database.transaction(() => { copyManagerRulesToOrgRules(database); })();
+    database.exec(`PRAGMA user_version = 88;`);
   }
 }
 
