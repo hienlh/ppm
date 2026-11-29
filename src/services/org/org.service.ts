@@ -29,7 +29,7 @@ import {
   listOrgDepartmentRows, listOrgMemberRows, patchOrgDepartmentRow, patchOrgMemberRow, repointOrgSuperiors,
   type OrgDepartmentRow, type OrgMemberPatch, type OrgMemberRow,
 } from "./org-db.ts";
-import { createOrgChecks, OrgError, type OrgEnv } from "./org-checks.ts";
+import { createOrgChecks, OrgError, type OrgEnv, type OrgProject } from "./org-checks.ts";
 import { isOrgEnabled } from "./org-settings.ts";
 
 export { OrgError, type OrgEnv, type OrgProject } from "./org-checks.ts";
@@ -117,6 +117,25 @@ export function createOrgService(env: OrgEnv = realEnv) {
 
   return {
     nameForKey,
+
+    /**
+     * Whether a new agent with these details would be accepted, before a chat is created for it:
+     * the same title, icon, headcount, superior and department checks `addMember` makes, which
+     * return the project. A chat created and then refused would be an orphan nobody asked for.
+     */
+    checkNewAgent(input: Pick<AddMemberInput, "project" | "title" | "icon" | "superiorSessionId" | "departmentId">): OrgProject {
+      requireEnabled();
+      const target = project(input.project);
+      title(input.title);
+      icon(input.icon);
+      if (countActiveOrgMembers(target.key) >= ORG_MAX_MEMBERS_PER_PROJECT) {
+        throw new OrgError(`${target.name} already has ${ORG_MAX_MEMBERS_PER_PROJECT} agents`, 409);
+      }
+      // The chat does not exist yet, so nothing can be its own superior or sit below it.
+      checkSuperior("", target.key, input.superiorSessionId, false);
+      checkDepartment(target.key, input.departmentId);
+      return target;
+    },
 
     addMember(input: AddMemberInput): OrgMemberRow {
       requireEnabled();

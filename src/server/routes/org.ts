@@ -7,6 +7,7 @@ import { setOrgEnabled } from "../../services/org/org-settings.ts";
 import { announceOrgChanged } from "../../services/org/org-announce.ts";
 import { readJsonObject as readBody } from "./assistant-manager-route-helpers.ts";
 import { providerRegistry } from "../../providers/registry.ts";
+import { createOrgAgent } from "../../services/org/org-create-agent.ts";
 
 /**
  * The agent org chart (`/api/org…`), behind PPM's auth. `GET /` is the whole chart (or one
@@ -77,6 +78,39 @@ orgRoutes.post("/members", async (c) => {
       createdBy: { kind: "user" },
     });
     return c.json(ok({ member }), 201);
+  } catch (e) {
+    const f = failure(e);
+    return c.json(err(f.message), f.status);
+  }
+});
+
+/**
+ * A new chat that is an agent from its first moment: `{ project, providerId, title, icon?,
+ * superiorSessionId?, departmentId?, firstMessage? }`. The same checks as `POST /members` run
+ * before any chat exists; the first message, when given, is sent as the user's own and its outcome
+ * is reported without failing the request (the agent exists either way).
+ */
+orgRoutes.post("/agents", async (c) => {
+  const body = await readBody(c);
+  if (!body) return c.json(err("A JSON object is required"), 400);
+  if (typeof body.project !== "string" || !body.project) return c.json(err("project is required"), 400);
+  if (typeof body.providerId !== "string" || !body.providerId) return c.json(err("providerId is required"), 400);
+  const superior = optionalId(body, "superiorSessionId");
+  const department = optionalId(body, "departmentId");
+  if (!superior.ok) return c.json(err("superiorSessionId is not a session id"), 400);
+  if (!department.ok) return c.json(err("departmentId is not an id"), 400);
+  if (body.firstMessage !== undefined && typeof body.firstMessage !== "string") return c.json(err("firstMessage must be text"), 400);
+  try {
+    const made = await createOrgAgent({
+      project: body.project,
+      providerId: body.providerId,
+      title: body.title,
+      icon: body.icon,
+      superiorSessionId: superior.value,
+      departmentId: department.value,
+      firstMessage: body.firstMessage as string | undefined,
+    });
+    return c.json(ok(made), 201);
   } catch (e) {
     const f = failure(e);
     return c.json(err(f.message), f.status);
