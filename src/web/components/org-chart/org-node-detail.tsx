@@ -7,7 +7,7 @@
 import type { ReactNode } from "react";
 import { Archive, CalendarClock, ExternalLink, ListTodo, Pencil, ScrollText, Trash2, Undo2, UserPlus } from "@/lib/icons";
 import { cn } from "@/lib/utils";
-import { PRIMARY_BUTTON, TEXT_BUTTON } from "@/components/schedules/schedules-ui";
+import { ICON_BUTTON, PRIMARY_BUTTON, TEXT_BUTTON } from "@/components/schedules/schedules-ui";
 import type { OrgNode, OrgTreeModel } from "@/lib/org/org-tree";
 import type { OrgDialog } from "./org-dialog-types";
 import { KindBadge, OrgAvatar, StateLine } from "./org-node-parts";
@@ -24,8 +24,9 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-const LinkButton = ({ children, onClick, label }: { children: ReactNode; onClick: () => void; label?: string }) => (
-  <button type="button" aria-label={label} onClick={onClick} className="cursor-pointer text-[11.5px] text-primary hover:underline">{children}</button>
+/** A small icon button (24px, 22px on a phone) that opens the form changing one field. */
+const ChangeButton = ({ onClick, label }: { onClick: () => void; label: string }) => (
+  <button type="button" aria-label={label} title={label} onClick={onClick} className={ICON_BUTTON}><Pencil /></button>
 );
 
 /** Who made the node: the user, the Assistant or a chat; for a plain chat, who started it. */
@@ -72,18 +73,18 @@ export function OrgNodeDetail({ node, model, actions, onDialog, onSelect }: {
         {node.kind !== "assistant" && (
           <Row label={node.kind === "chat" ? "Started by" : "Reports to"}>
             <span className="truncate">{parent?.name ?? "PPM Assistant"}</span>
-            {(isAgent || (node.kind === "manager" && member)) && !node.archived && <LinkButton label="Change superior" onClick={() => onDialog({ kind: "superior", id: node.id })}>Change</LinkButton>}
+            {(isAgent || (node.kind === "manager" && member)) && !node.archived && <ChangeButton label="Change superior" onClick={() => onDialog({ kind: "superior", id: node.id })} />}
           </Row>
         )}
         {(isAgent || member) && (
           <Row label="Department">
             <span className="truncate">{dept?.name ?? "None"}</span>
-            {isAgent && !node.archived && <LinkButton label="Change department" onClick={() => onDialog({ kind: "department", id: node.id })}>Change</LinkButton>}
+            {isAgent && !node.archived && <ChangeButton label="Change department" onClick={() => onDialog({ kind: "department", id: node.id })} />}
           </Row>
         )}
         <Row label="Current task">
           {node.currentTask ? (
-            <button type="button" onClick={() => actions.openTask(node)} className="inline-flex min-w-0 cursor-pointer items-center gap-1 text-left hover:underline">
+            <button type="button" data-tap-area="" onClick={() => actions.openTask(node)} className="inline-flex min-w-0 cursor-pointer items-center gap-1 text-left hover:underline">
               <ListTodo aria-hidden className="size-3.5 shrink-0 text-text-3" />
               <span className="shrink-0 text-primary">{node.currentTask.ref}</span>
               <span className="truncate">{node.currentTask.title}</span>
@@ -101,7 +102,7 @@ export function OrgNodeDetail({ node, model, actions, onDialog, onSelect }: {
           <h4 className={cn(LABEL, "mb-1")}>Chats it started · {node.chats.length + node.moreChats}</h4>
           <div className="flex flex-col gap-0.5">
             {node.chats.map((c) => (
-              <button key={c.id} type="button" onClick={() => onSelect(c.id)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs hover:bg-surface-hover">
+              <button key={c.id} type="button" data-tap-area="" onClick={() => onSelect(c.id)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs hover:bg-surface-hover">
                 <OrgAvatar node={c} size="sm" /><span className="min-w-0 flex-1 truncate">{c.name}</span><StateLine node={c} />
               </button>
             ))}
@@ -122,7 +123,7 @@ export function OrgNodeDetail({ node, model, actions, onDialog, onSelect }: {
         )}
         {node.kind === "chat" && project && (
           <button type="button" className={TEXT_BUTTON} data-org-action="turn-into-agent"
-            onClick={() => onDialog({ kind: "add", project, sessionId: node.id, superiorSessionId: node.parentId ?? undefined })}>
+            onClick={() => onDialog({ kind: "add", project, sessionId: node.id, superiorSessionId: node.parentId ?? undefined, title: node.name, providerId: node.providerId ?? undefined })}>
             <UserPlus />Turn into agent
           </button>
         )}

@@ -21,7 +21,8 @@ import { OrgIconPicker } from "./org-icon-picker";
 import { DepartmentField, SuperiorField } from "./org-reporting-fields";
 import { Field, FIELD_AREA, FIELD_CONTROL, OrgSheet, OrgSheetFooter } from "./org-sheet";
 
-export interface AddAgentSeed { project?: string; sessionId?: string; superiorSessionId?: string }
+/** What the form starts with. `title` and `providerId` describe the chat when it is not in the loaded session list. */
+export interface AddAgentSeed { project?: string; sessionId?: string; superiorSessionId?: string; title?: string; providerId?: string }
 
 export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
   model: OrgTreeModel;
@@ -54,7 +55,7 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
   const chosen = sessions.find((s) => s.id === chatId);
   const [providers, setProviders] = useState<ChatProviderInfo[]>([]);
   const [providerId, setProviderId] = useState("");
-  const [title, setTitle] = useState("");
+  const [title, setTitle] = useState(() => seed.title?.trim().slice(0, ORG_TITLE_MAX) ?? "");
   const [titleTouched, setTitleTouched] = useState(false);
   const [icon, setIcon] = useState<OrgIcon>(ORG_DEFAULT_ICON);
   const [superior, setSuperior] = useState<string | null>(seed.superiorSessionId ?? null);
@@ -89,7 +90,7 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
     try {
       const common = { project, title: title.trim(), icon, superiorSessionId: superior, departmentId: department };
       if (source === "existing") {
-        await addOrgMember({ ...common, sessionId: chatId, providerId: chosen?.providerId });
+        await addOrgMember({ ...common, sessionId: chatId, providerId: chosen?.providerId ?? seed.providerId });
       } else {
         const made = await createOrgAgent({ ...common, providerId, ...(firstMessage.trim() ? { firstMessage: firstMessage.trim() } : {}) });
         if (made.firstMessage && !made.firstMessage.sent) toast.warning(`The agent was created, but its first message was not sent: ${made.firstMessage.error ?? "unknown reason"}`);
@@ -126,7 +127,7 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
           <Field label="Which chat" htmlFor="org-chat">
             <select id="org-chat" data-org-field="chat" className={FIELD_CONTROL} value={chatId} disabled={!!seed.sessionId} onChange={(e) => setChatId(e.target.value)}>
               {!chatId && <option value="">Choose a chat…</option>}
-              {seed.sessionId && !chosen && <option value={seed.sessionId}>This chat</option>}
+              {seed.sessionId && !chosen && <option value={seed.sessionId}>{seed.title || "This chat"}</option>}
               {candidates.map((s) => <option key={s.id} value={s.id}>{s.title || "Untitled"}</option>)}
               {chosen && !candidates.some((s) => s.id === chosen.id) && <option value={chosen.id}>{chosen.title || "Untitled"}</option>}
             </select>

@@ -96,7 +96,7 @@ export function SessionContextMenu({
             </ContextMenuItem>
           )}
           {canJoinTeam && (
-            <ContextMenuItem onClick={() => openOrgChart({ addAgent: { project: projectName, sessionId: session.id } })}>
+            <ContextMenuItem onClick={() => openOrgChart({ addAgent: { project: projectName, sessionId: session.id, title: session.title, providerId: session.providerId } })}>
               <UserPlus className="size-3.5 mr-2" />
               Turn into agent
             </ContextMenuItem>
