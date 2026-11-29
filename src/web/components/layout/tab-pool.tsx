@@ -59,6 +59,7 @@ export const TAB_COMPONENTS: Record<TabType, PreloadableComponent<{ metadata?: R
   "web-preview": lazyWithPreload(() => import("@/components/web-preview/web-preview-tab").then((m) => ({ default: m.WebPreviewTab }))),
   logs: lazyWithPreload(() => import("@/components/logs/logs-tab").then((m) => ({ default: m.LogsTab }))),
   schedules: lazyWithPreload(() => import("@/components/schedules/schedules-tab").then((m) => ({ default: m.SchedulesTab }))),
+  "org-chart": lazyWithPreload(() => import("@/components/org-chart/org-chart-tab").then((m) => ({ default: m.OrgChartTab }))),
   assistant: lazyWithPreload(() => import("@/components/assistant/assistant-tab").then((m) => ({ default: m.AssistantTab }))),
   task: lazyWithPreload(() => import("@/components/ppm-tasks/task-tab").then((m) => ({ default: m.TaskTab }))),
   "org-rules": lazyWithPreload(() => import("@/components/org-rules/org-rules-tab").then((m) => ({ default: m.OrgRulesTab }))),

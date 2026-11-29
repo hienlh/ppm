@@ -237,6 +237,7 @@ export function useGlobalEvents(enabled: boolean, projectName?: string): void {
         || type.startsWith("logs:")
         || type.startsWith("assistant:")
         || type.startsWith("schedules:")
+        || type.startsWith("org:")
         || type.startsWith("tasks:")
         || type.startsWith("feature-intros:")
         || type.startsWith("approvals:")

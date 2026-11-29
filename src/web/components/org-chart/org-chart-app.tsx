@@ -1,0 +1,154 @@
+/**
+ * The agent team chart. In a window (desktop) it is a tree on a pan-and-zoom canvas with the
+ * selected node's detail beside it; on a phone (the `org-chart` tab) it is one level of the tree at
+ * a time with the detail in a bottom sheet. Both read the same store, which re-reads `/api/org` on
+ * every `org:changed`, so a change from anywhere shows without a refresh.
+ */
+import { useEffect, useMemo, useState } from "react";
+import { Users } from "@/lib/icons";
+import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
+import { PRIMARY_BUTTON } from "@/components/schedules/schedules-ui";
+import { api } from "@/lib/api-client";
+import { buildOrgTree, countTree, projectChips } from "@/lib/org/org-tree";
+import { useOrgFeed, useOrgStore } from "@/stores/org-store";
+import { OrgAddAgentDialog } from "./org-add-agent-dialog";
+import { OrgChartToolbar } from "./org-chart-toolbar";
+import type { OrgDialog } from "./org-dialog-types";
+import { OrgDepartmentsDialog } from "./org-departments-dialog";
+import { OrgMemberDialog } from "./org-member-dialogs";
+import { OrgNodeDetail } from "./org-node-detail";
+import { OrgPhoneLevels } from "./org-phone-levels";
+import { OrgTreeCanvas } from "./org-tree-canvas";
+import { ORG_CHART_REQUEST_EVENT, takeOrgChartRequest } from "./open-org-chart";
+import { useOrgActions } from "./use-org-actions";
+
+const PROJECT_KEY = "ppm:org-chart-project";
+
+function savedProject(): string | null {
+  try { return localStorage.getItem(PROJECT_KEY) || null; } catch { return null; }
+}
+
+function Notice({ icon, children }: { icon?: boolean; children: React.ReactNode }) {
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center gap-2 p-10 text-center text-xs text-text-3">
+      {icon && <Users className="size-8 opacity-50" />}
+      {children}
+    </div>
+  );
+}
+
+export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
+  useOrgFeed();
+  const view = useOrgStore((s) => s.view);
+  const error = useOrgStore((s) => s.error);
+  const actions = useOrgActions();
+  const phone = mode === "phone";
+
+  const [project, setProject] = useState<string | null>(savedProject);
+  const [showChats, setShowChats] = useState(!phone);
+  const [showArchived, setShowArchived] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [path, setPath] = useState<string[]>([]);
+  const [dialog, setDialog] = useState<OrgDialog | null>(null);
+  const [enabling, setEnabling] = useState(false);
+
+  // Something asked for while the chart was closed ("Turn into agent" in a chat's menu).
+  useEffect(() => {
+    const take = () => {
+      const request = takeOrgChartRequest();
+      if (request?.select) setSelectedId(request.select);
+      if (request?.addAgent) setDialog({ kind: "add", ...request.addAgent });
+    };
+    take();
+    window.addEventListener(ORG_CHART_REQUEST_EVENT, take);
+    return () => window.removeEventListener(ORG_CHART_REQUEST_EVENT, take);
+  }, []);
+
+  const full = useMemo(() => (view ? buildOrgTree(view, { showArchived }) : null), [view, showArchived]);
+  // A project that no longer has anything on the chart reads as "all", rather than as an empty page.
+  const effectiveProject = project && view?.projects.some((p) => p.name === project) ? project : null;
+  const shown = useMemo(
+    () => (view && full ? (effectiveProject ? buildOrgTree(view, { project: effectiveProject, showArchived }) : full) : null),
+    [view, full, effectiveProject, showArchived],
+  );
+  const agentIds = useMemo(() => new Set(view?.projects.flatMap((p) => p.members.map((m) => m.sessionId)) ?? []), [view]);
+  const selected = selectedId && shown ? shown.nodes.get(selectedId) ?? null : null;
+
+  const chooseProject = (name: string | null) => {
+    setProject(name);
+    setPath([]);
+    setSelectedId(null);
+    try { if (name) localStorage.setItem(PROJECT_KEY, name); else localStorage.removeItem(PROJECT_KEY); } catch { /* storage blocked */ }
+  };
+  const turnOn = async () => {
+    setEnabling(true);
+    try { await api.put("/api/org/settings", { enabled: true }); } catch { /* the notice stays; the toggle may be refused */ } finally { setEnabling(false); }
+  };
+
+  const body = (() => {
+    if (error && !view) return <Notice><span className="text-error-ink">{error}</span></Notice>;
+    if (!view || !full || !shown) return <Notice>Loading…</Notice>;
+    if (!view.enabled) {
+      return (
+        <Notice icon>
+          The agent team is turned off.
+          <button type="button" className={PRIMARY_BUTTON} disabled={enabling} data-org-action="turn-on" onClick={() => void turnOn()}>Turn on</button>
+        </Notice>
+      );
+    }
+    if (phone) {
+      return (
+        <OrgPhoneLevels model={shown} path={path} onPath={setPath} showChats={showChats} onShowChats={setShowChats}
+          onDetail={setSelectedId} onDialog={setDialog} actions={actions} />
+      );
+    }
+    return (
+      <div className="flex min-h-0 flex-1 border-t border-border">
+        <OrgTreeCanvas model={shown} showChats={showChats} selectedId={selectedId} onSelect={setSelectedId}
+          fitKey={`${effectiveProject ?? "*"}|${showArchived}|${showChats}`} />
+        {selected && (
+          <aside data-org-panel="" className="w-[340px] shrink-0 overflow-y-auto border-l border-border bg-bg p-3.5">
+            <OrgNodeDetail key={selected.id} node={selected} model={full} actions={actions} onDialog={setDialog} onSelect={setSelectedId} />
+          </aside>
+        )}
+      </div>
+    );
+  })();
+
+  const dialogs = view && full && (
+    <>
+      {dialog?.kind === "add" && <OrgAddAgentDialog model={full} agentIds={agentIds} seed={dialog} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "departments" && <OrgDepartmentsDialog model={full} project={dialog.project} onClose={() => setDialog(null)} />}
+      {dialog && ["profile", "superior", "department", "remove"].includes(dialog.kind) && (
+        <OrgMemberDialog dialog={dialog as Extract<OrgDialog, { kind: "profile" | "superior" | "department" | "remove" }>} model={full} onClose={() => setDialog(null)} />
+      )}
+    </>
+  );
+
+  return (
+    <div data-org-chart={mode} className="@container flex h-full min-h-0 flex-col bg-background text-foreground">
+      {view?.enabled && shown && (
+        <OrgChartToolbar
+          phone={phone}
+          projects={projectChips(view)}
+          project={effectiveProject}
+          onProject={chooseProject}
+          showChats={showChats}
+          onShowChats={setShowChats}
+          showArchived={showArchived}
+          onShowArchived={setShowArchived}
+          counts={countTree(shown)}
+          onAdd={() => setDialog({ kind: "add", project: effectiveProject ?? undefined })}
+          onDepartments={() => setDialog({ kind: "departments", project: effectiveProject ?? view.projects[0]?.name ?? "" })}
+        />
+      )}
+      {body}
+      {phone && full && (
+        <BottomSheet open={!!selected} onClose={() => setSelectedId(null)} className="max-h-[85vh] overflow-y-auto">
+          {selected && <div className="px-3 pb-4"><OrgNodeDetail key={selected.id} node={selected} model={full} actions={actions} onDialog={(d) => { setSelectedId(null); setDialog(d); }} onSelect={setSelectedId} /></div>}
+        </BottomSheet>
+      )}
+      {dialogs}
+    </div>
+  );
+}

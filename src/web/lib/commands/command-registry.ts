@@ -54,7 +54,7 @@ export interface AppCommand {
 }
 
 /** The hooks that publish commands, in the order their commands are listed. */
-export const COMMAND_SOURCES = ["design", "db"] as const;
+export const COMMAND_SOURCES = ["design", "db", "org"] as const;
 export type CommandSource = (typeof COMMAND_SOURCES)[number];
 export type CommandSourceLists = Partial<Record<CommandSource, readonly AppCommand[]>>;
 

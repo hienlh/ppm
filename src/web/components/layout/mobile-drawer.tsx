@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, lazy, Suspense } from "react";
-import { X, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Settings, Smartphone, CalendarClock } from "@/lib/icons";
+import { X, Cloud, FolderTree, Globe, MonitorSmartphone, ScrollText, Settings, Smartphone, CalendarClock, Users } from "@/lib/icons";
 import { AssistantBotIcon } from "@/components/assistant/assistant-bot-icon";
 import { openAssistant } from "@/components/assistant/open-assistant";
 import { useAssistantWaitingTotal } from "@/stores/assistant-waiting-store";
@@ -22,6 +22,8 @@ import { resolveTabOrder } from "@/lib/sidebar-tabs/resolve-tab-order";
 import { MobileDrawerTabBar } from "@/components/layout/mobile-drawer-tab-bar";
 import { openLogs } from "@/components/logs/open-logs";
 import { openSchedules } from "@/components/schedules/open-schedules";
+import { openOrgChart } from "@/components/org-chart/open-org-chart";
+import { useOrgEnabled, useOrgNeeds } from "@/stores/org-store";
 import { useSchedulesRailSummary } from "@/stores/schedules-overview-store";
 import { useLogsBadgeCount } from "@/components/logs/use-logs-badge";
 import { UpgradeButton } from "@/components/layout/upgrade-button";
@@ -166,6 +168,8 @@ export function MobileDrawer({ isOpen, onClose, initialTab }: MobileDrawerProps)
   const assistantWaiting = useAssistantWaitingTotal();
   // Read only while the drawer is open: the feed polls, and a closed drawer shows nothing.
   const schedules = useSchedulesRailSummary(isOpen && !minimalMode);
+  const orgEnabled = useOrgEnabled();
+  const orgNeeds = useOrgNeeds();
 
   // Built as a list so the row's column count can follow the tile count. With a fixed column
   // count an optional tile (Remote, only on a capable host) pushes the last tile onto a second
@@ -187,6 +191,8 @@ export function MobileDrawer({ isOpen, onClose, initialTab }: MobileDrawerProps)
     { icon: Settings, label: "Settings", onClick: () => { onClose(); openSettings(); } },
     // The Assistant as a full-screen tab; the red count is what waits on the user.
     { icon: AssistantBotIcon, label: "Assistant", badge: "assistant", alert: assistantWaiting, alertLabel: "waiting", onClick: () => { onClose(); openAssistant(); } },
+    // The agent team, one level at a time, while the feature is on.
+    ...(orgEnabled ? [{ icon: Users, label: "Team", testId: "org-chart", alert: orgNeeds, alertLabel: "waiting", onClick: () => { onClose(); openOrgChart(); } }] : []),
     // Every schedule of every project, as a full-screen tab.
     { icon: CalendarClock, label: "Schedules", testId: "schedules", count: schedules.upcoming, dot: schedules.attention > 0, onClick: () => { onClose(); openSchedules(); } },
     // Replaces Report Bug: a report is now made from the lines it is about.

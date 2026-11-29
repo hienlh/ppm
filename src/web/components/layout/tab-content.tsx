@@ -149,6 +149,11 @@ const TAB_COMPONENTS: Record<TabType, React.LazyExoticComponent<React.ComponentT
       default: m.SchedulesTab,
     })),
   ),
+  "org-chart": lazy(() =>
+    import("@/components/org-chart/org-chart-tab").then((m) => ({
+      default: m.OrgChartTab,
+    })),
+  ),
   assistant: lazy(() =>
     import("@/components/assistant/assistant-tab").then((m) => ({
       default: m.AssistantTab,
