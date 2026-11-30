@@ -109,6 +109,21 @@ describe("create_session from the Assistant", () => {
     expect(w.deliveries[0]!.projectPath).toBe(PROJECT_PATH);
   });
 
+  it("starts its new chat in Bypass in a project the user allowed Bypass for, unless the project names a mode", async () => {
+    const bypass = world({ answers: ["allow_once"], providerDefaultMode: "acceptEdits", bypassAllowed: true });
+    await createSessionTool(bypass.env, bypass.caller, { title: "Audit", task: "x", project: "app" }, signal());
+    expect(bypass.deliveries[0]!.permissionMode).toBe("bypassPermissions");
+    expect(bypass.asked[0]).toMatchObject({ permissionMode: "bypassPermissions", modeSource: "project-default" });
+
+    const named = world({ answers: ["allow_once"], providerDefaultMode: "acceptEdits", bypassAllowed: true, projectDefaultMode: "acceptEdits" });
+    await createSessionTool(named.env, named.caller, { title: "Audit", task: "x", project: "app" }, signal());
+    expect(named.deliveries[0]!.permissionMode).toBe("acceptEdits");
+
+    const plain = world({ answers: ["allow_once"], providerDefaultMode: "acceptEdits" });
+    await createSessionTool(plain.env, plain.caller, { title: "Audit", task: "x", project: "app" }, signal());
+    expect(plain.deliveries[0]!.permissionMode).toBe("acceptEdits");
+  });
+
   it("requires a registered project other than the Assistant's own, before asking", async () => {
     const w = world({ answers: ["allow_once"] });
     for (const project of [undefined, "", "nope", "__assistant__"]) {

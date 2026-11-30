@@ -73,6 +73,7 @@ export function fakeEnv(opts: {
   let nextId = 1;
   let nextMessage = 1;
 
+  const askedAt = new Map<string, number>();
   const waits = createCollabWaits({
     canonical: (id) => id,
     isIdle: (id) => (sessions[id]?.live?.phase ?? "idle") === "idle",
@@ -149,6 +150,11 @@ export function fakeEnv(opts: {
       escalationAllowed: (a, b, mode) => {
         const rank = allowEscalation.get(`${a}>${b}`);
         return rank !== undefined && permissionRank(mode) <= rank;
+      },
+      noteAsked: (a, b) => { askedAt.set(`${a}>${b}`, Date.now()); },
+      askedWithin: (a, b, ms) => {
+        const at = askedAt.get(`${a}>${b}`);
+        return at !== undefined && Date.now() - at <= ms;
       },
     },
     isAssistantSession: (id) => (opts.assistants ?? []).includes(id),

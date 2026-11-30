@@ -120,6 +120,48 @@ describe("send_to_session", () => {
     expect(unknown.deliveries).toHaveLength(0);
   });
 
+  it("sends a report back to the session that created it with no card, though that session has more rights", async () => {
+    const w = world({ mode: "bypassPermissions" }, { answers: ["deny"] }, { mode: "acceptEdits", parent: B });
+    const body = JSON.parse(textOf(await sendToSessionTool(w.env, w.caller, { session_id: B, message: "done: 3 fixes" }, signal())));
+    expect(body.delivered).toBe("started");
+    expect(w.asked).toEqual([]);
+    expect(w.deliveries.map((d) => d.body)).toEqual(["done: 3 fixes"]);
+  });
+
+  it("answers a higher session that handed it a message, or is waiting on it, with no card", async () => {
+    // The manager (B, Bypass) messaged the chat (A, Smart) first: A's answer back is a reply.
+    const asked = world({ mode: "bypassPermissions" }, { answers: ["deny"] }, { mode: "acceptEdits" });
+    asked.env.pairs.noteAsked(B, A);
+    await sendToSessionTool(asked.env, asked.caller, { session_id: B, message: "the channel was the PSDA form" }, signal());
+    expect(asked.asked).toEqual([]);
+    expect(asked.deliveries).toHaveLength(1);
+
+    // B called with wait: true and waits on A.
+    const waiting = world({ mode: "bypassPermissions" }, { answers: ["deny"] }, { mode: "acceptEdits" });
+    const begun = waiting.env.waits.begin({ waiter: B, target: A, timeoutMs: 60_000 });
+    if (!begun.ok) throw new Error(begun.message);
+    const reply = await sendToSessionTool(waiting.env, waiting.caller, { session_id: B, message: "answer" }, signal());
+    expect(reply.isError).toBeFalsy();
+    expect(waiting.asked).toEqual([]);
+  });
+
+  it("still asks before handing new work to an unrelated session with more rights", async () => {
+    const w = world({ mode: "bypassPermissions" }, { answers: ["deny"] }, { mode: "acceptEdits" });
+    // Only B asking A counts: A having messaged B before does not make A's next message a reply.
+    w.env.pairs.noteAsked(A, B);
+    const refused = await sendToSessionTool(w.env, w.caller, { session_id: B, message: "run the release" }, signal());
+    expect(refused.isError).toBe(true);
+    expect(w.asked[0]).toMatchObject({ kind: "escalation", targetMode: "bypassPermissions" });
+    expect(w.deliveries).toHaveLength(0);
+  });
+
+  it("remembers who handed whom a message, so the answer back is a reply", async () => {
+    const w = world({ mode: "acceptEdits" }, {}, { mode: "bypassPermissions" });
+    await sendToSessionTool(w.env, w.caller, { session_id: B, message: "look into ROS" }, signal());
+    expect(w.env.pairs.askedWithin(A, B, 60_000)).toBe(true);
+    expect(w.env.pairs.askedWithin(B, A, 60_000)).toBe(false);
+  });
+
   it("asks again once the allowed target switches to a mode with more rights than when it was allowed", async () => {
     const w = world({ mode: "acceptEdits" }, { answers: ["allow_session", "deny"] }, { mode: "plan" });
     await sendToSessionTool(w.env, w.caller, { session_id: B, message: "one" }, signal());

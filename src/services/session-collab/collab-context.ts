@@ -108,6 +108,10 @@ export interface CollabEnv extends AssistantCollabHooks {
     setAllowEscalation(sender: string, target: string, targetMode: string | null): void;
     /** Allowed, and the target runs no more permissively now than when it was allowed. */
     escalationAllowed(sender: string, target: string, targetMode: string | null): boolean;
+    /** `from` handed `to` a message just now. */
+    noteAsked(from: string, to: string): void;
+    /** Whether `from` handed `to` a message within the last `withinMs`. */
+    askedWithin(from: string, to: string, withinMs: number): boolean;
   };
   approve(sessionId: string, input: SessionCollabApprovalInput, signal?: AbortSignal): Promise<CollabApprovalOutcome>;
   waits: CollabWaits;

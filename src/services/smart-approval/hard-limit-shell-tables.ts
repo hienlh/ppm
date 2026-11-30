@@ -9,6 +9,13 @@ export const MAIL_PROGRAMS = new Set(["sendmail", "mail", "mailx", "mutt", "msmt
 // Bounded by letters only: `slack_api.py` and `send-message` still name them.
 export const MESSAGE_WORDS = /(?<![a-z])(slack|telegram|discord|whatsapp|zalo|teams|gmail|email|e-mail|sms|messenger)(?![a-z])/i;
 export const SEND_WORDS = /(?<![a-z])(send|post|reply|message|comment|chat|notify|dm)(?![a-z])/i;
+/**
+ * Inline code (`python -c "…"`, `node -e "…"`) names its data as well as its actions, so words like
+ * `reply_count` or `auto_send_count` say nothing; there a message needs a call that sends one.
+ */
+export const SEND_API = /postMessage|sendMessage|send_message|post_message|chat\.post|chat_post|\.send\(|smtplib|sendmail|requests\.post|httpx\.post|urlopen\([^)]*data=|method\s*[:=]\s*["']POST/i;
+/** The flag after which an interpreter takes code rather than a script file. */
+export const INLINE_CODE_FLAG = /^(-c|-e|--eval|-p|--print|-r)$/;
 export const SCRIPT_RUNNERS = /^(python3?|py|node|bun|deno|ruby|php|perl|curl|wget|https?|xh|pwsh|powershell|bash|sh|.+\.(py|js|ts|sh|rb|ps1))$/;
 /** A test run names its test files (`telegram-send.test.ts`), which says nothing about sending. */
 export const TEST_RUNNERS = /^(test|jest|vitest|pytest|mocha|ava|tap|playwright)$/;

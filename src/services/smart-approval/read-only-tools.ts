@@ -18,6 +18,9 @@ export const READ_ONLY_BUILTINS: ReadonlySet<string> = new Set([
   "Read", "Glob", "Grep", "LS", "NotebookRead", "WebSearch", "WebFetch", "ToolSearch",
   "TodoWrite", "TodoRead", "BashOutput", "TaskOutput", "ListMcpResourcesTool", "ReadMcpResourceTool",
   "Agent", "Task", "Skill", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet",
+  // A message to one of the chat's own agents (an agent team): it reaches an AI of this session,
+  // never a person, and that agent's own calls are checked like any other.
+  "SendMessage",
 ]);
 
 /** Playwright MCP tools that look at the page without acting on it. */

@@ -7,7 +7,9 @@
  *   sessions have talked;
  * - the sessions the user allowed to create sessions without asking;
  * - the sender → target pairs the user allowed to message a more permissive session, each with
- *   how permissive the target was then.
+ *   how permissive the target was then;
+ * - who last handed whom a message (`noteAsked`), so the answer back needs no card for being sent
+ *   to a more permissive session: it is a reply, not new work.
  *
  * Held in memory and written, debounced and atomically, to `<ppm dir>/session-collab/pairs.json` —
  * all but the escalation allowances, which last only until PPM restarts: the user read one
@@ -44,6 +46,8 @@ interface SidecarFile {
   version: 1;
   pairs: Record<string, PairState>;
   allowCreate: string[];
+  /** "from>to" → epoch ms `from` last handed `to` a message. Optional: older files have none. */
+  asked?: Record<string, number>;
 }
 
 const sidecarPath = (): string => join(getPpmDir(), "session-collab", "pairs.json");
@@ -57,6 +61,8 @@ class PairCounter {
   private allowCreate = new Set<string>();
   /** Sender → target allowances, each with the target's permission rank when it was allowed. */
   private allowEscalation = new Map<string, number>();
+  /** "from>to" → when `from` last handed `to` a message; oldest first. */
+  private asked = new Map<string, number>();
   private loaded = false;
   private writeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -193,6 +199,26 @@ class PairCounter {
     return false;
   }
 
+  /** `fromId` handed `toId` a message just now: `toId`'s answer back is a reply (see `askedWithin`). */
+  noteAsked(fromId: string, toId: string): void {
+    this.load();
+    const from = canonical(fromId);
+    const to = canonical(toId);
+    if (from === to || !SESSION_ID_RE.test(from) || !SESSION_ID_RE.test(to)) return;
+    const key = escalationKey(from, to);
+    this.asked.delete(key);
+    this.asked.set(key, Date.now());
+    while (this.asked.size > MAX_FLAGS) this.asked.delete(this.asked.keys().next().value!);
+    this.schedule();
+  }
+
+  /** Whether `fromId` handed `toId` a message within the last `withinMs`. */
+  askedWithin(fromId: string, toId: string, withinMs: number): boolean {
+    this.load();
+    const at = this.asked.get(escalationKey(canonical(fromId), canonical(toId)));
+    return at !== undefined && Date.now() - at <= withinMs;
+  }
+
   /** A provider renamed a session: what was recorded under the old id follows it. */
   renameSession(oldId: string, newId: string): void {
     this.load();
@@ -212,6 +238,9 @@ class PairCounter {
     for (const key of [...this.allowEscalation.keys()]) {
       if (key.split(">").includes(id)) this.allowEscalation.delete(key);
     }
+    for (const key of [...this.asked.keys()]) {
+      if (key.split(">").includes(id)) { this.asked.delete(key); changed = true; }
+    }
     if (changed) this.schedule();
   }
 
@@ -227,6 +256,7 @@ class PairCounter {
         version: 1,
         pairs: Object.fromEntries(this.pairs),
         allowCreate: [...this.allowCreate],
+        asked: Object.fromEntries(this.asked),
       };
       const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
       writeFileSync(tmp, JSON.stringify(file), { mode: 0o600 });
@@ -243,6 +273,7 @@ class PairCounter {
     this.pairs.clear();
     this.allowCreate.clear();
     this.allowEscalation.clear();
+    this.asked.clear();
     this.loaded = false;
   }
 
@@ -292,6 +323,15 @@ class PairCounter {
       escalation.set(key, Math.min(rank, escalation.get(key) ?? rank));
     }
     if (create.size !== this.allowCreate.size || [...create].some((id) => !this.allowCreate.has(id))) moved = true;
+    const asked = new Map<string, number>();
+    for (const [k, at] of this.asked) {
+      const [f, t] = k.split(">") as [string, string];
+      if (map(f) === map(t)) { moved = true; continue; }
+      const key = escalationKey(map(f), map(t));
+      if (key !== k) moved = true;
+      asked.set(key, Math.max(at, asked.get(key) ?? 0));
+    }
+    this.asked = asked;
     this.pairs = pairs;
     this.allowCreate = create;
     this.allowEscalation = escalation;
@@ -316,6 +356,11 @@ class PairCounter {
       for (const [key, p] of sorted) this.pairs.set(key, { auto: p.auto, extra: p.extra, lastAt: p.lastAt });
       for (const id of Array.isArray(raw.allowCreate) ? raw.allowCreate : []) {
         if (typeof id === "string" && SESSION_ID_RE.test(id)) this.allowCreate.add(id);
+      }
+      const asked = raw.asked && typeof raw.asked === "object" ? Object.entries(raw.asked) : [];
+      for (const [key, at] of asked.sort((x, y) => Number(x[1]) - Number(y[1]))) {
+        const ids = key.split(">");
+        if (ids.length === 2 && ids.every((id) => SESSION_ID_RE.test(id)) && isCount(at)) this.asked.set(key, at);
       }
       // Escalation allowances an older build wrote here are not read back: they end at a restart.
       // Sessions renamed while the file sat on disk are followed to their current ids.

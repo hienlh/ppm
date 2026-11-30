@@ -325,6 +325,26 @@ describe("create_session under a project's mode for new chats", () => {
     expect(w.asked).toHaveLength(1);
   });
 
+  it("starts a manager's new chat in Bypass once the user allowed Bypass for the project; an ordinary chat's keeps its creator's mode", async () => {
+    const make = (managers: string[]) => {
+      const fake = fakeEnv({
+        sessions: { [PARENT]: { providerId: "claude", projectPath: PROJECT_PATH, title: "Parent", mode: "acceptEdits" } },
+        managers, bypassAllowed: true, settings: { askBeforeCreate: false },
+      });
+      const caller = resolveCaller(fake.env, PARENT);
+      if (!caller.ok) throw new Error(caller.message);
+      return { ...fake, caller: caller.value };
+    };
+    const manager = make([PARENT]);
+    await createSessionTool(manager.env, manager.caller, { title: "t", task: "x" }, signal());
+    expect(manager.deliveries[0]!.permissionMode).toBe("bypassPermissions");
+    expect(manager.asked).toEqual([]);
+
+    const plain = make([]);
+    await createSessionTool(plain.env, plain.caller, { title: "t", task: "x" }, signal());
+    expect(plain.deliveries[0]!.permissionMode).toBe("acceptEdits");
+  });
+
   it("keeps today's behaviour when the project sets no mode", async () => {
     const w = world("acceptEdits", null);
     await createSessionTool(w.env, w.caller, { title: "t", task: "x" }, signal());

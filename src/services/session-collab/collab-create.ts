@@ -137,17 +137,25 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
     return textResult(`Sessions created by sessions may go ${settings.maxDepth} levels deep, and yours is already at that depth. Do the work yourself, or report back to the session that created yours.`, true);
   }
   // The Assistant's chat gets the mode a chat the user opens there gets; a session's, its own as the
-  // project's mode for new chats allows (`childPermissionMode`).
+  // project's mode for new chats allows (`childPermissionMode`). A project whose chats the user
+  // allowed into Bypass once counts as a Bypass project for the two creators that may already move
+  // any of its chats there without a card, the Assistant and the project's manager chat: their new
+  // chats start in Bypass unless the project names a mode for new chats. An ordinary chat's child
+  // never gets more from that approval than its creator has.
   const projectDefault = env.projectDefaultPermissionMode?.(project.path) ?? null;
   const configured = assistant ? env.providerDefaultPermissionMode(providerId) : null;
   const creatorMode = assistant ? null : effectivePermissionMode(env, caller.sessionId, caller.providerId);
   if (!assistant && !isChatPermissionMode(creatorMode)) {
     return textResult("PPM cannot tell which permission mode your session runs under, so it will not create a session that might get more rights than yours. The user can pick a mode for this chat and ask again.", true);
   }
+  const callerIsManager = !assistant && (env.managers?.() ?? [])
+    .some((m) => env.canonical(m.sessionId) === env.canonical(caller.sessionId) && m.projectPath === project.path);
+  const bypassProject = (assistant || callerIsManager) && env.projectBypassAllowed?.(project.path) === true;
+  const newChatMode = isChatPermissionMode(projectDefault) ? projectDefault : bypassProject ? "bypassPermissions" as const : null;
   const permissionMode: string = assistant
-    ? (isChatPermissionMode(projectDefault) ? projectDefault : isMode(configured) ? configured : "bypassPermissions")
-    : childPermissionMode(creatorMode as Parameters<typeof childPermissionMode>[0], isChatPermissionMode(projectDefault) ? projectDefault : null);
-  const assistantModeSource = isChatPermissionMode(projectDefault) ? "project-default" as const : "provider-default" as const;
+    ? (newChatMode ?? (isMode(configured) ? configured : "bypassPermissions"))
+    : childPermissionMode(creatorMode as Parameters<typeof childPermissionMode>[0], newChatMode);
+  const assistantModeSource = newChatMode ? "project-default" as const : "provider-default" as const;
   // The project's mode can give the child more than its creator has; a card shown says so.
   const moreRightsThanCreator = !assistant && creatorMode && isModeRaise(creatorMode, permissionMode) ? { creatorMode } : null;
   // Checked and reserved in one synchronous step: nothing may await between the two.
