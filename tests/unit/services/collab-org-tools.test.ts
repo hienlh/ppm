@@ -14,6 +14,7 @@ import { liveOrgRulesEnv, type OrgRulesEnv } from "../../../src/services/org-rul
 import { createRulesProposer } from "../../../src/services/org-rules/org-rules-propose.ts";
 import { readOrgRulesHistory, readOrgRulesRow } from "../../../src/services/org-rules/org-rules-store.ts";
 import { orgChangeEvents, type OrgChangeEvent } from "../../../src/services/org/org-change-events.ts";
+import { managerRulesEvents, type ManagerRulesEvent } from "../../../src/services/assistant-managers/manager-rules-events.ts";
 import type { RulesCheckAsk } from "../../../src/services/org-rules/org-rules-check.ts";
 import { createOrgCollabHooks } from "../../../src/services/session-collab/collab-org-hooks.ts";
 import { resolveCaller } from "../../../src/services/session-collab/collab-context.ts";
@@ -52,8 +53,10 @@ const rulesEnv: OrgRulesEnv = {
   mainAssistant: () => [...assistants][0] ?? null,
   isAssistantSession: (id) => assistants.has(id),
 };
+/** Settings → PPM Assistant's "AI rule changes wait for my approval"; the tests here start with it off. */
+let rulesWait = false;
 const hooks = createOrgCollabHooks({
-  org, rulesEnv, enabled: () => on,
+  org, rulesEnv, enabled: () => on, rulesWait: () => rulesWait,
   proposer: () => createRulesProposer({ env: rulesEnv, ask, checkTimeoutMs: 500, emit: () => {}, managed: () => null }),
 });
 
@@ -108,6 +111,7 @@ beforeEach(() => {
   assistants.clear();
   verdict = "other";
   notes = [];
+  rulesWait = false;
 });
 
 describe("the tools are listed for the card coverage and the AI", () => {
@@ -158,6 +162,32 @@ describe("create_session with a role", () => {
     expect(noteFact(notes[0], "Icon")).toEqual({ label: "Icon", from: null, to: "send" });
     expect(noteFact(notes[0], "Reports to")?.to).toBe("The project's manager chat");
     expect(noteFact(notes[0], "Runs on")?.to).toBe("Claude · Ask");
+  });
+
+  it("with every AI rule change waiting for the user, makes the agent at once but holds its first rules on a card", async () => {
+    rulesWait = true;
+    const pending: ManagerRulesEvent[] = [];
+    const off = managerRulesEvents.on((e) => pending.push(e));
+    try {
+      const w = world();
+      const lead = w.manager();
+      const out = await createSessionTool(w.env, w.callerOf(lead), {
+        title: "Mail", task: "Go.", role: { title: "Mail manager", rules: "- never send without asking" },
+      }, signal());
+      expect(w.asked).toHaveLength(0);
+      const result = JSON.parse(textOf(out)) as { sessionId: string };
+      expect(getOrgMemberRow([result.sessionId])?.title).toBe("Mail manager");
+      const row = readOrgRulesRow({ kind: "self", id: result.sessionId })!;
+      expect(row.accepted ?? "").toBe("");
+      expect(row.proposed).toBe("- never send without asking");
+      expect(pending).toEqual([expect.objectContaining({
+        type: "rules_layer_pending", reason: "approval_required", scope: { kind: "self", id: result.sessionId }, hash: row.pendingHash,
+      })]);
+      expect(notes[0]).toMatchObject({ type: "agent_created", rules: null });
+      expect(notes[0]?.warning).toContain("wait for your approval");
+    } finally {
+      off();
+    }
   });
 
   it("refuses an ordinary chat as the superior, creating nothing and telling no one", async () => {

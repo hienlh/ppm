@@ -16,7 +16,11 @@ import { rulesFileTracked } from "../assistant-managers/manager-rules-file.ts";
 import { liveOrgRulesEnv, subjectOf, type OrgRulesEnv } from "../org-rules/org-rules-layers.ts";
 import { checkOrgRulesLimits, OrgRulesLimitError } from "../org-rules/org-rules-limits.ts";
 import { createRulesProposer, type ProposeArgs, type ProposeCaller, type ProposeOutcome, type RulesProposer } from "../org-rules/org-rules-propose.ts";
-import { writeOrgRules } from "../org-rules/org-rules-store.ts";
+import { scopeKey, writeOrgRules } from "../org-rules/org-rules-store.ts";
+import { proposalHash } from "../org-rules/org-rules-proposal-hash.ts";
+import { layerLabel, projectNameOfKey } from "../org-rules/org-rules-compose.ts";
+import { heldChangeLines } from "../org-rules/org-rules-diff.ts";
+import { aiRuleChangesWaitForApproval } from "../assistant/assistant-settings.service.ts";
 
 /** An agent's row as the tools read it. */
 export interface OrgMemberFacts {
@@ -50,13 +54,19 @@ export interface OrgCollabHooks {
   oversees(caller: string, target: string): boolean;
   /**
    * Writes `text` as a new agent's own rules layer, by the AI that made it (`actor`): in force at
-   * once, recorded in the layer's history as an AI's change. Throws with the reason when it cannot.
+   * once, recorded in the layer's history as an AI's change — or, when the user asked to approve
+   * every rule change (`held`), waiting on a card with nothing in force. Throws with the reason when
+   * it cannot.
    */
-  saveOwnRules(sessionId: string, text: string, actor: string): void;
+  saveOwnRules(sessionId: string, text: string, actor: string): "saved" | "held";
   propose(caller: ProposeCaller, args: ProposeArgs): Promise<ProposeOutcome>;
 }
 
-export function createOrgCollabHooks(deps: { org: OrgService; rulesEnv: OrgRulesEnv; proposer: () => RulesProposer; enabled: () => boolean }): OrgCollabHooks {
+export function createOrgCollabHooks(deps: {
+  org: OrgService; rulesEnv: OrgRulesEnv; proposer: () => RulesProposer; enabled: () => boolean;
+  /** Every rule change an AI makes waits for the user (Settings → PPM Assistant). Absent: off. */
+  rulesWait?: () => boolean;
+}): OrgCollabHooks {
   const { org, rulesEnv } = deps;
   const factsOf = (row: NonNullable<ReturnType<OrgService["member"]>>): OrgMemberFacts => ({
     sessionId: row.sessionId, providerId: row.providerId, title: row.title, icon: row.icon, projectKey: row.projectKey, projectName: org.nameForKey(row.projectKey),
@@ -89,12 +99,30 @@ export function createOrgCollabHooks(deps: { org: OrgService; rulesEnv: OrgRules
       } catch (e) {
         throw e instanceof OrgRulesLimitError ? new OrgError(e.message) : e;
       }
+      if (deps.rulesWait?.()) {
+        // Nothing in force until the user approves the card; approving makes them the agent's rules.
+        const hash = proposalHash(scopeKey(scope), "", text);
+        writeOrgRules({
+          scope, change: "ai_proposed", actor,
+          next: (cur) => ({ ...cur, proposed: text, pendingHash: hash }),
+        });
+        const subject = subjectOf(rulesEnv, scope.id);
+        const projectKey = subject?.projectKey ?? null;
+        managerRulesEvents.emit({
+          type: "rules_layer_pending", layer: layerLabel(rulesEnv, scope).label, by: actor === "manager" ? "manager" : "agent",
+          projectName: projectKey ? projectNameOfKey(rulesEnv, projectKey) : null, projectKey, scope: { kind: scope.kind, id: scope.id },
+          hash, reason: "approval_required", lines: text.split(/\r?\n/).filter((l) => l.trim()), diff: heldChangeLines("", text),
+          note: "The rules a new agent starts with.",
+        });
+        return "held";
+      }
       // The agent's own starting rules, read as its rules (not as unreviewed additions); the history
       // says an AI wrote them, and the user, told on the note, edits or restores them on the Rules screen.
       writeOrgRules({
         scope, change: "ai_added", actor,
         next: () => ({ approved: text, accepted: text, proposed: null, pendingHash: null, approvedAt: null }),
       });
+      return "saved";
     },
     propose: (caller, args) => deps.proposer().propose(caller, args),
   };
@@ -107,6 +135,7 @@ function liveProposer(): RulesProposer {
   proposer ??= createRulesProposer({
     env: liveOrgRulesEnv,
     emit: (event) => managerRulesEvents.emit(event),
+    needsApproval: aiRuleChangesWaitForApproval,
     managed: (key) => {
       const row = managerChats.list().find((r) => r.projectKey === key);
       if (!row) return null;
@@ -127,5 +156,5 @@ function liveProposer(): RulesProposer {
 }
 
 export const liveOrgCollabHooks: OrgCollabHooks = createOrgCollabHooks({
-  org: orgService, rulesEnv: liveOrgRulesEnv, proposer: liveProposer, enabled: isOrgEnabled,
+  org: orgService, rulesEnv: liveOrgRulesEnv, proposer: liveProposer, enabled: isOrgEnabled, rulesWait: aiRuleChangesWaitForApproval,
 });

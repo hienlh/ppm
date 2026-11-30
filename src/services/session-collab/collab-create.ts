@@ -193,7 +193,7 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
   // A Claude chat has its rules already (or a problem saving them); a Codex chat's are saved once its
   // id settles, below, and its note waits for that, so it never names rules that were not saved.
   if (role && agent?.ok && providerId === "claude") {
-    announceAgentCreated(role, project, { sessionId: childId, providerId, permissionMode }, !agent.problem);
+    announceAgentCreated(role, project, { sessionId: childId, providerId, permissionMode }, agent.problem ? "failed" : agent.rulesHeld ? "held" : "saved");
   }
   if (assistant) {
     // A chat the user allowed the Assistant to open is the user's chat, as if opened by hand: not
@@ -223,7 +223,7 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
   });
   const rulesPending = !!role?.rules && !!agent?.ok && providerId !== "claude";
   if (!out.ok) {
-    if (role && agent?.ok && providerId !== "claude") announceAgentCreated(role, project, { sessionId: childId, providerId, permissionMode }, false);
+    if (role && agent?.ok && providerId !== "claude") announceAgentCreated(role, project, { sessionId: childId, providerId, permissionMode }, "failed");
     const rules = rulesPending ? " Its rules were not saved yet: the user can write them on the Rules screen." : "";
     return textResult(`Session ${childId} ("${title}") was created, but its task was not delivered: ${out.message} Send it again with send_to_session.${rules}`, true);
   }
@@ -232,7 +232,9 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
   const settled = assistant || rulesPending ? env.settledSessionId?.(childId, providerId) : undefined;
   const sessionId = settled ? await settled.catch(() => childId) : childId;
   const rules = rulesPending && role ? saveRoleRules(env, role, sessionId) : null;
-  if (role && agent?.ok && providerId !== "claude") announceAgentCreated(role, project, { sessionId, providerId, permissionMode }, !!rules && !rules.problem);
+  if (role && agent?.ok && providerId !== "claude") {
+    announceAgentCreated(role, project, { sessionId, providerId, permissionMode }, !rules || rules.problem ? "failed" : rules.rulesHeld ? "held" : "saved");
+  }
   const problems = [agent?.problem, rules?.problem].filter((p): p is string => !!p);
   const result: CreateSessionResult & {
     project?: string; design?: string; agent?: { title: string; icon: string; department: string | null; reportsTo: string }; note?: string;

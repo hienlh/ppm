@@ -380,7 +380,10 @@ unreviewed line cannot relax an approved one. Rules text has PPM's message-block
 like every other door.
 
 **The guard** (`manager-rules-guard.ts`) runs at every manager turn start, one rules operation per
-project at a time, and keeps the file and the prompt in agreement. The file is read only when it is
+project at a time, and keeps the file and the prompt in agreement. With "AI rule changes wait for
+my approval" on (the default, `rule_changes_need_approval`), every change to the file is held whole
+with reason `approval_required` and no model is asked; the manager block then tells the manager its
+changes wait. The judgement below runs only with the setting off. The file is read only when it is
 a plain file of its own (not a link, not one name of a hardlinked file, inside a real `.ppm`) of at
 most 16 KB (`RULES_FILE_MAX_BYTES`), and judged against the rules in force with an ordered line diff
 (whitespace and blank lines ignored, so a moved line is a removal and an addition):
@@ -1783,9 +1786,11 @@ the number of rule lines show. Archived agents are left out of `/team`. Child ch
 **Cards.** A change to the team leaves a "Team changed" note (`rules_note` with
 `payload.teamChange`), in PPM and on Telegram. The note names the chat that made the change, shows
 each field before and after, and opens the agent's chat; the change is undone on the chart. A rules
-change by an AI leaves a "Rules updated" note with the lines added and removed, undone from the
-layer's History. Only new duty lines in a layer other chats read are held, on a `rules_change` card
-with its scope (`rulesScope`), decided on PPM or Telegram. The Assistant itself cannot propose rules (`org_rules_propose` refuses it; `global` is
+change by an AI waits for the user on a `rules_change` card with its scope (`rulesScope`), decided
+on PPM or Telegram, unless Settings → PPM Assistant → Manager chats → "AI rule changes wait for my
+approval" is off. Off, the change is in force at once and leaves a "Rules updated" note with the
+lines added and removed, undone from the layer's History; only new duty lines in a layer other
+chats read are held then. The Assistant itself cannot propose rules (`org_rules_propose` refuses it; `global` is
 only the user's).
 
 **Rules from the Assistant.** The chain of superiors ends at the Assistant, so the Assistant's own

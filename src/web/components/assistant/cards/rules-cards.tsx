@@ -73,13 +73,19 @@ export function RulesNoteCard({ card }: Props) {
   const team = card.payload.teamChange;
   return (
     <div className="w-full px-1 text-xs text-text-subtle" data-assistant-card="rules_note" data-card-status={card.status} {...(team ? { "data-team-note": "" } : {})}>
-      <p className="flex items-center gap-1.5">
+      {/* The head reads like every other card's: kind and project on one line, the time at its end;
+          what happened on its own line below, whole, never cut to fit beside them. */}
+      <p className="flex min-w-0 items-center gap-1.5" data-note-head="">
         {team ? <Users className="size-3.5 shrink-0" /> : <ScrollText className="size-3.5 shrink-0" />}
-        <span className="font-medium">{team ? "Team changed" : "Rules updated"}</span>
-        {card.projectName && <span>· {card.projectName}</span>}
-        <span className="min-w-0 truncate">· {card.title}</span>
-        <time className="ml-auto shrink-0">{cardTime(card.createdAt)}</time>
+        <span className="shrink-0 whitespace-nowrap font-medium">{team ? "Team changed" : "Rules updated"}</span>
+        {card.projectName && (
+          <span className="min-w-0 truncate rounded-full border border-border bg-panel-2 px-2 py-0.5 font-medium text-text-primary" data-note-project="">
+            {card.projectName}
+          </span>
+        )}
+        <time className="ml-auto shrink-0 pl-1 tabular-nums">{cardTime(card.createdAt)}</time>
       </p>
+      <p className="break-words pl-5 pt-0.5 font-medium text-text-secondary" data-note-title="">{card.title}</p>
       {card.body && <p className="pl-5">{card.body}</p>}
       {team && <TeamFacts team={team} />}
       {team && (

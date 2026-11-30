@@ -4,6 +4,7 @@
  * Every write goes through the guard's per-project queue, so it never interleaves with a check.
  */
 import { createLogger } from "../logger.ts";
+import { aiRuleChangesWaitForApproval } from "../assistant/assistant-settings.service.ts";
 import { configService } from "../config.service.ts";
 import { ppmToolOn } from "../../shared/ppm-tools.ts";
 import { REPORT_WITHDRAW_TOOL } from "../../shared/card-withdraw.ts";
@@ -65,6 +66,7 @@ export async function managerRulesEntryFor(
   return managerContextEntry(row.projectName, approved, rules?.accepted ?? approved, {
     tasks: managerTasksOn(row.projectPath),
     withdraw: ppmToolOn(configService.get("ai") ?? {}, REPORT_WITHDRAW_TOOL),
+    rulesWait: aiRuleChangesWaitForApproval(),
     // The agent org chart sends the rules (this project's layer among them) in its own entry,
     // unless that entry cannot be built: then the manager keeps them here.
     rules: !orgEntryCarriesRules(row.sessionId, undefined, orgOn),

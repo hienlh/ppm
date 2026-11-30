@@ -198,3 +198,27 @@ describe("the rules in the shared context", () => {
     expect(fx.events).toEqual([expect.objectContaining({ type: "rules_restored" })]);
   });
 });
+
+describe("with every AI rule change waiting for the user (the default)", () => {
+  it("holds even a plain restriction the manager writes, asks no model, restores the file and says why", async () => {
+    fx.rulesApproval(true);
+    try {
+      const { project, sessionId } = await fx.managed();
+      const before = fx.state.checks;
+      fx.writeRules(project.path, `${T}- Never deploy on Fridays.\n`);
+      const context = await turnContext(sessionId);
+      expect(fx.state.checks).toBe(before);
+      expect(context).not.toContain("Never deploy on Fridays");
+      expect(fx.readRules(project.path)).toBe(T);
+      expect(fx.events).toEqual([expect.objectContaining({ type: "rules_loosen_pending", reason: "approval_required", lines: ["- Never deploy on Fridays."] })]);
+      // The manager is told its changes wait.
+      expect(context).toContain("Every change waits for the user's approval on a card");
+      // Approving puts it in force.
+      const held = fx.events[0] as { hash: string };
+      expect((await fx.call("POST", `/api/assistant/managers/${project.name}/rules/decision`, { action: "approve", hash: held.hash })).status).toBe(200);
+      expect(await turnContext(sessionId)).toContain("Never deploy on Fridays");
+    } finally {
+      fx.rulesApproval(false);
+    }
+  });
+});

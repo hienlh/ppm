@@ -14,11 +14,12 @@ export function orgSessionToolDefinitions() {
       title: "Propose rules for the team",
       description:
         "Change one layer of the rules you are told in the \"PPM rules\" block: add lines, or with `mode: \"replace\"` "
-        + "rewrite the layer or delete lines. The change is in force from your next turn without asking; the user is told "
-        + "on a card afterwards and can restore an earlier version from the layer's history. One exception: in a layer other "
-        + "chats read (`project`, `dept`, `reports`), a NEW line that orders an action (\"before each commit run X\", "
-        + "\"post a summary every day\") waits for the user on a card, while prohibitions and the rest of the change apply "
-        + "at once. Your own `self` layer is never held. The global layer is the user's alone and is "
+        + "rewrite the layer or delete lines. By default the whole change waits for the user's approval on a card (in PPM "
+        + "and on Telegram) and nothing of it is in force until they approve it; the answer says so (`reason: "
+        + "approval_required`), and you carry on under the rules you have. Only if the user turned that off in Settings is "
+        + "the change in force from your next turn without asking, the user told on a card afterwards; then one part still "
+        + "waits: in a layer other chats read (`project`, `dept`, `reports`), a NEW line that orders an action (\"before each "
+        + "commit run X\", \"post a summary every day\"). The global layer is the user's alone and is "
         + "refused. You may write only: `project` (if you are the project's manager chat), `dept` (if you head that "
         + "department), `reports` (what you tell everyone who reports to you) and `self` (what you tell yourself). Say why "
         + "in `reason`; the user reads it. Do not propose the same rule again while a card waits.",
@@ -34,7 +35,7 @@ export function orgSessionToolDefinitions() {
           reason: { type: "string", description: `One sentence on why the rule is needed (at most ${ORG_PROPOSE_REASON_MAX} characters). Shown to the user.` },
           mode: {
             type: "string", enum: ["append", "replace"],
-            description: "`append` (default): add `text` after the layer's rules in force. `replace`: `text` is the whole new layer; lines it drops are deleted at once, so copy every line you mean to keep.",
+            description: "`append` (default): add `text` after the layer's rules in force. `replace`: `text` is the whole new layer; lines it drops are deleted, so copy every line you mean to keep.",
           },
         },
         required: ["scope", "text", "reason"],

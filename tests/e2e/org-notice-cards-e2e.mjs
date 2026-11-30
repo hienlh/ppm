@@ -1,8 +1,10 @@
-// What the user is told when an AI changes the team or the rules without asking. A manager chat's
-// scripted turn calls `create_session` with a role (an agent is made at once, no card in the chat)
-// and `org_rules_propose` on its own layer (in force at once); each leaves a note card. Checks the
-// "Team changed" and "Rules updated" notes in the Assistant's stream on desktop and phone (who did
-// it, what changed, Open chat / Open rules) and on Telegram, and photographs each.
+// What the user is told and asked when an AI changes the team or the rules. A manager chat's
+// scripted turn calls `create_session` with a role (an agent is made at once, no card in the chat,
+// a "Team changed" note after) and `org_rules_propose`. With Settings → PPM Assistant → Manager
+// chats → "AI rule changes wait for my approval" on (the default) the agent's first rules and the
+// proposal wait on rules_change cards; switched off, a proposal is in force at once and leaves a
+// "Rules updated" note. Checks the switch, the notes and the waiting cards on desktop, phone and
+// Telegram, and photographs each.
 //
 // Same disposable fixture as the manager loop (scripted provider, fake Telegram, isolated PPM_HOME):
 //   PPM_ASSISTANT_WEB_DIR=<web build with Monaco> PPM_ORG_NOTICE_SHOTS=<dir> node tests/e2e/org-notice-cards-e2e.mjs
@@ -122,7 +124,40 @@ try {
   await fx.api("/api/assistant/managers/alpha", { method: "PUT", body: JSON.stringify({ sessionId: manager }) });
   await fx.api("/api/assistant/managers/alpha", { method: "PATCH", body: JSON.stringify({ telegramDetail: "full" }) });
 
-  // ---- The manager makes an agent: no card in its chat, a note for the user after ----
+  /** A note's head: the kind label on one line, the project as a chip, and the title whole on its own line. */
+  async function assertNoteHead(note, title, where) {
+    const head = await note.evaluate((el) => {
+      const label = el.querySelector("[data-note-head] > span.font-medium");
+      const line = parseFloat(getComputedStyle(label).lineHeight) || 16;
+      const titleEl = el.querySelector("[data-note-title]");
+      return {
+        labelLines: Math.round(label.getBoundingClientRect().height / line),
+        project: el.querySelector("[data-note-project]")?.textContent ?? null,
+        title: titleEl?.textContent ?? "",
+        cut: titleEl ? titleEl.scrollWidth > titleEl.clientWidth + 1 : true,
+      };
+    });
+    assert.equal(head.labelLines, 1, `${where}: the label stays on one line`);
+    assert.equal(head.project, "alpha", `${where}: the project is a chip`);
+    assert.equal(head.title, title, `${where}: the title is whole`);
+    assert.equal(head.cut, false, `${where}: the title is not cut`);
+  }
+
+  /** The waiting rules card whose change holds `line`. */
+  const ruleCard = (line) => until(`a rules card with "${line}"`, async () =>
+    (await k.cards()).find((c) => c.kind === "rules_change" && (c.payload.changes ?? []).some((x) => x.line.includes(line))), 30000);
+
+  // ---- Settings: "AI rule changes wait for my approval", on by default ----
+  await page.goto(`${web}/?openSettings=assistant:managers`);
+  const approval = page.locator('[data-testid="assistant-rules-approval"]');
+  await approval.waitFor({ timeout: 30000 });
+  const toggle = approval.getByRole("switch");
+  assert.equal(await toggle.getAttribute("aria-checked"), "true", "on by default");
+  await approval.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(shotsDir, "desktop-1440-settings-rules-approval.png") });
+  ok("Settings → PPM Assistant → Manager chats has the switch, on by default");
+
+  // ---- The manager makes an agent: made at once with no card, its first rules wait ----
   await k.managerTurn("alpha", manager, "make-agent", [{
     session: "create_session",
     args: { title: "Mail", task: "Go through the inbox and sort it.", role: { title: "Mail manager", icon: "send", rules: "- Never send a mail without asking.\n- Answer in English." } },
@@ -135,22 +170,26 @@ try {
   const created = await k.cardOf("rules_note", 'created the agent "Mail manager"');
   assert.equal(created.status, "info", "a note asks nothing");
   assert.equal(created.payload.teamChange.agentSessionId, agent.sessionId);
-  assert.deepEqual(created.payload.added, ["- Never send a mail without asking.", "- Answer in English."]);
-  ok("an agent made by the manager is made at once and leaves a Team changed note naming the manager");
+  assert.match(created.body, /first rules wait for your approval/);
+  const firstRules = await ruleCard("Never send a mail without asking");
+  assert.equal(firstRules.payload.rulesReason, "approval_required");
+  assert.deepEqual(firstRules.payload.changes.map((c) => c.line), ["- Never send a mail without asking.", "- Answer in English."]);
+  ok("an agent made by the manager is made at once; its first rules wait on their own card");
 
-  // ---- The manager rewrites its own rules: in force at once, a note after ----
+  // ---- The manager proposes a rule: it waits, nothing is in force ----
   await k.managerTurn("alpha", manager, "own-rules", [{
     session: "org_rules_propose", args: { scope: "self", text: "- Never push to main.\n", reason: "Main is shared with the team." },
   }], "Tighten your own rules", "default");
   const [proposed] = await k.answered("own-rules", 1, 60000);
   assert.equal(proposed.isError, false, proposed.text);
-  assert.equal(k.parse(proposed).applied, true, proposed.text);
+  assert.deepEqual([k.parse(proposed).applied, k.parse(proposed).reason], [false, "approval_required"], proposed.text);
   await k.idle(manager, 60000);
-  const rulesNote = await k.cardOf("rules_note", "added 1 line");
-  assert.match(rulesNote.body, /restore an earlier version/);
-  ok("a rules change by the manager is in force at once and leaves a Rules updated note with its reason");
+  const waitingRule = await ruleCard("Never push to main");
+  assert.equal(waitingRule.payload.rulesReason, "approval_required");
+  assert.match(waitingRule.body, /Every rule change an AI makes waits for you/);
+  ok("a rule the manager proposes waits for the user on a card, with its reason");
 
-  // ---- Desktop: both notes in the Assistant's stream ----
+  // ---- Desktop: the waiting card and the note in the Assistant's stream ----
   await page.goto(`${web}/project/alpha/assistant`);
   const body = k.body();
   const team = body.locator("[data-assistant-card=\"rules_note\"][data-team-note]").last();
@@ -158,12 +197,18 @@ try {
   const teamText = await team.innerText();
   for (const want of [/Team changed/, /created the agent "Mail manager"/, /Title:\s*Mail manager/, /Reports to:/, /archive the agent on the chart/]) assert.match(teamText, want);
   assert.equal(await team.locator('[data-testid="team-note-open-chat"]').count(), 1, "Open chat");
+  await assertNoteHead(team, created.title, "1440");
   await cardShot(page, team, "desktop-1440-notice-team-changed");
-  const rules = body.locator("[data-assistant-card=\"rules_note\"]:not([data-team-note])", { hasText: "added 1 line" }).last();
-  await rules.waitFor();
-  assert.match(await rules.innerText(), /Rules updated/);
-  await cardShot(page, rules, "desktop-1440-notice-rules-updated");
-  ok("desktop: the Team changed and Rules updated notes show in the Assistant's stream");
+  // The same note in a narrower desktop window.
+  await page.setViewportSize({ width: 800, height: 900 });
+  await page.waitForTimeout(400);
+  await assertNoteHead(team, created.title, "800");
+  await cardShot(page, team, "desktop-800-notice-team-changed");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const waiting = body.locator("[data-assistant-card=\"rules_change\"]", { hasText: "Never push to main" }).last();
+  await waiting.waitFor({ timeout: 30000 });
+  await cardShot(page, waiting, "desktop-1440-rule-change-waiting");
+  ok("desktop: the Team changed note and the waiting rule change show in the Assistant's stream");
 
   // ---- Phone ----
   const phoneCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: "block" });
@@ -176,21 +221,48 @@ try {
   await mteam.waitFor({ timeout: 30000 });
   const open = mteam.locator('[data-testid="team-note-open-chat"]');
   assert.equal(Math.round((await open.boundingBox()).height), 26, "Open chat is a 26px text button on a phone");
+  await assertNoteHead(mteam, created.title, "390");
   await cardShot(mob, mteam, "phone-390-notice-team-changed");
-  ok("phone: the Team changed note, with a 26px Open chat button");
+  const mwaiting = mk.body().locator("[data-assistant-card=\"rules_change\"]", { hasText: "Never push to main" }).last();
+  await mwaiting.waitFor({ timeout: 30000 });
+  await cardShot(mob, mwaiting, "phone-390-rule-change-waiting");
+  await mob.goto(`${web}/?openSettings=assistant:managers`);
+  const mapproval = mob.locator('[data-testid="assistant-rules-approval"]');
+  await mapproval.waitFor({ timeout: 30000 });
+  await mapproval.scrollIntoViewIfNeeded();
+  await mob.screenshot({ path: join(shotsDir, "phone-390-settings-rules-approval.png") });
+  ok("phone: the note, the waiting change and the Settings switch");
+
+  // ---- Turned off: the change is in force at once, a note after ----
+  await toggle.click();
+  await until("setting saved off", async () => (await fx.api("/api/assistant/settings")).data.settings.rule_changes_need_approval === false, 15000);
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  await page.screenshot({ path: join(shotsDir, "desktop-1440-settings-rules-approval-off.png") });
+  await k.managerTurn("alpha", manager, "own-rules-off", [{
+    session: "org_rules_propose", args: { scope: "self", text: "- Never force push.\n", reason: "History is shared." },
+  }], "Add one more rule", "default");
+  const [applied] = await k.answered("own-rules-off", 1, 60000);
+  assert.equal(applied.isError, false, applied.text);
+  assert.equal(k.parse(applied).applied, true, applied.text);
+  await k.idle(manager, 60000);
+  const rulesNote = await k.cardOf("rules_note", "added 1 line");
+  assert.match(rulesNote.body, /restore an earlier version/);
+  ok("turned off, a rule change is in force at once and leaves a Rules updated note");
 
   // ---- Telegram ----
   const sentTeam = await tg.waitFor(OWNER, "the Team changed note", (m) => m.text.includes("Team changed"), 30000);
   assert.ok(sentTeam.text.includes('created the agent "Mail manager"'));
   assert.ok(sentTeam.text.includes("Title: Mail manager"));
-  assert.ok(sentTeam.text.includes("Never send a mail without asking"));
   const tgPage = await browser.newPage({ viewport: { width: 420, height: 400 } });
   await tgPage.setContent(telegramPage(sentTeam));
   await tgPage.screenshot({ path: join(shotsDir, "telegram-notice-team-changed.png"), fullPage: true });
+  const sentWaiting = await tg.waitFor(OWNER, "the waiting rule change", (m) => m.text.includes("Rules change waiting") && m.text.includes("Never push to main"), 30000);
+  await tgPage.setContent(telegramPage(sentWaiting));
+  await tgPage.screenshot({ path: join(shotsDir, "telegram-rule-change-waiting.png"), fullPage: true });
   const sentRules = await tg.waitFor(OWNER, "the Rules updated note", (m) => m.text.includes("Rules updated") && m.text.includes("added 1 line"), 30000);
   await tgPage.setContent(telegramPage(sentRules));
   await tgPage.screenshot({ path: join(shotsDir, "telegram-notice-rules-updated.png"), fullPage: true });
-  ok("Telegram: both notes arrive, with what changed");
+  ok("Telegram: the note, the waiting change with its buttons, and the note after the switch is off");
 
   const unexpected = pageErrors.filter((e) => !/read the 'serviceWorker' property/.test(e));
   if (unexpected.length) throw new Error(`page errors:\n${unexpected.join("\n")}`);

@@ -71,7 +71,7 @@ export type ProposeOutcome =
   | { status: "unchanged"; layer: string };
 
 /** Why part of a proposal waits for the user. */
-type HeldReason = "duty" | "check_failed" | "hidden_characters";
+type HeldReason = "duty" | "check_failed" | "hidden_characters" | "approval_required";
 
 /** The manager rules file of a managed project, for the layer that is both it and a project layer. */
 export interface ManagedProject {
@@ -89,6 +89,8 @@ export interface ProposeDeps {
   checkTimeoutMs?: number;
   emit(event: ManagerRulesEvent): void;
   managed(projectKey: string): ManagedProject | null;
+  /** Every change waits for the user, whatever it is (Settings → PPM Assistant). Absent: off. */
+  needsApproval?: () => boolean;
 }
 
 const KINDS: readonly string[] = ORG_PROPOSE_SCOPES;
@@ -215,7 +217,12 @@ export function createRulesProposer(deps: ProposeDeps) {
     let held: { reason: HeldReason; lines: string[]; detail?: string } | null = null;
     const addedAll = addedLinesWithHeading(input.accepted, next);
     const hidden = addedAll.filter((a) => hasHiddenCharacters(a.line)).map((a) => a.line);
-    if (scope.kind !== "self") {
+    // The user asked to see every change first: all of it waits, nothing is judged or applied.
+    const waitAll = deps.needsApproval?.() === true;
+    if (waitAll) {
+      const lines = addedAll.map((a) => a.line);
+      held = { reason: "approval_required", lines: lines.length ? lines : linesRemovedSince(input.accepted, next) };
+    } else if (scope.kind !== "self") {
       const visible = addedAll.filter((a) => !hasHiddenCharacters(a.line));
       const verdict = await checkForDuties(input.approved, visible, deps.ask, deps.checkTimeoutMs ?? RULES_CHECK_TIMEOUT_MS);
       if (!verdict.ok) held = { reason: verdict.reason, lines: [...verdict.lines, ...hidden], ...(verdict.reason === "check_failed" ? { detail: verdict.detail } : {}) };
@@ -224,7 +231,7 @@ export function createRulesProposer(deps: ProposeDeps) {
     // With part of it held, the change keeps every line in force and only adds the lines that are
     // not held: a removed line may be the old wording of a held one, and dropping it now would leave
     // the layer with neither (a prohibition gone until the user approves its rewording).
-    const applied = held ? keepAndAdd(input.accepted, linesAddedSince(input.accepted, next), held.lines) : next;
+    const applied = waitAll ? input.accepted : held ? keepAndAdd(input.accepted, linesAddedSince(input.accepted, next), held.lines) : next;
     const added = linesAddedSince(input.accepted, applied);
     const removed = linesRemovedSince(input.accepted, applied);
     const changesNow = added.length > 0 || removed.length > 0;

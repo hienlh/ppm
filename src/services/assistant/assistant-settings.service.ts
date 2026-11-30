@@ -21,6 +21,14 @@ export function getAssistantSettings(): AssistantSettings {
  * name from Settings → PPM Assistant, else "PPM Assistant". Never throws — a name is not worth
  * failing a card over.
  */
+/**
+ * Whether every rule change an AI makes waits for the user's approval (Settings → PPM Assistant →
+ * Manager chats). On unless the user turned it off; a setting saved before it existed reads as on.
+ */
+export function aiRuleChangesWaitForApproval(): boolean {
+  return getAssistantSettings().rule_changes_need_approval !== false;
+}
+
 export function assistantNameForMessages(): string {
   try {
     return assistantDisplayName(getAssistantSettings().persona);
@@ -174,6 +182,7 @@ export function saveAssistantSettings(input: unknown, isProvider: (id: string) =
     digest: sentKey("digest") ? value.digest : saved.digest,
     persona: sentKey("persona") ? value.persona : saved.persona,
     restart_news: sentKey("restart_news") ? value.restart_news : saved.restart_news,
+    rule_changes_need_approval: sentKey("rule_changes_need_approval") ? value.rule_changes_need_approval : saved.rule_changes_need_approval,
     auto_readonly_commands: sentKey("auto_readonly_commands") ? value.auto_readonly_commands : saved.auto_readonly_commands,
     act_on_own: sentKey("act_on_own") ? value.act_on_own : saved.act_on_own,
     db_write_connections: sentKey("db_write_connections") ? value.db_write_connections : saved.db_write_connections,

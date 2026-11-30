@@ -111,6 +111,8 @@ export function roleStillFits(env: CollabEnv, project: { name: string }, role: R
 
 export interface BecameAgent {
   ok: boolean;
+  /** Its first rules wait for the user's approval on a card (the user asked to approve every rule change). */
+  rulesHeld?: boolean;
   /** What did not go through (the role or its rules), for the AI to tell the user; absent when everything did. */
   problem?: string;
 }
@@ -140,8 +142,7 @@ export function becomeAgent(env: CollabEnv, plan: { role: RolePlan; project: { n
 export function saveRoleRules(env: CollabEnv, role: RolePlan, childId: string): BecameAgent {
   if (!role.rules || !env.org) return { ok: true };
   try {
-    env.org.saveOwnRules(childId, role.rules, role.actor);
-    return { ok: true };
+    return env.org.saveOwnRules(childId, role.rules, role.actor) === "held" ? { ok: true, rulesHeld: true } : { ok: true };
   } catch (e) {
     return { ok: true, problem: `the agent exists, but its rules were not saved: ${(e as Error).message} Tell the user; they can write them on the Rules screen.` };
   }
@@ -155,8 +156,12 @@ const MODE_LABELS: Record<string, string> = {
 /** Tells the user, after the fact, that an AI made this agent: the note card in PPM and on Telegram. */
 export function announceAgentCreated(
   role: RolePlan, project: { name: string; path: string }, agent: { sessionId: string; providerId: string; permissionMode: string },
-  rulesSaved: boolean,
+  rules: "saved" | "held" | "failed",
 ): void {
+  const unsaved = role.rules && rules === "failed" ? "Its first rules were not saved: write them on the Rules screen." : "";
+  const held = role.rules && rules === "held" ? "Its first rules wait for your approval on their own card." : "";
+  const bypass = agent.permissionMode === "bypassPermissions" ? "This agent runs every tool without asking." : "";
+  const warning = [bypass, unsaved, held].filter(Boolean).join(" ");
   const changes: OrgFieldChange[] = [
     { label: "Title", from: null, to: role.title },
     { label: "Icon", from: null, to: role.icon },
@@ -167,8 +172,7 @@ export function announceAgentCreated(
   orgChangeEvents.emit({
     type: "agent_created", projectName: project.name, projectKey: keyOfPath(project.path),
     agentSessionId: agent.sessionId, agentProviderId: agent.providerId, agentTitle: role.title, byChat: role.byChat,
-    changes, rules: rulesSaved ? role.rules : null,
-    ...(role.rules && !rulesSaved ? { warning: "Its first rules were not saved: write them on the Rules screen." } : {}),
-    ...(agent.permissionMode === "bypassPermissions" ? { warning: `This agent runs every tool without asking.${role.rules && !rulesSaved ? " Its first rules were not saved: write them on the Rules screen." : ""}` } : {}),
+    changes, rules: rules === "saved" ? role.rules : null,
+    ...(warning ? { warning } : {}),
   });
 }

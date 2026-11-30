@@ -43,6 +43,8 @@ function proposeAnswer(o: ProposeOutcome): Json {
         waiting: o.lines, added: o.added.length, removed: o.removed.length,
         note: (o.reason === "duty"
           ? "The lines in `waiting` order an action, and other chats read this layer as PPM's own rules, so they wait for the user, who got a card. New lines that do not are in force; lines you removed stay until the user decides. Do not propose those lines again while the card waits."
+          : o.reason === "approval_required"
+          ? "Nothing of this change is in force: the user asked to approve every rule change an AI makes, and got a card with the whole change. Carry on under the rules you have; do not propose it again while the card waits."
           : o.reason === "hidden_characters"
           ? "The lines in `waiting` hold characters nobody can see, so they wait for the user, who got a card. Write rules as plain text."
           : "PPM could not check whether the new lines order an action, so they wait for the user, who got a card; lines you removed stay until the user decides. Do not propose them again while the card waits.") + WITHDREW(o.withdrew),

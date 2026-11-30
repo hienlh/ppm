@@ -1115,8 +1115,14 @@ log are the record. The `org` approval card kind is no longer raised by these to
   `self` (the caller's own layers). `global` is refused by name, and so is any proposal from the
   Assistant or a child chat. `mode` is `append` (default: `text` is added after the layer's rules)
   or `replace` (`text` is the whole new layer). The proposal is read and judged under the project's
-  lock, and its base is checked again when it is written. The change is in force at once, whatever
-  it does: added lines, a rewrite, deleted lines, a loosening. Lines it deletes also leave the
+  lock, and its base is checked again when it is written. **By default the whole change waits for the
+  user** (reason `approval_required`): nothing is applied or judged, no model is asked, and the
+  `rules_change` card shows every added and removed line. That is Settings → PPM Assistant →
+  Manager chats → "AI rule changes wait for my approval" (`rule_changes_need_approval`, on unless
+  turned off; `aiRuleChangesWaitForApproval`). It covers every layer, a new agent's first rules
+  (`create_session` with `role`: the agent is made at once, its rules wait on their own card) and a
+  manager's own edit of `.ppm/manager.md` (the guard holds it whole, chart on or off). With the
+  setting off, the change is in force at once, whatever it does: added lines, a rewrite, deleted lines, a loosening. Lines it deletes also leave the
   approved text (`approvedLinesKept`); new lines sit apart as AI-added, under the merge's
   "unreviewed: may only add caution" heading. The user gets a
   `rules_note` card naming the chat, the layer, the lines and the reason (`rules_layer_changed`),
@@ -1133,12 +1139,13 @@ log are the record. The `org` approval card kind is no longer raised by these to
   layer where a change waits withdraws the older card ("Replaced by a newer proposal"), whether the
   new change is held or applied, and the tool answer tells the AI to propose those lines again if
   still wanted. The notes name the chat by its chart title, else "The project's manager chat",
-  never by its chat title, because they reach Telegram. A manager's own
-  edit of `.ppm/manager.md` still goes through the guard's judgement (`org-rules-judge.ts`), and a
-  newer held edit there withdraws the older card the same way.
+  never by its chat title, because they reach Telegram. With the setting off, a manager's own
+  edit of `.ppm/manager.md` still goes through the guard's judgement (`org-rules-judge.ts`). In both
+  modes a newer held edit withdraws the older card the same way.
 
 **Card kinds.** `rules_note` for what the tools did (with `teamChange` for an agent, with
-`added`/`removed` for rules) and `rules_change` for held duty lines, with their scope. The tool cards read through `src/web/lib/ppm-tool-summaries-org.ts` (chip `org`), so a
+`added`/`removed` for rules) and `rules_change` for a held change (the whole change by default,
+or held duty lines with the setting off), with its scope. The tool cards read through `src/web/lib/ppm-tool-summaries-org.ts` (chip `org`), so a
 created or changed agent is named in the chat rather than shown as a raw tool call.
 
 ### Session schedules

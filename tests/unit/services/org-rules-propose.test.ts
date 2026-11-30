@@ -455,3 +455,49 @@ describe("a user's edit that lands while the proposer waits for the project's lo
     expect(readOrgRulesRow(layer)?.accepted).toBe("- the user rewrote this");
   });
 });
+
+describe("with every AI rule change waiting for the user (the default setting)", () => {
+  const waiting = (managed: ManagedProject | null = null) => createRulesProposer({
+    env: w.env, ask, checkTimeoutMs: 1_000, emit: (e) => events.push(e), managed: () => managed, needsApproval: () => true,
+  });
+  const callWaiting = (caller: string, args: ProposeArgs, managed: ManagedProject | null = null) =>
+    waiting(managed).propose({ sessionId: caller, kind: "session" }, { reason: "because it is safer", ...args });
+
+  it("holds added lines in any layer, its own too, asking no model and putting nothing in force", async () => {
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    w.rules({ kind: "self", id: lead }, "- keep answers short");
+    const out = await callWaiting(lead, { scope: "self", text: "- never run rm -rf" });
+    expect(out).toMatchObject({ status: "held", reason: "approval_required", lines: ["- never run rm -rf"], added: [], removed: [] });
+    expect(asked).toBe(0);
+    const row = readOrgRulesRow({ kind: "self", id: lead })!;
+    expect(row.accepted).toBe("- keep answers short");
+    expect(row.proposed).toContain("never run rm -rf");
+    expect(events.map((e) => e.type)).toEqual(["rules_layer_pending"]);
+    expect(events[0]).toMatchObject({ reason: "approval_required", note: "because it is safer" });
+  });
+
+  it("holds a rewrite and a deletion whole, and the card shows every line", async () => {
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    w.rules({ kind: "reports", id: lead }, "- report in one line\n- never push to main");
+    const out = await callWaiting(lead, { scope: "reports", mode: "replace", text: "- report in one line" });
+    expect(out).toMatchObject({ status: "held", reason: "approval_required", lines: ["- never push to main"] });
+    expect(readOrgRulesRow({ kind: "reports", id: lead })?.accepted).toContain("never push to main");
+    expect((events[0] as Pending).diff).toEqual([{ op: "remove", line: "- never push to main" }]);
+  });
+
+  it("writes no rules file for a managed project, and still withdraws the card a newer proposal replaces", async () => {
+    const manager = w.manager();
+    w.rules({ kind: "project", id: w.keyA }, "- run the tests");
+    const log: string[] = [];
+    const managed: ManagedProject = { projectName: w.A.name, sessionId: "manager-session", lock: async (work) => work(), writeFile: async () => { log.push("file"); } };
+    const first = await callWaiting(manager, { scope: "project", text: "- never force push" }, managed);
+    const second = await callWaiting(manager, { scope: "project", text: "- never force push to any branch" }, managed);
+    expect(log).toEqual([]);
+    if (first.status !== "held" || second.status !== "held") throw new Error("expected held changes");
+    expect(events.map((e) => e.type)).toEqual(["rules_loosen_pending", "rules_change_withdrawn", "rules_loosen_pending"]);
+    expect(events[1]).toMatchObject({ hash: first.hash, why: "replaced" });
+    expect(readOrgRulesRow({ kind: "project", id: w.keyA })?.accepted).toBe("- run the tests");
+  });
+});
