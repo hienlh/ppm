@@ -122,6 +122,9 @@ for (const [port, home, file, sql] of [
   assert.deepEqual(await action("pull",{}),[200,{ok:true,data:{pulled:true}}]);
   assert.equal(execFileSync("git",["--git-dir",origin,"rev-parse","main"],{encoding:"utf8"}),git("rev-parse","HEAD"));
   console.log("PASS port",port,"publish, fetch, push and pull against private bare fixture");
+  const cloned=await request("/api/projects/git/clone",{url:origin,targetDir:root,name:"from-bare"});
+  assert.equal(cloned[0],201);assert.deepEqual(cloned[1].data,{path:root+"/from-bare",project:{path:root+"/from-bare",name:"from-bare"}});
+  console.log("PASS port",port,"clone local bare repository and register as a project");
   git("worktree","add","--quiet","--detach",root + "/linked");
   const trees=(await action("worktrees"))[1].data;
   assert.equal(trees.length,2);

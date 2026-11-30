@@ -163,3 +163,46 @@ pub(super) async fn handle(
         .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
     result.map(api::ok)
 }
+
+pub(super) async fn clone_project(
+    State(s): State<Server>,
+    Json(v): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let url = v["url"]
+        .as_str()
+        .filter(|x| !x.is_empty())
+        .ok_or_else(|| bad("Missing: url"))?;
+    let target = v["targetDir"]
+        .as_str()
+        .filter(|x| !x.is_empty())
+        .ok_or_else(|| bad("Missing: targetDir"))?;
+    let parent = crate::files::system::resolve(target)?;
+    let parsed = url
+        .trim_end()
+        .rsplit(['/', ':'])
+        .next()
+        .filter(|x| !x.is_empty())
+        .map(|x| x.strip_suffix(".git").unwrap_or(x));
+    let name = v["name"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .or(parsed)
+        .ok_or_else(|| {
+            Failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Cannot determine repo name from URL".into(),
+            )
+        })?;
+    let path = parent.join(name);
+    let path = path.to_str().ok_or_else(|| bad("Invalid project path"))?;
+    git(std::path::Path::new("."), &["clone", "--", url, path]).await?;
+    let (_, project) = api::add(State(s.clone()), Json(json!({"path":path})))
+        .await
+        .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.1))?;
+    let value = json!(target).to_string();
+    api::db(s,move|db|{db.execute("INSERT INTO settings(key,value) VALUES('lastCloneDir',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[value])?;Ok(())}).await?;
+    Ok((
+        StatusCode::CREATED,
+        api::ok(json!({"path":path,"project":project.0["data"]})),
+    ))
+}
