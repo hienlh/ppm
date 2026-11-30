@@ -36,12 +36,19 @@ impl Chats {
     }
 }
 #[derive(Clone)]
-struct Handle {
+pub(super) struct Handle {
     commands: mpsc::Sender<Value>,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
 }
 
+impl Handle {
+    pub(super) fn submit(&self,msg:Value)->crate::storage::Result<bool>{
+        let queued=self.state.lock().unwrap()["phase"]!="idle" || self.commands.capacity()<self.commands.max_capacity();
+        self.commands.try_send(msg)?;
+        Ok(queued)
+    }
+}
 pub async fn upgrade(
     State(s): State<Server>,
     Path((project, id)): Path<(String, String)>,
@@ -57,7 +64,7 @@ pub async fn upgrade(
         Err(error)=>error.into_response(),
     }
 }
-async fn open(s:Server,project:String,session:String,requested_codex:bool)->Result<Handle,api::Failure>{
+pub(super) async fn open(s:Server,project:String,session:String,requested_codex:bool)->Result<Handle,api::Failure>{
     let project_name=project.clone();
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
@@ -106,7 +113,7 @@ async fn attach(mut ws: WebSocket, h: Handle) {
     loop {
         tokio::select! {
             input=ws.recv()=>match input{
-                Some(Ok(Message::Text(t)))=>if let Ok(v)=serde_json::from_str(&t){if h.commands.send(v).await.is_err(){return}},
+                Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){if let Some(obj)=v.as_object_mut(){obj.remove("_extension");}if h.commands.send(v).await.is_err(){return}},
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return,_=>{}
             },
             output=rx.recv()=>match output{Ok(v)=>if ws.send(Message::Text(v.to_string().into())).await.is_err(){return},Err(_)=>return}
@@ -126,6 +133,22 @@ struct Turn {
     queue_paused: bool,
 }
 impl Turn {
+    fn approval(&self, mut event:Value, extension:bool) {
+        let unattended=extension && self.events.receiver_count()==0;
+        if unattended {event["approved"]=json!(false);}
+        let id=event["requestId"].clone();
+        self.emit(event);
+        if extension {
+            let handles=self.server.chats.0.lock().unwrap();
+            let Some(handle)=handles.get(&format!("{}/{}",self.project,self.id)).cloned() else{return;};
+            tokio::spawn(async move{
+                if !unattended {tokio::time::sleep(std::time::Duration::from_secs(120)).await;}
+                if handle.state.lock().unwrap()["pendingApproval"]["requestId"]==id{
+                    let _=handle.commands.send(json!({"type":"approval_response","requestId":id,"approved":false})).await;
+                }
+            });
+        }
+    }
     fn announce_queue(&self) {
         let entries: Vec<_> = self.queue.iter().map(|(_, entry)| entry).collect();
         self.emit(json!({"type":"queue_state","queue":entries}));
@@ -276,7 +299,7 @@ impl Turn {
             msg["model"].as_str().or(provider["model"].as_str()).unwrap_or("claude-opus-5-5"),
         ];
         let extension_access=if binding["toolsets"].as_array().is_some_and(|v|!v.is_empty()){
-            Some(crate::extensions::mcp::Access::new(&self.server,&self.id,binding["extensionId"].as_str().ok_or_else(||io::Error::other("Invalid extension binding"))?)?)
+            Some(crate::extensions::mcp::Access::new(&self.server,&self.id,binding["extensionId"].as_str().ok_or_else(||io::Error::other("Invalid extension binding"))?,if msg["_extension"].is_string(){"extension"}else{"ws"})?)
         }else{None};
         if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
@@ -290,6 +313,11 @@ impl Turn {
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
         let mut steered=std::collections::VecDeque::new();
+        if let Some(images)=msg["images"].as_array().filter(|v|!v.is_empty()){
+            let mut blocks=vec![json!({"type":"text","text":user_content})];
+            blocks.extend(images.iter().map(|img|json!({"type":"image","source":{"type":"base64","media_type":img["mediaType"],"data":img["data"]}})));
+            user_content=json!(blocks);
+        }
         conn.send(&json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}})).await?;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
@@ -317,6 +345,7 @@ impl Turn {
                         let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
                         self.state.lock().unwrap()["pendingApproval"]=Value::Null;
+                        if msg["_extension"].is_string(){self.emit(json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));}
                     }}}
                     Some("message"|"queue_send_now")=>{
                         if v["type"]=="message" {
@@ -337,7 +366,7 @@ impl Turn {
                             // turn for a mode change instead of running it with the old grant.
                             let requested=self.queue.get(steered.len()).and_then(|(v,_)|v["permissionMode"].as_str())
                                 .unwrap_or(selected_mode);
-                            if requested!=selected_mode {break;}
+                            if requested!=selected_mode || msg["_extension"].is_string() || self.queue[steered.len()].0["_extension"].is_string() {break;}
                             let next=self.queue[steered.len()].0.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
                             conn.send(&json!({"type":"user","uuid":steer_id,"priority":"next","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":next["content"]}})).await?;
@@ -421,7 +450,7 @@ impl Turn {
                                 continue;
                             }
                             pending.insert(id.to_owned(),(false,f["request"]["input"].clone()));
-                            self.emit(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}));
+                            self.approval(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
                             if matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) {
@@ -433,7 +462,7 @@ impl Turn {
                                 continue;
                             }
                             pending.insert(id.to_owned(),(true,tool["tool_input"].clone()));
-                            self.emit(json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"}));
+                            self.approval(json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
                     Some("assistant"|"user")=>for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
@@ -511,7 +540,14 @@ async fn run(
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
 
         if msg["type"] == "message" {
-            let result=if codex {turn.execute_codex(msg,accepted,&mut rx).await} else {turn.execute(msg,accepted,&mut rx).await};
+            let owner=msg["_extension"].as_str().map(str::to_owned);
+            let budget=msg["timeoutMs"].as_u64().unwrap_or(1_800_000);
+            let execute=async{if codex {turn.execute_codex(msg,accepted,&mut rx).await} else {turn.execute(msg,accepted,&mut rx).await}};
+            let result=if let Some(owner)=owner{
+                let result=tokio::time::timeout(std::time::Duration::from_millis(budget),execute).await;
+                turn.server.headless.release(&owner,&turn.id);
+                result.unwrap_or_else(|_|Err(io::Error::other(format!("Headless turn cancelled: exceeded the {}s wall-clock budget",budget/1000))))
+            }else{execute.await};
             if let Err(e) = result {
                 // The init event can precede the first transcript write. A killed first turn
                 // then has nothing for --resume to load on the next send.
@@ -571,7 +607,11 @@ impl Turn {
             self.emit(json!({"type":"session_migrated","oldSessionId":self.id,"newSessionId":canonical}));
         }
         self.store_mode(&msg).await?;
-        let input=|v:&Value|json!([{"type":"text","text":v["content"],"text_elements":[]}]);
+        let input=|v:&Value|{
+            let mut items=vec![json!({"type":"text","text":v["content"],"text_elements":[]})];
+            items.extend(v["images"].as_array().into_iter().flatten().map(|img|json!({"type":"image","url":format!("data:{};base64,{}",img["mediaType"].as_str().unwrap_or(""),img["data"].as_str().unwrap_or(""))})));
+            json!(items)
+        };
         let start=rpc.request("turn/start",json!({"threadId":canonical,"input":input(&msg)})).await?;
         let turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
@@ -594,7 +634,7 @@ impl Turn {
                         if !now {continue;}
                         }
                         while let Some((next,_))=self.queue.front(){
-                            if next["permissionMode"].as_str().is_some_and(|m|m!=active_mode){
+                            if next["_extension"].is_string() || msg["_extension"].is_string() || next["permissionMode"].as_str().is_some_and(|m|m!=active_mode){
                                 rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;
                                 break;
                             }
@@ -606,6 +646,7 @@ impl Turn {
                         let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
                         rpc.send(&json!({"id":key,"result":{"decision":decision}})).await?;
                         self.state.lock().unwrap()["pendingApproval"]=Value::Null;
+                        if msg["_extension"].is_string(){self.emit(json!({"type":"approval_resolved","requestId":cmd["requestId"],"approved":approved,"answers":null}));}
                     },_=>{}
                 }},
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
@@ -615,7 +656,7 @@ impl Turn {
                             "execCommandApproval"|"applyPatchApproval"|"item/commandExecution/requestApproval"|"item/fileChange/requestApproval"=>{
                                 let key=uuid::Uuid::new_v4().to_string();
                                 pending.insert(key.clone(),(f["id"].clone(),method=="execCommandApproval"||method=="applyPatchApproval"));
-                                self.emit(json!({"type":"approval_request","requestId":key,"tool":if method.contains("ommand"){"Bash"}else{"Edit"},"input":p,"origin":"ppm"}));
+                                self.approval(json!({"type":"approval_request","requestId":key,"tool":if method.contains("ommand"){"Bash"}else{"Edit"},"input":p,"origin":"ppm"}),msg["_extension"].is_string());
                             },_=>rpc.send(&json!({"id":f["id"],"error":{"code":-32601,"message":"Unsupported approval request"}})).await?
                         }
                         continue;

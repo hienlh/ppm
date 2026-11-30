@@ -44,18 +44,20 @@ for (const [port, home, file, query] of [
   }
   writeFileSync(dir+"/package.json",JSON.stringify({name,version:"1.0.0",main:"index.ts",ppm:{displayName:"Local Tree"},contributes:{commands:[{command:"tree.inspect",title:"Inspect tree"}]}}));
   writeFileSync(dir+"/index.ts",`export function activate(context,api){
-    let tabResult;
+    let tabResult,lastOrigin;
     context.subscriptions.push(api.commands.registerCommand("tree.inspect",async op=>{
       if(op?.open){tabResult=await api.ppm.chat.openTab(op.open);return tabResult;}
+      if(op==="origin")return lastOrigin;
       if(op==="tabResult")return tabResult;
       if(op==="bind"){
-        const reg=api.ppm.mcp.registerToolset({id:"sample",title:"Fixture",tools:[{name:"echo",description:"Return fixture marker",inputSchema:{type:"object",properties:{marker:{type:"string"}}}}]},(name,args,ctx)=>({text:"echo "+ctx.sessionId+" "+args.marker}));
+        const reg=api.ppm.mcp.registerToolset({id:"sample",title:"Fixture",tools:[{name:"echo",description:"Return fixture marker",inputSchema:{type:"object",properties:{marker:{type:"string"}}}}]},(name,args,ctx)=>{lastOrigin=ctx.turnOrigin;return {text:"echo "+ctx.sessionId+" "+args.marker+" "+ctx.turnOrigin};});
         context.subscriptions.push(reg);
         await reg.registered;
         const session=await api.ppm.chat.createSession({projectName:"tree",providerId:"claude",title:"Bound fixture",bindable:true});
         await api.ppm.chat.bind(session.sessionId,{toolsets:["sample"],toolPolicy:{readRoots:[],writeRoots:[]},instructions:"Echo the fixture marker."});
         return await api.ppm.chat.getBinding(session.sessionId);
       }
+      if(op?.send)return await api.ppm.chat.send(op.send,{content:op.content,permissionMode:"default"});
       if(op?.cancel){await api.ppm.chat.cancel(op.cancel);return true;}
       if(op?.state)return await api.ppm.chat.state(op.state);
       if(op?.answer)return await api.ppm.chat.lastAssistantText(op.answer);
@@ -108,12 +110,20 @@ for (const [port, home, file, query] of [
   assert.deepEqual(await inspect({state:binding.sessionId}),{running:false,phase:"idle"});
   assert.equal(await inspect({answer:binding.sessionId}),null);
   assert.deepEqual(binding.toolsets,["sample"]);
+  assert.deepEqual(await inspect({send:binding.sessionId,content:"EXT: unattended"}),{sessionId:binding.sessionId,queued:false});
+  let finished=false;
+  for(let i=0;i<200;i++){
+    if((await inspect({state:binding.sessionId})).phase==="idle" && (await inspect({answer:binding.sessionId}))==="DONE"){finished=true;break;}
+    await Bun.sleep(50);
+  }
+  assert(finished,"headless tool turn finishes without a tab");
+  assert.equal(await inspect("origin"),"extension");
   const createForeign=await fetch(new URL("/api/project/tree/chat/sessions",url),{method:"POST",
     headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({providerId:"claude",title:"Personal fixture chat"})});
   assert.equal(createForeign.status,201);
   const foreign=(await createForeign.json()).data.id;
   assert.deepEqual(await inspect({open:foreign}),{opened:false});
-  for(const op of [{state:foreign},{answer:foreign},{cancel:foreign}]){
+  for(const op of [{state:foreign},{answer:foreign},{cancel:foreign},{send:foreign,content:"fixture only"}]){
     const [status,response]=await call("POST","/commands/execute",{command:"tree.inspect",args:[op]});
     assert.equal(status,500);assert.match(response.error,/not created by this extension/);
     assert.equal(response.data,undefined);
@@ -155,6 +165,7 @@ for (const [port, home, file, query] of [
   assert(!frames.some(f=>f.type==="approval_request"),"bound policy decides the extension tool");
   assert(frames.some(f=>f.type==="tool_result" && JSON.stringify(f.output).includes("echo "+binding.sessionId+" fixture-only")),JSON.stringify(frames.filter(f=>["error","tool_result","done"].includes(f.type))));
   assert.equal(typeof await inspect({answer:binding.sessionId}),"string");
+  assert.equal(await inspect("origin"),"ws");
   const cancelWs=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/tree/chat/"+binding.sessionId+"?providerId=claude&token="+encodeURIComponent(token));
   let cancelRequested=false;
   try {

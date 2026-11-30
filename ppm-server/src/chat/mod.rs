@@ -1,3 +1,4 @@
+pub mod headless;
 pub mod prepare;
 mod codex_usage;
 mod codex_events;

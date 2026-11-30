@@ -21,6 +21,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    headless:chat::headless::Reservations,
     weak:std::sync::Weak<Server>,
     lsp_install:std::sync::Arc<tokio::sync::Mutex<()>>,
     languages:lsp::catalog::Running,
@@ -90,6 +91,7 @@ async fn main() -> storage::Result<()> {
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
         weak:weak.clone(),
+        headless:Default::default(),
         lsp_install:Default::default(),
         languages:Default::default(),
         extension_changes:Default::default(),

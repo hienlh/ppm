@@ -66,6 +66,17 @@ impl Host {
                             }
                             Some("event")=>{}
                             Some("request")=>{
+                                if frame["method"]=="chat:send" && jobs.len()<32 {
+                                    let runtime=server.server.upgrade();
+                                    jobs.spawn(async move{
+                                        let result=match runtime{
+                                            Some(s)=>crate::chat::headless::send((*s).clone(),&frame["params"][0]).await,
+                                            None=>Err("Server stopped".into()),
+                                        };
+                                        match result{Ok(v)=>json!({"type":"response","id":frame["id"],"result":v}),Err(e)=>json!({"type":"response","id":frame["id"],"error":e.to_string()})}
+                                    });
+                                    continue;
+                                }
                                 if frame["method"]=="ai:listModels" && jobs.len()<16 {
                                     let cwd=server.home.clone();
                                     jobs.spawn(async move{

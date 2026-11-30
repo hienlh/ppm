@@ -16,14 +16,14 @@ use std::{
 };
 
 #[derive(Default, Clone)]
-pub struct Tokens(Arc<Mutex<HashMap<String, (String, String)>>>);
+pub struct Tokens(Arc<Mutex<HashMap<String, (String, String, String)>>>);
 pub struct Access {
     tokens: Tokens,
     token: String,
     file: tempfile::NamedTempFile,
 }
 impl Access {
-    pub fn new(s: &Server, session: &str, owner: &str) -> io::Result<Self> {
+    pub fn new(s: &Server, session: &str, owner: &str, origin:&str) -> io::Result<Self> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
@@ -36,7 +36,7 @@ impl Access {
         if tokens.len() >= 256 {
             return Err(io::Error::other("Too many active extension MCP sessions"));
         }
-        tokens.insert(token.clone(), (session.into(), owner.into()));
+        tokens.insert(token.clone(), (session.into(), owner.into(), origin.into()));
         Ok(Self {
             tokens: s.ext_tokens.clone(),
             token,
@@ -78,7 +78,7 @@ pub async fn handle(State(s): State<Server>, req: Request) -> Response {
         .filter(|(k, _)| k.eq_ignore_ascii_case("bearer"))
         .map(|(_, v)| v);
     let binding = token.and_then(|v| s.ext_tokens.0.lock().unwrap().get(v).cloned());
-    let Some((session, owner)) = binding else {
+    let Some((session, owner, origin)) = binding else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"A chat session token is required"})),
@@ -168,7 +168,7 @@ pub async fn handle(State(s): State<Server>, req: Request) -> Response {
                             }
                         };
                         let call_id = uuid::Uuid::new_v4().to_string();
-                        let request = json!([{"extensionId":owner,"toolsetId":set,"name":name,"args":p["arguments"],"ctx":{"sessionId":session,"turnOrigin":"unknown"},"callId":call_id}]);
+                        let request = json!([{"extensionId":owner,"toolsetId":set,"name":name,"args":p["arguments"],"ctx":{"sessionId":session,"turnOrigin":origin},"callId":call_id}]);
                         match h
                             .call_with_timeout("ext:mcp:call", request, Duration::from_secs(600))
                             .await
