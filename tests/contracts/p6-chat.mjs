@@ -1,0 +1,54 @@
+import assert from "node:assert/strict";
+import {Database} from "bun:sqlite";
+import {mkdtempSync} from "node:fs";
+const root=mkdtempSync("/tmp/codex-paired-");
+for(const [port,home,file,sql] of [
+  [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+  [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"]]){
+  assert(home.startsWith("/scratch/"));
+  const db=new Database(home+"/"+file,{readonly:true});
+  const {token}=db.query(sql).get();db.close();
+  async function post(path,body){
+    const r=await fetch("http://127.0.0.1:"+port+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const v=await r.json();assert(r.ok,JSON.stringify(v));return v.data;
+  }
+  await post("/api/projects",{name:"codex-fixture",path:root});
+  const {id}=await post("/api/project/codex-fixture/chat/sessions",{providerId:"codex",title:"Fixture"});
+  // The oracle's pure mapper lets us assert the malformed case without starting a permissive child.
+  const {permissionModeToCodex}=await import("/oracle/src/providers/codex-app-server/codex-permission-map.ts");
+  assert.deepEqual(permissionModeToCodex("invalid-fixture"),{sandbox:"danger-full-access",approvalPolicy:"never"});
+  assert.deepEqual(permissionModeToCodex("default"),{sandbox:"read-only",approvalPolicy:"on-request"});
+  if(port===8291){
+    const ws=new WebSocket("ws://127.0.0.1:8291/ws/project/codex-fixture/chat/"+id+"?providerId=codex&token="+encodeURIComponent(token));
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{ws.close();reject(Error("malformed mode was not rejected"))},5000);
+      ws.onmessage=e=>{
+        const f=JSON.parse(e.data);
+        if(f.type==="session_state")ws.send(JSON.stringify({type:"message",permissionMode:"invalid-fixture",content:"Fixture"}));
+        if(f.type==="turn_started")reject(Error("invalid turn started"));
+        if(f.type==="error"){assert.equal(f.message,"Invalid permission mode");clearTimeout(timer);ws.close();resolve();}
+      };
+    });
+    console.log("PASS Rust rejects invalid explicit permission mode before the Codex turn starts");
+  }
+  let session=id;
+  for(let i=0;i<2;i++){
+    const frames=[];let answer="";
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/codex-fixture/chat/"+session+"?providerId=codex&token="+encodeURIComponent(token));
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{ws.close();reject(Error("port "+port+" timed out: "+frames.join(",")))},35000);
+      let sent=false;
+      ws.onerror=()=>{clearTimeout(timer);reject(Error("WS error"))};
+      ws.onmessage=event=>{
+        const f=JSON.parse(event.data);frames.push(f.type);
+        if(f.type==="session_state"&&!sent){sent=true;ws.send(JSON.stringify({type:"message",content:"Say fixture hello",model:"gpt-5.1-codex-mini",clientMessageId:crypto.randomUUID(),permissionMode:"default"}));}
+        if(f.type==="session_migrated") session=f.newSessionId;
+        if(f.type==="text") answer+=f.content;
+        if(f.type==="error"){clearTimeout(timer);ws.close();reject(Error("port "+port+": "+f.message));}
+        if(f.type==="done"){clearTimeout(timer);ws.close();resolve();}
+      };
+    });
+    assert.equal(answer,"loopback Codex fixture");assert.notEqual(session,id);
+    console.log("PASS port",port,i?"follow-up via canonical thread id":"Codex streamed turn and announced canonical thread id");
+  }
+}

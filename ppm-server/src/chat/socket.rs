@@ -36,12 +36,16 @@ pub async fn upgrade(
     }
     let session = id.clone();
     let project_name=project.clone();
+    let requested_codex=q.get("providerId").is_some_and(|v|v=="codex");
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
         let path = api::project_path(db, &project)?;
         if uuid::Uuid::parse_str(&session).is_err(){
             return Err(api::bad("Invalid session id"));
         }
+        let canonical:Option<String>=db.query_row("SELECT id FROM codex_sessions WHERE thread_id=?",[&session],|r|r.get(0)).optional()?;
+        let session=canonical.unwrap_or(session);
+        let registered_codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let row:Option<(String,String)>=db.query_row(
             "SELECT project,title FROM chat_sessions WHERE id=?",[&session],
             |r| Ok((r.get(0)?,r.get(1)?))
@@ -49,22 +53,23 @@ pub async fn upgrade(
         if row.as_ref().is_some_and(|(owner,_)|owner!=&project){
             return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));
         }
+        let codex=registered_codex || (row.is_none() && requested_codex);
         let title=row.map(|(_,t)|t);
         let started = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",[&session],|r| r.get::<_,bool>(0))?;
         let stop:Option<String>=db.query_row("SELECT stop FROM chat_turn_stops WHERE id=?",[&session],|r|r.get(0)).optional()?;
         let stop:Option<Value>=stop.map(|v|serde_json::from_str(&v)).transpose()?;
-        let resume=started || super::history::transcript_path(&path,&session)?.symlink_metadata().is_ok_and(|m|m.is_file());
-        Ok((path,title,resume,stop))
+        let resume=!codex && (started || super::history::transcript_path(&path,&session)?.symlink_metadata().is_ok_and(|m|m.is_file()));
+        Ok((path,title,resume,stop,session,codex))
     })
     .await;
-    let (path,title,started,stop) = match info {
+    let (path,title,started,stop,id,codex) = match info {
         Ok(x) => x,
         Err(e) => return e.into_response(),
     };
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
         let h=Handle{commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":null,"boundPermissionMode":null})))};
-        tokio::spawn(run(s.clone(),project_name,started,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone())); h
+        tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone())); h
     }).clone();
     ws.on_upgrade(move |socket| attach(socket, handle))
 }
@@ -252,6 +257,7 @@ async fn run(
     server:Server,
     project:String,
     started:bool,
+    codex:bool,
     id: String,
     cwd: PathBuf,
     mut rx: mpsc::Receiver<Value>,
@@ -270,10 +276,91 @@ async fn run(
     };
     while let Some(msg) = rx.recv().await {
         if msg["type"] == "message" {
-            if let Err(e) = turn.execute(msg, &mut rx).await {
+            let result=if codex {turn.execute_codex(msg,&mut rx).await} else {turn.execute(msg,&mut rx).await};
+            if let Err(e) = result {
                 turn.emit(json!({"type":"error","message":e.to_string()}));
                 turn.emit(json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"}));
             }
         }
+    }
+}
+
+impl Turn {
+    async fn execute_codex(&mut self,msg:Value,rx:&mut mpsc::Receiver<Value>)->io::Result<()> {
+        use rusqlite::OptionalExtension;
+        let id=self.id.clone();let project=self.project.clone();
+        let (mode,thread,design)=api::db(self.server.clone(),move|db|{
+            let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
+            let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
+            let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project=?2)",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
+            let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
+            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design))
+        }).await.map_err(|e|io::Error::other(e.1))?;
+        let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),design,self.project=="__assistant__"){
+            Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
+        };
+        let client=msg["clientMessageId"].as_str().unwrap_or("");
+        if !client.is_empty() && !self.seen.insert(client.into()){return Ok(());}
+        self.emit(json!({"type":"message_accepted","clientMessageId":client,"content":msg["content"]}));
+        self.emit(json!({"type":"phase_changed","phase":"initializing"}));
+        let mut rpc=crate::codex::Client::open(&self.cwd).await?;
+        params["cwd"]=json!(self.cwd);
+        if msg["model"].is_string(){params["model"]=msg["model"].clone();}
+        let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
+        let response=rpc.request(method,params).await?;
+        let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
+        if thread.is_none(){
+            let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
+            api::db(self.server.clone(),move|db|{
+                let tx=db.transaction()?;
+                tx.execute("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES (?,?,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now'))",rusqlite::params![id,project])?;
+                let owner:String=tx.query_row("SELECT project FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
+                if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
+                tx.execute("INSERT INTO codex_sessions VALUES (?,?) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id",rusqlite::params![id,target])?;
+                tx.commit()?;Ok(())
+            }).await.map_err(|e|io::Error::other(e.1))?;
+            self.emit(json!({"type":"session_migrated","oldSessionId":self.id,"newSessionId":canonical}));
+        }
+        let input=|v:&Value|json!([{"type":"text","text":v["content"],"text_elements":[]}]);
+        let start=rpc.request("turn/start",json!({"threadId":canonical,"input":input(&msg)})).await?;
+        let turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?;
+        self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
+        self.emit(json!({"type":"phase_changed","phase":"thinking"}));
+        let mut pending=HashMap::new();
+        loop {
+            tokio::select!{
+                command=rx.recv()=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
+                    Some("cancel")=>{rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
+                    Some("message")=>{rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&cmd)})).await?;}
+                    Some("approval_response")=>if let Some((key,method))=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
+                        let approved=cmd["approved"]==true;
+                        let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
+                        rpc.send(&json!({"id":key,"result":{"decision":decision}})).await?;
+                        self.state.lock().unwrap()["pendingApproval"]=Value::Null;
+                    },_=>{}
+                }},
+                frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
+                    if f.get("id").is_some() && !method.is_empty(){
+                        match method{
+                            "execCommandApproval"|"applyPatchApproval"|"item/commandExecution/requestApproval"|"item/fileChange/requestApproval"=>{
+                                let key=uuid::Uuid::new_v4().to_string();
+                                pending.insert(key.clone(),(f["id"].clone(),method=="execCommandApproval"||method=="applyPatchApproval"));
+                                self.emit(json!({"type":"approval_request","requestId":key,"tool":if method.contains("ommand"){"Bash"}else{"Edit"},"input":p,"origin":"ppm"}));
+                            },_=>rpc.send(&json!({"id":f["id"],"error":{"code":-32601,"message":"Unsupported approval request"}})).await?
+                        }
+                        continue;
+                    }
+                    if let Some(foreign)=p["threadId"].as_str(){if foreign!=canonical{continue;}}
+                    match method{
+                        "item/agentMessage/delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
+                        "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.emit(json!({"type":"error","message":err}));}
+                            self.emit(json!({"type":"done","sessionId":canonical}));break;}
+                        "error" if p["willRetry"]==true=>self.emit(json!({"type":"status_update","message":p["error"]["message"]})),
+                        "" if f.get("error").is_some()=>self.emit(json!({"type":"error","message":f["error"]["message"]})),_=>{}
+                    }
+                }
+            }
+        }
+        rpc.close().await; Ok(())
     }
 }

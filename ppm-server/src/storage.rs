@@ -63,6 +63,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE TABLE IF NOT EXISTS chat_pairs(first TEXT NOT NULL,second TEXT NOT NULL,last_at INTEGER NOT NULL,CHECK(first<second),PRIMARY KEY(first,second));
         CREATE TABLE IF NOT EXISTS chat_drafts(project_path TEXT NOT NULL,session_id TEXT NOT NULL,content TEXT NOT NULL,attachments TEXT NOT NULL,voice TEXT,updated_at TEXT NOT NULL,PRIMARY KEY(project_path,session_id));
         CREATE TABLE IF NOT EXISTS slash_recents(project TEXT NOT NULL,name TEXT NOT NULL,used INTEGER NOT NULL,PRIMARY KEY(project,name));
+        CREATE TABLE IF NOT EXISTS codex_sessions(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,thread_id TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS chat_branches(child TEXT PRIMARY KEY,parent TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS session_designs(session_id TEXT PRIMARY KEY,design_slug TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_sessions(id TEXT PRIMARY KEY,project TEXT NOT NULL REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE,title TEXT NOT NULL,created TEXT NOT NULL);

@@ -45,7 +45,8 @@ async fn create(
     Json(body): Json<Value>,
 ) -> Result<(axum::http::StatusCode, Json<Value>), api::Failure> {
     let provider = body["providerId"].as_str().unwrap_or("claude");
-    if provider != "claude" {
+    let codex=provider=="codex";
+    if !codex && provider != "claude" {
         return Err(api::Failure(
             axum::http::StatusCode::NOT_IMPLEMENTED,
             "Provider unavailable in this build".into(),
@@ -65,8 +66,12 @@ async fn create(
         let path=api::project_path(db,&name)?;
         let id=uuid::Uuid::new_v4().to_string();
         let created:String=db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|r.get(0))?;
-        db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,?,?)",rusqlite::params![id,name,title,created])?;
-        Ok((axum::http::StatusCode::CREATED,api::ok(json!({"id":id,"providerId":"claude","title":title,"projectName":name,"projectPath":path,"createdAt":created}))))
+        let tx=db.transaction()?;
+        tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,?,?)",rusqlite::params![id,name,title,created])?;
+        if codex {tx.execute("INSERT INTO codex_sessions(id) VALUES (?)",[&id])?;}
+        tx.commit()?;
+        let provider=if codex{"codex"}else{"claude"};
+        Ok((axum::http::StatusCode::CREATED,api::ok(json!({"id":id,"providerId":provider,"title":title,"projectName":name,"projectPath":path,"createdAt":created}))))
     }).await
 }
 async fn list(
@@ -78,8 +83,8 @@ async fn list(
         let path=api::project_path(db,&name)?;
         let limit=q.get("limit").and_then(|v|v.parse::<i64>().ok()).unwrap_or(50).clamp(1,200);
         let offset=q.get("offset").and_then(|v|v.parse::<i64>().ok()).unwrap_or(0).max(0);
-        let mut query=db.prepare("SELECT id,title,created FROM chat_sessions WHERE project=? AND ?='claude' AND instr(lower(title),lower(?))>0 ORDER BY created DESC,rowid DESC LIMIT ? OFFSET ?")?;
-        let mut rows=query.query_map(rusqlite::params![name,q.get("providerId").map(String::as_str).unwrap_or("claude"),q.get("q").map(|v|v.trim()).unwrap_or(""),limit+1,offset],|r|Ok(json!({"id":r.get::<_,String>(0)?,"providerId":"claude","title":r.get::<_,String>(1)?,"projectName":name,"projectPath":path,"createdAt":r.get::<_,String>(2)?})))?.collect::<Result<Vec<_>,_>>()?;
+        let mut query=db.prepare("SELECT coalesce(c.thread_id,s.id),title,created FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id WHERE project=? AND ?=CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END AND instr(lower(title),lower(?))>0 ORDER BY created DESC,s.rowid DESC LIMIT ? OFFSET ?")?;
+        let mut rows=query.query_map(rusqlite::params![name,q.get("providerId").map(String::as_str).unwrap_or("claude"),q.get("q").map(|v|v.trim()).unwrap_or(""),limit+1,offset],|r|Ok(json!({"id":r.get::<_,String>(0)?,"providerId":q.get("providerId").map(String::as_str).unwrap_or("claude"),"title":r.get::<_,String>(1)?,"projectName":name,"projectPath":path,"createdAt":r.get::<_,String>(2)?})))?.collect::<Result<Vec<_>,_>>()?;
         let more=rows.len()>limit as usize; rows.truncate(limit as usize);
         Ok(api::ok(json!({"sessions":rows,"hasMore":more})))
     }).await

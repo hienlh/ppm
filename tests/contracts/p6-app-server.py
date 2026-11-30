@@ -3,6 +3,7 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import sys
 import subprocess
 import threading
 
@@ -46,6 +47,9 @@ base_url = "http://127.0.0.1:{backend.server_port}/v1"
 wire_api = "responses"
 supports_websockets = false
 """)
+if "--serve" in sys.argv:
+    threading.Event().wait()
+
 child = subprocess.Popen(["/tools/codex","app-server"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL,text=True)
 frames = []

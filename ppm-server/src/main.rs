@@ -1,3 +1,4 @@
+mod codex;
 mod chat;
 mod claude;
 mod accounts;
