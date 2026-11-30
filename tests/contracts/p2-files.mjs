@@ -40,6 +40,17 @@ for (const [port,home,dbFile,sql] of [
   console.log('PASS port',port,'filename lookup, ignored match and invalid basename');
   await expect('compare?file1=nested%2Fblob.bin&file2='+encodeURIComponent(join(root,renamed)),'GET',undefined,200,{original:'AAEC',modified:'Xin chào\n'});
   console.log('PASS port',port,'file diff reads relative binary and absolute text sides');
+  const [ticketStatus, archiveTicket] = await api(f + "download/token", "POST");
+  assert.equal(ticketStatus, 200);
+  const archive = await fetch(base + f + "download/zip?path=nested&dl_token=" + encodeURIComponent(archiveTicket.data.token));
+  assert.equal(archive.status, 200);
+  assert.equal(archive.headers.get("content-type"), "application/zip");
+  const archivePath = join(tmpdir(), "contract-" + port + ".zip");
+  writeFileSync(archivePath, Buffer.from(await archive.arrayBuffer()));
+  const extracted = Bun.spawnSync(["unzip", "-p", archivePath, "renamed.txt"]);
+  assert.equal(extracted.exitCode, 0);
+  assert.equal(extracted.stdout.toString(), "Xin chào\n");
+  console.log("PASS port", port, "project download ticket opens a ZIP with the expected file contents");
   const form=new FormData();
   form.append('files',new Blob(['upload contents']), 'résumé.txt');
   form.append('targetDir','drop');

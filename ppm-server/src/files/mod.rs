@@ -1,3 +1,4 @@
+mod download;
 mod filters;
 pub(crate) mod index;
 mod project;
@@ -32,6 +33,7 @@ type Params = HashMap<String, String>;
 pub fn routes() -> Router<Server> {
     Router::new()
         .merge(filters::routes())
+        .merge(download::routes())
         .merge(system::routes())
         .route(
             "/api/project/{name}/files/upload",
@@ -420,6 +422,7 @@ async fn raw(
     Query(q): Query<Params>,
     req: axum::extract::Request,
 ) -> Result<axum::response::Response, Failure> {
+    download::check(&s, &q, &name)?;
     let path = q
         .get("path")
         .filter(|v| !v.is_empty())

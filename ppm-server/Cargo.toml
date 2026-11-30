@@ -19,3 +19,4 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mime_guess = "2"
 icu_collator = "2"
 jiff = "0.2"
+zip = { version = "9.6", default-features = false, features = ["deflate"] }

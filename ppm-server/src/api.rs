@@ -41,7 +41,8 @@ pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Respo
     let get=req.method()==axum::http::Method::GET;
     let media=path=="/api/system/resources/stream" || path=="/api/fs/raw" || (path.starts_with("/api/project/") && path.ends_with("/files/raw"));
     let stream_token=get && media && query.as_ref().and_then(|q|q.get("token"))==Some(&*s.token);
-    let ticket=get && path=="/api/fs/raw" && query.as_ref().and_then(|q|q.get("dl_token")).is_some_and(|v|s.downloads.valid(v));
+    let ticket_route=path=="/api/fs/raw" || (path.starts_with("/api/project/") && (path.ends_with("/files/raw")||path.ends_with("/files/download/zip")));
+    let ticket=get && ticket_route && query.as_ref().and_then(|q|q.get("dl_token")).is_some_and(|v|s.downloads.valid(v));
     if !stream_token && !ticket && req
         .headers()
         .get("Authorization")

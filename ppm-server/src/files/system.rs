@@ -9,8 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, PartialEq)]
+pub(super) enum DownloadScope {
+    File(PathBuf),
+    Project(String),
+}
 #[derive(Clone, Default)]
-pub(crate) struct Downloads(Arc<Mutex<HashMap<String, (PathBuf, Instant)>>>);
+pub(crate) struct Downloads(Arc<Mutex<HashMap<String, (DownloadScope, Instant)>>>);
 impl Downloads {
     pub(crate) fn valid(&self, token: &str) -> bool {
         self.0
@@ -26,14 +31,33 @@ impl Downloads {
         let Ok(mut m) = self.0.lock() else {
             return false;
         };
-        if m.get(token)
-            .is_some_and(|(p, t)| p == path && t.elapsed() < Duration::from_secs(30))
-        {
+        if m.get(token).is_some_and(|(p, t)| {
+            *p == DownloadScope::File(path.to_owned()) && t.elapsed() < Duration::from_secs(30)
+        }) {
             m.remove(token);
             true
         } else {
             false
         }
+    }
+    pub(super) fn project(&self, token: &str, name: &str) -> bool {
+        self.0.lock().ok().is_some_and(|m| {
+            m.get(token).is_some_and(|(scope, t)| {
+                matches!(scope,DownloadScope::Project(project) if project==name)
+                    && t.elapsed() < Duration::from_secs(30)
+            })
+        })
+    }
+    pub(super) fn issue(&self, scope: DownloadScope) -> Result<String, Failure> {
+        let mut bytes = [0u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .map_err(|e| bad(e.to_string()))?;
+        let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut m = self.0.lock().map_err(|_| bad("Download unavailable"))?;
+        m.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(30));
+        m.insert(token.clone(), (scope, Instant::now()));
+        Ok(token)
     }
 }
 pub(super) fn routes() -> Router<Server> {
@@ -159,17 +183,7 @@ async fn token(State(s): State<Server>, Json(v): Json<Value>) -> Response {
                 return Err(e);
             }
         }
-        let mut bytes = [0u8; 16];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut bytes))
-            .map_err(|e| bad(e.to_string()))?;
-        let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let mut m = downloads
-            .0
-            .lock()
-            .map_err(|_| bad("Download unavailable"))?;
-        m.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(30));
-        m.insert(token.clone(), (path.to_owned(), Instant::now()));
+        let token = downloads.issue(DownloadScope::File(path.to_owned()))?;
         Ok(api::ok(json!({"token":token})).into_response())
     })
     .await
