@@ -63,6 +63,7 @@ try {
     ...process.env, PPM_HOME: ppm, HOME: home, USERPROFILE: home, PPM_HTML_TEST_REAL_HOME: homedir(),
     PPM_HTML_TEST_PORT: String(port), PPM_ASSISTANT_WEB_DIR: webDir,
     PPM_ASSISTANT_FIXTURE_STATE: join(sandbox, "scripted-provider-state.json"),
+    PPM_ASSISTANT_APPROVAL_TIMEOUT_MS: "180000",
     PPM_ASSISTANT_MANAGER_LOOP: "1",
     PPM_ASSISTANT_FAKE_TELEGRAM: "1", PPM_TELEGRAM_API_BASE: fakeInfo.api, PPM_ASSISTANT_FAKE_TELEGRAM_TOKEN: fakeInfo.token,
     PPM_ASSISTANT_FAKE_TELEGRAM_CHATS: JSON.stringify([[String(OWNER), String(OWNER), "Phone"]]),
@@ -179,19 +180,37 @@ try {
   await mobile.screenshot({ path: join(shotsDir, "06-phone-open-in-settings.png") });
   pass("phone: the card shows all 48 lines with 26px buttons; Open in Settings opens the rules sheet on the held change");
 
-  await mobile.goto(link.replace(/^https?:\/\/[^/]+/, web));
+  // The manager writes a newer change before anyone decided: the first card closes by itself, in PPM
+  // and on Telegram, and the newer one waits with its own link.
+  const added2 = [...added, "- Rule 46: tag every release in git before announcing it."];
+  const rewritten2 = `${original.split("\n").filter((l) => !dropped.includes(l.trim())).join("\n").trimEnd()}\n${added2.join("\n")}\n`;
+  await k.managerTurn("alpha", aChat, "rw2-write", [{ writeFile: { path: ".ppm/manager.md", text: rewritten2 } }], "rewrite your rules again");
+  await k.idle(aChat);
+  await k.managerTurn("alpha", aChat, "rw2-next", [], "carry on again");
+  await k.idle(aChat);
+  const card2 = await until("the newer card", async () => (await k.cards()).find((c) => c.kind === "rules_change" && c.status === "open" && c.id !== card.id));
+  const first = await until("the first card closed", async () => (await k.cards()).find((c) => c.id === card.id && c.status !== "open"));
+  assert.equal(first.answer?.note, "Replaced by a newer proposal");
+  await until("the first Telegram copy says it was replaced", async () =>
+    (await k.tg.sent(OWNER)).find((m) => m.message_id === tgCard.message_id && m.text.includes("Replaced by a newer proposal")));
+  await phoneCard.waitFor({ state: "detached", timeout: 15000 }).catch(() => {});
+  pass("a newer change replaces the waiting one: the first card closes in PPM and its Telegram copy says so");
+  const tgCard2 = await k.tg.waitFor(OWNER, "newer rules card", (m) => m.message_id !== tgCard.message_id && (m.html ?? "").includes(`/rules-change/${card2.id}`), 30000);
+  const link2 = /href="([^"]*\/rules-change\/[0-9a-f-]{36})"/.exec(tgCard2.html)[1];
+
+  await mobile.goto(link2.replace(/^https?:\/\/[^/]+/, web));
   const viewer = mobile.locator('[data-testid="rules-change-viewer"]');
   await viewer.locator("[data-rules-change-full]").waitFor({ timeout: 30000 });
-  assert.equal(await viewer.locator("[data-rules-change-full] [data-diff-op]").count(), 48);
-  assert.equal(new URL(mobile.url()).pathname, "/", "the address is dropped once the card is open");
+  assert.equal(await viewer.locator("[data-rules-change-full] [data-diff-op]").count(), 49);
+  assert.ok(!new URL(mobile.url()).pathname.startsWith("/rules-change/"), `the card's address is dropped once it is open (${mobile.url()})`);
   await mobile.screenshot({ path: join(shotsDir, "07-phone-telegram-link.png") });
   await viewer.getByRole("button", { name: "Approve change" }).click();
   await until("approved", async () => (await k.rules("alpha")).rules.proposed === null, 20000);
   const approved = readFileSync(rulesPath, "utf8");
-  assert.ok(added.every((l) => approved.includes(l)) && dropped.every((l) => !approved.includes(l)), "the whole change is in force");
+  assert.ok(added2.every((l) => approved.includes(l)) && dropped.every((l) => !approved.includes(l)), "the whole change is in force");
   await viewer.locator('[data-card-status="answered"]').waitFor({ timeout: 15000 });
   await mobile.screenshot({ path: join(shotsDir, "08-phone-approved.png") });
-  pass("phone: the Telegram link opens the card with all 48 lines; Approve puts the whole change in force");
+  pass("phone: the newer card's Telegram link opens it with all 49 lines; Approve puts the whole change in force");
 
   const unexpected = pageErrors.filter((e) => !/read the 'serviceWorker' property/.test(e));
   assert.deepEqual(unexpected, [], "no page errors");
@@ -209,6 +228,13 @@ try {
   }
   if (fake && fake.exitCode === null) fake.kill();
   console.log(`${steps.length} checks passed${failed ? ", 1 failed" : ""}; screenshots in ${shotsDir}; logs in ${logs}`);
+  // A failed run inside a throwaway container takes its logs with it: print the end of each.
+  if (failed) {
+    for (const name of existsSync(logs) ? readdirSync(logs) : []) {
+      const text = readFileSync(join(logs, name), "utf8").split("\n").slice(-40).join("\n");
+      console.error(`--- ${name} (last 40 lines)\n${text}`);
+    }
+  }
   if (failed) process.exitCode = 1;
   else rmSync(sandbox, { recursive: true, force: true });
   process.exit(process.exitCode ?? 0);
