@@ -92,6 +92,9 @@ import { createApprovalOverdueTimers } from "./chat-approval-overdue.ts";
 import { rememberedApprovals, type RememberRequest } from "../../services/remembered-approvals/remembered-approvals.service.ts";
 import type { AutoApprovedEvent, SmartApprovalSource } from "../../shared/remembered-approvals.ts";
 import { smartDecisionFor } from "./chat-smart-approval.ts";
+import { claudeSmartCall } from "../../services/smart-approval/smart-call.ts";
+import { traceServerEvent } from "../../services/session-trace/trace-recorder.ts";
+import type { HardLimitHit } from "../../shared/hard-limit-category.ts";
 import type { ApprovalRuleRow } from "../../services/remembered-approvals/remembered-approvals-db.ts";
 import { APPROVAL_OVERDUE_MS } from "../../shared/assistant-limits.ts";
 import { assistantProviderDefaults, onAssistantSettingsSaved, startupPermissionsChanged } from "../../services/assistant/assistant-settings.service.ts";
@@ -443,6 +446,11 @@ export interface SessionEntry extends BackgroundTaskState {
   nextTurnOrigin?: ChatMessageOrigin;
   /** The running turn was started by a person typing, not by a script through the same door. */
   turnByPerson?: boolean;
+  /**
+   * What a person last typed into this chat (a browser or Telegram, never another chat, a script or
+   * PPM): the request Smart's judge weighs a call against. Another AI's words never stand in for it.
+   */
+  lastPersonRequest?: string;
   nextTurnByPerson?: boolean;
   /**
    * Messages other than a watch report that are on their way in and have not yet started or
@@ -1153,6 +1161,65 @@ function rememberRequest(entry: SessionEntry, tool: string, input: unknown, sess
   const smart = sessionId ? smartDecisionFor(sessionId, entry, tool, input, { boundByExtension: boundPermissionModeFor(sessionId, undefined) !== null }) : null;
   const hardLimits = smart?.action === "ask" && smart.hardLimits.length > 0 ? smart.hardLimits : undefined;
   return { tool, input, projectPath: entry.projectPath, projectName: entry.projectName ?? "", ...(hardLimits ? { hardLimits } : {}) };
+}
+
+/** A provider's approval request shown as a card, with what PPM worked out for it. */
+function offerProviderCard(
+  sessionId: string, entry: SessionEntry, ev: Record<string, any>, providerEvent: Record<string, unknown>,
+  rawQuestions: unknown, rememberReq: RememberRequest | null, hardLimits: HardLimitHit[] | undefined,
+): void {
+  const remember = rememberReq ? rememberedApprovals.offerFor(rememberReq) : null;
+  // A question card carries its questions normalized, so every surface answers it by id:
+  // Codex sends them so (read from its own request); Claude's are read off the tool input.
+  const questions = questionsFromWire(rawQuestions)
+    ?? (ev.tool === "AskUserQuestion" ? normalizeClaudeQuestions(ev.input) : undefined);
+  approvals.offer(sessionId, entry, {
+    ...providerEvent, ...(questions ? { questions } : {}), ...(remember ? { remember } : {}), ...(hardLimits ? { hardLimits } : {}),
+  } as PendingApprovalEvent);
+  armExtensionApprovalDeadline(sessionId, entry, ev.requestId);
+}
+
+/**
+ * Smart's judge for one in-between call (`smart-judge.service.ts`): an allow answers the provider
+ * and marks the tool card "AI-approved"; anything else — ask, a hard limit the judge saw, a failure —
+ * shows the card, where a hard limit the judge named may still be waived by a remembered rule.
+ * Dropped when the turn that asked is gone by the time the judge answers.
+ */
+async function judgeThenAnswer(
+  sessionId: string, entry: SessionEntry, ev: Record<string, any>, providerEvent: Record<string, unknown>,
+  rawQuestions: unknown, rememberReq: RememberRequest | null,
+): Promise<void> {
+  const tool = String(ev.tool);
+  let judgement: Awaited<ReturnType<typeof import("../../services/smart-approval/smart-judge.service.ts").judgeChatCall>>;
+  try {
+    const { judgeChatCall } = await import("../../services/smart-approval/smart-judge.service.ts");
+    judgement = await judgeChatCall({
+      call: claudeSmartCall(tool, ev.input), projectPath: entry.projectPath ?? "", projectName: entry.projectName ?? "",
+      userRequest: entry.lastPersonRequest ?? null,
+    });
+  } catch (e) {
+    judgement = { allow: false, reason: `The judge could not decide (${(e as Error).message}), so you are asked.`, hardLimit: null, failed: true, cached: false };
+  }
+  if (activeSessions.get(sessionId) !== entry || !entry.isStreamingActive) return;
+  traceServerEvent(sessionId, entry.providerId, "smart_judgement", {
+    requestId: ev.requestId, tool, allow: judgement.allow, reason: judgement.reason, cached: judgement.cached,
+    ...(judgement.allow ? {} : { failed: judgement.failed, hardLimit: judgement.hardLimit }),
+  });
+  if (judgement.allow) {
+    chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: "smart:judge" });
+    noteSmartApproved(sessionId, ev.requestId, tool, "judge", judgement.reason);
+    return;
+  }
+  const hardLimits = judgement.hardLimit ? [{ category: judgement.hardLimit, reason: judgement.reason }] : undefined;
+  const req = hardLimits && rememberReq ? { ...rememberReq, hardLimits } : rememberReq;
+  const waiver = hardLimits && req ? rememberedApprovals.ruleFor(req, entry.turnOrigin) : null;
+  if (waiver) {
+    chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: `remembered_rule:${waiver.id}` });
+    noteAutoApproved(sessionId, ev.requestId, tool, waiver);
+    return;
+  }
+  log.info(`session=${sessionId} ${tool.slice(0, 60)} judged ask${judgement.failed ? " (judge failed)" : ""}: ${judgement.reason.slice(0, 200)}`);
+  offerProviderCard(sessionId, entry, ev, providerEvent, rawQuestions, req, hardLimits);
 }
 
 /**
@@ -2250,16 +2317,14 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
           noteAutoApproved(sessionId, ev.requestId, String(ev.tool), rule);
           continue;
         }
-        const remember = rememberReq ? rememberedApprovals.offerFor(rememberReq) : null;
-        // A question card carries its questions normalized, so every surface answers it by id:
-        // Codex sends them so (read from its own request); Claude's are read off the tool input.
-        const questions = questionsFromWire(rawQuestions)
-          ?? (ev.tool === "AskUserQuestion" ? normalizeClaudeQuestions(ev.input) : undefined);
+        // Smart's in-between call: the judge decides, after this loop has moved on (it is a model
+        // call); until it answers the provider simply waits, as it would for a card.
+        if (smart?.action === "judge") {
+          void judgeThenAnswer(sessionId, entry, ev, providerEvent, rawQuestions, rememberReq);
+          continue;
+        }
         const hardLimits = smart?.action === "ask" && smart.hardLimits.length > 0 ? smart.hardLimits : undefined;
-        approvals.offer(sessionId, entry, {
-          ...providerEvent, ...(questions ? { questions } : {}), ...(remember ? { remember } : {}), ...(hardLimits ? { hardLimits } : {}),
-        } as PendingApprovalEvent);
-        armExtensionApprovalDeadline(sessionId, entry, ev.requestId);
+        offerProviderCard(sessionId, entry, ev, providerEvent, rawQuestions, rememberReq, hardLimits);
         continue;
       } else if (evType === "turn_started") {
         rememberTurnBinding(entry, ev);
@@ -2518,6 +2583,9 @@ async function deliverUserMessage(sessionId: string, entry: SessionEntry, text: 
 }
 
 async function deliverMessage(sessionId: string, entry: SessionEntry, text: string, opts: DeliverOpts): Promise<MessageDelivery> {
+  // A script reaching this handler through a loopback socket carries its own origin on the socket.
+  const scriptSocket = !!(opts.sender as { data?: { origin?: unknown } } | undefined)?.data?.origin;
+  if ((opts.origin === "ws" && !scriptSocket) || opts.origin === "telegram") entry.lastPersonRequest = text.slice(0, 4000);
   const providerId = entry.providerId;
   const parsed = { content: text };
   // Only the user's own messages (typed in PPM or on Telegram) may push a waiting card aside.
