@@ -154,10 +154,77 @@ impl Matches {
         }
     }
 }
-async fn batch(q: &Params, files: &[(File, String)], found: &mut Matches) -> Result<(), Failure> {
-    let mut cmd = Command::new("rg");
-    cmd.args(["--json", "--no-config", "--engine=auto", "--with-filename"]);
+struct GrepMatcher {
+    regex: Option<regex::Regex>,
+    replacement: Option<String>,
+}
+impl GrepMatcher {
+    fn new(q: &Params) -> Self {
+        let pattern = if q.get("regex").is_some_and(|v| v == "true") {
+            q["q"].clone()
+        } else {
+            regex::escape(&q["q"])
+        };
+        let pattern = if q.get("wholeWord").is_some_and(|v| v == "true") {
+            format!(r"\b(?:{pattern})\b")
+        } else {
+            pattern
+        };
+        let regex = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(q.get("caseSensitive").is_none_or(|v| v != "true"))
+            .build()
+            .ok();
+        Self {
+            regex,
+            replacement: q
+                .get("replace")
+                .map(|s| replacement(s, q.get("regex").is_some_and(|v| v == "true"))),
+        }
+    }
+    fn event(&self, record: &str) -> Option<Value> {
+        let (path, rest) = record.split_once('\0')?;
+        let (line, text) = rest.split_once(':')?;
+        let text = text.trim_end_matches('\r');
+        let mut matches = Vec::new();
+        if let Some(regex) = &self.regex {
+            for caps in regex.captures_iter(text) {
+                let m = caps.get(0)?;
+                let mut sub = json!({"start":m.start(),"end":m.end()});
+                if let Some(rep) = &self.replacement {
+                    let mut out = String::new();
+                    caps.expand(rep, &mut out);
+                    sub["replacement"] = json!({"text":out});
+                }
+                matches.push(sub);
+            }
+        }
+        if matches.is_empty() {
+            matches.push(json!({"start":0,"end":text.len()}));
+        }
+        Some(
+            json!({"type":"match","data":{"path":{"text":path},"lines":{"text":text},"line_number":line.parse::<usize>().ok()?,"submatches":matches}}),
+        )
+    }
+}
+async fn batch(
+    q: &Params,
+    files: &[(File, String)],
+    found: &mut Matches,
+    grep: Option<&GrepMatcher>,
+) -> Result<(), Failure> {
+    let mut cmd = Command::new(if grep.is_some() { "grep" } else { "rg" });
     let enabled = |k: &str| q.get(k).is_some_and(|v| v == "true");
+    if grep.is_some() {
+        cmd.args(["-H", "-n", "--null", "-I", "-s"]);
+        if enabled("regex") {
+            cmd.arg("-E");
+        }
+    } else {
+        cmd.args(["--json", "--no-config", "--engine=auto", "--with-filename"]);
+        if let Some(r) = q.get("replace") {
+            cmd.arg("-r").arg(replacement(r, enabled("regex")));
+        }
+    }
     if !enabled("regex") {
         cmd.arg("-F");
     }
@@ -166,9 +233,6 @@ async fn batch(q: &Params, files: &[(File, String)], found: &mut Matches) -> Res
     }
     if enabled("wholeWord") {
         cmd.arg("-w");
-    }
-    if let Some(r) = q.get("replace") {
-        cmd.arg("-r").arg(replacement(r, enabled("regex")));
     }
     cmd.arg("--").arg(&q["q"]);
     let mut paths = HashMap::new();
@@ -201,7 +265,13 @@ async fn batch(q: &Params, files: &[(File, String)], found: &mut Matches) -> Res
         out
     });
     while let Some(line) = lines.next_line().await.map_err(|e| bad(e.to_string()))? {
-        found.collect(&line, &paths, enabled("preserveCase"));
+        if let Some(grep) = grep {
+            if let Some(event) = grep.event(&line) {
+                found.collect(&event.to_string(), &paths, enabled("preserveCase"));
+            }
+        } else {
+            found.collect(&line, &paths, enabled("preserveCase"));
+        }
         if found.limit {
             let _ = child.kill().await;
             break;
@@ -219,6 +289,15 @@ async fn batch(q: &Params, files: &[(File, String)], found: &mut Matches) -> Res
     Ok(())
 }
 pub(super) async fn run(root: Project, q: Params) -> Result<Value, Failure> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let available = |name: &str| std::env::split_paths(&path).any(|p| p.join(name).is_file());
+    let grep = if available("rg") {
+        None
+    } else if available("grep") {
+        Some(GrepMatcher::new(&q))
+    } else {
+        return Err(Failure(StatusCode::SERVICE_UNAVAILABLE,"Content search needs ripgrep or GNU grep. Install ripgrep or Git for Windows, or make grep available on PATH, then retry.".into()));
+    };
     let ignores = q.get("useIgnore").is_none_or(|v| v != "false");
     let compile = |key: &str| {
         globs(q.get(key).map(String::as_str).unwrap_or(""))
@@ -279,7 +358,9 @@ pub(super) async fn run(root: Project, q: Params) -> Result<Value, Failure> {
             files.push((file, rel.into_owned()));
         }
         if files.len() == 64 {
-            match tokio::time::timeout_at(deadline, batch(&q, &files, &mut found)).await {
+            match tokio::time::timeout_at(deadline, batch(&q, &files, &mut found, grep.as_ref()))
+                .await
+            {
                 Ok(r) => r?,
                 Err(_) => {
                     timeout = true;
@@ -293,7 +374,8 @@ pub(super) async fn run(root: Project, q: Params) -> Result<Value, Failure> {
         }
     }
     if !timeout && !found.limit && !files.is_empty() {
-        match tokio::time::timeout_at(deadline, batch(&q, &files, &mut found)).await {
+        match tokio::time::timeout_at(deadline, batch(&q, &files, &mut found, grep.as_ref())).await
+        {
             Ok(r) => r?,
             Err(_) => timeout = true,
         }
@@ -303,7 +385,10 @@ pub(super) async fn run(root: Project, q: Params) -> Result<Value, Failure> {
         .into_iter()
         .map(|(file, matches)| json!({"file":file,"matches":matches}))
         .collect();
-    let mut value = json!({"engine":"rg","results":results,"total":found.total,"files":results.len(),"limitHit":found.limit});
+    let mut value = json!({"engine":if grep.is_some(){"grep"}else{"rg"},"results":results,"total":found.total,"files":results.len(),"limitHit":found.limit});
+    if grep.is_some_and(|g| g.regex.is_none()) {
+        value["replaceUnavailable"] = true.into();
+    }
     if timeout {
         value["incomplete"] = "timeout".into();
     }
