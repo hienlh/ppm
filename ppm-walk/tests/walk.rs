@@ -32,7 +32,7 @@ fn breadth_first_cut_depth_first_output() {
 // the oracle, including JS line terminators and backslash normalization.
 #[test]
 fn glob_corpus() {
-    let corpus = include_str!("../../../tests/unit/services/file-glob-regex.test.ts");
+    let corpus = include_str!("fixtures/file-glob-regex.test.ts");
     let source = corpus
         .split_once("function oldGlobRegex")
         .unwrap()
