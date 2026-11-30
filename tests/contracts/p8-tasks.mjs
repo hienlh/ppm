@@ -112,6 +112,19 @@ for (const [port,home,file,query] of [
     const siblings=await Promise.all([createTask({title:"one",parentId:created.id}),createTask({title:"two",parentId:created.id})]);
     assert.deepEqual(siblings.map(r=>r[1].data.task.number).sort(),[2,3]);
     console.log("PASS HTTP task creation, rollback, decision, canonical links and concurrent numbering",port);
+    const edit=patch=>call("tasks/"+created.id,patch,"PATCH");
+    assert.equal((await edit({revision:1,parentId:siblings[0][1].data.task.id}))[1].code,"invalid");
+    assert.equal((await edit({revision:1,title:"half",decision:{options:[]}}))[1].code,"invalid");
+    const edits=await Promise.all([edit({revision:1,notes:"first"}),edit({revision:1,notes:"second"})]);
+    assert.deepEqual(edits.map(r=>r[0]).sort(),[200,409]);
+    assert.equal(edits.find(r=>r[0]===200)[1].data.task.title,"Choose");
+    const updated=await edit({revision:2,importance:"must",fields:{cost:null,estimate:3},links:[],decision:{options:["red","blue"]}});
+    assert.equal(updated[0],200,JSON.stringify(updated));
+    assert.equal(updated[1].data.task.revision,4);
+    assert.deepEqual(updated[1].data.task.fields,{estimate:3});
+    assert.deepEqual(updated[1].data.task.links,[]);
+    assert.equal((await edit({revision:4,importance:"must"}))[1].data.task.revision,4);
+    console.log("PASS HTTP task patch, optimistic concurrency, cycle rejection and decision rollback",port);
     db.close();
     console.log("PASS project task settings and due, snoozed and resurfaced counts",port);
 }

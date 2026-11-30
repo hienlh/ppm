@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/tasks", get(list::list).post(write::create))
+        .route("/api/tasks/{id}", axum::routing::patch(write::patch))
         .route(
             "/api/tasks/{id}/close",
             axum::routing::post(lifecycle::close),

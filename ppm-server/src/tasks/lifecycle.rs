@@ -11,7 +11,7 @@ pub(super) async fn reopen(State(s): State<Server>, Path(id): Path<String>, body
     transition(s, id, body, false).await
 }
 
-fn revision(v: &Value) -> Option<i64> {
+pub(super) fn revision(v: &Value) -> Option<i64> {
     let n = if let Some(text) = v.as_str() {
         text.trim().parse::<f64>().ok()?
     } else {

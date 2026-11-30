@@ -250,3 +250,125 @@ pub(super) async fn create(State(s): State<Server>, bytes: Bytes) -> Reply {
         Ok((StatusCode::OK,api::ok(json!({"task":task,"managerPrompt":manager}))))
     }).await
 }
+
+fn apply_revision(
+    db: &Connection,
+    key: &str,
+    id: &str,
+    values: &Values,
+    current: &Value,
+    now: i64,
+    kind: Option<&str>,
+) -> R<bool> {
+    let changes = apply(db, key, id, values, current, now)?;
+    if changes.is_empty() {
+        return Ok(false);
+    }
+    let kind = if let Some(kind) = kind {
+        kind
+    } else if let Some(change) = changes.iter().find(|c| c["field"] == "statusId") {
+        let closed: bool = db.query_row(
+            "SELECT base_group='closed' FROM task_statuses WHERE id=?",
+            [change["after"].as_str()],
+            |r| r.get(0),
+        )?;
+        match (current["baseGroup"] == "closed", closed) {
+            (true, false) => "reopened",
+            (false, true) => "closed",
+            _ => "status",
+        }
+    } else if changes.iter().all(|c| c["field"] == "result") {
+        "result"
+    } else if changes.iter().all(|c| {
+        matches!(
+            c["field"].as_str(),
+            Some("snoozedUntil" | "snoozeUntilChange" | "resurfacedAt")
+        )
+    }) {
+        "snoozed"
+    } else {
+        "updated"
+    };
+    db.execute(
+        "UPDATE tasks SET revision=revision+1,updated_at=? WHERE id=?",
+        params![now, id],
+    )?;
+    record(db, id, key, kind, &changes, now)?;
+    Ok(true)
+}
+
+fn patch_row(
+    db: &Connection,
+    chats: &crate::chat::socket::Chats,
+    id: &str,
+    b: &Value,
+    current: &Value,
+) -> R<bool> {
+    let now = jiff::Timestamp::now().as_millisecond();
+    let key = current["projectKey"].as_str().unwrap();
+    let mut values = super::input::normalize(db, key, b, current, now)?;
+    let urgency = get(&values, current, "urgency").as_str().unwrap();
+    let importance = get(&values, current, "importance").as_str().unwrap();
+    if current["urgency"] != urgency || current["importance"] != importance {
+        let new_rank = rank(db, key, urgency, importance, id)?;
+        values.push(("rank".into(), json!(new_rank)));
+    }
+    let status = get(&values, current, "statusId").as_str();
+    let closed: bool = db.query_row(
+        "SELECT base_group='closed' FROM task_statuses WHERE id=?",
+        [status],
+        |r| r.get(0),
+    )?;
+    snooze(&mut values, current, closed)?;
+    let mut changed = apply_revision(db, key, id, &values, current, now, None)?;
+    if let Some(d) = decision(&b["decision"])? {
+        let current = list::one(db, chats, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        changed |= apply_revision(
+            db,
+            key,
+            id,
+            &vec![("decision".into(), d), ("type".into(), json!("decision"))],
+            &current,
+            now,
+            Some("decision"),
+        )?;
+    }
+    Ok(changed)
+}
+
+pub(super) async fn patch(State(s): State<Server>, Path(id): Path<String>, bytes: Bytes) -> Reply {
+    let b = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    if !b.is_object() {
+        return Ok(config::fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Send the change as a JSON object",
+        ));
+    }
+    let Some(expected) = super::lifecycle::revision(&b["revision"]) else {
+        return Ok(config::fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "revision is required: the task's revision as last read",
+        ));
+    };
+    let chats = s.chats.clone();
+    let events = s.events.clone();
+    api::db(s,move|db|{
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(task)=list::one(&tx,&chats,&id)? else{
+            let exists=tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL)",[&id],|r|r.get::<_,bool>(0))?;
+            return Ok(if exists{config::fail(StatusCode::NOT_FOUND,"tasks_off","Tasks are switched off for this project")}else{config::fail(StatusCode::NOT_FOUND,"not_found","Task not found")});
+        };
+        if task["revision"]!=expected{
+            let revision=&task["revision"];
+            return Ok((StatusCode::CONFLICT,Json(json!({"ok":false,"code":"stale","revision":revision,"error":format!("The task changed since it was read: it is now at revision {revision}. Read it again and retry.")}))));
+        }
+        let changed=match patch_row(&tx,&chats,&id,&b,&task){Err(e) if e.0==StatusCode::BAD_REQUEST=>return Ok(config::fail(e.0,"invalid",e.1)),rest=>rest?};
+        let task=if changed{list::one(&tx,&chats,&id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?}else{task};
+        let manager:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[task["projectKey"].as_str()],|r|r.get(0))?;
+        tx.commit()?;
+        if changed{let _=events.send(json!({"type":"tasks:changed","project":task["project"],"taskIds":[id]}).to_string());}
+        Ok((StatusCode::OK,api::ok(json!({"task":task,"managerPrompt":manager}))))
+    }).await
+}
