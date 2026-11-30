@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.26.51] - 2026-11-30
+
+### Fixed
+
+- **No approval card for a chat replying to the session that asked it**, one waiting on its answer, or one that messaged it in the last day; new work to an unrelated session with more rights still asks.
+- **In a project where you allowed Bypass, chats the PPM Assistant or the manager chat opens start in Bypass** unless the project names a mode for new chats.
+- **Fewer false Smart cards**: words like `reply_count` no longer read as sending a message, SendMessage to the chat's own agents runs like Agent, and the judge gets 45 s instead of 20 s before falling back to a card.
+
 ## [0.26.50] - 2026-11-30
 
 ### Added
