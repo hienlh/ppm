@@ -15,6 +15,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 pub struct Server {
     protected: std::sync::Arc<protected::Protected>,
     db_id: (u64,u64),
+    players:files::media::Players,
     previews:files::preview::Sessions,
     downloads:files::system::Downloads,
     indexes: files::index::Cache,
@@ -61,6 +62,7 @@ async fn main() -> storage::Result<()> {
     let state = Server {
         protected,
         db_id:(m.dev(),m.ino()),
+        players:Default::default(),
         previews:Default::default(),
         downloads:Default::default(),
         indexes: Default::default(),

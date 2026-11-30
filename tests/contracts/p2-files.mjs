@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, renameSync, utimesSync, symlinkSync, lstatS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-let referenceIndex, referenceTree, referencePreview, referenceSheet;
+let referenceIndex, referenceTree, referencePreview, referenceSheet, referenceMedia;
 const searchOracle=new Map();
 for (const [port,home,dbFile,sql] of [
   [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
@@ -221,6 +221,20 @@ for (const [port,home,dbFile,sql] of [
   assert.equal(located[3].error,"/net/fixture is on a network mount; PPM does not open it from here.");
   assert.equal(located[4].ok,false);
   console.log("PASS port",port,"batch file location preserves request order, selects files and refuses network roots");
+  const clip = join(root, "sample.avi");
+  const encoded = Bun.spawnSync(["ffmpeg","-hide_banner","-loglevel","error","-f","lavfi","-i","color=c=blue:s=128x96:r=10:d=0.4","-c:v","mpeg4","-threads","1",clip]);
+  assert.equal(encoded.exitCode,0,encoded.stderr.toString());
+  const media=await api(f+"probe?path=sample.avi");
+  assert.equal(media[0],200);
+  assert.equal(media[1].data.video.codec,"mpeg4");
+  if(port===8293)referenceMedia=media;else assert.deepEqual(media,referenceMedia);
+  assert.deepEqual(await api("/api/fs/probe?path="+encodeURIComponent(clip)),media);
+  const video=await fetch(base+f+"transcode?path=sample.avi&sid=scratch-player",{headers});
+  assert.equal(video.status,200);
+  assert.equal(video.headers.get("x-ppm-encoder"),media[1].data.encoder);
+  assert.equal(Buffer.from(await video.arrayBuffer()).subarray(4,8).toString(),"ftyp");
+  assert.deepEqual(await api(f+"transcode?sid=absent","DELETE"),[200,{ok:true,data:{stopped:false}}]);
+  console.log("PASS port",port,"FFprobe reports codec and dimensions, FFmpeg streams a fragmented MP4");
   const workbook = join(root, "sample.xlsx");
   writeFileSync(workbook,readFileSync(join(import.meta.dir,"libreoffice.xlsx")));
   const sheet = await api(f+"xlsx-sheet?path=sample.xlsx");
