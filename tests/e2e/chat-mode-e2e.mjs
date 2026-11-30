@@ -198,7 +198,8 @@ try {
   await mobile.getByText("Permissions…").click();
   const sheet = mobile.locator("[data-project-chat-mode]");
   await sheet.waitFor({ timeout: 10000 });
-  assert.equal(await sheet.getByRole("radio", { name: /^Smart/ }).getAttribute("aria-checked"), "true", "the saved mode is ticked");
+  // The sheet loads the project's settings after it opens.
+  await until("the saved mode is ticked", async () => (await sheet.getByRole("radio", { name: /^Smart/ }).getAttribute("aria-checked")) === "true");
   const approval = mobile.locator("[data-project-bypass-approval]");
   await approval.waitFor({ timeout: 10000 });
   await approval.scrollIntoViewIfNeeded();
@@ -212,6 +213,10 @@ try {
   await writeFile(join(artifacts, "results.json"), JSON.stringify(results, null, 2));
   console.log(`DONE: ${results.length} checks passed; screenshots in ${artifacts}`);
 } catch (e) {
+  // What every open page showed when the run failed.
+  for (const [i, context] of (browser?.contexts() ?? []).entries()) {
+    for (const [j, open] of context.pages().entries()) await open.screenshot({ path: join(artifacts, `failure-${i}-${j}.png`) }).catch(() => {});
+  }
   await writeFile(join(artifacts, "server.log"), serverLog).catch(() => {});
   console.error(e);
   process.exitCode = 1;

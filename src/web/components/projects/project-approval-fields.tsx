@@ -41,7 +41,7 @@ export function ProjectApprovalFields({ value, onChange }: { value: ApprovalFiel
             </button>
           ))}
         </div>
-        <p className="text-xs text-text-2">{STRICTNESS_LABELS[value.strictness].description} Messages to people, production, hard-to-undo deletes, money and secrets always ask.</p>
+        <p className="text-xs text-text-2">{STRICTNESS_LABELS[value.strictness].description} Messages to people, production, hard-to-undo deletes, money, secrets and permission changes always ask.</p>
       </div>
       <label className="flex flex-col gap-1">
         <span className="text-[13px] font-medium text-text">Production words</span>

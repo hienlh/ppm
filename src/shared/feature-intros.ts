@@ -178,7 +178,7 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     id: "smart-approvals-2026-11",
     title: "Smart mode: fewer approval cards",
     body: "Edit automatically becomes Smart: reads and edits in the project run on their own, and a small AI on your "
-      + "account decides the rest. Messages to other people, production, hard-to-undo deletes, money and secrets "
+      + "account decides the rest. Messages to other people, production, hard-to-undo deletes, money, secrets and permission changes "
       + "always ask, in every mode, Bypass too. Turn on moves your Ask chats to Smart, makes Smart the default "
       + "for new chats and turns on Allow & remember.",
     tools: [],

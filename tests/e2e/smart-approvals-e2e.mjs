@@ -111,11 +111,14 @@ try {
   await mobile.waitForTimeout(400);
   await shot(mobile, "phone-390-upgrade-question");
   await step.getByRole("button", { name: "Turn on" }).click();
-  await until("Ask chat moved to Smart", async () => (await api(modeRoute(askChat), { method: "POST", body: JSON.stringify({ mode: "acceptEdits" }) })).data.changed === false);
+  // The upgrade moves the chats before it changes the default, so once the default is Smart the
+  // chat is too; asking the route before that would raise the chat and wait on a card.
   await until("Smart is the default for new chats", async () => {
     const body = await api("/api/settings/ai");
     return (body.data ?? body).providers?.claude?.permission_mode === "acceptEdits";
   });
+  const moved = await api(modeRoute(askChat), { method: "POST", body: JSON.stringify({ mode: "acceptEdits" }) });
+  assert.equal(moved.data.changed, false, "the Ask chat was already moved to Smart");
   record("the upgrade question moves an Ask chat to Smart and makes Smart the default");
 
   // 2. The mode picker names Smart.
@@ -186,7 +189,9 @@ try {
   assert.match(await banner.innerText(), /Always asks: Production/);
   await page.waitForTimeout(300);
   await shot(page, "desktop-1440-bypass-hard-limit-card");
+  // The phone keeps tabs of its own: open the release chat from its chat list.
   await mobile.goto(`${web}/project/${NAME}`);
+  await mobile.locator("text=Release chat").locator("visible=true").first().click({ timeout: 30000 });
   await mobile.locator("[data-hard-limits]").waitFor({ timeout: 30000 });
   await mobile.locator("[data-hard-limits]").scrollIntoViewIfNeeded();
   await mobile.waitForTimeout(300);
@@ -202,6 +207,14 @@ try {
   await api("/__cards-test/script", { method: "POST", body: JSON.stringify({ ops: [
     { tool: "Bash", approval: true, input: { command: "make lint" }, output: "lint: 0 problems" },
   ] }) });
+  // The phone watches the chat live: the mark comes with the turn's events, not from history.
+  await mobile.goto(`${web}/project/${NAME}`);
+  await mobile.locator("text=Lint chat").locator("visible=true").first().click({ timeout: 30000 });
+  // When the chat was already the open tab, that tap opened the tab switcher: pick it there.
+  if (await mobile.getByText("Open Tabs").isVisible().catch(() => false)) {
+    await mobile.locator("text=Lint chat").locator("visible=true").last().click();
+    await mobile.getByText("Open Tabs").waitFor({ state: "hidden", timeout: 10000 });
+  }
   await page.goto(`${web}/project/${NAME}`);
   await composer.waitFor({ timeout: 30000 });
   await composer.fill("lint the project");
@@ -214,7 +227,6 @@ try {
   await mark.scrollIntoViewIfNeeded();
   await page.waitForTimeout(300);
   await shot(page, "desktop-1440-ai-approved-mark");
-  await mobile.goto(`${web}/project/${NAME}`);
   const mobileMark = mobile.locator("[data-ai-approved]").first();
   await mobileMark.waitFor({ timeout: 30000 });
   await mobileMark.getByRole("button", { name: /AI-approved/ }).tap();
@@ -231,6 +243,10 @@ try {
   console.log(`DONE: ${results.length} checks passed; screenshots in ${artifacts}`);
 } catch (e) {
   await writeFile(join(artifacts, "server.log"), serverLog).catch(() => {});
+  // What every open page showed when the run failed.
+  for (const [i, context] of (browser?.contexts() ?? []).entries()) {
+    for (const [j, open] of context.pages().entries()) await open.screenshot({ path: join(artifacts, `failure-${i}-${j}.png`) }).catch(() => {});
+  }
   console.error(e);
   process.exitCode = 1;
 } finally {

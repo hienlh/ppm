@@ -32,10 +32,10 @@ const DESCRIPTIONS: Record<ChatPermissionMode, string> = {
   plan: "Plans first; makes no changes until you approve the plan.",
   default: "Asks you before each edit and each command.",
   acceptEdits: "Edits files without asking; asks before commands.",
-  bypassPermissions: "Runs every tool without asking you.",
+  bypassPermissions: "Runs every tool without asking, except the calls that always ask.",
 };
 
-const BYPASS_NOTE = "Every new chat here, and every chat they open, will run commands and edit files without asking you first.";
+const BYPASS_NOTE = "Every new chat here, and every chat they open, will run commands and edit files without asking you first. Messages to people, production, hard-to-undo deletes, money, secrets and permission changes still ask.";
 
 /** One choice: null is "the provider's default". */
 type Choice = ChatPermissionMode | null;

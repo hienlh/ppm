@@ -3,7 +3,7 @@ import { Hand, Sparkles, ClipboardList, ShieldOff, Check } from "@/lib/icons";
 
 const MODES = [
   { id: "default", label: "Ask before edits", short: "Ask", icon: Hand, description: "Claude will ask for approval before making each edit" },
-  { id: "acceptEdits", label: "Smart", short: "Smart", icon: Sparkles, description: "Edits automatically: reads and edits in the project run, a small AI decides the rest, and messages, production, deletes, money and secrets always ask" },
+  { id: "acceptEdits", label: "Smart", short: "Smart", icon: Sparkles, description: "Edits automatically: reads and edits in the project run, a small AI decides the rest, and messages, production, deletes, money, secrets and permission changes always ask" },
   { id: "plan", label: "Plan mode", short: "Plan", icon: ClipboardList, description: "Claude will present a plan before editing" },
   { id: "bypassPermissions", label: "Bypass permissions", short: "Bypass", icon: ShieldOff, description: "Claude will not ask before running commands" },
 ] as const;
