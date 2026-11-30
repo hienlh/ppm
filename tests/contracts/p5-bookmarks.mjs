@@ -129,4 +129,16 @@ for(const client of clients) {
   const [,body]=await client(links(child),"GET",undefined,true);
   assert.deepEqual(body.data,[{sessionId:parent,relations:["parent","messaged"],lastInteractionAt:123456789}]);
 }
+const draft="/api/project/fixture/chat/drafts/session-one";
+await compare(draft);
+const normalizeDraft=([status,body])=>{
+  if(body.data?.updatedAt){assert.match(body.data.updatedAt,/^\d{4}-/);delete body.data.updatedAt;}
+  return [status,body];
+};
+for(const payload of [{content:"first",attachments:"[]",voice:{path:"/tmp/uploads/clip.webm",durationSec:3}},{content:"edited"},{content:"x".repeat(51201),voice:null}]) {
+  await compare(draft,"PUT",payload);
+  await compare(draft,"GET",undefined,true,normalizeDraft);
+}
+await compare(draft,"DELETE");
+await compare(draft);
 assert.deepEqual(failures,[]);

@@ -352,11 +352,6 @@
     "deferred": true
   },
   {
-    "route": "/api/project/{name}/chat/drafts/{id}",
-    "phase": 5,
-    "deferred": true
-  },
-  {
     "route": "/api/teams",
     "phase": 8,
     "deferred": true

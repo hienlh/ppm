@@ -65,3 +65,4 @@ Approval of this plan starts P1. The first implementation commit should import t
 |---|---|---|
 | VS Code-compatible extension host | Bun child process with framed requests, responses and events over stdio | Extensions load JavaScript and expect the existing VS Code API shim. |
 | DOCX preview | On-demand Bun child reads bounded DOCX bytes from stdin and emits Mammoth HTML and messages as JSON. The child inherits the server's resource scope. | The unchanged UI consumes Mammoth's markup and warnings and sanitizes the markup before rendering. |
+| Chat draft encoding | On-demand Bun process uses the UI’s shared message and voice codecs. Rust owns persistence. | The browser and server must agree on exactly which structured blocks can carry sender provenance. |
