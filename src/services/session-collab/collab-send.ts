@@ -13,11 +13,28 @@ import { collabTextTooLarge } from "./session-collab-tool.ts";
  * `send_to_session`. The target is proven to be in the caller's project before anything else.
  * Then the user is asked when the pair reached its limit of automatic messages, or when the
  * target runs with more permissions than the caller (an AI could otherwise act through it with
- * rights it was never given) — shown the whole message. A message the target is waiting for — the
+ * rights it was never given) — shown the whole message. An answer back is not that: a chat
+ * reporting to the session that created it, to one waiting on its answer, or to one that handed
+ * it a message in the last day (`answersTo`) sends without the card. The receiver still reads it
+ * as a message from another session, never as the user's words. A message the target is waiting for — the
  * target called with `wait: true` and this caller is who it waits on — is that wait's reply and is
  * not delivered again; any other, a reply that came after the wait ended included, is a new message.
  * The PPM Assistant follows its own rules instead (`collab-send-manager.ts`, `collab-send-assistant.ts`).
  */
+
+/** How long a message handed to a session keeps that session's answer back a reply, not new work. */
+export const REPLY_WINDOW_MS = 24 * 60 * 60_000;
+
+/**
+ * Whether the caller is answering the target rather than handing it new work: the target created
+ * the caller, is waiting on its answer, or handed it a message within {@link REPLY_WINDOW_MS}.
+ */
+export function answersTo(env: CollabEnv, caller: CollabCaller, target: CollabTarget): boolean {
+  const parent = env.links.parentOf(caller.sessionId);
+  return (!!parent && env.canonical(parent) === env.canonical(target.sessionId))
+    || env.waits.isWaiting(target.sessionId, caller.sessionId)
+    || env.pairs.askedWithin(target.sessionId, caller.sessionId, REPLY_WINDOW_MS);
+}
 
 /**
  * The cards a send may need, in order; null when it may go, else the refusal for the AI. A
@@ -40,7 +57,8 @@ export async function sendChecks(env: CollabEnv, caller: CollabCaller, target: C
   // What the sending session actually runs under: a session with no mode of its own runs bypass.
   const senderMode = effectivePermissionMode(env, caller.sessionId, caller.providerId) ?? "bypassPermissions";
   const targetMode = effectivePermissionMode(env, target.sessionId, target.providerId);
-  if (isPermissionEscalation(senderMode, targetMode) && !env.pairs.escalationAllowed(caller.sessionId, target.sessionId, targetMode)) {
+  if (isPermissionEscalation(senderMode, targetMode) && !answersTo(env, caller, target)
+    && !env.pairs.escalationAllowed(caller.sessionId, target.sessionId, targetMode)) {
     const answer = await env.approve(caller.sessionId, {
       kind: "escalation", targetSessionId: target.sessionId, targetTitle: target.title,
       senderMode, targetMode: targetMode ?? "unknown", message,
@@ -116,6 +134,8 @@ async function deliverChecked(
     else if (caller.kind !== "assistant") env.pairs.unrecord(caller.sessionId, target.sessionId);
     return textResult(out.message, true);
   }
+  // The target now holds a message from the caller: its answer back is a reply (`answersTo`).
+  env.pairs.noteAsked(caller.sessionId, target.sessionId);
   // A manager's answer nobody waited for (or that came after the wait gave up) comes back to the
   // Assistant later, as news in a turn PPM starts.
   const claimed = out.reply && (out.reply.replied || out.reply.reason === "turn_ended_without_reply");

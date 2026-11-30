@@ -1033,7 +1033,12 @@ slot (`approval_request` with tool `ppm:session_collab`) and answered over HTTP 
 - `escalation` — the target runs with more permissions than the sender (plan < default <
   acceptEdits < bypassPermissions; an unknown target mode ranks highest). Shows the whole message
   (`message`). *Allow for this session* holds per sender → target in memory only, until a restart,
-  and ends for good once the target runs more permissively than when it was allowed.
+  and ends for good once the target runs more permissively than when it was allowed. An answer back
+  is not an escalation and asks nothing (`answersTo` in `collab-send.ts`): a chat writing to the
+  session that created it, to one waiting on its answer, or to one that handed it a message in the
+  last 24 hours (`pairCounter.noteAsked`, kept one way in `pairs.json`). The card stays for a chat
+  handing new work to a more permissive session that never asked it anything, and the receiver
+  still reads every such message as one from another session, never as the user's words.
 
 Messaging an existing session asks nothing else. One card per session at a time, held an hour (`COLLAB_APPROVAL_WAIT_MS`), and mirrored to the PPM Assistant's "Waiting on you" whichever chat it is in.
 PPM's approvals share one generalized slot with `db_execute` (`chat-ppm-approvals.ts`). A card
@@ -1065,8 +1070,8 @@ written by canonical id.
 - The tools are capabilities: a per-session bearer token minted by `chatService.prepareSendOptions`
   (`session-collab-tokens.ts`), not given to Design chats, revoked when the session is deleted.
   A tool switched off is left out of `tools/list` and refused at the endpoint.
-- No silent escalation: a child inherits its creator's mode and keeps it, and a message to a more
-  permissive session asks the user. A Design chat never calls these tools; it may be created and
+- No silent escalation: a child inherits its creator's mode and keeps it, and new work handed to a
+  more permissive session asks the user (a reply to a session that asked does not). A Design chat never calls these tools; it may be created and
   messaged, under the same cards, pair limit and escalation check as any chat.
 - As with the turn tools, an agent running in bypass mode can still reach other sessions' files
   with its own shell; the boundary is what PPM's tools allow, not the OS.
@@ -1344,6 +1349,11 @@ as **Smart** and is the default for new installs.
    `kubectl apply -f staging.yaml` never covers production. Nothing waives a message to people, whose
    card shows the exact draft, or a permission change.
 2. **Read-only** (`read-only-tools.ts`, plus the Assistant's `classifyBashCommand`): runs in every mode.
+   Tools that act only through calls of their own, each checked (`Agent`, `Skill`, `SendMessage` to
+   one of the chat's own agents), count as read-only here. In the message heuristic, a script's
+   command-line words still count (`python slack_api.py send …`), but inline code (`python -c`,
+   `node -e`) needs a call that sends (`SEND_API`), because its words name data too (`reply_count`,
+   `auto_send_count` were two false cards in the first hours of 0.26.50).
 3. **Smart only**: an edit inside the project runs (not under `.git`, `.claude`, `.codex`, `.ppm`,
    `.husky`, and judged by the real path, so a link cannot carry it out of the project); an edit to a
    file that tells agents what to do (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.mcp.json`, anywhere)
@@ -1361,7 +1371,7 @@ typed in the chat, browser or Telegram, never another AI's) and the project's ag
 changes only its instructions. Verdicts are cached in memory for 30 minutes per project, strictness,
 hash of the project's rules and **exact call** (`judge-cache.ts`: the whole command and its folder,
 the edited files, a tool's every argument); anything coarser let one verdict approve a riskier
-variant (`--env staging` vs `--env production`). Any error, timeout or malformed answer shows the card
+variant (`--env staging` vs `--env production`). Any error, timeout (45 s: each judgement starts a Claude CLI, 12-14 s on a busy machine, and 4 of the first 8 judgements under 0.26.50 hit the old 20 s) or malformed answer shows the card
 and is not cached. A hard limit the judge names asks,
 and may be waived like a rule-found one. An allow answers the provider and puts an "AI-approved" mark
 under the tool card (`auto_approved` with `source: "judge"`, `ai-approved-mark.tsx`), traced as
@@ -1427,12 +1437,17 @@ which every project shares.
 | Chat | Starts in |
 |---|---|
 | New chat opened by the user | The project's mode, else the provider's default |
-| Chat the PPM Assistant opens | The same (its create card says which) |
+| Chat the PPM Assistant opens | The project's mode; else Bypass when the user allowed Bypass for the project once; else the provider's default (its create card says which) |
+| Chat the project's manager chat opens | The higher of the manager's mode and the project's mode, where a project with no mode of its own counts as Bypass once the user allowed Bypass for it |
 | Chat another chat opens (`create_session`) | No project mode: the creator's. Otherwise the higher of the creator's and the project's (`childPermissionMode`) |
 
 The project's mode is the user's own choice for every chat of the project, so a child it lifts above
-its creator asks no card of its own; a create card shown anyway (Settings → Tools asks before
-creating) says so (`moreRightsThanCreator`), is answered once and never by a remembered rule.
+its creator asks no card of its own, except into Bypass before the user has allowed Bypass for the
+project once: that card is the one approval, and allowing it records it. A create card shown anyway
+(Settings → Tools asks before creating) says so (`moreRightsThanCreator`), is answered once and never
+by a remembered rule. The Bypass approval counts for the Assistant and the manager because they may
+already move any of the project's chats into Bypass without a card (`session_set_mode`); an ordinary
+chat's child never gets more from it than its creator has.
 
 **Changing one chat's mode** is `changeChatMode` (`chat-mode-change.ts`), behind three doors:
 `session_set_mode` on `ppm-sessions` for the PPM Assistant (any registered project) and a project's

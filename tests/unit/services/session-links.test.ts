@@ -121,6 +121,18 @@ describe("pair counter", () => {
     expect(pairCounter.record(id(1), id(1))).toBe(0);
   });
 
+  it("remembers who handed whom a message, one way, across a restart, and forgets a deleted session", () => {
+    pairCounter.noteAsked(id(1), id(2));
+    expect(pairCounter.askedWithin(id(1), id(2), 60_000)).toBe(true);
+    expect(pairCounter.askedWithin(id(2), id(1), 60_000)).toBe(false);
+    expect(pairCounter.askedWithin(id(1), id(2), -1)).toBe(false);
+    pairCounter.flush();
+    pairCounter.reloadForTests();
+    expect(pairCounter.askedWithin(id(1), id(2), 60_000)).toBe(true);
+    pairCounter.forgetSession(id(2));
+    expect(pairCounter.askedWithin(id(1), id(2), 60_000)).toBe(false);
+  });
+
   it("keeps per-session allowances", () => {
     pairCounter.setAllowCreate(id(1));
     pairCounter.setAllowEscalation(id(1), id(2), "acceptEdits");

@@ -95,7 +95,7 @@ describe("read-only and in-project facts", () => {
       "mcp__playwright__browser_wait_for", "mcp__playwright__browser_take_screenshot", "mcp__chrome-devtools__take_screenshot"]) {
       expect({ t, ro: isReadOnlyTool(t) }).toEqual({ t, ro: true });
     }
-    for (const t of ["Bash", "Edit", "SendMessage", "mcp__playwright__browser_click", "mcp__playwright__browser_navigate", "mcp__other__take_screenshot"]) {
+    for (const t of ["Bash", "Edit", "NotebookEdit", "mcp__playwright__browser_click", "mcp__playwright__browser_navigate", "mcp__other__take_screenshot"]) {
       expect({ t, ro: isReadOnlyTool(t) }).toEqual({ t, ro: false });
     }
   });
@@ -213,5 +213,24 @@ describe("pull requests and comments, which the user chose not to be asked about
     expect(tool("mcp__github__create_pull_request").prDiscussion).not.toBeNull();
     expect(tool("mcp__slack__chat_post_message").hardLimits.map((h) => h.category)).toContain("message");
     expect(tool("mcp__github__create_issue").hardLimits.map((h) => h.category)).toContain("message");
+  });
+});
+
+describe("cards the audit after 0.26.50 found to be friction", () => {
+  it("does not read a script's data as a message: a Slack history read, a CSV of send counts", () => {
+    const read = `python -c "import slack;c=slack.SlackClient();r=c._request('conversations.history',{'channel':'C1'})\nfor m in r['messages']: print(m.get('reply_count'), m['text'])"`;
+    expect(categories(read)).toEqual([]);
+    const csv = `python -c "import csv;r=list(csv.DictReader(open('x.csv')));print(sum(1 for x in r if x['auto_send_count']), x['email_only'])"`;
+    expect(categories(csv)).toEqual([]);
+  });
+
+  it("still catches inline code that sends, and a script whose words say it sends", () => {
+    expect(categories(`python -c "import slack;slack.SlackClient().chat_postMessage(channel='C1', text='hi')"`)).toEqual(["message"]);
+    expect(categories(`python -c "import smtplib;s=smtplib.SMTP('h');s.sendmail('a','b','email body')"`)).toEqual(["message"]);
+    expect(categories("python scripts/slack_api.py send --channel ops 'deploy done'")).toEqual(["message"]);
+  });
+
+  it("runs a message to one of the chat's own agents, which reaches no person", () => {
+    expect(isReadOnlyTool("SendMessage")).toBe(true);
   });
 });

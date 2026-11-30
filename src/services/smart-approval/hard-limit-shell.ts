@@ -5,7 +5,7 @@ import { SECRET_PATH, SECRET_ENV_REF } from "./hard-limit-types.ts";
 import {
   CLOUD, CLOUD_DELETE, CLOUD_SPEND, DELETE_PROGRAMS, DEPLOY, ENV_FLAG, MAIL_PROGRAMS, MESSAGE_HOSTS, MESSAGE_WORDS,
   NESTED_FLAG, NESTED_SHELLS, PPM_DB_FILE, PPM_PERMISSION_ROUTES, PRODUCTION_ARG, PROTECTED_BRANCH, PUBLISHERS,
-  RELEASE_SCRIPT, SCRIPT_RUNNERS, SECRET_STORES, SEND_WORDS, SQL_DESTRUCTIVE, TEST_RUNNERS,
+  RELEASE_SCRIPT, SCRIPT_RUNNERS, SECRET_STORES, SEND_API, SEND_WORDS, SQL_DESTRUCTIVE, TEST_RUNNERS, INLINE_CODE_FLAG,
 } from "./hard-limit-shell-tables.ts";
 
 /**
@@ -85,10 +85,16 @@ export function shellHardLimits(command: string, ctx: { projectRoot?: string; cw
     if (MAIL_PROGRAMS.has(prog)) add("message", `${prog} sends mail`);
     // A script or HTTP client whose words say it sends a message (`python slack.py send …`); never
     // a program like git, whose message text (`-m "send email"`) is not a message to anyone, and
-    // never a test run, whose file names say nothing about sending.
+    // never a test run, whose file names say nothing about sending. Inline code is read for a call
+    // that sends (`SEND_API`), because its words name data too (`reply_count`, `auto_send_count`).
     const testRun = TEST_RUNNERS.test(sub) || args.some((a) => TEST_RUNNERS.test(a) || a === "--test");
-    if (SCRIPT_RUNNERS.test(prog) && !testRun && MESSAGE_WORDS.test(joined) && SEND_WORDS.test(joined)) {
-      add("message", "it looks like it sends a message");
+    if (SCRIPT_RUNNERS.test(prog) && !testRun) {
+      const codeAt = args.findIndex((a) => INLINE_CODE_FLAG.test(a));
+      const inline = codeAt >= 0 ? (args[codeAt + 1] ?? "") : "";
+      const argv = [prog, ...args.filter((_, i) => i !== codeAt + 1 || codeAt < 0)].join(" ");
+      if ((MESSAGE_WORDS.test(argv) && SEND_WORDS.test(argv)) || (MESSAGE_WORDS.test(inline) && SEND_API.test(inline))) {
+        add("message", "it looks like it sends a message");
+      }
     }
     if (prog === "gh") {
       // Opening a pull request and commenting on one or on an issue are the project's own work, which
