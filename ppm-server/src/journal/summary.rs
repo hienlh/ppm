@@ -1,0 +1,263 @@
+use super::*;
+use regex::Regex;
+use std::{path::Path as FsPath, sync::LazyLock};
+
+pub(super) async fn request(State(server): State<Server>, raw: Bytes) -> Reply {
+    let input: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let today = jiff::Zoned::now().date();
+    let default = today.to_string();
+    let day = input
+        .get("day")
+        .map_or(Some(default.as_str()), Value::as_str);
+    let Some(day) = day.filter(|s| {
+        valid(s)
+            && *s <= default.as_str()
+            && *s
+                >= today
+                    .checked_sub(jiff::Span::new().days(7))
+                    .unwrap()
+                    .to_string()
+                    .as_str()
+    }) else {
+        return Ok(invalid("day must be one of the last 7 days, YYYY-MM-DD"));
+    };
+    Ok(success(run(server, day.to_string()).await?))
+}
+
+fn safe(raw: &str) -> String {
+    static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[po]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,})").unwrap()
+    });
+    crate::git::message::redact(&PATTERN.replace_all(raw, "[REDACTED]"))
+}
+fn prompt(header: &str, data: &str) -> String {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)</?data>").unwrap());
+    format!(
+        "{header}\n<data>\n{}\n</data>",
+        TAG.replace_all(data, |cap: &regex::Captures| cap[0].replace('<', "‹"))
+    )
+}
+async fn write(
+    s: &Server,
+    key: String,
+    name: String,
+    day: String,
+    system: &str,
+    prompt: String,
+) -> Result<String, String> {
+    let cwd = s.home.join("one-shot");
+    std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
+    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let answer = crate::claude::complete_once(
+        FsPath::new(&cli),
+        &cwd,
+        &crate::accounts::CliLogin::default(),
+        system,
+        &prompt,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut lines = answer.trim().lines().peekable();
+    while lines.peek().is_some_and(|s| {
+        let t = s.trim_start_matches('#');
+        (1..=6).contains(&(s.len() - t.len())) && t.starts_with(char::is_whitespace)
+    }) {
+        lines.next();
+    }
+    let text = safe(
+        &lines
+            .map(|s| {
+                if s.starts_with("# ") || s.starts_with("## ") {
+                    format!("**{}**", s.trim_start_matches('#').trim_start())
+                } else {
+                    s.into()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let mut summary = text.trim().chars().take(6000).collect::<String>();
+    if text.trim().chars().count() > 6000 {
+        summary.push('…');
+    }
+    if summary.is_empty() {
+        return Err("the model answered nothing".into());
+    }
+    let content = summary.clone();
+    let events = s.events.clone();
+    let result = api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let old = page(&tx, &key, &name, &day)?;
+        let body = sections::summary_section(old["body"].as_str().unwrap(), Some(&content));
+        change(tx, &key, &name, &day, old, &body, None, "summary", &events)
+    })
+    .await
+    .map_err(|e| e.1)?;
+    if !result.0.is_success() {
+        return Err(result.1 .0["error"]
+            .as_str()
+            .unwrap_or("Journal write failed")
+            .into());
+    }
+    Ok(summary)
+}
+
+pub(super) async fn run(server: Server, day: String) -> Result<Value, api::Failure> {
+    let _serial = server.journal_runs.lock().await;
+    let target = day.clone();
+    let projects=api::db(server.clone(),move|db|{
+        let at=jiff::Timestamp::now().as_millisecond();
+        db.execute("DELETE FROM journal_history WHERE at<?",[at-60*86_400_000])?;
+        let mut stmt=db.prepare("SELECT p.path,p.name,coalesce(j.body,'') FROM projects p LEFT JOIN journal_pages j ON p.path=j.project AND j.day=? ORDER BY p.sort_order,p.rowid")?;
+        let rows=stmt.query_map([target],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }).await?;
+    let mut written = vec![];
+    let mut summaries = vec![];
+    let mut failed = vec![];
+    for (key, name, body) in projects {
+        let notes = safe(&sections::summary_section(&body, None));
+        let commits = commits(&key, &day).await;
+        let mut data = Vec::new();
+        if !commits.is_empty() {
+            data.push(format!("### Commits\n{}", commits.join("\n")));
+        }
+        if !notes.trim().is_empty() {
+            data.push(format!(
+                "### The day's journal page (entries chats added, the user's notes)\n{}",
+                notes.chars().take(6000).collect::<String>()
+            ));
+        }
+        if data.is_empty() {
+            continue;
+        }
+        let input = prompt(&format!("Project: {name}. Day: {day}."), &data.join("\n"));
+        match write(
+            &server,
+            key,
+            name.clone(),
+            day.clone(),
+            include_str!("project-prompt.txt"),
+            input,
+        )
+        .await
+        {
+            Ok(summary) => {
+                summaries.push(format!("### {name}\n{summary}"));
+                written.push(name);
+            }
+            Err(error) => failed.push(json!({"project":name,"error":error})),
+        }
+    }
+    let mut all = false;
+    if !summaries.is_empty() {
+        match write(
+            &server,
+            "__all__".into(),
+            "all".into(),
+            day.clone(),
+            include_str!("all-prompt.txt"),
+            prompt(&format!("Day: {day}."), &summaries.join("\n\n")),
+        )
+        .await
+        {
+            Ok(_) => all = true,
+            Err(error) => failed.push(json!({"project":"all","error":error})),
+        }
+    }
+    let result = json!({"day":day,"written":written,"failed":failed,"allProjects":all});
+    let error = (!failed.is_empty()).then(|| {
+        failed
+            .iter()
+            .map(|v| {
+                format!(
+                    "{}: {}",
+                    v["project"].as_str().unwrap(),
+                    v["error"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+            .chars()
+            .take(1000)
+            .collect::<String>()
+    });
+    api::db(server.clone(), move |db| {
+        db.execute(
+            "INSERT OR REPLACE INTO journal_runs VALUES(?,?,?,?)",
+            params![
+                day,
+                jiff::Timestamp::now().as_millisecond(),
+                written.len() as i64,
+                error
+            ],
+        )?;
+        Ok(result)
+    })
+    .await
+}
+
+async fn commits(root: &str, day: &str) -> Vec<String> {
+    let path = std::path::PathBuf::from(root);
+    let repos = tokio::task::spawn_blocking(move || crate::git_repos::list_with_limit(&path, 5000))
+        .await
+        .unwrap_or(Value::Null);
+    let Some(repos) = repos["repos"].as_array() else {
+        return vec![];
+    };
+    let date = day.parse::<jiff::civil::Date>().unwrap();
+    let zone = jiff::tz::TimeZone::system();
+    let Ok(start) = super::fire(date, "00:00", zone.clone()) else {
+        return vec![];
+    };
+    let Ok(end) = date.tomorrow().and_then(|d| super::fire(d, "00:00", zone)) else {
+        return vec![];
+    };
+    let since = format!("--since=@{}", start.timestamp().as_second());
+    let until = format!("--until=@{}", end.timestamp().as_second() - 1);
+    let mut lines = Vec::new();
+    for repo in repos {
+        let Some(path) = repo["path"].as_str() else {
+            continue;
+        };
+        let args = [
+            "log",
+            "--all",
+            "--no-merges",
+            &since,
+            &until,
+            "--max-count=60",
+            "--format=%h%x09%an%x09%s",
+        ];
+        let Ok(Ok(log)) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::git::git(FsPath::new(path), &args),
+        )
+        .await
+        else {
+            continue;
+        };
+        for line in log.lines() {
+            let mut fields = line.splitn(3, '\t');
+            let (Some(hash), Some(author), Some(subject)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let prefix = if repos.len() > 1 {
+                format!("{} ", repo["name"].as_str().unwrap_or(""))
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "- {prefix}{hash} {} ({})",
+                safe(subject).chars().take(160).collect::<String>(),
+                safe(author).chars().take(40).collect::<String>()
+            ));
+            if lines.len() == 60 {
+                return lines;
+            }
+        }
+    }
+    lines
+}

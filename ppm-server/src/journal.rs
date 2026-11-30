@@ -1,3 +1,5 @@
+mod sections;
+mod summary;
 use crate::{api, Server};
 use axum::{
     body::Bytes,
@@ -14,6 +16,10 @@ type Answer = (StatusCode, Json<Value>);
 type Reply = Result<Answer, api::Failure>;
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route(
+            "/api/journal/summary",
+            axum::routing::post(summary::request),
+        )
         .route("/api/journal/settings", get(settings).put(update_settings))
         .route("/api/journal/days", get(days))
         .route(
@@ -127,7 +133,7 @@ async fn save(
         let rev=old["revision"].as_i64().unwrap();
         if expected as i64!=rev{return Ok((StatusCode::CONFLICT,Json(json!({"ok":false,"code":"stale","error":format!("The page changed since it was read: it is now at revision {rev}. Read it again."),"revision":rev}))));}
         let body=body.replace("\r\n","\n").replace('\r',"\n");
-        change(tx,&key,name,&day,old,&body,None,&events)
+        change(tx,&key,name,&day,old,&body,None,"edit",&events)
     }).await
 }
 
@@ -139,16 +145,25 @@ fn change(
     old: Value,
     body: &str,
     undo_of: Option<i64>,
+    kind: &str,
     events: &tokio::sync::broadcast::Sender<String>,
 ) -> Reply {
     if old["body"] == body {
         return Ok(success(old));
     }
     let revision = old["revision"].as_i64().unwrap() + 1;
-    let actor = json!({"kind":"user","label":"You"}).to_string();
+    let actor = if kind == "summary" {
+        json!({"kind":"daily_job","label":"Daily summary"})
+    } else {
+        json!({"kind":"user","label":"You"})
+    }
+    .to_string();
+    if body.encode_utf16().count() > 200000 {
+        return Ok(invalid("A journal page holds at most 200000 characters."));
+    }
     let at = jiff::Timestamp::now().as_millisecond();
     tx.execute("INSERT INTO journal_pages VALUES(?,?,?,?,?,?) ON CONFLICT(project,day) DO UPDATE SET body=excluded.body,revision=excluded.revision,updated=excluded.updated,actor=excluded.actor",params![key,day,body,revision,at,actor])?;
-    tx.execute("INSERT INTO journal_history(project,day,previous,revision,at,actor,kind,undo_of) VALUES(?,?,?,?,?,?,?,?)",params![key,day,old["body"].as_str(),revision,at,actor,if undo_of.is_some(){"undo"}else{"edit"},undo_of])?;
+    tx.execute("INSERT INTO journal_history(project,day,previous,revision,at,actor,kind,undo_of) VALUES(?,?,?,?,?,?,?,?)",params![key,day,old["body"].as_str(),revision,at,actor,kind,undo_of])?;
     if let Some(id) = undo_of {
         tx.execute(
             "UPDATE journal_history SET undone_by=? WHERE id=?",
@@ -199,7 +214,7 @@ async fn undo(State(s): State<Server>, Path(id): Path<String>) -> Reply {
         let Some((key,day,body,name))=row else{return Ok((StatusCode::NOT_FOUND,Json(json!({"ok":false,"code":"not_found","error":"No such change"}))));};
         let name=if key=="__all__"{"all"}else if let Some(name)=name.as_deref(){name}else{return Ok((StatusCode::NOT_FOUND,Json(json!({"ok":false,"code":"project_not_found","error":"That page's project is no longer in PPM"}))));};
         let old=page(&tx,&key,name,&day)?;
-        change(tx,&key,name,&day,old,&body,Some(id),&events)
+        change(tx,&key,name,&day,old,&body,Some(id),"undo",&events)
     }).await
 }
 
@@ -283,6 +298,7 @@ async fn update_settings(State(s): State<Server>, raw: Bytes) -> Reply {
         }
         patch["summary_time"] = v.clone();
     }
+    let schedule = s.journal_schedule.clone();
     let events = s.events.clone();
     api::db(s,move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -290,8 +306,82 @@ async fn update_settings(State(s): State<Server>, raw: Bytes) -> Reply {
         let mut result=load_settings(&tx)?;
         let run=last_run(&tx)?;
         tx.commit()?;
+        schedule.send_replace(());
         let _=events.send(json!({"type":"journal:settings_changed","settings":result}).to_string());
         result["lastRun"]=json!(run);
         Ok(success(result))
     }).await
+}
+
+fn fire(
+    day: jiff::civil::Date,
+    time: &str,
+    zone: jiff::tz::TimeZone,
+) -> Result<jiff::Zoned, jiff::Error> {
+    day.to_datetime(time.parse()?).to_zoned(zone)
+}
+
+pub(crate) async fn schedule(server: Server) {
+    let mut changes = server.journal_schedule.subscribe();
+    let mut startup = true;
+    loop {
+        changes.borrow_and_update();
+        let settings = match api::db(server.clone(), |db| load_settings(db)).await {
+            Ok(settings) => settings,
+            Err(e) => {
+                eprintln!("Journal schedule: {}", e.1);
+                return;
+            }
+        };
+        let now = jiff::Zoned::now();
+        if settings["dailySummary"] == true {
+            let time = settings["summaryTime"].as_str().unwrap_or("23:00");
+            let zone = now.time_zone().clone();
+            if startup {
+                for offset in (0..=2).rev() {
+                    let Ok(day) = now.date().checked_sub(jiff::Span::new().days(offset)) else {
+                        continue;
+                    };
+                    if fire(day, time, zone.clone()).is_ok_and(|at| at <= now) {
+                        let date = day.to_string();
+                        let ran = api::db(server.clone(), move |db| {
+                            Ok(db
+                                .prepare("SELECT 1 FROM journal_runs WHERE day=?")?
+                                .exists([date])?)
+                        })
+                        .await;
+                        if matches!(ran, Ok(false)) {
+                            let _ = summary::run(server.clone(), day.to_string()).await;
+                        }
+                    }
+                }
+                startup = false;
+                continue;
+            }
+            let Ok(mut at) = fire(now.date(), time, zone.clone()) else {
+                return;
+            };
+            if at <= now {
+                let Ok(tomorrow) = now.date().tomorrow() else {
+                    return;
+                };
+                let Ok(next) = fire(tomorrow, time, zone) else {
+                    return;
+                };
+                at = next;
+            }
+            let wait = std::time::Duration::from_millis(
+                (at.timestamp().as_millisecond() - now.timestamp().as_millisecond()) as u64,
+            );
+            tokio::select! {
+                _=tokio::time::sleep(wait)=>{let _=summary::run(server.clone(),at.date().to_string()).await;},
+                _=changes.changed()=>{}
+            }
+        } else {
+            startup = false;
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
 }

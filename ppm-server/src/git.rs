@@ -124,7 +124,7 @@ async fn repo(s: Server, name: String, params: &Params) -> Result<PathBuf, Failu
     Ok(path)
 }
 
-async fn git(repo: &std::path::Path, args: &[&str]) -> Result<String, Failure> {
+pub(crate) async fn git(repo: &std::path::Path, args: &[&str]) -> Result<String, Failure> {
     let output = tokio::process::Command::new("git")
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")

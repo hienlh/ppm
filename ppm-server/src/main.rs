@@ -22,6 +22,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    journal_schedule:tokio::sync::watch::Sender<()>,
+    journal_runs: std::sync::Arc<tokio::sync::Mutex<()>>,
     headless:chat::headless::Reservations,
     weak:std::sync::Weak<Server>,
     lsp_install:std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -92,6 +94,8 @@ async fn main() -> storage::Result<()> {
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
         weak:weak.clone(),
+        journal_schedule:tokio::sync::watch::channel(()).0,
+        journal_runs:Default::default(),
         headless:Default::default(),
         lsp_install:Default::default(),
         languages:Default::default(),
@@ -181,6 +185,7 @@ async fn main() -> storage::Result<()> {
             match tokio::fs::read_to_string("dist/web/index.html").await{Ok(body)=>axum::response::Html(body).into_response(),Err(_)=>axum::http::StatusCode::NOT_FOUND.into_response()}
         }))).with_state(state);
     let listener = tokio::net::TcpListener::bind(address).await?;
+    tokio::spawn(journal::schedule((*root).clone()));
     axum::serve(listener, app).await?;
     Ok(())
 }

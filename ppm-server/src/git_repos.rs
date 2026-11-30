@@ -32,9 +32,13 @@ const IGNORE: &[&str] = &[
 ];
 
 pub fn list(root: &Path) -> Value {
+    list_with_limit(root,20_000)
+}
+
+pub(crate) fn list_with_limit(root:&Path,mut remaining:usize)->Value {
     let mut repos = Vec::new();
     let is_repo = root.join(".git").exists();
-    let mut remaining = 20_000;
+
     if is_repo {
         repos.push(json!({"path":root,"name":root.file_name().unwrap_or(root.as_os_str()).to_string_lossy(),"relative":"."}));
     } else {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
+import {mkdirSync} from "node:fs";
+import {execFileSync} from "node:child_process";
 for (const [port,home,file,query] of [
   [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
   [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
@@ -17,14 +19,15 @@ for (const [port,home,file,query] of [
     const settings=(await call("GET","journal/settings"))[1].data;
     assert.equal(settings.summaryTime,"20:47");assert.equal(settings.dailySummary,false);
     const saved=(await call("GET","journal/day/2026-11-30?project=journal"))[1].data.page;
-    assert.equal(saved.body,"one\ntwo");assert.equal(saved.revision,3);
+    if(saved.updatedBy.kind==="daily_job"){assert(saved.body.includes("summary fixture note"));}else{assert.equal(saved.body,"one\ntwo");assert.equal(saved.revision,3);}
     console.log("PASS journal settings and page survived restart",port);
     continue;
   }
   assert.equal((await call("PUT","journal/settings",{summaryTime:"24:00"}))[0],400);
   const settings=(await call("PUT","journal/settings",{dailySummary:false,summaryTime:"20:47"}))[1].data;
   assert.equal(settings.dailySummary,false);assert.equal(settings.summaryTime,"20:47");
-  assert.equal((await call("POST","projects",{name:"journal",path:"/scratch"}))[0],201);
+  mkdirSync("/scratch/notes-"+port);
+  assert.equal((await call("POST","projects",{name:"journal",path:"/scratch/notes-"+port}))[0],201);
   const path="journal/day/2026-11-30?project=journal";
   assert.equal((await call("GET",path))[1].data.page.revision,0);
   const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
@@ -56,6 +59,20 @@ for (const [port,home,file,query] of [
     assert.deepEqual(firstDay,{days:[{day:"2026-11-30",summary:false,projects:["journal"]}],nextBefore:"2026-11-30"});
     const olderDays=(await call("GET","journal/days?project=all&before="+firstDay.nextBefore))[1].data;
     assert.deepEqual(olderDays,{days:[{day:older,summary:true,projects:[]}],nextBefore:null});
+    const day=(await call("GET","journal/today"))[1].data.day;
+    const projectDay="journal/day/"+day+"?project=journal";
+    const current=(await call("GET",projectDay))[1].data.page;
+    await call("PUT",projectDay,{revision:current.revision,body:"summary fixture note"});
+    assert.equal((await call("POST","journal/summary",{day:"2999-01-01"}))[0],400);
+    const gitDir="/scratch/journal-git-"+port;
+    mkdirSync(gitDir);execFileSync("git",["init","-q",gitDir]);
+    execFileSync("git",["-C",gitDir,"-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","--allow-empty","-qm","Fixture journal commit"]);
+    assert.equal((await call("POST","projects",{name:"git-only",path:gitDir}))[0],201);
+    const [statusRun,run]=await call("POST","journal/summary",{day});
+    assert.equal(statusRun,200);assert.deepEqual({...run.data,written:[...run.data.written].sort()},{day,written:["git-only","journal"],allProjects:true,failed:[]});
+    const saved=(await call("GET",projectDay))[1].data.page;
+    assert.match(saved.body,/## Summary/);assert(saved.body.includes("summary fixture note"));
+    assert.equal(saved.updatedBy.kind,"daily_job");
   }finally{ws.close();}
   console.log("PASS journal edit, second-device event, stale revision and all-projects page",port);
 }
