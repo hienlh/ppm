@@ -37,19 +37,34 @@ for (const [port, home, file, query] of [
   mkdirSync(dir);
   const name="local-tree-fixture";
   writeFileSync(dir+"/package.json",JSON.stringify({name,version:"1.0.0",main:"index.ts",ppm:{displayName:"Local Tree"},contributes:{commands:[{command:"tree.inspect",title:"Inspect tree"}]}}));
-  writeFileSync(dir+"/index.ts","export function activate(context, api){context.subscriptions.push(api.commands.registerCommand('tree.inspect',()=>42));}");
+  writeFileSync(dir+"/index.ts",`export function activate(context,api){
+    context.subscriptions.push(api.commands.registerCommand("tree.inspect",async op=>{
+      if(op==="set"){await context.globalState.update("count",17);return true;}
+      if(op==="get")return context.globalState.get("count");
+      if(op==="secret")return await api.workspace.getConfiguration("auth").get("token",null);
+      if(op==="projects")return await api.ppm.chat.listProjects();
+      if(op==="invalid")try{await api.ppm.notify({title:"",body:"fixture"});}catch(e){return e.code;}
+      return 42;
+    }));
+  }`);
   assert.equal((await call("POST","/dev-link",{path:dir}))[0],201);
   const lookup=async()=> (await call("GET","/"+name))[1].data;
   assert.equal((await lookup()).activated,true);
   const [execStatus,executed]=await call("POST","/commands/execute",{command:"tree.inspect"});
   assert.equal(execStatus,200);assert.equal(executed.data.result,42);
   assert.equal(executed.data.extensionId,name);
+  const inspect=async op=>(await call("POST","/commands/execute",{command:"tree.inspect",args:[op]}))[1].data.result;
+  assert.equal(await inspect("set"),true);
+  assert.equal(await inspect("secret"),null);
+  assert(Array.isArray(await inspect("projects")));
+  assert.equal(await inspect("invalid"),"BAD_REQUEST");
   assert((await call("GET",""))[1].data.some(e=>e.id===name && !e.bundled));
   assert.equal((await call("PATCH","/"+name,{enabled:false}))[1].data.enabled,false);
   assert.equal((await lookup()).activated,false);
   assert.equal((await call("POST","/commands/execute",{command:"tree.inspect"}))[1].code,"NOT_ACTIVE");
   assert(!(await call("GET","/contributions"))[1].data.commands.some(c=>c.extId===name));
   assert.equal((await call("PATCH","/"+name,{enabled:true}))[1].data.activated,true);
+  assert.equal(await inspect("get"),17,"global state survives reactivation");
   assert((await call("GET","/contributions"))[1].data.commands.some(c=>c.extId===name));
   assert.equal((await call("DELETE","/"+name))[0],200);
   assert.equal((await call("GET","/"+name))[0],404);

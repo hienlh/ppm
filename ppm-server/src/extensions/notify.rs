@@ -7,8 +7,8 @@ use std::{
 };
 
 pub struct Context {
-    home: Arc<std::path::PathBuf>,
-    db_id: (u64, u64),
+    pub(super) home: Arc<std::path::PathBuf>,
+    pub(super) db_id: (u64, u64),
     notify_budget: Budget,
 }
 impl From<&Server> for Context {
@@ -113,7 +113,7 @@ fn validate_open(open: &Value, manifest: &Value) -> Result<(), String> {
     Ok(())
 }
 fn validate(s: &Context, p: &Value, manifest: &Value) -> Result<(), String> {
-    if p["extensionId"] != manifest["name"] {
+    if !manifest["id"].is_string() || p["extensionId"] != manifest["id"] {
         return Err("extensionId must name an installed, enabled extension".into());
     }
     if !p["title"]
@@ -201,7 +201,7 @@ mod tests {
             db_id: (0, 0),
             notify_budget: Budget::default(),
         };
-        let m = json!({"name":"sample","contributes":{"commands":[{"command":"show"}],"deepLinkCommands":["show"]}});
+        let m = json!({"id":"sample","contributes":{"commands":[{"command":"show"}],"deepLinkCommands":["show"]}});
         let mut p = json!({"extensionId":"sample","title":"hi","body":"","open":{"command":"show","args":[true]}});
         p["path"] = json!("/double");
         assert_eq!(send(&ctx, &p, &m)["error"]["code"], "BAD_REQUEST");

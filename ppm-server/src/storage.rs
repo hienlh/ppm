@@ -75,6 +75,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE TABLE IF NOT EXISTS session_bookmarks(session_id TEXT NOT NULL,turn_id TEXT NOT NULL,turn_n INTEGER,label TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(session_id,turn_id));
         CREATE TABLE IF NOT EXISTS git_discards(repo TEXT NOT NULL,id TEXT NOT NULL,at INTEGER NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(repo,id));
         CREATE TABLE IF NOT EXISTS git_commit_drafts(repo TEXT PRIMARY KEY,message TEXT NOT NULL,updated TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS extension_state(id TEXT NOT NULL REFERENCES extension_catalog(id) ON DELETE CASCADE, scope TEXT NOT NULL,key TEXT NOT NULL,value TEXT,PRIMARY KEY(id,scope,key));
         CREATE TABLE IF NOT EXISTS extension_catalog(id TEXT PRIMARY KEY,folder TEXT NOT NULL,manifest TEXT NOT NULL,enabled INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS auth(token TEXT NOT NULL);
         INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth);")?;

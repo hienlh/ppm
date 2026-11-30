@@ -82,6 +82,9 @@ pub async fn activate(s: &Server, h: &Host, e: &Entry) -> io::Result<()> {
     let folder = std::path::absolute(&e.folder)?;
     let id = e.manifest["id"].as_str().unwrap();
     let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
+    let key=id.to_owned();
+    let saved=api::db(s.clone(),move|db|Ok(super::worker_api::state(db,&key)?)).await.map_err(|e|io::Error::other(e.1))?;
+    tokio::fs::create_dir_all(s.home.join("extension-data").join(id)).await?;
     let reply = h
         .call(
             "ext:activate",
@@ -89,7 +92,7 @@ pub async fn activate(s: &Server, h: &Host, e: &Entry) -> io::Result<()> {
                 id,
                 folder.join(e.manifest["main"].as_str().unwrap()),
                 folder,
-                {},
+                saved,
                 format!("http://127.0.0.1:{port}"),
                 s.token.as_str(),
                 s.home.join("extension-data").join(id)

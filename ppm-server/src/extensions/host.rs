@@ -61,13 +61,10 @@ impl Host {
                             }
                             Some("event")=>{}
                             Some("request")=>{
-                                let reply=if frame["method"]=="notify:send" {
-                                    let manifest: Value = serde_json::from_str(include_str!("../../../packages/ext-git-graph/package.json")).expect("bundled manifest");
-                                    json!({"type":"response","id":frame["id"],"result":super::notify::send(&server,&frame["params"][0],&manifest)})
-                                } else {match super::browser_event(&frame){
-                                    Some(event)=>{let _=emit.send(event);json!({"type":"response","id":frame["id"],"result":{"ok":true}})}
-                                    None=>json!({"type":"response","id":frame["id"],"error":format!("Unsupported extension host request: {}",frame["method"])}),
-                                }};
+                                let result=if let Some(event)=super::browser_event(&frame){
+                                    let _=emit.send(event);Ok(json!({"ok":true}))
+                                }else{super::worker_api::call(&server,frame["method"].as_str().unwrap_or(""),&frame["params"])};
+                                let reply=match result{Ok(v)=>json!({"type":"response","id":frame["id"],"result":v}),Err(e)=>json!({"type":"response","id":frame["id"],"error":e.to_string()})};
                                 if write_frame(&mut stdin,&reply).await.is_err(){break;}
                             }
                             _=>{}
