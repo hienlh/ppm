@@ -1,7 +1,7 @@
 // Each scratch server gets its own writable tree. All fixture paths and tokens stay in the namespace.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, writeFileSync, renameSync, utimesSync, linkSync, readFileSync, mkdirSync, unlinkSync } from "node:fs";
+import { mkdtempSync, writeFileSync, renameSync, utimesSync, symlinkSync, lstatSync, linkSync, readFileSync, mkdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -155,6 +155,20 @@ for (const [port,home,dbFile,sql] of [
   assert.deepEqual(hardSave,[200,{ok:true,data:{written:"shared-a.txt"}}]);
   assert.equal(readFileSync(join(root,'shared-b.txt'),'utf8'),'after');
   console.log("PASS port",port,"ordinary hard-linked editor file reads and saves through both names");
+  const peer = mkdtempSync(join(tmpdir(), "linked-peer-"));
+  const external = mkdtempSync(join(tmpdir(), "linked-external-"));
+  assert.equal((await api("/api/projects", "POST", {path:peer,name:"peer"}))[0], 201);
+  for (const [label, dir] of [["inside", root], ["peer", peer], ["outside", external]]) {
+    const target = join(dir, "source.txt");
+    const alias = label + "-link.txt";
+    writeFileSync(target, "before");
+    symlinkSync(target, join(root, alias));
+    await expect("read?path=" + alias, "GET", undefined, 200, {content:"before",encoding:"utf-8"});
+    await expect("write", "PUT", {path:alias,content:"edited"}, 200, {written:alias});
+    assert.equal(readFileSync(target, "utf8"), "edited");
+    assert(lstatSync(join(root, alias)).isSymbolicLink());
+  }
+  console.log("PASS port", port, "editor follows in-project, registered-peer and external symlinks on read and save");
   if(port===8291){
     const secretDir=join(home,"secrets");
     mkdirSync(secretDir,{recursive:true});
@@ -164,6 +178,12 @@ for (const [port,home,dbFile,sql] of [
     const protectedRoute="/api/project/links/files/";
     const alias=join(linkedProject,"fixture-alias.txt");
     writeFileSync(secret,"synthetic fixture");
+    symlinkSync(secret, alias);
+    assert.equal((await api(protectedRoute+"read?path=fixture-alias.txt"))[0],403);
+    assert.equal((await api(protectedRoute+"write","PUT",{path:"fixture-alias.txt",content:"changed"}))[0],403);
+    assert.equal(readFileSync(secret,"utf8"),"synthetic fixture");
+    unlinkSync(alias);
+    console.log("PASS port", port, "protected symlink refused on read and save");
     for(let version=0;version<2;version++){
       linkSync(secret,alias);
       assert.equal((await api(protectedRoute+"read?path=fixture-alias.txt"))[0],403);

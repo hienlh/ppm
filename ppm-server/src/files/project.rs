@@ -123,8 +123,37 @@ impl Project {
             p.to_owned()
         })
     }
+    // Resolve through an O_PATH descriptor before opening the verified object for I/O.
+    fn followed(&self, parent: &File, path: &Path, flags: OFlags, name: &str) -> Result<File> {
+        let fd = fs::openat2(
+            parent,
+            path,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|e| io_error(e.into(), name))?;
+        let pinned = File::from(fd);
+        let handle = descriptor_path(&pinned);
+        let real = std::fs::read_link(&handle).map_err(|e| io_error(e, name))?;
+        let meta = pinned.metadata().map_err(|e| io_error(e, name))?;
+        if real.starts_with(&self.private)
+            || real.components().any(|c| denied_part(c.as_os_str()))
+            || self.protected.refuses(&meta).map_err(|_| forbidden(name))?
+            || !(meta.is_file() || meta.is_dir())
+        {
+            return Err(forbidden(name));
+        }
+        fs::open(
+            &handle,
+            flags | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|e| io_error(e.into(), name))
+    }
     pub fn file(&self, name: &str) -> Result<File> {
-        let f = opened(&self.root, &self.relative(name)?, OFlags::RDONLY, name)?;
+        let f = self.followed(&self.root, &self.relative(name)?, OFlags::RDONLY, name)?;
         let meta = f.metadata().map_err(|e| io_error(e, name))?;
         if meta.is_dir() {
             return Err(bad("Cannot read a directory"));
@@ -134,6 +163,14 @@ impl Project {
         }
         Ok(f)
     }
+    pub(super) fn check_download_root(&self, file: &File) -> Result<()> {
+        let actual =
+            std::fs::read_link(descriptor_path(file)).map_err(|_| forbidden("download"))?;
+        if !actual.starts_with(&self.path) {
+            return Err(forbidden("download"));
+        }
+        Ok(())
+    }
     pub fn bytes(&self, name: &str) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         self.file(name)?
@@ -142,7 +179,7 @@ impl Project {
         Ok(buf)
     }
     pub fn directory(&self, name: &str) -> Result<File> {
-        opened(
+        self.followed(
             &self.root,
             &self.relative(name)?,
             OFlags::DIRECTORY | OFlags::RDONLY,
@@ -181,7 +218,7 @@ impl Project {
                     Err(e) => return Err(io_error(e.into(), name)),
                 }
             }
-            dir = opened(
+            dir = self.followed(
                 &dir,
                 Path::new(part),
                 OFlags::DIRECTORY | OFlags::RDONLY,
@@ -210,13 +247,15 @@ impl Project {
     }
     pub fn write(&self, name: &str, mut content: impl Read) -> Result<()> {
         let (parent, leaf) = self.parent(name, true)?;
-        let existing = match opened(&parent, Path::new(&leaf), OFlags::WRONLY, name) {
+        let is_link = fs::statat(&parent, &leaf, fs::AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Symlink);
+        let existing = match self.followed(&parent, Path::new(&leaf), OFlags::WRONLY, name) {
             Ok(mut f) => {
                 let meta = f.metadata().map_err(|e| io_error(e, name))?;
                 if !meta.is_file() || self.protected.refuses(&meta).map_err(|_| forbidden(name))? {
                     return Err(forbidden(name));
                 }
-                if meta.nlink() > 1 {
+                if is_link || meta.nlink() > 1 {
                     // Write the verified descriptor so all ordinary links retain their inode.
                     let mut stage = tempfile::tempfile().map_err(|e| io_error(e, name))?;
                     io::copy(&mut content, &mut stage).map_err(|e| io_error(e, name))?;
@@ -230,7 +269,7 @@ impl Project {
                 }
                 Some(meta.permissions())
             }
-            Err(Failure(StatusCode::NOT_FOUND, _)) => None,
+            Err(Failure(StatusCode::NOT_FOUND, _)) if !is_link => None,
             Err(e) => return Err(e),
         };
         let dir = descriptor_path(&parent);
