@@ -84,9 +84,13 @@ impl Connection {
     }
 
     pub async fn initialize(&mut self) -> io::Result<Value> {
+        self.initialize_with(json!({"subtype":"initialize"})).await
+    }
+
+    pub async fn initialize_with(&mut self, request:Value) -> io::Result<Value> {
         let id = uuid::Uuid::new_v4().to_string();
         self.send(
-            &json!({"type":"control_request","request_id":id,"request":{"subtype":"initialize"}}),
+            &json!({"type":"control_request","request_id":id,"request":request}),
         )
         .await?;
         let frame = self.receive().await?;

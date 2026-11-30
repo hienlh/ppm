@@ -146,7 +146,11 @@ impl Turn {
             msg["model"].as_str().unwrap_or("haiku"),
         ];
         let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &CliLogin::default(), &args)?;
-        conn.initialize().await?;
+        if mode == "plan" {
+            conn.initialize().await?;
+        } else {
+            conn.initialize_with(json!({"subtype":"initialize","hooks":{"PreToolUse":[{"matcher":"Bash|Write|Edit|MultiEdit|NotebookEdit","hookCallbackIds":["approve-write"]}]}})).await?;
+        }
         let turn = uuid::Uuid::new_v4().to_string();
         conn.send(&json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":msg["content"]}})).await?;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
@@ -156,8 +160,8 @@ impl Turn {
             tokio::select! {
                 input=rx.recv()=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
                     Some("cancel")=>{conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;}
-                    Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if let Some(input)=pending.remove(id){
-                        let answer=if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
+                    Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if let Some((hook,input))=pending.remove(id){
+                        let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
                         self.state.lock().unwrap()["pendingApproval"]=Value::Null;
                     }}}
@@ -176,8 +180,12 @@ impl Turn {
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
                         if f["request"]["subtype"]=="can_use_tool"{
-                            pending.insert(id.to_owned(),f["request"]["input"].clone());
+                            pending.insert(id.to_owned(),(false,f["request"]["input"].clone()));
                             self.emit(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}));
+                        }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
+                            let tool=&f["request"]["input"];
+                            pending.insert(id.to_owned(),(true,tool["tool_input"].clone()));
+                            self.emit(json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"}));
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
                     Some("assistant"|"user")=>for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
