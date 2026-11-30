@@ -1,3 +1,4 @@
+mod bootstrap;
 mod api;
 mod git_repos;
 mod import;
@@ -44,6 +45,7 @@ async fn main() -> storage::Result<()> {
         events: tokio::sync::broadcast::channel(128).0,
     };
     let protected = Router::new()
+        .merge(bootstrap::routes())
         .route("/api/auth/check", get(|| async { api::ok(json!(true)) }))
         .route("/api/projects", get(api::list).post(api::add))
         .route(

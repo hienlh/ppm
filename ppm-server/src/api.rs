@@ -47,7 +47,7 @@ pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Respo
     }
     next.run(req).await
 }
-async fn db<T: Send + 'static>(
+pub(crate) async fn db<T: Send + 'static>(
     s: Server,
     action: impl FnOnce(&mut rusqlite::Connection) -> std::result::Result<T, Failure> + Send + 'static,
 ) -> std::result::Result<T, Failure> {
@@ -217,7 +217,7 @@ pub async fn tags(State(s): State<Server>, Path(name): Path<String>) -> Reply {
     }).await
 }
 
-fn project_path(c: &rusqlite::Connection, name: &str) -> std::result::Result<String, Failure> {
+pub(crate) fn project_path(c: &rusqlite::Connection, name: &str) -> std::result::Result<String, Failure> {
     c.query_row("SELECT path FROM projects WHERE name=?1", [name], |r| {
         r.get(0)
     })

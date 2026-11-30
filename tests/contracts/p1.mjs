@@ -39,3 +39,10 @@ await compare('/api/settings/ui-prefs','PUT',{sidebarWidth:310});
 await compare('/api/settings/ui-prefs');
 for(const p of ['/api/settings/theme','/api/settings/themes','/api/settings/keybindings','/api/tasks/projects','/api/project/contract/chat/sessions','/api/project/contract/tags','/api/project/contract/git/repos','/api/project/contract/specs','/api/project/contract/designs','/api/chat/sessions/running','/api/assistant/main-session','/api/assistant/waiting','/api/schedules','/api/org','/api/logs/issues/summary','/api/feature-intros','/api/upgrade','/api/android/capabilities','/api/remote-desktop/capabilities','/api/web-browser/capabilities','/api/tunnel/named/status']) await compare(p);
 if(failures.length)throw Error(failures.length+' P1 contract differences');
+for (const path of ['/api/chat/sessions/running','/api/org','/api/feature-intros/example/answer','/api/tunnel/named/status']) {
+  const [status,body]=await clients[1](path,'POST',{},true);
+  assert.equal(status,501);
+  assert.equal(body.ok,false);
+  assert.equal(typeof body.error,'string');
+}
+console.log('Write guard verified on four bootstrap feature paths');
