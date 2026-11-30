@@ -130,3 +130,54 @@ impl Client {
         }
     }
 }
+
+pub(crate) async fn extension_completion(cwd: &Path, input: &Value) -> io::Result<Value> {
+    let timeout = input["timeoutMs"].as_u64().ok_or_else(||io::Error::other("Missing timeout"))?;
+    tokio::time::timeout(std::time::Duration::from_millis(timeout), async {
+        let mut rpc = Client::open(cwd).await?;
+        let config = rpc.request("config/read",json!({"cwd":cwd,"includeLayers":false})).await?;
+        let config = config["config"].as_object().ok_or_else(||io::Error::other("Codex did not return its configuration"))?;
+        let mut overrides = json!({"features.shell_tool":false,"features.multi_agent":false,
+            "features.image_generation":false,"features.apps":false,"features.plugins":false,
+            "web_search":if input["webSearch"]==true {"live"} else {"disabled"}});
+        if let Some(servers) = config.get("mcp_servers").filter(|v|!v.is_null()) {
+            for name in servers.as_object().ok_or_else(||io::Error::other("Invalid MCP configuration"))?.keys() {
+                if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'-'|b'_')) {
+                    return Err(io::Error::other("Cannot disable configured MCP server"));
+                }
+                overrides[format!("mcp_servers.{name}.enabled")] = json!(false);
+            }
+        }
+        let thread = rpc.request("thread/start",json!({"cwd":cwd,"model":input["model"],"sandbox":"read-only",
+            "approvalPolicy":"never","ephemeral":true,"developerInstructions":input["system"],"config":overrides})).await?;
+        let id = thread["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex started no thread"))?;
+        let mut params = json!({"threadId":id,"model":input["model"],"input":[{"type":"text","text":input["prompt"],"text_elements":[]}]});
+        if let Some(schema) = input.get("jsonSchema") { params["outputSchema"] = schema.clone(); }
+        rpc.request("turn/start",params).await?;
+        let mut delta = String::new();
+        let mut message = None;
+        let mut tokens = Value::Null;
+        loop {
+            let frame = rpc.read().await?;
+            let p = &frame["params"];
+            if frame.get("id").is_some() {
+                rpc.send(&json!({"id":frame["id"],"error":{"code":-32601,"message":"Unavailable in a one-shot completion"}})).await?;
+                continue;
+            }
+            if p["threadId"] != id { continue; }
+            match frame["method"].as_str() {
+                Some("item/agentMessage/delta") => delta.push_str(p["delta"].as_str().unwrap_or("")),
+                Some("item/completed") if p["item"]["type"]=="agentMessage" => message=p["item"]["text"].as_str().map(str::to_owned),
+                Some("thread/tokenUsage/updated") => tokens=p["tokenUsage"]["total"].clone(),
+                Some("turn/completed") => {
+                    if p["turn"]["status"]!="completed" {return Err(io::Error::other("Codex turn failed"));}
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rpc.close().await;
+        Ok(json!({"text":message.unwrap_or(delta),"provider":"codex","model":input["model"],
+            "inputTokens":tokens["inputTokens"].as_u64().unwrap_or(0),"outputTokens":tokens["outputTokens"].as_u64().unwrap_or(0)}))
+    }).await?
+}

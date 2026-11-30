@@ -207,9 +207,11 @@ fn known_extension(ctx: &super::notify::Context, id: &str) -> bool {
 async fn run_completion(home: &Path, request: &Value) -> Value {
     let cwd = home.join("one-shot");
     if let Err(e) = std::fs::create_dir_all(&cwd) { return failure("PROVIDER_ERROR",&e.to_string()); }
-    if request["provider"] != "claude" { return failure("PROVIDER_UNAVAILABLE","The Codex provider is not available"); }
+
     let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(||"claude".into());
-    match crate::claude::extension_completion(Path::new(&cli),&cwd,&crate::accounts::CliLogin::default(),request).await {
+    let result = if request["provider"]=="codex" { crate::codex::extension_completion(&cwd,request).await }
+        else { crate::claude::extension_completion(Path::new(&cli),&cwd,&crate::accounts::CliLogin::default(),request).await };
+    match result {
         Ok(v) => json!({"ok":true,"result":v}),
         Err(e) if e.kind()==io::ErrorKind::TimedOut => failure("TIMEOUT","The call ran out of time"),
         Err(e) => failure("PROVIDER_ERROR",&e.to_string()),

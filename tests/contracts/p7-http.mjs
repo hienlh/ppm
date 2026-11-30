@@ -64,6 +64,7 @@ for (const [port, home, file, query] of [
       if(op==="set"){await context.globalState.update("count",17);return true;}
       if(op==="get")return context.globalState.get("count");
       if(op==="secret")return await api.workspace.getConfiguration("auth").get("token",null);
+      if(op==="codexCompletion")return await api.ppm.ai.complete({provider:"codex",model:"gpt-5.1-codex-mini",system:"Answer briefly",prompt:"one-shot fixture"});
       if(op==="claudeCompletion")return await api.ppm.ai.complete({provider:"claude",model:"haiku",system:"Answer briefly",prompt:"one-shot fixture"});
       if(op==="invalidCompletion")try{await api.ppm.ai.complete({provider:"unsupported",model:"test",system:"",prompt:"fixture"});}catch(e){return {code:e.code,message:e.message};}
       if(op==="models")return await api.ppm.ai.listModels();
@@ -86,6 +87,9 @@ for (const [port, home, file, query] of [
   assert(Array.isArray(await inspect("projects")));
   assert.equal(await inspect("invalid"),"BAD_REQUEST");
   assert.deepEqual(await inspect("invalidCompletion"),{code:"BAD_REQUEST",message:"provider must be one of claude, codex"});
+  const codexCompletion=await inspect("codexCompletion");
+  assert.equal(codexCompletion.text,"loopback Codex fixture");
+  assert.equal(codexCompletion.provider,"codex");
   const completion=await inspect("claudeCompletion");
   assert.equal(completion.provider,"claude");
   assert.equal(completion.model,"haiku");
