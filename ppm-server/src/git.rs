@@ -1,4 +1,5 @@
 mod branch;
+mod draft;
 mod remote;
 mod stash;
 use crate::{
@@ -16,6 +17,11 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route(
+            "/api/project/{name}/git/commit-draft",
+            get(draft::get_draft).put(draft::put_draft),
+        )
+        .route("/api/project/{name}/git/commit", post(draft::commit))
         .route(
             "/api/project/{name}/git/worktree/add",
             post(worktree_action),

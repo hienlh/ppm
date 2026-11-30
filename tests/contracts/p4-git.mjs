@@ -21,9 +21,9 @@ for (const [port, home, file, sql] of [
   writeFileSync(repo + "/tracked", "one\n");
   git("add", "tracked");
   git("commit", "-qm", "base");
-  const request = async (path, body) => {
+  const request = async (path, body, method) => {
     const res = await fetch("http://127.0.0.1:" + port + path, {
-      method: body ? "POST" : "GET",
+      method: method ?? (body ? "POST" : "GET"),
       headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
       body: body && JSON.stringify(body),
     });
@@ -63,6 +63,14 @@ for (const [port, home, file, sql] of [
   assert.deepEqual(restored,[200,{ok:true,data:{pop:true,indexRestored:true}}]);
   assert.equal(git("status","--porcelain"),before);
   console.log("PASS port",port,"stash pop restores the staged rename and the unstaged edit");
+  const draftPath=base+"commit-draft?repo="+encodeURIComponent(repo);
+  assert.deepEqual((await request(draftPath))[1].data,{message:"",updatedAt:null});
+  const draft=(await request(draftPath,{message:"rename tracked file",clientId:"fixture"},"PUT"))[1].data;
+  assert.equal(draft.message,"rename tracked file");assert(draft.updatedAt);
+  const committed=(await action("commit",{message:draft.message}))[1].data;
+  assert.equal(committed.hash,git("rev-parse","HEAD").trim());
+  assert.deepEqual((await request(draftPath))[1].data,{message:"",updatedAt:null});
+  console.log("PASS port",port,"persisted commit draft clears after a successful commit");
   const origin=root+"/origin.git";
   execFileSync("git",["init","--quiet","--bare",origin]);
   git("remote","add","origin",origin);
