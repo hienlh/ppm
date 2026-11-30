@@ -59,7 +59,7 @@ export type ModeSource = SessionCollabModeSource;
 
 const MODE_LABELS: Record<string, string> = {
   default: "Ask before risky tools (default)",
-  acceptEdits: "Accept edits — file edits run without asking",
+  acceptEdits: "Smart — reads and edits in the project run, a small AI judge decides the rest, hard limits ask",
   plan: "Plan — no changes until a plan is approved",
   bypassPermissions: "Bypass permissions — every tool runs without asking",
 };

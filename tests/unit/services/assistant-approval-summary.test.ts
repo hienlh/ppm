@@ -47,7 +47,7 @@ describe("approval summaries", () => {
     expect(d.facts).toContainEqual({ label: "Project", value: "api" });
     // The whole id: two Codex chats of one title started in the same minute share its first 8 characters.
     expect(d.facts).toContainEqual({ label: "Chat", value: "Fix login (0b6f6a3c-1a7b-4d7e-9b1a-2f0f6d8e9c11)" });
-    expect(d.facts).toContainEqual({ label: "Runs in", value: "Accept edits — file edits run without asking" });
+    expect(d.facts).toContainEqual({ label: "Runs in", value: "Smart — reads and edits in the project run, a small AI judge decides the rest, hard limits ask" });
     expect(d.facts).toContainEqual({ label: "Mode from", value: "the mode saved for this chat" });
     expect(d.facts.find((f) => f.label === "Warning")).toBeUndefined();
   });

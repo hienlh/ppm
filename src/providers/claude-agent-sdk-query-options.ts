@@ -302,6 +302,12 @@ export function buildToolHooks(p: {
   userPromptSubmit?: ToolHook;
   /** Refuses or holds a heavy shell command while memory is low or another heavy job runs. */
   heavyGate?: ToolHook;
+  /**
+   * Bypass only: asks about a call that hits a Smart hard limit (a message to people, production,
+   * a hard-to-recover delete, money, secrets), which no mode skips. Appended after the hooks bypass
+   * already runs, so their order is unchanged; elsewhere the permission hook covers it.
+   */
+  hardLimit?: ToolHook;
 }) {
   const shell = { matcher: SHELL_TOOLS_MATCHER, hooks: [p.shellCommand] };
   const gatedShell = p.heavyGate
@@ -310,7 +316,7 @@ export function buildToolHooks(p: {
   const fileWrite = { matcher: FILE_WRITE_TOOLS_MATCHER, hooks: [p.fileWrite] };
   return {
     PreToolUse: p.isBypass
-      ? [fileWrite, gatedShell]
+      ? [fileWrite, gatedShell, ...(p.hardLimit ? [{ matcher: ".*", hooks: [p.hardLimit], timeout: PERMISSION_HOOK_TIMEOUT_SECONDS }] : [])]
       : [{ matcher: ".*", hooks: [thenCapture(p.preToolUse, p.shellCommand, p.fileWrite, p.heavyGate)], timeout: PERMISSION_HOOK_TIMEOUT_SECONDS }],
     PostToolUse: [shell, fileWrite],
     PostToolUseFailure: [shell, fileWrite],

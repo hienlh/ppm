@@ -12,12 +12,18 @@ export interface CodexPermission {
 }
 
 const MAP: Record<string, CodexPermission> = {
-  // Full access — no prompts. Parity with Claude/cursor default.
-  bypassPermissions: { sandbox: "danger-full-access", approvalPolicy: "never" },
-  // Approve-for-me — workspace writes allowed, escalations prompt.
-  acceptEdits: { sandbox: "workspace-write", approvalPolicy: "on-request" },
-  // Ask-for-approval — read-only sandbox, prompt to escalate.
-  default: { sandbox: "read-only", approvalPolicy: "on-request" },
+  // Full access. `untrusted` rather than `never`, so codex brings every command outside its
+  // trusted read-only set to PPM, which answers at once unless the command hits a Smart hard limit
+  // (a message to people, production, a hard-to-recover delete, money, secrets): those ask in
+  // every mode, Bypass included, as they do for Claude.
+  bypassPermissions: { sandbox: "danger-full-access", approvalPolicy: "untrusted" },
+  // Smart: workspace writes allowed, and every command outside codex's trusted read-only set comes
+  // to PPM, which runs it at once, asks the judge or shows a card by the same rules as Claude's.
+  // `on-request` would let the model run anything inside the sandbox unasked, hard limits included
+  // (`git reset --hard`, reading `~/.ssh`).
+  acceptEdits: { sandbox: "workspace-write", approvalPolicy: "untrusted" },
+  // Ask: read-only sandbox, and every command outside codex's trusted read-only set asks.
+  default: { sandbox: "read-only", approvalPolicy: "untrusted" },
   // Plan — read-only, never act.
   plan: { sandbox: "read-only", approvalPolicy: "never" },
 };

@@ -19,4 +19,15 @@ export interface ChatPreparationSettings {
   default_provider: string;
   new_chat_provider_mode?: "default" | "follow-focus";
   providers: Record<string, ChatPreparationProviderSettings>;
+  /**
+   * The mode the project starts its new chats in, when it sets one; it wins over every provider's
+   * `permission_mode` for a new chat of that project (`newChatPermissionMode`). Only `/chat/prepare`
+   * sends it; the browser's own cache is shared by every project and never keeps it.
+   */
+  project_permission_mode?: string;
+}
+
+/** The mode a new chat of the prepared project starts in on `providerId`. */
+export function newChatPermissionMode(settings: ChatPreparationSettings, providerId: string): string | undefined {
+  return settings.project_permission_mode ?? settings.providers[providerId]?.permission_mode;
 }

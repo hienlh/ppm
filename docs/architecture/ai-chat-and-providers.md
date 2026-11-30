@@ -1319,6 +1319,147 @@ change tools that are on (`dbChangeHint`): with `db_execute` off it points at `o
 with both off it says changes are not possible. `ai-tab-tools-e2e.mjs` and `ai-db-tools-e2e.mjs`
 (which also drives the pane, desktop and phone) cover it.
 
+## Smart approvals
+
+Which tool calls ask the user, for both providers (`src/services/smart-approval/`, spec:
+`plans/261130-1232-smart-approval-mode/decisions.md`). "Edit automatically" (`acceptEdits`) is shown
+as **Smart** and is the default for new installs.
+
+**One pipeline.** Every approval request a provider makes passes `smartDecisionFor`
+(`src/server/ws/chat-smart-approval.ts`) where remembered rules already ran (`ws/chat.ts`), in order:
+
+1. **Hard limit** (`hard-limits.ts`, `hard-limit-shell.ts`, tables in `hard-limit-shell-tables.ts`):
+   a message to other people, production (deploy/publish/release commands, a push to a release branch,
+   `--env production`, a release script given `prod`, or a word or host the project lists as
+   production), a hard-to-recover delete (`rm` outside the project or of `.git`, `find -delete`,
+   `xargs rm`, forced or deleting pushes, `DROP`/`DELETE FROM`, cloud deletes, `prisma migrate
+   reset`…), money, secrets (credential files, also inside pipes and `$(…)`, secret stores,
+   `$…_TOKEN`), or **permissions**: anything that changes what an AI may do (`ppm chat mode`,
+   `ppm config set`, `ppm projects settings set`, PPM's approval and permission routes, `ppm.db`).
+   A `cd` earlier in the command moves the folder deletes are judged from, and `bash -c`/`eval` are
+   read as commands of their own. MCP inputs are searched for SQL that deletes, messaging hosts and
+   PPM's permission routes; only PPM's own servers, by exact name, are trusted. Asks in every mode,
+   Bypass included. A remembered rule of kind `hard_limit` waives exactly those categories for
+   **exactly that command** (or that tool with exactly those arguments) in that project: a waiver for
+   `kubectl apply -f staging.yaml` never covers production. Nothing waives a message to people, whose
+   card shows the exact draft, or a permission change.
+2. **Read-only** (`read-only-tools.ts`, plus the Assistant's `classifyBashCommand`): runs in every mode.
+3. **Smart only**: an edit inside the project runs (not under `.git`, `.claude`, `.codex`, `.ppm`,
+   `.husky`, and judged by the real path, so a link cannot carry it out of the project); an edit to a
+   file that tells agents what to do (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.mcp.json`, anywhere)
+   always asks, since the judge reads those as the project's rules; opening a pull request or
+   commenting on one or on an issue runs (`pr-discussion.ts`: one lone `gh pr create|comment|review|edit`
+   or `gh issue comment`, or a GitHub MCP server's pull request and comment tools; the user chose not to
+   be asked, so they are no hard limit either, and anything chained to them is checked as usual);
+   anything else goes to the **judge**. Ask and Plan ask for anything else.
+
+**The judge** (`approval-judge.ts`, `smart-judge.service.ts`): one `completeOnce` call to Claude Haiku
+on the user's account, no tools. It reads the call, `lastPersonRequest` (the last message a person
+typed in the chat, browser or Telegram, never another AI's) and the project's agent rules (`CLAUDE.md`,
+`AGENTS.md`, `.ppm/manager.md`), all quoted as JSON data, and answers
+`{"verdict","hard_limit","reason"}`. Strictness (Project menu → Permissions: strict, balanced, relaxed)
+changes only its instructions. Verdicts are cached in memory for 30 minutes per project, strictness,
+hash of the project's rules and **exact call** (`judge-cache.ts`: the whole command and its folder,
+the edited files, a tool's every argument); anything coarser let one verdict approve a riskier
+variant (`--env staging` vs `--env production`). Any error, timeout or malformed answer shows the card
+and is not cached. A hard limit the judge names asks,
+and may be waived like a rule-found one. An allow answers the provider and puts an "AI-approved" mark
+under the tool card (`auto_approved` with `source: "judge"`, `ai-approved-mark.tsx`), traced as
+`smart_judgement`. Nothing goes to Telegram. The mark is pinned to the call it belongs to (the newest
+streamed call of that tool, `approvedToolUseId` in `ws/chat.ts`) and kept in the session trace as an
+`ai_approved` row; every chat socket's greeting carries the session's marks (`session_state.aiApproved`,
+`ai-approved-reader.ts`), so a reload and another device show the mark and its reason. The trace's
+retention limits (Settings → Storage) bound how long that lasts.
+
+**Claude.** Outside Bypass the permission hook lets only `READ_ONLY_TOOLS` without a hard limit through
+on its own and sends the rest to the pipeline (this fixed acceptEdits asking before every Edit/Write).
+In Bypass a hook of its own (`hardLimit` in `buildToolHooks`, appended after the file-write and shell
+hooks, forwarded to warm spares) asks only about hard limits; any other Claude request reaching the
+pipeline in Bypass is unexpected and gets a card.
+
+**Codex.** Same rules. Every mode but Plan is `untrusted` (Smart `workspace-write`, Ask `read-only`,
+Bypass `danger-full-access`), so every command outside codex's own trusted read-only set reaches the
+pipeline; `on-request` would let the model run anything inside its sandbox unasked, hard limits
+included. In Bypass the pipeline runs those without a hard limit at once (`bypassAsksForEverything`);
+PPM's side of that round trip measured p50 0.01 ms, p95 6 ms. The user's own MCP servers are set to
+ask (`userServersPromptConfig`, names from `config/read`) and MCP approvals reach the pipeline for
+every session. A Codex that cannot report its config, or one naming a server PPM cannot address,
+refuses the chat with that reason (`CodexMcpConfigUnreadableError`), as an Assistant session is
+refused: starting anyway would let those servers act unasked. A request PPM cannot read whole asks: an
+MCP approval whose tool it cannot name, or an input Codex cut at 8 KB (`chat-smart-approval.ts`).
+
+**Known limits.**
+- Codex runs its own trusted read-only commands (`cat`, `ls`, `grep`…) without asking anyone, in
+  every mode, so PPM never sees them: `cat .env` in a Codex chat is not caught as reading a secret.
+  No Codex setting turns this off.
+- A chat's running CLI keeps the mode it started in. A mode picked while it is warm, from the chip
+  or by `session_set_mode`, takes effect when that process next starts, at the first idle moment
+  (`applyChatPermissionMode`); the turn already running finishes in the old mode.
+
+**Bypass for a project.** Raising a chat to Bypass, or creating a child that the project's mode for
+new chats puts in Bypass above its creator, asks once per project; the allowed card records
+`bypassApproval`, which only the server writes. The project's mode for new chats does not count as
+that approval, because anything holding PPM's token can set it.
+
+**Upgrade.** `smart-approvals-2026-11` asks an existing install once: on moves Ask chats to Smart, makes
+Smart every provider's default and turns on Allow & remember (`smart-approvals-upgrade.ts`). A new
+install starts that way. Hard limits apply either way: answering off keeps them, because they
+protect every user (decisions.md, after build).
+
+## Chat permission modes
+
+A chat runs in one of four modes, least to most permissive: `plan`, `default` ("Ask before
+edits"), `acceptEdits`, `bypassPermissions` (`permissionRank` in `src/shared/session-collab.ts`).
+The rules live in `src/shared/chat-permission-mode.ts`; the server side in `src/services/chat-mode/`.
+
+**The mode a chat with none of its own runs in**: the mode it was given, else its project's mode
+for new chats, else the provider's configured default, else bypass. The project's mode is the
+`defaultPermissionMode` key of the project's settings JSON (Project menu → Permissions,
+`project-chat-mode-dialog.tsx`; `ppm projects settings set <p> defaultPermissionMode <mode|null>`,
+refused from an AI chat's shell; the `PATCH /api/projects/:name/settings` route takes only a mode or
+`null`). Unset keeps today's behaviour. It is read by `chat.service.ts` before a turn,
+`chatDefaultMode` in `chat-deliver-user-message.ts` (the socket's greeting and its idea of a chat's
+mode, with the source `project-default` on cards), `effectivePermissionMode` in `collab-context.ts`,
+and `/chat/prepare`, which sends it as `settings.project_permission_mode` beside the providers' own
+modes. The browser reads it through `newChatPermissionMode` and never writes it into its local cache,
+which every project shares.
+
+| Chat | Starts in |
+|---|---|
+| New chat opened by the user | The project's mode, else the provider's default |
+| Chat the PPM Assistant opens | The same (its create card says which) |
+| Chat another chat opens (`create_session`) | No project mode: the creator's. Otherwise the higher of the creator's and the project's (`childPermissionMode`) |
+
+The project's mode is the user's own choice for every chat of the project, so a child it lifts above
+its creator asks no card of its own; a create card shown anyway (Settings → Tools asks before
+creating) says so (`moreRightsThanCreator`), is answered once and never by a remembered rule.
+
+**Changing one chat's mode** is `changeChatMode` (`chat-mode-change.ts`), behind three doors:
+`session_set_mode` on `ppm-sessions` for the PPM Assistant (any registered project) and a project's
+manager chat (its own project, itself included; every other chat is refused), and
+`ppm chat mode <session-id> <mode>` (`POST /chat/sessions/:id/permission-mode`). Lowering is applied
+at once. Raising shows a `ppm:session_collab` card of kind `mode` with a server-built summary: in the
+asking chat for the tool, in the changed chat for the command (which waits up to the card's hour). It
+reaches Telegram the way that chat's cards do, is answered once, and neither Full mode nor a remembered
+rule answers it. **Bypass is asked once per project**: allowing a card that moves a chat to Bypass records
+`bypassApproval: { at }` in the project's settings (`recordProjectBypassApproval`; the settings route
+accepts only `null` for it, a revoke), and later raises to Bypass in that project ask nothing
+(`allowedBy: "project"`); a project whose new chats start in Bypass counts as allowed. The Permissions
+dialog shows the approval with Revoke. Every other raise asks each time. A raise is refused when nobody can be asked (an unattended turn, no PPM running), and
+when the chat moved to another mode while the card was open. PPM Assistant chats and chats an extension
+bound with a tool policy are refused: their policy decides the mode. The tool is behind the
+`chat-mode-tool-2026-11` feature question (Settings → Tools → Chat modes); from an AI chat's shell,
+`ppm chat mode` refuses a raise before asking anything (advisory).
+
+**When it takes effect**: `applyChatPermissionMode` (`ws/chat.ts`) stores the mode at once and sends
+`permission_mode_changed` to the chat's tabs, which take it over even over a mode picked earlier in the
+tab — otherwise their next message would send the old mode back. A live subprocess keeps the mode it
+started with: Claude's SDK can switch a live query (`setPermissionMode`) and Codex takes a mode per turn,
+but PPM's own hooks (the permission hook, the bypass-mode file-write hook, the design and extension
+policies) are built when the subprocess starts. So the subprocess is restarted the way an extension
+binding change restarts it: at once when idle, else at its first idle moment. A turn already running
+finishes in its old mode; the next turn starts in the new one, on both providers.
+
 ## Remembered approvals
 
 An approval card can offer **Allow & remember** (in the chat, on the PPM Assistant's mirror and

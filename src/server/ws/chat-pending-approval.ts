@@ -1,3 +1,4 @@
+import type { HardLimitHit } from "../../shared/hard-limit-category.ts";
 import type { ApprovalSummary } from "../../shared/assistant-approval.ts";
 import type { NormalizedQuestion } from "../../shared/approval-questions.ts";
 import type { CardRememberOffer } from "../../shared/remembered-approvals.ts";
@@ -37,6 +38,8 @@ export interface PendingApprovalEvent {
   questions?: NormalizedQuestion[];
   /** What the card offers to remember, worked out by PPM (never taken from the provider). */
   remember?: CardRememberOffer;
+  /** The Smart hard limits the call hits, worked out by PPM: why the card asks even in Bypass. */
+  hardLimits?: HardLimitHit[];
 }
 
 /** Where a session keeps its cards: the one shown and those queued behind it. */

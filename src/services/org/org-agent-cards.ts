@@ -9,7 +9,7 @@ import type { ApprovalSummary } from "../../shared/assistant-approval.ts";
 const PROVIDER_LABELS: Record<string, string> = { claude: "Claude", codex: "Codex" };
 
 const MODE_LABELS: Record<string, string> = {
-  plan: "Plan", default: "Ask", acceptEdits: "Accept edits", bypassPermissions: "Bypass permissions",
+  plan: "Plan", default: "Ask", acceptEdits: "Smart", bypassPermissions: "Bypass permissions",
 };
 
 const BYPASS_WARNING = "This agent runs every tool without asking: once it exists it will not ask you before acting.";

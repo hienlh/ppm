@@ -35,6 +35,12 @@ export function fakeEnv(opts: {
   answers?: Array<SessionCollabAnswer | "timeout">;
   delivered?: SessionDelivery;
   providerDefaultMode?: string | null;
+  /** The mode the project at PROJECT_PATH starts its new chats in. */
+  projectDefaultMode?: string | null;
+  /** Whether the user already allowed Bypass for the project once. */
+  bypassAllowed?: boolean;
+  /** Manager chats, by session id (each manages the project its session is in). */
+  managers?: string[];
   running?: string[];
   /** PPM Assistant sessions, and those of them in an unattended turn. */
   assistants?: string[];
@@ -73,6 +79,7 @@ export function fakeEnv(opts: {
     graceMs: 5,
   });
 
+  let bypassAllowed = opts.bypassAllowed ?? false;
   const env: CollabEnv = {
     settings: () => ({ ...SESSION_COLLAB_DEFAULTS, ...opts.settings }),
     canonical: (id) => id,
@@ -83,6 +90,14 @@ export function fakeEnv(opts: {
     },
     storedPermissionMode: (id) => sessions[id]?.mode ?? null,
     providerDefaultPermissionMode: () => opts.providerDefaultMode ?? null,
+    projectDefaultPermissionMode: (path) => (path === PROJECT_PATH ? opts.projectDefaultMode ?? null : null),
+    projectBypassAllowed: () => bypassAllowed,
+    recordProjectBypassApproval: () => { bypassAllowed = true; },
+    managers: () => (opts.managers ?? []).map((id) => ({
+      projectName: sessions[id]?.projectPath === PROJECT_PATH ? "app" : "other",
+      projectPath: sessions[id]?.projectPath ?? PROJECT_PATH,
+      sessionId: id,
+    })),
     storedModel: (id) => sessions[id]?.model ?? null,
     storedProjectPath: (id) => sessions[id]?.projectPath ?? null,
     storedProvider: (id) => sessions[id]?.providerId ?? null,

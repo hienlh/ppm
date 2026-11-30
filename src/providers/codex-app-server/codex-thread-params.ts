@@ -1,4 +1,5 @@
 import type { CodexPermission } from "./codex-permission-map.ts";
+import { CHAT_MODE_TOOLS } from "../../shared/chat-mode-tool.ts";
 import type { ThreadStartParams } from "./codex-protocol.ts";
 import {
   CODEX_DESIGN_MCP_SERVER, CODEX_DESIGN_MCP_TOKEN_ENV, DESIGN_CHECK_TOOL, DESIGN_CHECK_TOOL_TIMEOUT_MS,
@@ -47,6 +48,12 @@ export interface ThreadParamsInput {
   sessionCollabMcp?: SessionCollabMcpAccess;
   /** Set for a PPM Assistant session; see {@link CodexAssistantSession}. */
   assistant?: CodexAssistantSession;
+  /**
+   * An ordinary session: the user's own codex MCP servers, read from the config this app-server
+   * loaded. Each is set to ask before every tool call, so the call reaches PPM's approval pipeline
+   * (Smart approvals) like Claude's: read-only tools run, hard limits ask, the rest per the mode.
+   */
+  promptUserServers?: string[];
 }
 
 /** What a PPM Assistant session's app-server is configured with. */
@@ -243,7 +250,7 @@ export function sessionCollabMcpConfig(access: SessionCollabMcpAccess | undefine
       url: access.url,
       bearer_token_env_var: CODEX_SESSION_COLLAB_MCP_TOKEN_ENV,
       // The schedule tools too; the endpoint still lists only the ones switched on.
-      enabled_tools: [...SESSION_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS],
+      enabled_tools: [...SESSION_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS],
       default_tools_approval_mode: "approve",
       startup_timeout_sec: 10,
       tool_timeout_sec: Math.ceil(SESSION_COLLAB_TOOLS_TIMEOUT_MS / 1000),
@@ -281,6 +288,7 @@ export function buildThreadParams(input: ThreadParamsInput): CodexThreadParams {
     ...dbToolsMcpConfig(input.dbToolsMcp),
     ...sessionCollabMcpConfig(input.sessionCollabMcp),
     ...assistantSessionConfig(input.assistant),
+    ...userServersPromptConfig(input.promptUserServers),
   };
   return {
     ...(Object.keys(config).length ? { config } : {}),
@@ -290,6 +298,20 @@ export function buildThreadParams(input: ThreadParamsInput): CodexThreadParams {
     ...(input.model ? { model: input.model } : {}),
     ...(instructions ? { developerInstructions: instructions } : {}),
   };
+}
+
+/** A server name a dotted config key can address, and never one of PPM's own servers. */
+const PROMPTABLE_NAME = /^[A-Za-z0-9_-]+$/;
+const PPM_SERVER_NAMES = new Set(["ppm_design", "ppm_tabs", "ppm_db", "ppm_sessions", "ppm_assistant"]);
+
+/** `mcp_servers.<name>.default_tools_approval_mode = "prompt"` for each of the user's servers. */
+export function userServersPromptConfig(names: readonly string[] | undefined): CodexConfigOverrides {
+  const out: CodexConfigOverrides = {};
+  for (const name of names ?? []) {
+    if (!PROMPTABLE_NAME.test(name) || PPM_SERVER_NAMES.has(name)) continue;
+    out[`mcp_servers.${name}.default_tools_approval_mode`] = "prompt";
+  }
+  return out;
 }
 
 /** A codex build that predates `developerInstructions` rejects it as an unknown field. */

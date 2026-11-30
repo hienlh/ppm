@@ -1,6 +1,6 @@
 import { useState, useCallback, useMemo, useRef, useEffect, memo } from "react";
 import { createPortal } from "react-dom";
-import { Plus, Pencil, Trash2, Palette, Copy, Search, ChevronsUpDown, ExternalLink, Image as ImageIcon } from "@/lib/icons";
+import { Plus, Pencil, Trash2, Palette, Copy, Search, ChevronsUpDown, ExternalLink, Image as ImageIcon, ShieldCheck } from "@/lib/icons";
 import { useShallow } from "zustand/react/shallow";
 import { useProjectStore, resolveOrder, loadRecentTimes, type ProjectInfo } from "@/stores/project-store";
 import { SORT_OPTIONS, applySort } from "@/components/layout/project-sort";
@@ -25,6 +25,7 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { AddProjectForm } from "@/components/layout/add-project-form";
+import { ProjectChatModeDialog } from "@/components/projects/project-chat-mode-dialog";
 import { cn } from "@/lib/utils";
 
 // ---------------------------------------------------------------------------
@@ -161,6 +162,7 @@ export const ProjectSwitcher = memo(function ProjectSwitcher() {
   // Dialogs
   const [addOpen, setAddOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
+  const [chatModeTarget, setChatModeTarget] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState("");
   const [renameValue, setRenameValue] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -360,6 +362,9 @@ export const ProjectSwitcher = memo(function ProjectSwitcher() {
                           <Trash2 className="size-3.5 mr-2" /> Remove Image
                         </ContextMenuItem>
                       )}
+                      <ContextMenuItem onClick={() => setChatModeTarget(p.name)}>
+                        <ShieldCheck className="size-3.5 mr-2" /> Permissions…
+                      </ContextMenuItem>
                       <ContextMenuItem onClick={() => void copyToClipboard(p.path)}>
                         <Copy className="size-3.5 mr-2" /> Copy Path
                       </ContextMenuItem>
@@ -395,6 +400,8 @@ export const ProjectSwitcher = memo(function ProjectSwitcher() {
           <AddProjectForm onSuccess={() => setAddOpen(false)} onCancel={() => setAddOpen(false)} />
         </DialogContent>
       </Dialog>
+
+      <ProjectChatModeDialog projectName={chatModeTarget} open={!!chatModeTarget} onClose={() => setChatModeTarget(null)} />
 
       {/* Rename dialog */}
       <Dialog open={renameOpen} onOpenChange={setRenameOpen}>

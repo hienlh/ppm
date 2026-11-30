@@ -96,7 +96,7 @@ it("offers to remember a command, makes the rule on a person's press, then appro
 });
 
 it("makes no rule for the Assistant's model, a script's socket, or a switched-off feature", async () => {
-  const chat = await chatAsking([{ requestId: "a1", command: "ls" }]);
+  const chat = await chatAsking([{ requestId: "a1", command: "make lint" }]);
   try {
     expect(chatControl()!.answerApproval(chat.session.id, "a1", { approved: true, remember: true }, "assistant")).toBe("answered");
     expect(rememberedApprovals.list()).toEqual([]);
@@ -104,7 +104,7 @@ it("makes no rule for the Assistant's model, a script's socket, or a switched-of
     chat.done();
   }
 
-  const script = await chatAsking([{ requestId: "s1", command: "ls" }], { origin: "scheduler" });
+  const script = await chatAsking([{ requestId: "s1", command: "make lint" }], { origin: "scheduler" });
   try {
     await chatWebSocket.message(script.socket as any, JSON.stringify({ type: "approval_response", requestId: "s1", approved: true, remember: true }));
     expect(rememberedApprovals.list()).toEqual([]);
@@ -113,7 +113,7 @@ it("makes no rule for the Assistant's model, a script's socket, or a switched-of
   }
 
   (configService as any).config.remembered_approvals = { enabled: false };
-  const off = await chatAsking([{ requestId: "o1", command: "ls" }]);
+  const off = await chatAsking([{ requestId: "o1", command: "make lint" }]);
   try {
     expect(off.messages.find((m) => m.type === "approval_request" && m.requestId === "o1").remember).toBeUndefined();
     await chatWebSocket.message(off.socket as any, JSON.stringify({ type: "approval_response", requestId: "o1", approved: true, remember: true }));

@@ -1,8 +1,9 @@
 import { configService } from "../../services/config.service.ts";
-import { getSessionDesignSlug, getSessionPermissionMode, getStoredPermissionModeAnyAlias } from "../../services/db.service.ts";
+import { getStoredPermissionModeAnyAlias } from "../../services/db.service.ts";
 import { isAssistantSession } from "../../services/assistant/assistant-session.ts";
 import { VALID_PERMISSION_MODES } from "../../types/config.ts";
 import type { ModeSource } from "../../services/assistant-mcp/assistant-approval-summary.ts";
+import { projectDefaultModeForSession } from "../../services/chat-mode/project-chat-mode.ts";
 
 /**
  * Which permission mode a chat message will actually run in — what an approval card for a
@@ -11,7 +12,8 @@ import type { ModeSource } from "../../services/assistant-mcp/assistant-approval
  * Both providers fix the mode for the life of a session's subprocess, so a chat whose
  * subprocess is running takes a new message in the mode that subprocess started in, whatever
  * the message asks for. Otherwise a new turn starts in the chat's saved mode, else the mode it
- * last ran in during this server's life, else the provider's configured default.
+ * last ran in during this server's life, else its project's default for new chats (Project menu →
+ * Permissions), else the provider's configured default.
  */
 
 /** A provider's configured default, as the provider itself falls back to it. */
@@ -20,15 +22,22 @@ export function providerDefaultMode(providerId: string): string {
   return configured && (VALID_PERMISSION_MODES as readonly string[]).includes(configured) ? configured : "bypassPermissions";
 }
 
+/**
+ * What a chat with no mode of its own runs in: its project's default for new chats, else the
+ * provider's configured default.
+ */
+export function chatDefaultMode(sessionId: string, providerId: string): { mode: string; source: "project-default" | "provider-default" } {
+  const project = projectDefaultModeForSession(sessionId);
+  return project ? { mode: project, source: "project-default" } : { mode: providerDefaultMode(providerId), source: "provider-default" };
+}
+
 /** The mode a turn started with `requested` runs in, resolved the way `chatService` resolves it. */
 export function effectivePermissionMode(sessionId: string, providerId: string, requested?: string): string {
   if (isAssistantSession(sessionId)) return "default";
   if (requested) return requested;
-  if (getSessionDesignSlug(sessionId)) {
-    const stored = getSessionPermissionMode(sessionId);
-    if (stored) return stored;
-  }
-  return providerDefaultMode(providerId);
+  const stored = getStoredPermissionModeAnyAlias(sessionId);
+  if (stored) return stored;
+  return chatDefaultMode(sessionId, providerId).mode;
 }
 
 /** What the chat socket layer knows about a chat right now. */
@@ -52,5 +61,5 @@ export function targetChatMode(sessionId: string, state: ChatDeliveryState): { m
   const stored = getStoredPermissionModeAnyAlias(sessionId);
   if (stored) return { mode: stored, source: "stored" };
   if (state.entryMode) return { mode: state.entryMode, source: "live" };
-  return { mode: providerDefaultMode(state.providerId), source: "provider-default" };
+  return chatDefaultMode(sessionId, state.providerId);
 }

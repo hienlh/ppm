@@ -10,6 +10,7 @@ import { decodeMessageBlocks, encodeMessageBlocks } from "../../../shared/chat-m
 import { splitVoiceMessage, voicePlainText } from "../../../shared/voice-message";
 import { buildTurnLink } from "@/lib/turn-link";
 import { readChatPreparationSettings } from "@/lib/chat-preference-local-cache";
+import { newChatPermissionMode } from "../../../shared/chat-preparation-settings";
 import { useComposerTurnRefs } from "@/hooks/use-composer-turn-refs";
 import { useChatJumpStore } from "@/stores/chat-jump-store";
 import { selectInlineImages } from "@/lib/image-resize-limits";
@@ -47,6 +48,7 @@ import { CONTINUE_AFTER_STOP, TurnStopBar } from "./turn-stop-bar";
 import { openSettings } from "@/components/settings/open-settings";
 import { isSessionMissingStop } from "../../../shared/turn-stop";
 import { SessionChangesContext, useSessionChangesValue } from "./session-changes-context";
+import { AiApprovedMarksContext } from "./ai-approved-marks-context";
 import { useSessionFileChanges } from "@/hooks/use-session-file-changes";
 import { useTeamActivityFeed } from "@/hooks/use-team-activity-feed";
 import { MessageInput, type ChatAttachment, type MessagePriority } from "./message-input";
@@ -296,7 +298,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     let cancelled = false;
     prepared.then((result) => {
       if (cancelled || !permissionReplaceable()) return;
-      const fresh = result.settings.providers[result.providerId]?.permission_mode ?? "bypassPermissions";
+      const fresh = newChatPermissionMode(result.settings, result.providerId) ?? "bypassPermissions";
       if (fresh !== metadataRef.current?.permissionMode) {
         setPermissionMode(fresh);
         patchTabMetadata(tabId, { permissionMode: fresh, permissionModeSource: "cache" });
@@ -549,6 +551,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
     promptCache,
     mcpNeedsAuth,
     turnStop,
+    aiApprovedMarks,
     sessionPermission,
     boundPermissionMode,
     statusMessage,
@@ -581,6 +584,8 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
   // effect above then records it as the session's own ("inherited").
   useEffect(() => {
     const adopt = storedPermissionToAdopt(sessionPermission, sessionId, permissionMode, modePickedForSession.current);
+    // A change made from outside the tab overrides an earlier pick here; a later pick wins again.
+    if (sessionPermission?.changedElsewhere && sessionPermission.sessionId === sessionId) modePickedForSession.current = undefined;
     if (adopt) setPermissionMode(adopt);
   }, [sessionPermission, sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
   const chipPermissionMode = shownPermissionMode(permissionMode, sessionPermission, sessionId);
@@ -1131,7 +1136,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
           const prepared = tabId ? await getPrepare(tabId)?.catch(() => undefined) : undefined;
           if (attempt !== firstSendAttempt.current) return;
           if (prepared && permissionReplaceable()) {
-            selectedPermission = prepared.settings.providers[selectedProvider]?.permission_mode ?? selectedPermission;
+            selectedPermission = newChatPermissionMode(prepared.settings, selectedProvider) ?? selectedPermission;
           }
           setProviderId(selectedProvider);
           setPermissionMode(selectedPermission);
@@ -1474,7 +1479,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
             <span>Starting conversation...</span>
           </div>
         </div>
-      ) : <AsyncQuestionContext.Provider value={{ messages: renderedMessages, onSend: isConnected ? (content) => sendMessage(content, { permissionMode }) : undefined }}><SessionChangesContext.Provider value={sessionChangesValue}><MessageList
+      ) : <AsyncQuestionContext.Provider value={{ messages: renderedMessages, onSend: isConnected ? (content) => sendMessage(content, { permissionMode }) : undefined }}><SessionChangesContext.Provider value={sessionChangesValue}><AiApprovedMarksContext.Provider value={aiApprovedMarks}><MessageList
         messages={renderedMessages}
         onExpandCompact={expandCompact}
         isCompactExpanded={isCompactExpanded}
@@ -1506,7 +1511,7 @@ function ChatTabContent({ metadata, tabId, onNewSession, onFork, onBranchSwitch,
         onClearErrors={clearErrors}
         bashPartialOutput={bashPartialOutput}
         timeline={timeline}
-      /></SessionChangesContext.Provider></AsyncQuestionContext.Provider>}
+      /></AiApprovedMarksContext.Provider></SessionChangesContext.Provider></AsyncQuestionContext.Provider>}
 
       {/* A manager chat's own reports still waiting on the user in the PPM Assistant */}
       {!assistant && <ManagerChatWaitingCards sessionId={sessionId} />}

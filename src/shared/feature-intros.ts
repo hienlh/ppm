@@ -17,6 +17,7 @@ import type { PpmTool, PpmToolSwitches } from "./ppm-tools.ts";
 import { SESSION_HISTORY_TOOLS } from "./session-history-tools.ts";
 import { SESSION_COLLAB_TOOLS } from "./session-collab.ts";
 import { SESSION_SCHEDULE_PROPOSE_SCRIPT_TOOL, SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
+import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
 
 export interface FeatureIntro {
   /** Stable for the life of the install: the answer is stored under it. */
@@ -41,11 +42,12 @@ export interface FeatureIntro {
  * asked only once voice messages are on (it means nothing without them).
  * `assistant_settings_tools`: `assistant.settings_tools`. `remembered_approvals`: `remembered_approvals.enabled`.
  * `web_browser`: `web_browser.enabled`. `telegram_card_desk`: `clawbot.card_desk`.
- * `agent_org`: `agent_org.enabled`.
+ * `agent_org`: `agent_org.enabled`. `smart_approvals`: `smart_approvals.enabled`; on also moves Ask
+ * chats to Smart, makes Smart every provider's default and turns on remembered approvals.
  */
 export type FeatureIntroSetting =
   | "assistant_permission_mode" | "voice_messages" | "voice_self_learning" | "assistant_settings_tools" | "remembered_approvals"
-  | "web_browser" | "telegram_card_desk" | "agent_org";
+  | "web_browser" | "telegram_card_desk" | "agent_org" | "smart_approvals";
 
 export const FEATURE_INTROS: readonly FeatureIntro[] = [
   {
@@ -161,6 +163,26 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
       + "always wait for your approval. It stays off until you choose.",
     tools: [],
     setting: "agent_org",
+    since: "2026-11",
+  },
+  {
+    id: "chat-mode-tool-2026-11",
+    title: "The Assistant and manager chats can change a chat's mode",
+    body: "PPM Assistant, and a project's manager chat for that project, can switch one chat to another permission "
+      + "mode. Making a chat stricter happens at once; giving it more rights waits for you to allow a card in PPM or "
+      + "on Telegram, and Bypass is asked once per project. It stays off until you choose.",
+    tools: CHAT_MODE_TOOLS,
+    since: "2026-11",
+  },
+  {
+    id: "smart-approvals-2026-11",
+    title: "Smart mode: fewer approval cards",
+    body: "Edit automatically becomes Smart: reads and edits in the project run on their own, and a small AI on your "
+      + "account decides the rest. Messages to other people, production, hard-to-undo deletes, money, secrets and permission changes "
+      + "always ask, in every mode, Bypass too. Turn on moves your Ask chats to Smart, makes Smart the default "
+      + "for new chats and turns on Allow & remember.",
+    tools: [],
+    setting: "smart_approvals",
     since: "2026-11",
   },
 ];

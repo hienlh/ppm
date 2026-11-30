@@ -48,7 +48,9 @@ export function NewChatProviderGate({ tabId, metadata, children }: {
       return { providerId: current.providerId, permissionMode: current.permissionMode as string | undefined };
     }
     const carried = current.permissionMode as string | undefined;
-    const result = { providerId, permissionMode: carried ?? settings.providers[providerId]?.permission_mode ?? "bypassPermissions" };
+    // The project's mode for new chats, when `/chat/prepare` sent one, comes before the provider's.
+    const projectMode = (settings as { project_permission_mode?: string }).project_permission_mode;
+    const result = { providerId, permissionMode: carried ?? projectMode ?? settings.providers[providerId]?.permission_mode ?? "bypassPermissions" };
     // A mode taken from settings here is a default the tab's prepare may still refresh;
     // one the tab already carried keeps whatever source it came with.
     const next = { ...current, ...result, providerPending: undefined, focusedProviderOnOpen: undefined,

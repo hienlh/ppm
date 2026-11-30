@@ -254,6 +254,11 @@ class ConfigService {
   private createDefault(): PpmConfig {
     const config = structuredClone(DEFAULT_CONFIG);
     config.auth.token = randomBytes(16).toString("hex");
+    // A new install starts with Smart approvals and remembered approvals on, so neither question is
+    // asked; an install that existed before is asked once (`FEATURE_INTROS`). Not in DEFAULT_CONFIG,
+    // which also fills the keys an existing install never saved.
+    config.remembered_approvals = { enabled: true };
+    config.smart_approvals = { enabled: true };
     this.config = config;
     this.save();
     return config;

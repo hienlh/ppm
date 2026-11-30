@@ -34,6 +34,7 @@ describe("session tools provider options", () => {
       "mcp__ppm-sessions__ppm_task_reorder", "mcp__ppm-sessions__ppm_task_undo", "mcp__ppm-sessions__ppm_task_project_update",
       "mcp__ppm-sessions__ppm_task_notify_manager",
       "mcp__ppm-sessions__org_rules_propose", "mcp__ppm-sessions__org_member_update",
+      "mcp__ppm-sessions__session_set_mode",
     ]);
   });
 
@@ -54,7 +55,7 @@ describe("session tools provider options", () => {
       url: access.url, bearer_token_env_var: "PPM_SESSIONS_MCP_TOKEN",
       enabled_tools: ["create_session", "send_to_session", "session_status", "design_screenshot", "session_schedule_create", "session_schedule_list", "session_schedule_delete", "session_schedule_set_enabled", "session_schedule_propose_script", "session_schedule_claim", "vault_list", "vault_read", "vault_propose",
         "ppm_task_list", "ppm_task_get", "ppm_task_project", "ppm_task_create", "ppm_task_update", "ppm_task_close", "ppm_task_reorder",
-        "ppm_task_undo", "ppm_task_project_update", "ppm_task_notify_manager", "org_rules_propose", "org_member_update"],
+        "ppm_task_undo", "ppm_task_project_update", "ppm_task_notify_manager", "org_rules_propose", "org_member_update", "session_set_mode"],
       default_tools_approval_mode: "approve", startup_timeout_sec: 10, tool_timeout_sec: Math.ceil(SESSION_COLLAB_TOOLS_TIMEOUT_MS / 1000),
     });
     expect(JSON.stringify(params)).not.toContain("collab-secret");

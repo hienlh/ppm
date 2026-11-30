@@ -1,5 +1,5 @@
 import { useState, useRef, useCallback, useMemo } from "react";
-import { X, Check, Plus, Settings, ChevronUp, ChevronDown, Pencil, Trash2, Palette, ArrowLeft, Image as ImageIcon, Search, ExternalLink, Copy } from "@/lib/icons";
+import { X, Check, Plus, Settings, ChevronUp, ChevronDown, Pencil, Trash2, Palette, ArrowLeft, Image as ImageIcon, Search, ExternalLink, Copy, ShieldCheck } from "@/lib/icons";
 import { useShallow } from "zustand/react/shallow";
 import { useProjectStore, resolveOrder, loadRecentTimes } from "@/stores/project-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -13,6 +13,7 @@ import { cn } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { openSettings } from "@/components/settings/open-settings";
+import { ProjectChatModeDialog } from "@/components/projects/project-chat-mode-dialog";
 
 interface ProjectBottomSheetProps {
   isOpen: boolean;
@@ -52,6 +53,7 @@ export function ProjectBottomSheet({ isOpen, onClose }: ProjectBottomSheetProps)
 
   // Long-press state for action sheet
   const [actionTarget, setActionTarget] = useState<string | null>(null);
+  const [chatModeTarget, setChatModeTarget] = useState<string | null>(null);
   const [actionColor, setActionColor] = useState("");
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -172,6 +174,14 @@ export function ProjectBottomSheet({ isOpen, onClose }: ProjectBottomSheetProps)
         setActionTarget(null);
       },
     }] : []),
+    {
+      label: "Permissions…",
+      icon: ShieldCheck,
+      onClick: () => {
+        setChatModeTarget(actionTarget);
+        setActionTarget(null);
+      },
+    },
     {
       label: "Copy Path",
       icon: Copy,
@@ -419,6 +429,8 @@ export function ProjectBottomSheet({ isOpen, onClose }: ProjectBottomSheetProps)
           >Save</button>
         </div>
       </BottomSheet>
+
+      <ProjectChatModeDialog projectName={chatModeTarget} open={!!chatModeTarget} onClose={() => setChatModeTarget(null)} />
     </>
   );
 }

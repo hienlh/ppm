@@ -105,6 +105,10 @@ function answerFromSetting(setting: FeatureIntroSetting): FeatureIntroAnswer | n
       const enabled = orgEnabledChoice();
       return enabled === true ? "on" : enabled === false ? "off" : null;
     }
+    case "smart_approvals": {
+      const enabled = configService.get("smart_approvals")?.enabled;
+      return enabled === true ? "on" : enabled === false ? "off" : null;
+    }
   }
 }
 
@@ -143,6 +147,14 @@ function writeSettingAnswer(setting: FeatureIntroSetting, answer: FeatureIntroAn
       return;
     case "agent_org":
       setOrgEnabled(answer === "on");
+      return;
+    case "smart_approvals":
+      if (answer === "on") {
+        void import("./smart-approval/smart-approvals-upgrade.ts")
+          .then(({ applySmartApprovalsUpgrade }) => applySmartApprovalsUpgrade())
+          .catch((e) => log.warn(`Smart approvals were not applied: ${(e as Error).message}`));
+      }
+      configService.set("smart_approvals", { enabled: answer === "on" });
       return;
   }
 }

@@ -19,6 +19,7 @@ const SOURCE_LABELS: Record<SessionCollabModeSource, string> = {
   running: "the mode its running session started in",
   stored: "the mode saved for this chat",
   live: "the mode this chat last ran in",
+  "project-default": "the project's mode for new chats",
   "provider-default": "the provider's default (Settings)",
 };
 
@@ -26,17 +27,20 @@ const BYPASS_WARNING = "That chat runs every tool without asking: whatever it do
 const MANAGER_CONSEQUENCE = "PPM Assistant can message this chat without asking, also while you are away.";
 const providerLabel = (id: string): string => (id === "codex" ? "Codex" : id === "claude" ? "Claude" : id);
 
-function modeFacts(mode: string | undefined, source: SessionCollabModeSource | undefined): Array<{ label: string; value: string }> {
+function modeFacts(
+  mode: string | undefined, source: SessionCollabModeSource | undefined, creatorMode?: string,
+): Array<{ label: string; value: string }> {
   if (!mode) return [];
   return [
     { label: "Runs in", value: modeLabel(mode) },
     ...(source ? [{ label: "Mode from", value: SOURCE_LABELS[source] }] : []),
+    ...(creatorMode ? [{ label: "More rights than", value: `the chat asking for it, which runs in ${modeLabel(creatorMode)}` }] : []),
     ...(mode === "bypassPermissions" ? [{ label: "Warning", value: BYPASS_WARNING }] : []),
   ];
 }
 
 export function collabDecidingParts(input: SessionCollabApprovalInput): CollabDecidingParts {
-  if (input.kind === "schedule" || input.kind === "org") {
+  if (input.kind === "schedule" || input.kind === "org" || input.kind === "mode") {
     const s = input.summary;
     return {
       title: s.headline,
@@ -63,7 +67,7 @@ export function collabDecidingParts(input: SessionCollabApprovalInput): CollabDe
       facts: [
         ...(input.projectName ? [{ label: "Project", value: input.projectName }] : []),
         { label: "Title", value: input.title },
-        ...modeFacts(input.permissionMode, input.modeSource),
+        ...modeFacts(input.permissionMode, input.modeSource, input.moreRightsThanCreator?.creatorMode),
         { label: "After this", value: MANAGER_CONSEQUENCE },
       ],
       text: input.task,
@@ -78,7 +82,7 @@ export function collabDecidingParts(input: SessionCollabApprovalInput): CollabDe
         { label: "Design", value: `${input.design.title} (designs/${input.design.slug})` },
         { label: "Title", value: input.title },
         { label: "Model", value: input.model ?? "the provider's default" },
-        ...modeFacts(input.permissionMode, input.modeSource),
+        ...modeFacts(input.permissionMode, input.modeSource, input.moreRightsThanCreator?.creatorMode),
       ],
       text: input.task,
       label: "Task",
@@ -93,7 +97,7 @@ export function collabDecidingParts(input: SessionCollabApprovalInput): CollabDe
         ...(input.projectName ? [{ label: "Project", value: input.projectName }] : []),
         { label: "Title", value: input.title },
         { label: "Model", value: input.model ?? "the provider's default" },
-        ...modeFacts(input.permissionMode, input.modeSource),
+        ...modeFacts(input.permissionMode, input.modeSource, input.moreRightsThanCreator?.creatorMode),
       ],
       text: input.task,
       label: "Task",

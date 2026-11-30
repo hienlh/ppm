@@ -837,6 +837,13 @@ Three tools in `src/services/assistant-mcp/assistant-hub-tools.ts`, and PPM's se
 the Assistant manage the user's working chats instead of only reading them. They are what PPMBot's
 shell delegation was for, rebuilt as tools that ask.
 
+**Changing a chat's mode: `session_set_mode`.** The Assistant (any registered project) and a manager
+chat (its own project) switch one chat's permission mode. Stricter happens at once; more rights show
+a `mode` card in the asking chat, which reaches Telegram like the rest of its cards and which neither
+Full mode nor a remembered rule answers. Bypass is asked once per project. The new mode applies from the chat's
+next turn. Behind the `chat-mode-tool-2026-11` feature question. Details:
+`docs/architecture/ai-chat-and-providers.md` → Chat permission modes.
+
 **Opening and messaging chats: the session tools.** An Assistant session gets `ppm-sessions`
 (`create_session`, `send_to_session`, `session_status`) beside its own server — the same tools
 every chat has, through one delivery path (`deliverToSession` in `src/server/ws/chat-inject.ts`).

@@ -37,7 +37,7 @@ const EFFORT_OPTIONS = [
 const PERMISSION_MODE_OPTIONS = [
   { value: "bypassPermissions", label: "Bypass permissions (default)" },
   { value: "default", label: "Ask before edits" },
-  { value: "acceptEdits", label: "Edit automatically" },
+  { value: "acceptEdits", label: "Smart (edits automatically)" },
   { value: "plan", label: "Plan mode" },
 ];
 

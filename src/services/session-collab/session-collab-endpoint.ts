@@ -33,6 +33,8 @@ import { sessionCollabMcpTokens, type SessionCollabTokenBinding } from "./sessio
 import { isPpmTaskTool } from "../../shared/ppm-task-tools.ts";
 import { callPpmTaskTool, livePpmTaskToolsEnv, type PpmTaskToolsEnv } from "../ppm-tasks/tools/ppm-task-tools.ts";
 import { ppmTaskToolOffReason } from "../ppm-tasks/tools/ppm-task-tool-caller.ts";
+import { SESSION_SET_MODE_TOOL } from "../../shared/chat-mode-tool.ts";
+import { sessionSetModeTool, type SetModeDeps } from "./collab-set-mode.ts";
 
 /**
  * `/api/sessions-mcp` — serves `create_session`, `send_to_session` and `session_status`, and the
@@ -62,6 +64,8 @@ export function createSessionCollabMcpHandler(deps: {
   tasks?: PpmTaskToolsEnv;
   /** Why a task tool is off for the chat; Settings → Tools' message by default. */
   taskOff?: (tool: string, sessionId: string) => string | null;
+  /** What `session_set_mode` reads and changes modes through (the live chat socket by default). */
+  setMode?: () => Promise<SetModeDeps>;
 }) {
   const limiter = deps.limiter ?? createCollabLimiter();
   const report = deps.report ?? reportToAssistantCall;
@@ -79,6 +83,7 @@ export function createSessionCollabMcpHandler(deps: {
       if (name === REPORT_WITHDRAW_TOOL && !isReportingManager(sessionId)) return NOT_A_MANAGER;
       if (isOrgSessionTool(name)) return ORG_OFF_MESSAGE;
       if (isPpmTaskTool(name)) return deps.taskOff?.(name, sessionId) ?? ppmToolOffMessage(name);
+      if (name === SESSION_SET_MODE_TOOL) return setModeOffMessage(sessionId);
       return ppmToolOffMessage(name);
     },
     callTool: async ({ sessionId }, name, rawArgs, signal) => {
@@ -130,6 +135,18 @@ export function createSessionCollabMcpHandler(deps: {
       // The task store decides by itself what each caller may reach (its own project; the
       // Assistant any project with Tasks on) and signs every change with the caller.
       if (isPpmTaskTool(name)) return callPpmTaskTool(tasks, caller.value, name, rawArgs);
+      // A mode change decides by itself who may call it (the Assistant, a manager chat) and asks
+      // the user on a card before giving a chat more rights.
+      if (name === SESSION_SET_MODE_TOOL) {
+        const slot = limiter.acquire(caller.value.sessionId, {});
+        if (!slot.ok) return textResult(slot.message, true);
+        try {
+          const setModeDeps = deps.setMode ? await deps.setMode() : await liveSetModeDeps();
+          return await sessionSetModeTool(env, caller.value, isObj(rawArgs) ? rawArgs : {}, signal, setModeDeps);
+        } finally {
+          slot.release();
+        }
+      }
       // Decided before anything is asked or delivered: an unattended Assistant turn is refused here.
       const policy = collabToolPolicy(caller.value, name);
       if (!policy.allowed) return textResult(policy.message, true);
@@ -164,6 +181,10 @@ export function sessionToolOnFor(tool: string, sessionId: string): boolean {
   if (tool === REPORT_WITHDRAW_TOOL) return isReportingManager(sessionId) && ppmToolOn(configService.get("ai"), REPORT_WITHDRAW_TOOL);
   // Settings → Tools for every chat, the Assistant and manager chats included, then the project's switch.
   if (isPpmTaskTool(tool)) return liveTaskOffReason(tool, sessionId) === null;
+  // The PPM Assistant's and manager chats' only, while the user has it on.
+  if (tool === SESSION_SET_MODE_TOOL) {
+    return ppmToolOn(configService.get("ai"), tool) && (isAssistantSession(sessionId) || isReportingManager(sessionId));
+  }
   // The PPM Assistant keeps to its own schedule tools, which show the user a card first.
   if (isSessionScheduleTool(tool) && isAssistantSession(sessionId)) return false;
   // The Assistant always has the vault; an ordinary chat only while the user turned it on; a chat
@@ -171,6 +192,18 @@ export function sessionToolOnFor(tool: string, sessionId: string): boolean {
   if (isVaultTool(tool) && isAssistantSession(sessionId)) return true;
   if (isVaultTool(tool) && boundToExtension(sessionId)) return false;
   return isPpmTool(tool) && ppmToolOn(configService.get("ai"), tool);
+}
+
+/** Why `session_set_mode` did nothing for the chat: the switch is off, or the chat may not use it. */
+function setModeOffMessage(sessionId: string): string {
+  if (!ppmToolOn(configService.get("ai"), SESSION_SET_MODE_TOOL)) return ppmToolOffMessage(SESSION_SET_MODE_TOOL);
+  if (isAssistantSession(sessionId) || isReportingManager(sessionId)) return ppmToolOffMessage(SESSION_SET_MODE_TOOL);
+  return "Only PPM Assistant and a project's manager chat can change a chat's permission mode. Ask the user to switch it in that chat's mode picker instead.";
+}
+
+async function liveSetModeDeps(): Promise<SetModeDeps> {
+  const { liveChatModeChangeEnv, boundWithToolPolicy } = await import("../chat-mode/chat-mode-change-live.ts");
+  return { change: await liveChatModeChangeEnv(), boundByExtension: boundWithToolPolicy };
 }
 
 /** Why a task tool is off for the chat now, from the live settings, sessions and task store. */

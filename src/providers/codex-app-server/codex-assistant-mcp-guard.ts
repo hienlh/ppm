@@ -45,6 +45,40 @@ interface ConfigReader {
 const SAFE_NAME = /^[A-Za-z0-9_-]+$/;
 
 /**
+ * An ordinary chat PPM refuses to start: Codex could not say which MCP servers the user has, so
+ * PPM could not set them to ask before they act (Smart approvals). Starting anyway would let them
+ * act unasked, a message to other people included.
+ */
+export class CodexMcpConfigUnreadableError extends Error {
+  constructor(detail: string) {
+    super(`Codex could not report its MCP configuration (${detail}), so PPM cannot make your own MCP servers ask `
+      + "before they act, and will not start this chat. Update Codex (npm i -g @openai/codex) and try again.");
+    this.name = "CodexMcpConfigUnreadableError";
+  }
+}
+
+/**
+ * The names of the user's own codex MCP servers, read from the config the app-server loaded, for
+ * an ordinary session, whose servers are set to ask (Smart approvals). Throws
+ * {@link CodexMcpConfigUnreadableError} when the config cannot be read, or names a server PPM has
+ * no way to address, as the Assistant's reading below does.
+ */
+export async function readCodexMcpServerNames(client: ConfigReader, cwd: string): Promise<string[]> {
+  let config: unknown;
+  try {
+    const result = await client.request<{ config?: unknown }>("config/read", { cwd, includeLayers: false }, CONTROL_REQUEST_TIMEOUT_MS);
+    config = result?.config;
+  } catch (e) {
+    throw new CodexMcpConfigUnreadableError((e as Error).message);
+  }
+  const raw = config && typeof config === "object" ? (config as { mcp_servers?: unknown }).mcp_servers : undefined;
+  const names = raw && typeof raw === "object" && !Array.isArray(raw) ? Object.keys(raw) : [];
+  const unsafe = names.find((n) => !SAFE_NAME.test(n));
+  if (unsafe) throw new CodexMcpConfigUnreadableError(`a server name PPM cannot address: ${JSON.stringify(unsafe)}; rename it in your Codex config`);
+  return names;
+}
+
+/**
  * The user's codex MCP servers to switch off for an Assistant session. `ownServer` says whether
  * PPM will define its own `ppm_assistant` server, `sessionTools` whether it defines `ppm_sessions`;
  * `privateNames` are the servers of Settings → PPM Assistant. Throws

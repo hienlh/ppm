@@ -82,7 +82,7 @@ import { announceApprovalRequest } from "./chat-approval-notification.ts";
 import { assistantApprovalBroker, setAssistantApprovalDelivery } from "../../services/assistant-mcp/assistant-approval-broker.ts";
 import { APPROVAL_NO_LONGER_VALID_MESSAGE, type ApprovalStaleMessage } from "../../shared/assistant-approval.ts";
 import {
-  effectivePermissionMode, targetChatMode, providerDefaultMode, type ChatDeliveryState,
+  effectivePermissionMode, targetChatMode, chatDefaultMode, type ChatDeliveryState,
 } from "./chat-deliver-user-message.ts";
 import { isAssistantSession } from "../../services/assistant/assistant-session.ts";
 import { ASSISTANT_PROJECT_NAME, isAssistantProject } from "../../shared/assistant-project.ts";
@@ -90,7 +90,12 @@ import { splitVoiceMessage } from "../../shared/voice-message.ts";
 import { collabCardForListeners, settleCollabApprovalFromServer } from "./chat-collab-approval-relay.ts";
 import { createApprovalOverdueTimers } from "./chat-approval-overdue.ts";
 import { rememberedApprovals, type RememberRequest } from "../../services/remembered-approvals/remembered-approvals.service.ts";
-import type { AutoApprovedEvent } from "../../shared/remembered-approvals.ts";
+import type { AiApprovedMark, AutoApprovedEvent, SmartApprovalSource } from "../../shared/remembered-approvals.ts";
+import { smartDecisionFor } from "./chat-smart-approval.ts";
+import { claudeSmartCall } from "../../services/smart-approval/smart-call.ts";
+import { traceServerEvent } from "../../services/session-trace/trace-recorder.ts";
+import { readAiApprovedMarks } from "../../services/session-trace/ai-approved-reader.ts";
+import type { HardLimitHit } from "../../shared/hard-limit-category.ts";
 import type { ApprovalRuleRow } from "../../services/remembered-approvals/remembered-approvals-db.ts";
 import { APPROVAL_OVERDUE_MS } from "../../shared/assistant-limits.ts";
 import { assistantProviderDefaults, onAssistantSettingsSaved, startupPermissionsChanged } from "../../services/assistant/assistant-settings.service.ts";
@@ -442,6 +447,11 @@ export interface SessionEntry extends BackgroundTaskState {
   nextTurnOrigin?: ChatMessageOrigin;
   /** The running turn was started by a person typing, not by a script through the same door. */
   turnByPerson?: boolean;
+  /**
+   * What a person last typed into this chat (a browser or Telegram, never another chat, a script or
+   * PPM): the request Smart's judge weighs a call against. Another AI's words never stand in for it.
+   */
+  lastPersonRequest?: string;
   nextTurnByPerson?: boolean;
   /**
    * Messages other than a watch report that are on their way in and have not yet started or
@@ -1146,9 +1156,118 @@ function liveApprovalCard(ev: PendingApprovalEvent): LiveApprovalCard {
  * A card's request as remembered approvals see it; null for a chat with no project folder, and for
  * the PPM Assistant's own sessions, whose requests are answered one at a time by design.
  */
-function rememberRequest(entry: SessionEntry, tool: string, input: unknown): RememberRequest | null {
+function rememberRequest(
+  entry: SessionEntry, tool: string, input: unknown, sessionId?: string, cardHardLimits?: readonly HardLimitHit[],
+): RememberRequest | null {
   if (!entry.projectPath || isAssistantProject(entry.projectName)) return null;
-  return { tool, input, projectPath: entry.projectPath, projectName: entry.projectName ?? "" };
+  // A request that hits a Smart hard limit is remembered only as a waiver of exactly those limits:
+  // the ones its card showed (the judge may have named one the fixed rules did not), else the
+  // fixed rules' own.
+  const smart = !cardHardLimits?.length && sessionId
+    ? smartDecisionFor(sessionId, entry, tool, input, { boundByExtension: boundPermissionModeFor(sessionId, undefined) !== null })
+    : null;
+  const hardLimits = cardHardLimits?.length ? [...cardHardLimits]
+    : smart?.action === "ask" && smart.hardLimits.length > 0 ? smart.hardLimits : undefined;
+  return { tool, input, projectPath: entry.projectPath, projectName: entry.projectName ?? "", ...(hardLimits ? { hardLimits } : {}) };
+}
+
+/** A provider's approval request shown as a card, with what PPM worked out for it. */
+function offerProviderCard(
+  sessionId: string, entry: SessionEntry, ev: Record<string, any>, providerEvent: Record<string, unknown>,
+  rawQuestions: unknown, rememberReq: RememberRequest | null, hardLimits: HardLimitHit[] | undefined,
+): void {
+  const remember = rememberReq ? rememberedApprovals.offerFor(rememberReq) : null;
+  // A question card carries its questions normalized, so every surface answers it by id:
+  // Codex sends them so (read from its own request); Claude's are read off the tool input.
+  const questions = questionsFromWire(rawQuestions)
+    ?? (ev.tool === "AskUserQuestion" ? normalizeClaudeQuestions(ev.input) : undefined);
+  approvals.offer(sessionId, entry, {
+    ...providerEvent, ...(questions ? { questions } : {}), ...(remember ? { remember } : {}), ...(hardLimits ? { hardLimits } : {}),
+  } as PendingApprovalEvent);
+  armExtensionApprovalDeadline(sessionId, entry, ev.requestId);
+}
+
+/**
+ * Smart's judge for one in-between call (`smart-judge.service.ts`): an allow answers the provider
+ * and marks the tool card "AI-approved"; anything else — ask, a hard limit the judge saw, a failure —
+ * shows the card, where a hard limit the judge named may still be waived by a remembered rule.
+ * Dropped when the turn that asked is gone by the time the judge answers.
+ */
+async function judgeThenAnswer(
+  sessionId: string, entry: SessionEntry, ev: Record<string, any>, providerEvent: Record<string, unknown>,
+  rawQuestions: unknown, rememberReq: RememberRequest | null,
+): Promise<void> {
+  const tool = String(ev.tool);
+  let judgement: Awaited<ReturnType<typeof import("../../services/smart-approval/smart-judge.service.ts").judgeChatCall>>;
+  try {
+    const { judgeChatCall } = await import("../../services/smart-approval/smart-judge.service.ts");
+    judgement = await judgeChatCall({
+      call: claudeSmartCall(tool, ev.input), projectPath: entry.projectPath ?? "", projectName: entry.projectName ?? "",
+      userRequest: entry.lastPersonRequest ?? null,
+    });
+  } catch (e) {
+    judgement = { allow: false, reason: `The judge could not decide (${(e as Error).message}), so you are asked.`, hardLimit: null, failed: true, cached: false };
+  }
+  if (activeSessions.get(sessionId) !== entry || !entry.isStreamingActive) return;
+  traceServerEvent(sessionId, entry.providerId, "smart_judgement", {
+    requestId: ev.requestId, tool, allow: judgement.allow, reason: judgement.reason, cached: judgement.cached,
+    ...(judgement.allow ? {} : { failed: judgement.failed, hardLimit: judgement.hardLimit }),
+  });
+  if (judgement.allow) {
+    chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: "smart:judge" });
+    noteSmartApproved(sessionId, ev.requestId, tool, "judge", judgement.reason);
+    return;
+  }
+  const hardLimits = judgement.hardLimit ? [{ category: judgement.hardLimit, reason: judgement.reason }] : undefined;
+  const req = hardLimits && rememberReq ? { ...rememberReq, hardLimits } : rememberReq;
+  const waiver = hardLimits && req ? rememberedApprovals.ruleFor(req, entry.turnOrigin) : null;
+  if (waiver) {
+    chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: `remembered_rule:${waiver.id}` });
+    noteAutoApproved(sessionId, ev.requestId, tool, waiver);
+    return;
+  }
+  log.info(`session=${sessionId} ${tool.slice(0, 60)} judged ask${judgement.failed ? " (judge failed)" : ""}: ${judgement.reason.slice(0, 200)}`);
+  offerProviderCard(sessionId, entry, ev, providerEvent, rawQuestions, req, hardLimits);
+}
+
+/**
+ * Smart approvals ran a call without a card (`chat-smart-approval.ts`): logged, and — for a call
+ * the judge allowed — one line in the chat, which the tool card shows as its "AI-approved" mark.
+ */
+function noteSmartApproved(sessionId: string, requestId: string, tool: string, source: SmartApprovalSource, reason: string): void {
+  log.info(`session=${sessionId} ${tool.slice(0, 60)} approved by Smart (${source}): ${reason.slice(0, 200)}`);
+  if (source !== "judge") return;
+  const entry = activeSessions.get(sessionId);
+  const toolUseId = entry ? approvedToolUseId(entry, tool) : undefined;
+  const event: AutoApprovedEvent = { type: "auto_approved", requestId, tool, source, label: reason, reason, ...(toolUseId ? { toolUseId } : {}) };
+  bufferAndBroadcast(sessionId, event);
+  // Kept in the trace by the call it belongs to: the transcript has no record of how a call was
+  // approved, and a reload or another device reads the marks back from here (`aiApprovedMarks`).
+  if (toolUseId && entry) traceServerEvent(sessionId, entry.providerId, "ai_approved", { toolUseId, tool, reason, requestId });
+}
+
+/**
+ * The tool call an approval was asked for: the newest call of that tool this turn that no mark
+ * names yet. A provider streams the call before it asks to run it, which is what makes this safe.
+ */
+function approvedToolUseId(entry: SessionEntry, tool: string): string | undefined {
+  const marked = new Set<string>();
+  for (let i = entry.turnEvents.length - 1; i >= 0; i--) {
+    const ev = entry.turnEvents[i] as { type?: string; tool?: string; toolUseId?: string; parentToolUseId?: string };
+    if (ev?.type === "auto_approved" && ev.toolUseId) marked.add(ev.toolUseId);
+    if (ev?.type === "tool_use" && ev.tool === tool && typeof ev.toolUseId === "string" && !marked.has(ev.toolUseId)) return ev.toolUseId;
+  }
+  return undefined;
+}
+
+/** The session's "AI-approved" marks for a greeting; none when the trace cannot be read. */
+function aiApprovedMarks(sessionId: string): AiApprovedMark[] {
+  try {
+    return readAiApprovedMarks(sessionId);
+  } catch (e) {
+    log.warn(`session=${sessionId} could not read its AI-approved marks: ${(e as Error).message}`);
+    return [];
+  }
 }
 
 /**
@@ -1157,7 +1276,7 @@ function rememberRequest(entry: SessionEntry, tool: string, input: unknown): Rem
  */
 function noteAutoApproved(sessionId: string, requestId: string, tool: string, rule: ApprovalRuleRow): void {
   log.info(`session=${sessionId} ${tool.slice(0, 60)} approved by remembered rule ${rule.id} (${rule.kind} "${rule.pattern.slice(0, 80)}")`);
-  const event: AutoApprovedEvent = { type: "auto_approved", requestId, tool, ruleId: rule.id, label: rule.label };
+  const event: AutoApprovedEvent = { type: "auto_approved", requestId, tool, source: "rule", ruleId: rule.id, label: rule.label };
   bufferAndBroadcast(sessionId, event);
 }
 
@@ -1165,8 +1284,11 @@ function noteAutoApproved(sessionId: string, requestId: string, tool: string, ru
  * A person answered a card: an approval counts towards the "remember this?" suggestion, and a
  * press of "approve this kind next time" makes the rule. Never for an AI's answer (`origin`).
  */
-function recordPersonAnswer(sessionId: string, entry: SessionEntry, tool: string, input: unknown, approved: boolean, remember: boolean | undefined, origin: ChatMessageOrigin): void {
-  const req = rememberRequest(entry, tool, input);
+function recordPersonAnswer(
+  sessionId: string, entry: SessionEntry, tool: string, input: unknown, approved: boolean, remember: boolean | undefined,
+  origin: ChatMessageOrigin, cardHardLimits?: readonly HardLimitHit[],
+): void {
+  const req = rememberRequest(entry, tool, input, sessionId, cardHardLimits);
   if (!req) return;
   try {
     rememberedApprovals.recordAnswer(req, { approved, ...(remember ? { remember } : {}), origin });
@@ -2195,7 +2317,7 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
         // Shown (buffered, broadcast and notified) now, or queued behind the card already
         // shown — e.g. an Assistant endpoint request — and shown once that one is answered.
         // Never anything the provider says: the card's `origin` is the endpoint's alone.
-        const { origin: _origin, summary: _summary, questions: rawQuestions, remember: _remember, ...providerEvent } = ev;
+        const { origin: _origin, summary: _summary, questions: rawQuestions, remember: _remember, hardLimits: _hardLimits, ...providerEvent } = ev;
         // A turn PPM started to report on a watched chat asks the user nothing: it carries that
         // chat's words, and a card here would be one tap away from acting on them. The provider
         // hears a plain denial; the turn's context already told the model why.
@@ -2216,23 +2338,33 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
           bufferAndBroadcast(sessionId, { type: "approval_resolved", requestId: ev.requestId, approved: false, answers: null });
           continue;
         }
-        // A kind of request the user chose to have approved without a card: no card at all.
-        const rememberReq = ev.tool === "AskUserQuestion" ? null : rememberRequest(entry, String(ev.tool), ev.input);
+        // Smart approvals: what the fixed rules and the chat's mode say before any card. A hard
+        // limit asks in every mode; a read-only call or (in Smart) an edit inside the project runs.
+        const smart = smartDecisionFor(sessionId, entry, String(ev.tool), ev.input, {
+          boundByExtension: boundPermissionModeFor(sessionId, entry.permissionMode) !== null,
+        });
+        if (smart?.action === "allow") {
+          chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: `smart:${smart.source}` });
+          noteSmartApproved(sessionId, ev.requestId, String(ev.tool), smart.source, smart.reason);
+          continue;
+        }
+        // A kind of request the user chose to have approved without a card: no card at all. A
+        // hard-limited request matches only a waiver of exactly its limits.
+        const rememberReq = ev.tool === "AskUserQuestion" ? null : rememberRequest(entry, String(ev.tool), ev.input, sessionId);
         const rule = rememberReq ? rememberedApprovals.ruleFor(rememberReq, entry.turnOrigin) : null;
         if (rule) {
           chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: `remembered_rule:${rule.id}` });
           noteAutoApproved(sessionId, ev.requestId, String(ev.tool), rule);
           continue;
         }
-        const remember = rememberReq ? rememberedApprovals.offerFor(rememberReq) : null;
-        // A question card carries its questions normalized, so every surface answers it by id:
-        // Codex sends them so (read from its own request); Claude's are read off the tool input.
-        const questions = questionsFromWire(rawQuestions)
-          ?? (ev.tool === "AskUserQuestion" ? normalizeClaudeQuestions(ev.input) : undefined);
-        approvals.offer(sessionId, entry, {
-          ...providerEvent, ...(questions ? { questions } : {}), ...(remember ? { remember } : {}),
-        } as PendingApprovalEvent);
-        armExtensionApprovalDeadline(sessionId, entry, ev.requestId);
+        // Smart's in-between call: the judge decides, after this loop has moved on (it is a model
+        // call); until it answers the provider simply waits, as it would for a card.
+        if (smart?.action === "judge") {
+          void judgeThenAnswer(sessionId, entry, ev, providerEvent, rawQuestions, rememberReq);
+          continue;
+        }
+        const hardLimits = smart?.action === "ask" && smart.hardLimits.length > 0 ? smart.hardLimits : undefined;
+        offerProviderCard(sessionId, entry, ev, providerEvent, rawQuestions, rememberReq, hardLimits);
         continue;
       } else if (evType === "turn_started") {
         rememberTurnBinding(entry, ev);
@@ -2491,6 +2623,9 @@ async function deliverUserMessage(sessionId: string, entry: SessionEntry, text: 
 }
 
 async function deliverMessage(sessionId: string, entry: SessionEntry, text: string, opts: DeliverOpts): Promise<MessageDelivery> {
+  // A script reaching this handler through a loopback socket carries its own origin on the socket.
+  const scriptSocket = !!(opts.sender as { data?: { origin?: unknown } } | undefined)?.data?.origin;
+  if ((opts.origin === "ws" && !scriptSocket) || opts.origin === "telegram") entry.lastPersonRequest = text.slice(0, 4000);
   const providerId = entry.providerId;
   const parsed = { content: text };
   // Only the user's own messages (typed in PPM or on Telegram) may push a waiting card aside.
@@ -2769,6 +2904,14 @@ function ensureServerEntry(
 }
 
 /**
+ * Makes sure a chat has a live entry for one of PPM's own cards to sit in (`ppm chat mode` asks in
+ * the chat it changes, which no tab may have open). False when its project is no longer registered.
+ */
+export function ensureCardEntry(sessionId: string, projectName: string, providerId: string): boolean {
+  return ensureServerEntry(resolveMigratedSession(sessionId), projectName, providerId).ok;
+}
+
+/**
  * Answers a session's approval card — from a browser, or from the server on a person's behalf
  * (a Telegram button). The one way a card is answered, so whichever answer arrives first wins and
  * the other finds nothing waiting. "stale": nothing waits on that id any more — answered
@@ -2864,7 +3007,7 @@ function answerApprovalCore(
     }
     chatService.resolveApproval(entry.providerId, sessionId, requestId, approved, data, { origin, traceData: traced });
     recordAnswer();
-    if (card && !questions) recordPersonAnswer(sessionId, entry, card.tool, card.input, approved, answer.remember, origin);
+    if (card && !questions) recordPersonAnswer(sessionId, entry, card.tool, card.input, approved, answer.remember, origin, card.hardLimits);
     // Tell every connected device this approval was resolved so their live prompt clears —
     // even the device that didn't answer — and show the next card waiting, if any.
     approvals.clear(sessionId, entry, requestId, APPROVAL_END.answered, { announce: true, approved, answers: shown ?? null });
@@ -3094,8 +3237,8 @@ setChatControl({
  * metadata holds no mode at all — so the browser has to be told which mode the chat runs in.
  * `permissionMode` is only the stored mode, null when none is stored: the browser adopts it,
  * and adopting a provider default instead would pin that default on the next send.
- * `defaultPermissionMode` is what a message carrying no mode runs in when nothing is stored —
- * the browser shows it but never sends it.
+ * `defaultPermissionMode` is what a message carrying no mode runs in when nothing is stored (the
+ * project's default for new chats, else the provider's) — the browser shows it but never sends it.
  */
 function greetingPermission(sessionId: string, providerId: string): { permissionMode: string | null; defaultPermissionMode: string; boundPermissionMode: string | null } {
   let stored: string | null = null;
@@ -3103,7 +3246,7 @@ function greetingPermission(sessionId: string, providerId: string): { permission
     log.warn(`session=${sessionId} could not read the stored permission mode: ${(e as Error).message}`);
   }
   return {
-    permissionMode: stored, defaultPermissionMode: providerDefaultMode(providerId),
+    permissionMode: stored, defaultPermissionMode: chatDefaultMode(sessionId, providerId).mode,
     boundPermissionMode: boundPermissionModeFor(sessionId, stored ?? undefined),
   };
 }
@@ -3138,6 +3281,33 @@ export function applyBindingChange(sessionId: string): { pendingRestart: boolean
   entry.bindingRestartPending = true;
   restartForBindingIfIdle(id);
   return { pendingRestart: entry.bindingRestartPending === true };
+}
+
+/**
+ * Put a chat's new permission mode in force (`chat-mode/chat-mode-change.ts` decides whether it
+ * may change; this only carries it out). The mode is stored at once, so every later turn starts in
+ * it; the open tabs are told, so their next message repeats it rather than sending their old mode
+ * back. A live subprocess keeps the mode it started with — PPM's hooks and the provider's own
+ * permission handling are fixed when it starts — so it is restarted the way a binding change
+ * restarts it: at once when idle, else at its first idle moment. `restart` says which:
+ * `none` (no subprocess, or one already in that mode), `now`, or `after-turn`.
+ */
+export function applyChatPermissionMode(sessionId: string, mode: string): { sessionId: string; restart: "none" | "now" | "after-turn" } {
+  const id = resolveMigratedSession(sessionId);
+  setSessionPermissionMode(id, mode);
+  const entry = activeSessions.get(id);
+  if (!entry) return { sessionId: id, restart: "none" };
+  entry.permissionMode = mode;
+  broadcast(id, { type: "permission_mode_changed", sessionId: id, mode });
+  const provider = providerRegistry.get(entry.providerId);
+  if (!provider?.hasStreamingSession?.(id) || entry.liveMode === mode) return { sessionId: id, restart: "none" };
+  entry.bindingRestartPending = true;
+  entry.restartWhy = {
+    reason: "permission_mode",
+    note: `Subprocess restarted: the chat's permission mode changed to ${mode}, the next message starts in it`,
+  };
+  restartForBindingIfIdle(id);
+  return { sessionId: id, restart: entry.bindingRestartPending ? "after-turn" : "now" };
 }
 
 function restartForBindingIfIdle(sessionId: string): void {
@@ -3542,6 +3712,7 @@ export const chatWebSocket = {
         thinking: resolveSessionThinkingEnabled(sessionId),
         promptCache: promptCacheSnapshot(sessionId, existing),
         turnStop: existing.phase === "idle" ? lastTurnStop(sessionId) : null,
+        aiApproved: aiApprovedMarks(sessionId),
         ...greetingPermission(sessionId, existing.providerId),
         turnBindings: existing.turnBindings ?? [],
       }));
@@ -3601,6 +3772,7 @@ export const chatWebSocket = {
       compactStatus: null,
       model: resolveSessionModel(sessionId),
       turnStop: lastTurnStop(sessionId),
+      aiApproved: aiApprovedMarks(sessionId),
       ...greetingPermission(sessionId, providerId),
     }));
 
@@ -3761,6 +3933,7 @@ export const chatWebSocket = {
         thinking: resolveSessionThinkingEnabled(sessionId),
         promptCache: promptCacheSnapshot(sessionId, entry),
         turnStop: entry.phase === "idle" ? lastTurnStop(sessionId) : null,
+        aiApproved: aiApprovedMarks(sessionId),
         turnBindings: entry.turnBindings ?? [],
         boundPermissionMode: boundPermissionModeFor(sessionId, entry.permissionMode),
       }));

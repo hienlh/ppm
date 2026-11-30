@@ -112,6 +112,11 @@ export interface PpmConfig {
    */
   remembered_approvals?: { enabled?: boolean };
   /**
+   * Smart approvals' upgrade answer (`smart-approvals-upgrade.ts`): set once the install has said
+   * whether its Ask chats move to Smart and Smart becomes the default. A new install starts with it on.
+   */
+  smart_approvals?: { enabled?: boolean };
+  /**
    * The agent org chart (`services/org/`): off until the user turns it on. The team itself lives
    * in `org_members` and `org_departments`; this is only the switch.
    */
@@ -307,7 +312,7 @@ export const DEFAULT_CONFIG: PpmConfig = {
         model: "claude-opus-5-5",
         effort: "high",
         max_turns: 1000,
-        permission_mode: "bypassPermissions",
+        permission_mode: "acceptEdits",
         inherit_claude_mcp: true,
       },
     },
@@ -503,19 +508,19 @@ export function sanitizeConfig(config: PpmConfig): boolean {
       config.ai.providers.codex = {
         type: "cli",
         cli_command: "codex",
-        permission_mode: "bypassPermissions",
+        permission_mode: "acceptEdits",
       };
     } else if (config.ai.default_provider === "antigravity") {
       config.ai.providers.antigravity = {
         type: "cli",
         cli_command: "agy",
-        permission_mode: "bypassPermissions",
+        permission_mode: "acceptEdits",
       };
     } else if (config.ai.default_provider === "cursor") {
       config.ai.providers.cursor = {
         type: "cli",
         cli_command: "cursor-agent",
-        permission_mode: "bypassPermissions",
+        permission_mode: "acceptEdits",
       };
     } else {
       config.ai.providers[config.ai.default_provider] =

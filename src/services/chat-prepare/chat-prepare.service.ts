@@ -10,6 +10,7 @@ import { getSlashRecents } from "../db.service.ts";
 import { listSlashItemsForProvider } from "../slash-items-for-provider.ts";
 import type { SlashItem } from "../slash-discovery/types.ts";
 import { settleWithinBudget } from "./settle-within-budget.ts";
+import { projectDefaultModeForPath } from "../chat-mode/project-chat-mode.ts";
 
 const SLASH_BUDGET_MS = 400;
 const CODEX_USAGE_PICK_BUDGET_MS = 1500;
@@ -52,9 +53,15 @@ export class UnknownProviderError extends Error {
   }
 }
 
-/** Only provider selection, permissions and the default model/effort are retained; never api_key/api_key_env. */
-function toChatPreparationSettings(): ChatPreparationSettings {
+/**
+ * Only provider selection, permissions and the default model/effort are retained; never api_key/api_key_env.
+ * A project that sets a mode for its new chats (Project menu → Permissions) sends it beside the
+ * providers' own modes, which stay account-wide: the browser keeps those in a cache every project
+ * reads. The new chat's first message carries the project's mode, so it is the one the chat keeps.
+ */
+function toChatPreparationSettings(projectPath: string): ChatPreparationSettings {
   const ai = configService.get("ai");
+  const projectMode = projectDefaultModeForPath(projectPath);
   return {
     default_provider: ai.default_provider,
     new_chat_provider_mode: ai.new_chat_provider_mode,
@@ -63,6 +70,7 @@ function toChatPreparationSettings(): ChatPreparationSettings {
         permission_mode: provider.permission_mode, model: provider.model, effort: provider.effort,
       }]),
     ),
+    ...(projectMode ? { project_permission_mode: projectMode } : {}),
   };
 }
 
@@ -78,7 +86,7 @@ function toChatPreparationSettings(): ChatPreparationSettings {
  * fetch never blocks past its own window (see `account-pick.service.ts`).
  */
 export async function prepareNewChat(projectPath: string, body: PrepareChatBody): Promise<PrepareChatResult> {
-  const settings = toChatPreparationSettings();
+  const settings = toChatPreparationSettings(projectPath);
   const resolvedProviderId = resolveNewChatProvider(settings, body.focusedProvider);
   const providerId = body.providerId || resolvedProviderId;
   if (!providerRegistry.get(providerId)) throw new UnknownProviderError(providerId);

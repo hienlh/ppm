@@ -94,7 +94,7 @@ describe("ChatTab and the chat's stored permission mode", () => {
     openTab({});
     view = await mount(<Harness />);
     await greet({ permissionMode: null, defaultPermissionMode: "acceptEdits" });
-    expect(chip()).toBe("Permission mode: Edit automatically");
+    expect(chip()).toBe("Permission mode: Smart");
     await typeAndSend("hello");
     expect(sent()[0]).toMatchObject({ content: "hello" });
     expect(sent()[0]!.permissionMode).toBeUndefined();

@@ -77,7 +77,7 @@ function script() {
   const send = spyOn(provider, "sendMessage").mockImplementation((async function* (sessionId: string, content: string, o?: SendMessageOpts) {
     turns.push({ content, opts: o });
     yield { type: "text", content: "on it" };
-    yield { type: "approval_request", requestId: "req-sched", tool: "Bash", input: { command: "ls" } };
+    yield { type: "approval_request", requestId: "req-sched", tool: "Bash", input: { command: "touch build.stamp" } };
     await gate;
     yield { type: "done", sessionId };
   }) as never);

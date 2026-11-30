@@ -112,7 +112,7 @@ export function registerProjectEditCommands(projects: Command): void {
       console.log(`${C.green}Cloned:${C.reset} ${r.project.name} → ${r.path}`);
     })());
 
-  const settings = projects.command("settings").description("Per-project settings (file filters)");
+  const settings = projects.command("settings").description("Per-project settings (file filters, the mode new chats start in)");
 
   settings
     .command("get <name>")
@@ -124,10 +124,18 @@ export function registerProjectEditCommands(projects: Command): void {
 
   settings
     .command("set <name> <key> <value>")
-    .description("Set one setting by its dotted key (e.g. files.useIgnoreFiles false, files.filesExclude '[\"dist\"]')")
+    .description("Set one setting by its dotted key (e.g. files.useIgnoreFiles false, files.filesExclude '[\"dist\"]', defaultPermissionMode plan)")
     .action((name: string, key: string, value: string) => run(async () => {
       const { setNestedValue } = await import("../utils/config-key-path.ts");
       if (!/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)*$/.test(key)) fail(`"${key}" is not a settings key`);
+      // Advisory, like `ai set providers.*.permission_mode`: the mode every new chat of a project
+      // starts in is the user's choice (Project menu → Permissions).
+      const { PROJECT_DEFAULT_MODE_KEY } = await import("../../shared/chat-permission-mode.ts");
+      if (key === PROJECT_DEFAULT_MODE_KEY) {
+        const { aiChatRefusal } = await import("../utils/ai-chat-refusal.ts");
+        const refusal = aiChatRefusal(`"${key}"`, "the project's menu → Permissions");
+        if (refusal) fail(refusal);
+      }
       const patch: Record<string, unknown> = {};
       setNestedValue(patch, key, settingsValue(value));
       const updated = await projectsRequest<Record<string, unknown>>("PATCH", projectSub(name, "/settings"), patch);
