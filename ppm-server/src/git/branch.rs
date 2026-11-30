@@ -105,3 +105,112 @@ pub(super) async fn change(
         .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
     result.map(api::ok)
 }
+
+pub(super) async fn compare(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    Query(q): Query<Params>,
+) -> Reply {
+    let path = repo(s, name, &q).await?;
+    let param = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+    let base = reference(param("base"), "base", StatusCode::BAD_REQUEST)?;
+    let head = reference(param("head"), "head", StatusCode::BAD_REQUEST)?;
+    let mode = if param("mode") == "two-dot" {
+        "two-dot"
+    } else {
+        "three-dot"
+    };
+    let merge_base = if mode == "three-dot" {
+        git(&path, &["merge-base", base, head])
+            .await
+            .map_err(|_| {
+                bad(format!(
+                    "\"{base}\" and \"{head}\" have no common ancestor."
+                ))
+            })?
+            .trim()
+            .to_owned()
+    } else {
+        base.to_owned()
+    };
+    let head_commit = git(&path, &["rev-parse", head])
+        .await
+        .map_err(|e| bad(e.1))?;
+    let head_commit = head_commit.trim();
+    let stats = git(
+        &path,
+        &["diff", "--numstat", "-z", "-M", &merge_base, head_commit],
+    )
+    .await
+    .map_err(|e| bad(e.1))?;
+    let raw = git(
+        &path,
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "-M",
+            "--no-abbrev",
+            &merge_base,
+            head_commit,
+        ],
+    )
+    .await
+    .map_err(|e| bad(e.1))?;
+    let mut counts = HashMap::new();
+    let mut fields = stats.split_terminator('\0');
+    while let Some(record) = fields.next() {
+        let parts = record.splitn(3, '\t').collect::<Vec<_>>();
+        if parts.len() != 3 {
+            continue;
+        }
+        let name = if parts[2].is_empty() {
+            fields.next();
+            fields.next().unwrap_or("")
+        } else {
+            parts[2]
+        };
+        counts.insert(
+            name,
+            (
+                parts[0].parse::<u64>().unwrap_or(0),
+                parts[1].parse::<u64>().unwrap_or(0),
+                parts[0] == "-" && parts[1] == "-",
+            ),
+        );
+    }
+    let mut rows = vec![];
+    let mut fields = raw.split_terminator('\0');
+    while let Some(record) = fields.next() {
+        let info = record.split_whitespace().collect::<Vec<_>>();
+        if info.len() < 5 {
+            break;
+        }
+        let status = info[4].get(..1).unwrap_or("M");
+        let Some(first) = fields.next() else { break };
+        let name = if matches!(status, "R" | "C") {
+            fields.next().unwrap_or(first)
+        } else {
+            first
+        };
+        let (add, del, binary) = counts.get(name).copied().unwrap_or_default();
+        let mut row = json!({"path":name,"status":status,"blob":info[3],"additions":add,"deletions":del,"binary":binary});
+        if matches!(status, "R" | "C") {
+            row["oldPath"] = json!(first)
+        }
+        rows.push(row);
+    }
+    let collator = icu_collator::Collator::try_new(Default::default(), Default::default())
+        .map_err(|e| bad(e.to_string()))?;
+    rows.sort_by(|a, b| {
+        collator.compare(
+            a["path"].as_str().unwrap_or(""),
+            b["path"].as_str().unwrap_or(""),
+        )
+    });
+    let omitted = rows.len().saturating_sub(2000);
+    rows.truncate(2000);
+    Ok(api::ok(
+        json!({"base":base,"head":head,"mode":mode,"mergeBase":merge_base,"headCommit":head_commit,"omitted":omitted,"files":rows}),
+    ))
+}

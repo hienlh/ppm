@@ -108,6 +108,11 @@ for (const [port, home, file, sql] of [
   assert.equal(committed.hash,git("rev-parse","HEAD").trim());
   assert.deepEqual((await request(draftPath))[1].data,{message:"",updatedAt:null});
   console.log("PASS port",port,"persisted commit draft clears after a successful commit");
+  const review=(await request(base+"branch-diff?base=v1&head=main&repo="+encodeURIComponent(repo)))[1].data;
+  assert.equal(review.mergeBase,baseHash);assert.equal(review.headCommit,committed.hash);
+  assert.equal(review.files[0].oldPath,"tracked");assert.equal(review.files[0].path,"renamed");
+  assert.equal(review.files[0].status,"R");assert.equal(review.omitted,0);
+  console.log("PASS port",port,"branch review pins head and merge base and identifies the rename");
   const origin=root+"/origin.git";
   execFileSync("git",["init","--quiet","--bare",origin]);
   git("remote","add","origin",origin);
