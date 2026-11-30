@@ -24,7 +24,27 @@ pub fn routes() -> Router<Server> {
             "/api/group-chat/{id}/members/{member}",
             axum::routing::patch(update).delete(remove_member),
         )
+        .route("/api/group-chat/{id}/message", axum::routing::post(message))
+        .route("/api/group-chat/{id}/stop", axum::routing::post(stop))
+        .route("/api/group-chat/{id}/resume", axum::routing::post(resume))
         .route("/api/group-chat/{id}/feed", get(feed))
+}
+async fn message(State(s):State<Server>,Path(id):Path<String>,body:Bytes)->api::Reply {
+    let key=id.clone();
+    api::db(s.clone(),move|db|group(db,&key)).await?;
+    let msg=parse(&body)?;
+    let content=msg["content"].as_str().map(str::trim).filter(|v|!v.is_empty())
+        .ok_or_else(||api::bad("content is required"))?;
+    engine::start(s,id,content.into()).await?;
+    Ok(api::ok(json!({"started":true})))
+}
+async fn stop(State(s):State<Server>,Path(id):Path<String>)->api::Reply {
+    engine::stop(&s,&id).await?;
+    Ok(api::ok(json!({"status":"paused"})))
+}
+async fn resume(State(s):State<Server>,Path(id):Path<String>)->api::Reply {
+    engine::resume(s,id).await?;
+    Ok(api::ok(json!({"status":"active"})))
 }
 fn parse(raw: &Bytes) -> Result<Value, api::Failure> {
     serde_json::from_slice(raw).map_err(|_| api::bad("Invalid JSON body"))

@@ -109,7 +109,7 @@ for (const [port,home,file,query] of [
         assert.equal(events.at(-1).turns,1);
         assert.equal(events.at(-1).reason,"cap_reached");
         await call(path,"PATCH",{maxTurns:2});
-        ws.send(JSON.stringify({type:"message",content:"@Reader @Lead @Reader both reply"}));
+        assert.deepEqual(await call(path+"/message","POST",{content:"@Reader @Lead @Reader both reply"}),[200,{ok:true,data:{started:true}}]);
         const replies=[];
         for (;;) {
             const frame=await receive();
@@ -122,6 +122,12 @@ for (const [port,home,file,query] of [
             }
         }
         assert.deepEqual(replies.sort(),["Lead","Reader"]);
+        assert.deepEqual(await call(path+"/stop","POST"),[200,{ok:true,data:{status:"paused"}}]);
+        assert.equal((await call(path))[1].data.status,"paused");
+        const before=(await call(path+"/feed"))[1];
+        assert.deepEqual(await call(path+"/resume","POST"),[200,{ok:true,data:{status:"active"}}]);
+        assert.equal((await call(path))[1].data.status,"idle");
+        assert.deepEqual((await call(path+"/feed"))[1],before);
         db.query("UPDATE chat_groups SET project_path=? WHERE id=?").run(projectPath,group.id);
     } finally {
         ws.close();

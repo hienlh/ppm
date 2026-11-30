@@ -76,25 +76,63 @@ fn append(
 }
 
 pub(super) async fn start(s: Server, id: String, content: String) -> Result<(), api::Failure> {
+    launch(s, id, Some(content)).await
+}
+
+pub(super) async fn resume(s: Server, id: String) -> Result<(), api::Failure> {
+    launch(s, id, None).await
+}
+
+async fn launch(s: Server, id: String, input: Option<String>) -> Result<(), api::Failure> {
     let runs = s.group_runs.clone();
     let _guard = runs.0.writes.lock().await;
     let key = id.clone();
-    let text = content.clone();
-    let (cwd, roster, cap, message) = api::db(s.clone(), move |db| {
-        let tx = db.transaction()?;
+    let already_running = runs.0.active.lock().unwrap().contains_key(&id);
+    let resume = input.is_none();
+    let burst = api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let record = group(&tx, &key)?;
+        if resume && already_running {
+            return Ok(None);
+        }
+        let (content, message) = match input {
+            Some(text) => {
+                let message = append(&tx, &key, "user", &text, None)?;
+                (text, Some(message))
+            }
+            None => {
+                let last = rows(
+                    &tx,
+                    &format!("{MESSAGE} WHERE group_id=? ORDER BY seq DESC LIMIT 1"),
+                    [&key],
+                )?
+                .pop();
+                let Some(last) = last.filter(|m| m["fromMember"] == "user") else {
+                    tx.execute("UPDATE chat_groups SET status='idle' WHERE id=?", [&key])?;
+                    tx.commit()?;
+                    return Ok(None);
+                };
+                (
+                    last["summary"].as_str().unwrap_or_default().to_owned(),
+                    None,
+                )
+            }
+        };
         let cwd = launch_directory(&record)?;
         let cap = record["maxTurns"].as_u64().unwrap_or(0) as usize;
         let roster = members(&tx, &key)?;
         if roster.is_empty() {
             return Err(api::bad("group has no members"));
         }
-        let message = append(&tx, &key, "user", &text, None)?;
+
         tx.execute("UPDATE chat_groups SET status='active' WHERE id=?", [key])?;
         tx.commit()?;
-        Ok((cwd, roster, cap, message))
+        Ok(Some((cwd, roster, cap, content, message)))
     })
     .await?;
+    let Some((cwd, roster, cap, content, message)) = burst else {
+        return Ok(());
+    };
     let (stop, rx) = watch::channel(false);
     let queued = {
         let mut active = runs.0.active.lock().unwrap();
@@ -113,7 +151,9 @@ pub(super) async fn start(s: Server, id: String, content: String) -> Result<(), 
             false
         }
     };
-    runs.emit(&id, json!({"type":"group_message","message":message}));
+    if let Some(message) = message {
+        runs.emit(&id, json!({"type":"group_message","message":message}));
+    }
     if !queued {
         tokio::spawn(async move {
             let mut text = content;
@@ -166,17 +206,18 @@ pub(super) async fn start(s: Server, id: String, content: String) -> Result<(), 
     Ok(())
 }
 
-pub(super) async fn stop(s: &Server, id: &str) {
+pub(super) async fn stop(s: &Server, id: &str) -> Result<(), api::Failure> {
     let _guard = s.group_runs.0.writes.lock().await;
     if let Some(b) = s.group_runs.0.active.lock().unwrap().get(id) {
         let _ = b.stop.send(true);
     }
     let key = id.to_owned();
-    let _ = api::db(s.clone(), move |db| {
+    api::db(s.clone(), move |db| {
+        group(db, &key)?;
         db.execute("UPDATE chat_groups SET status='paused' WHERE id=?", [key])?;
         Ok(())
     })
-    .await;
+    .await
 }
 
 async fn turn(
@@ -231,7 +272,7 @@ async fn member_reply(
     let member = speaker["id"].as_str().unwrap_or_default().to_owned();
     let key = id.to_owned();
     let (session,resume,context)=api::db(s.clone(),move|db|{
-        let tx=db.transaction()?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let prior:Option<String>=tx.query_row("SELECT session_id FROM chat_group_members WHERE group_id=? AND id=?",params![key,member],|r|r.get(0))?;
         let session=prior.clone().unwrap_or_else(||uuid::Uuid::new_v4().to_string());
         tx.execute("UPDATE chat_group_members SET session_id=? WHERE id=?",params![session,member])?;

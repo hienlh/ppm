@@ -77,7 +77,7 @@ async fn serve(s: Server, id: String, mut ws: WebSocket) {
                             Err(e) => e.1,
                         }
                     }
-                    Ok(m) if m["type"]=="stop" => { engine::stop(&s,&id).await; continue }
+                    Ok(m) if m["type"]=="stop" => { let _=engine::stop(&s,&id).await; continue }
                     _ => continue,
                 };
                 json!({"type":"error","message":error})
