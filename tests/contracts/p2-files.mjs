@@ -174,6 +174,15 @@ for (const [port,home,dbFile,sql] of [
   const osPath=join(root+"-moved","desktop résumé.txt");
   assert.deepEqual(await api("/api/fs/write","PUT",{path:osPath,content:"sample"}),[200,{ok:true,data:true}]);
   assert.deepEqual(await api("/api/fs/read?path="+encodeURIComponent(osPath)),[200,{ok:true,data:{content:"sample",path:osPath}}]);
+  const folder=join(root+"-moved","os-ops");
+  assert.deepEqual(await api("/api/fs/mkdir","POST",{path:folder,gitInit:false}),[201,{ok:true,data:{path:folder,gitInitialized:false}}]);
+  const a=join(folder,"a"); const b=join(folder,"b"); const c=join(folder,"c");
+  assert.deepEqual(await api("/api/fs/touch","POST",{path:a}),[201,{ok:true,data:{path:a}}]);
+  assert.deepEqual(await api("/api/fs/rename","POST",{path:a,newName:"b"}),[200,{ok:true,data:{from:a,to:b}}]);
+  assert.deepEqual(await api("/api/fs/copy","POST",{source:b,destination:c}),[200,{ok:true,data:{source:b,destination:c}}]);
+  assert.deepEqual(await api("/api/fs/move","POST",{source:c,destination:a}),[200,{ok:true,data:{source:c,destination:a,crossDevice:false,sourceRemoved:true}}]);
+  assert.deepEqual(await api("/api/fs/rmdir","DELETE",{path:folder,permanent:true}),[200,{ok:true,data:{removed:folder,trashed:false,permanent:true}}]);
+  console.log("PASS port",port,"OS explorer creates, renames, copies, moves and removes a disposable folder");
   const baseDir=root+'-moved';
   const osBrowse=(await api("/api/fs/browse?path="+encodeURIComponent(baseDir)))[1].data;
   assert.equal(osBrowse.current,baseDir);assert.equal(osBrowse.parent,tmpdir());

@@ -347,7 +347,7 @@ impl Project {
         }
         .map_err(|e| io_error(e, name))
     }
-    fn check_tree(&self, rel: &Path) -> Result<()> {
+    pub(super) fn check_tree(&self, rel: &Path) -> Result<()> {
         let mut pending = vec![rel.to_owned()];
         while let Some(path) = pending.pop() {
             let name = path.to_string_lossy();

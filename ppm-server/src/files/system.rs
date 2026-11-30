@@ -1,4 +1,5 @@
 mod browse;
+mod mutate;
 use super::*;
 use axum::response::{IntoResponse, Response};
 use std::{
@@ -38,6 +39,7 @@ impl Downloads {
 pub(super) fn routes() -> Router<Server> {
     Router::new()
         .merge(browse::routes())
+        .merge(mutate::routes())
         .route("/api/fs/read", get(read))
         .route("/api/fs/write", put(write))
         .route("/api/fs/raw", get(raw))
@@ -90,6 +92,7 @@ fn failure(e: Failure) -> Response {
     let code = match e.0 {
         StatusCode::NOT_FOUND => "ENOENT",
         StatusCode::FORBIDDEN => "EDENIED",
+        StatusCode::CONFLICT if e.1.starts_with("No OS trash backend available") => "NO_TRASH",
         StatusCode::CONFLICT => "EEXIST",
         _ if e.1.contains("too large") => "EFBIG",
         _ => "EINVAL",
