@@ -1,4 +1,5 @@
 pub mod catalog;
+mod command;
 pub mod host;
 pub mod notify;
 use crate::{api, Server};

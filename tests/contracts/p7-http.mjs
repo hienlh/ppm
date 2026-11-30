@@ -32,9 +32,13 @@ for (const [port, home, file, query] of [
   assert.equal((await call("POST","/dev-link",{path:dir}))[0],201);
   const lookup=async()=> (await call("GET","/"+name))[1].data;
   assert.equal((await lookup()).activated,true);
+  const [execStatus,executed]=await call("POST","/commands/execute",{command:"tree.inspect"});
+  assert.equal(execStatus,200);assert.equal(executed.data.result,42);
+  assert.equal(executed.data.extensionId,name);
   assert((await call("GET",""))[1].data.some(e=>e.id===name && !e.bundled));
   assert.equal((await call("PATCH","/"+name,{enabled:false}))[1].data.enabled,false);
   assert.equal((await lookup()).activated,false);
+  assert.equal((await call("POST","/commands/execute",{command:"tree.inspect"}))[1].code,"NOT_ACTIVE");
   assert(!(await call("GET","/contributions"))[1].data.commands.some(c=>c.extId===name));
   assert.equal((await call("PATCH","/"+name,{enabled:true}))[1].data.activated,true);
   assert((await call("GET","/contributions"))[1].data.commands.some(c=>c.extId===name));

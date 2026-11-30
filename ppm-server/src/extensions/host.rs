@@ -84,8 +84,11 @@ impl Host {
         Ok(Self { tx, events })
     }
     pub async fn call(&self, method: &str, params: Value) -> io::Result<Value> {
+        self.call_with_timeout(method,params,Duration::from_secs(30)).await
+    }
+    pub async fn call_with_timeout(&self,method:&str,params:Value,timeout:Duration)->io::Result<Value>{
         let (answer, result) = oneshot::channel();
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(timeout, async {
             self.tx
                 .send(Request {
                     method: method.into(),

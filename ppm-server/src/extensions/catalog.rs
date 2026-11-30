@@ -247,6 +247,7 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/extensions", get(list))
+        .route("/api/extensions/commands/execute",post(super::command::execute))
         .route("/api/extensions/dev-link", post(link))
         .route(
             "/api/extensions/{*id}",
