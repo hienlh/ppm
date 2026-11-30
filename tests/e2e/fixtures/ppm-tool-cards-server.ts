@@ -39,7 +39,15 @@ configService.set("ai", {
 // Answer the tour's "new features" question up front, or its step covers what the e2e clicks.
 const { answerFeatureIntro } = await import("../../../src/services/feature-intros.service");
 const { FEATURE_INTROS } = await import("../../../src/shared/feature-intros");
-for (const intro of FEATURE_INTROS) answerFeatureIntro(intro.id, "on");
+// An e2e that screenshots a question leaves it unanswered (comma-separated ids).
+const leaveUnanswered = new Set((process.env.PPM_FEATURE_INTROS_LEAVE ?? "").split(",").filter(Boolean));
+for (const intro of FEATURE_INTROS) if (!leaveUnanswered.has(intro.id)) answerFeatureIntro(intro.id, "on");
+// Smart's judge answers from the e2e instead of a model, when the e2e gives an answer.
+if (process.env.PPM_SMART_JUDGE_ANSWER) {
+  const { setSmartJudgeAsk } = await import("../../../src/services/smart-approval/smart-judge.service");
+  const answer = process.env.PPM_SMART_JUDGE_ANSWER;
+  setSmartJudgeAsk(async () => answer);
+}
 
 const { MockProvider } = await import("../../../src/providers/mock-provider");
 type ChatEvent = import("../../../src/providers/provider.interface").ChatEvent;
@@ -50,7 +58,11 @@ type ChatMessage = import("../../../src/providers/provider.interface").ChatMessa
  * endpoint for that server with the token the turn was handed, as the Claude CLI does; otherwise
  * `output` is the answer (none at all while `hold`).
  */
-type ScriptOp = { tool: string; input: Record<string, unknown>; output?: string; isError?: boolean; hold?: boolean; real?: boolean };
+type ScriptOp = {
+  tool: string; input: Record<string, unknown>; output?: string; isError?: boolean; hold?: boolean; real?: boolean;
+  /** Ask for approval first, as a real provider's permission hook does, and wait for PPM's answer. */
+  approval?: boolean;
+};
 type SendOpts = import("../../../src/providers/provider.interface").SendMessageOpts;
 const { stringifyToolResultContent } = await import("../../../src/shared/tool-result-content");
 
@@ -70,6 +82,9 @@ async function callReal(op: ScriptOp, opts: SendOpts | undefined): Promise<{ out
 const realAnswers: Array<{ tool: string; output: string; isError: boolean }> = [];
 
 let script: ScriptOp[] = [];
+/** Approval answers the chat gave (`resolveApproval`), and the waits for them. */
+const approvalAnswers: Array<{ requestId: string; tool: string; approved: boolean }> = [];
+const approvalWaits = new Map<string, { tool: string; done: (approved: boolean) => void }>();
 let turnCount = 0;
 let release: (() => void) | null = null;
 let holding = false;
@@ -87,6 +102,14 @@ class ToolCardsMock extends MockProvider {
     const { setSessionMetadata } = await import("../../../src/services/db.service");
     setSessionMetadata(session.id, config.projectName, config.projectPath);
     return session;
+  }
+  /** PPM answered an approval this provider asked for: a card, a rule, or Smart approvals. */
+  resolveApproval(requestId: string, approved: boolean): void {
+    const wait = approvalWaits.get(requestId);
+    if (!wait) return;
+    approvalWaits.delete(requestId);
+    approvalAnswers.push({ requestId, tool: wait.tool, approved });
+    wait.done(approved);
   }
   /** What "Set as manager chat" asks to find the chat: the mock keeps its sessions in memory. */
   async getSessionInfoById(sessionId: string) {
@@ -108,6 +131,17 @@ class ToolCardsMock extends MockProvider {
       const use = { type: "tool_use", tool: op.tool, input: op.input, toolUseId } as ChatEvent;
       events.push(use);
       yield use;
+      if (op.approval) {
+        const requestId = `ap-${crypto.randomUUID()}`;
+        const approved = new Promise<boolean>((done) => approvalWaits.set(requestId, { tool: op.tool, done }));
+        yield { type: "approval_request", requestId, tool: op.tool, input: op.input } as ChatEvent;
+        if (!(await approved)) {
+          const denied = { type: "tool_result", output: "The user denied this tool call.", isError: true, toolUseId } as ChatEvent;
+          events.push(denied);
+          yield denied;
+          continue;
+        }
+      }
       if (op.hold) {
         holding = true;
         await new Promise<void>((done) => { release = done; });
@@ -152,6 +186,7 @@ async function testRoute(req: Request, path: string): Promise<Response> {
   }
   if (path === "/__cards-test/holding") return json({ holding, turns: turnCount });
   if (path === "/__cards-test/real") return json({ answers: realAnswers });
+  if (path === "/__cards-test/approvals") return json({ answers: approvalAnswers, waiting: [...approvalWaits.keys()] });
   if (path === "/__cards-test/release" && req.method === "POST") {
     const was = !!release;
     release?.();

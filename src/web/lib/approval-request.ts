@@ -1,6 +1,7 @@
 import type { ApprovalSummary } from "../../shared/assistant-approval";
 import { normalizeClaudeQuestions, questionsFromWire, type NormalizedQuestion } from "../../shared/approval-questions";
 import type { CardRememberOffer } from "../../shared/remembered-approvals";
+import { isHardLimitCategory, type HardLimitHit } from "../../shared/hard-limit-category";
 
 /**
  * The approval card a chat shows, read from the server's `approval_request` and from
@@ -19,6 +20,15 @@ export interface ApprovalRequest {
   questions?: NormalizedQuestion[];
   /** What "Allow & remember" would remember, worked out by the server; absent when it offers nothing. */
   remember?: CardRememberOffer;
+  /** The Smart hard limits the call hits, worked out by the server: why it asks even in Bypass. */
+  hardLimits?: HardLimitHit[];
+}
+
+function hardLimitsFromWire(raw: unknown): HardLimitHit[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const hits = raw.filter((h): h is HardLimitHit => !!h && typeof h === "object"
+    && isHardLimitCategory((h as { category?: unknown }).category) && typeof (h as { reason?: unknown }).reason === "string");
+  return hits.length ? hits : undefined;
 }
 
 function rememberFromWire(raw: unknown): CardRememberOffer | undefined {
@@ -50,11 +60,13 @@ export function approvalFromWire(raw: unknown): ApprovalRequest | null {
   const summary = summaryFromWire(r.summary);
   const questions = questionsFromWire(r.questions);
   const remember = rememberFromWire(r.remember);
+  const hardLimits = hardLimitsFromWire(r.hardLimits);
   return {
     requestId: r.requestId, tool: typeof r.tool === "string" ? r.tool : "Tool", input: r.input,
     ...(summary ? { summary } : {}),
     ...(questions ? { questions } : {}),
     ...(remember ? { remember } : {}),
+    ...(hardLimits ? { hardLimits } : {}),
   };
 }
 

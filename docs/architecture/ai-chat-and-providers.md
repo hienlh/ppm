@@ -1319,6 +1319,53 @@ change tools that are on (`dbChangeHint`): with `db_execute` off it points at `o
 with both off it says changes are not possible. `ai-tab-tools-e2e.mjs` and `ai-db-tools-e2e.mjs`
 (which also drives the pane, desktop and phone) cover it.
 
+## Smart approvals
+
+Which tool calls ask the user, for both providers (`src/services/smart-approval/`, spec:
+`plans/261130-1232-smart-approval-mode/decisions.md`). "Edit automatically" (`acceptEdits`) is shown
+as **Smart** and is the default for new installs.
+
+**One pipeline.** Every approval request a provider makes passes `smartDecisionFor`
+(`src/server/ws/chat-smart-approval.ts`) where remembered rules already ran (`ws/chat.ts`), in order:
+
+1. **Hard limit** (`hard-limits.ts`, `hard-limit-shell.ts`): a message to other people, production
+   (deploy/publish/release commands, a push to a release branch, or a word or host the project lists as
+   production), a hard-to-recover delete (`rm` outside the project, forced or deleting pushes, `DROP`,
+   `git reset --hard`…), money, or secrets (credential files, secret stores, `$…TOKEN`). Asks in every
+   mode, Bypass included. A remembered rule of kind `hard_limit` (`approvalPatternFor` with
+   `hardLimits`) waives exactly those categories for that command prefix or tool in that project;
+   nothing waives a message to people, whose card shows the exact draft.
+2. **Read-only** (`read-only-tools.ts`, plus the Assistant's `classifyBashCommand`): runs in every mode.
+3. **Smart only**: an edit inside the project runs (not under `.git`, `.claude`, `.codex`, `.ppm`,
+   `.husky`); anything else goes to the **judge**. Ask and Plan ask for anything else.
+
+**The judge** (`approval-judge.ts`, `smart-judge.service.ts`): one `completeOnce` call to Claude Haiku
+on the user's account, no tools. It reads the call, `lastPersonRequest` (the last message a person
+typed in the chat, browser or Telegram, never another AI's) and the project's agent rules (`CLAUDE.md`,
+`AGENTS.md`, `.ppm/manager.md`), all quoted as JSON data, and answers
+`{"verdict","hard_limit","reason"}`. Strictness (Project menu → Permissions: strict, balanced, relaxed)
+changes only its instructions. Verdicts are cached in memory per project, strictness and kind of call
+for 30 minutes (`judge-cache.ts`); a compound shell command has no kind and is judged each time. Any
+error, timeout or malformed answer shows the card and is not cached. A hard limit the judge names asks,
+and may be waived like a rule-found one. An allow answers the provider and puts an "AI-approved" mark
+under the tool card (`auto_approved` with `source: "judge"`, `ai-approved-mark.tsx`), traced as
+`smart_judgement`. Nothing goes to Telegram.
+
+**Claude.** Outside Bypass the permission hook lets only `READ_ONLY_TOOLS` without a hard limit through
+on its own and sends the rest to the pipeline (this fixed acceptEdits asking before every Edit/Write).
+In Bypass a hook of its own (`hardLimit` in `buildToolHooks`, appended after the file-write and shell
+hooks, forwarded to warm spares) asks only about hard limits; any other Claude request reaching the
+pipeline in Bypass is unexpected and gets a card.
+
+**Codex.** Same rules. The user's own MCP servers are set to ask (`userServersPromptConfig`, names from
+`config/read`) and MCP approvals reach the pipeline for every session. Bypass is `danger-full-access` +
+`untrusted`: codex brings every untrusted command, and the pipeline runs those without a hard limit at
+once (`bypassAsksForEverything`). PPM's side of that round trip measured p50 0.01 ms, p95 6 ms.
+
+**Upgrade.** `smart-approvals-2026-11` asks an existing install once: on moves Ask chats to Smart, makes
+Smart every provider's default and turns on Allow & remember (`smart-approvals-upgrade.ts`). A new
+install starts that way. Hard limits apply either way.
+
 ## Chat permission modes
 
 A chat runs in one of four modes, least to most permissive: `plan`, `default` ("Ask before

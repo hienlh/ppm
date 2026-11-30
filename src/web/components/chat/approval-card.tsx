@@ -3,6 +3,7 @@ import { hasHiddenCharacters, revealHiddenCharacters } from "@/lib/reveal-hidden
 import type { ApprovalSummary } from "../../../shared/assistant-approval";
 import { useAssistantDisplayName } from "@/stores/assistant-name-store";
 import type { CardRememberOffer } from "../../../shared/remembered-approvals";
+import { HARD_LIMIT_LABELS, type HardLimitHit } from "../../../shared/hard-limit-category";
 import { RememberApprovalControl } from "./remember-approval-control";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
@@ -33,6 +34,8 @@ export interface ApprovalCardRequest {
   summary?: ApprovalSummary;
   /** What "Allow & remember" would remember; absent when the card offers nothing to remember. */
   remember?: CardRememberOffer;
+  /** The Smart hard limits the call hits: why it asks in every mode. */
+  hardLimits?: HardLimitHit[];
 }
 
 const WRAPPED_BLOCK = "text-xs font-mono whitespace-pre-wrap break-words bg-background rounded p-2 border border-border max-h-80 overflow-y-auto select-text";
@@ -161,6 +164,15 @@ export function ApprovalCard({
         <ShieldAlert className="size-4" />
         <span>{summary ? `${assistantName} asks for approval` : "Tool Approval Required"}</span>
       </div>
+      {approval.hardLimits && approval.hardLimits.length > 0 && (
+        <div className="rounded-md border border-error/40 bg-error/10 px-2.5 py-1.5 text-xs text-text" data-hard-limits="">
+          <p className="font-medium text-error">Always asks: {approval.hardLimits.map((h) => HARD_LIMIT_LABELS[h.category]).join(", ")}</p>
+          <p className="text-text-secondary">
+            {approval.hardLimits.map((h) => h.reason).join("; ")}. This asks in every mode, Bypass included
+            {approval.hardLimits.some((h) => h.category === "message") ? ", and is never remembered." : "."}
+          </p>
+        </div>
+      )}
       {summary ? <SummaryBody summary={summary} /> : <RawInputBody tool={approval.tool} input={approval.input} />}
       <div className="flex gap-2">
         <button
