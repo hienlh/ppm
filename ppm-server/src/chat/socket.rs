@@ -261,10 +261,14 @@ impl Turn {
                             self.enqueue(v);
                             if !now {continue;}
                         }
+                        let interrupt = !self.queue.is_empty();
                         while let Some(next)=self.take_queued(){
                             let steer_id=uuid::Uuid::new_v4().to_string();
                             steered.push_back((steer_id.clone(),next.clone()));
                             conn.send(&json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":next["content"]}})).await?;
+                        }
+                        if interrupt {
+                            conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;
                         }
                     },_=>{}
                 }},

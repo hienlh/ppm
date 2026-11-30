@@ -43,6 +43,8 @@ for (const [port, home, file, sql] of [
         if(f.type==="done" && frames.filter(x=>x.type==="done").length===2){
           try{
             assert(frames.some(x=>x.type==="queue_state" && x.queue.some(y=>y.content==="queued followup")));
+            const first=frames.slice(0,frames.findIndex(x=>x.type==="done")).filter(x=>x.type==="text").map(x=>x.content).join("");
+            assert.equal(first.includes("eight, done."),!now,"Send now must interrupt the slow answer, plain send must finish it");
             const after=frames.slice(frames.findIndex(x=>x.type==="done")+1);
             assert(after.filter(x=>x.type==="text").map(x=>x.content).join("").includes("queued followup"));
             clearTimeout(timer);resolve();
