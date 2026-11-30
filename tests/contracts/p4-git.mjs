@@ -44,6 +44,14 @@ for (const [port, home, file, sql] of [
   writeFileSync(repo + "/ignored","ignore me");
   const status=(await action("status"))[1].data;
   assert.deepEqual(status,{current:"main",ahead:0,behind:0,tracking:null,staged:[{path:"renamed",oldPath:"tracked",status:"R"}],unstaged:[{path:"renamed",status:"M"}],untracked:[".gitignore"]});
+  assert.deepEqual(await action("branch/create",{name:"feature"}),[200,{ok:true,data:{created:"feature"}}]);
+  assert.equal(git("branch","--show-current").trim(),"feature");
+  assert.deepEqual(await action("checkout",{ref:"main"}),[200,{ok:true,data:{checkedOut:"main"}}]);
+  assert.deepEqual(await action("merge",{source:"feature"}),[200,{ok:true,data:{merged:"feature"}}]);
+  assert.deepEqual(await action("branch/delete",{name:"feature"}),[200,{ok:true,data:{deleted:"feature"}}]);
+  assert.deepEqual(await action("tag",{name:"v1"}),[200,{ok:true,data:{tagged:"v1"}}]);
+  assert.equal(git("rev-parse","v1"),git("rev-parse","HEAD"));
+  console.log("PASS port",port,"branch creation, checkout, merge, delete and tagging");
   const origin=root+"/origin.git";
   execFileSync("git",["init","--quiet","--bare",origin]);
   git("remote","add","origin",origin);

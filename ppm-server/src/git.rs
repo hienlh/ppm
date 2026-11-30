@@ -1,3 +1,4 @@
+mod branch;
 mod remote;
 use crate::{
     api::{self, bad, Failure, Reply},
@@ -14,6 +15,19 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route(
+            "/api/project/{name}/git/branch/create",
+            post(branch::change),
+        )
+        .route("/api/project/{name}/git/checkout", post(branch::change))
+        .route(
+            "/api/project/{name}/git/branch/delete",
+            post(branch::change),
+        )
+        .route("/api/project/{name}/git/merge", post(branch::change))
+        .route("/api/project/{name}/git/cherry-pick", post(branch::change))
+        .route("/api/project/{name}/git/revert", post(branch::change))
+        .route("/api/project/{name}/git/tag", post(branch::change))
         .route("/api/project/{name}/git/fetch", post(remote::handle))
         .route("/api/project/{name}/git/push", post(remote::handle))
         .route("/api/project/{name}/git/pull", post(remote::handle))
