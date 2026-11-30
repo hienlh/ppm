@@ -146,9 +146,14 @@ async function announce(projectName: string): Promise<void> {
 /** Approve or revert the held change named by `hash`; a stale hash (another change, or already decided) is refused. */
 export async function decideManagerRules(projectName: string, action: "approve" | "revert", hash: string, guard: ManagerRulesGuard = managerRulesGuard): Promise<void> {
   const target = targetFor(projectName);
+  // A card whose change is not held any more has nothing left to decide: it goes, wherever it shows.
+  const gone = () => {
+    managerRulesEvents.emit({ type: "rules_change_withdrawn", layer: `Project ${target.projectName}`, hash, why: "gone" });
+    return new ManagerChatError("That rules change is no longer waiting");
+  };
   await guard.withLock(target.projectKey, async () => {
     const held = getManagerRules(target.projectKey);
-    if (!held || held.pendingHash !== hash || held.proposed === null) throw new ManagerChatError("That rules change is no longer waiting");
+    if (!held || held.pendingHash !== hash || held.proposed === null) throw gone();
     if (action === "approve") {
       if (Buffer.byteLength(held.proposed) > RULES_FILE_MAX_BYTES) {
         throw new ManagerChatError(`That change is larger than ${RULES_FILE_MAX_BYTES / 1024} KB; shorten it in Settings instead`);
@@ -157,11 +162,11 @@ export async function decideManagerRules(projectName: string, action: "approve" 
       refuseOverOrgLimits(target.projectKey, held.proposed);
       await refuseTracked(target);
       const text = approveHeldManagerRules(target.projectKey, hash, Date.now());
-      if (text === null) throw new ManagerChatError("That rules change is no longer waiting");
+      if (text === null) throw gone();
       // Stored either way: the next manager turn writes the rules in force back if this failed.
       if (!(await guard.write(target, text))) log.warn(`project=${target.projectName} approved rules are stored but not on disk yet`);
     } else {
-      if (!clearHeldManagerRules(target.projectKey, hash)) throw new ManagerChatError("That rules change is no longer waiting");
+      if (!clearHeldManagerRules(target.projectKey, hash)) throw gone();
       // The hold already put the rules in force back on disk; this covers a write that failed then.
       if (held.accepted !== null && (await rulesFileTracked(target.projectPath)) === "untracked") await guard.write(target, held.accepted);
     }

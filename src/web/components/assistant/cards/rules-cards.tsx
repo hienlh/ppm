@@ -192,6 +192,10 @@ export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Prop
             ? `The card shows part of the change and the rest could not be loaded (${review.error}). ${screenLabel(card)} to see it whole and decide.`
             : fresh && !fresh.waiting
             ? "This change is no longer waiting: it was decided, replaced or edited."
+            : fresh?.baseChanged
+            ? "The rules in force changed after this was proposed, so approving it would undo that change unseen. Revert it and have it proposed again."
+            : fresh && !fresh.changes && fresh.proposed === null
+            ? `The proposed file has no rule lines left: approving it would remove every rule. ${screenLabel(card)} to look at it.`
             : `The card shows part of the change. ${screenLabel(card)} to see it whole and decide.`}
         </p>
       )}

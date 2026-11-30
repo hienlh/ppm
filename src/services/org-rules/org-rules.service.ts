@@ -247,7 +247,11 @@ export function createOrgRulesService(env: OrgRulesEnv = liveOrgRulesEnv, writer
   }
 
   function decideDirect(scope: OrgRuleScope, action: "approve" | "revert", hash: string): void {
-    const gone = () => new OrgError("That rules change is no longer waiting", 409);
+    // A card whose change is not held any more has nothing left to decide: it goes, wherever it shows.
+    const gone = () => {
+      managerRulesEvents.emit({ type: "rules_change_withdrawn", layer: layerLabel(env, scope).label, hash, why: "gone" });
+      return new OrgError("That rules change is no longer waiting", 409);
+    };
     if (action === "approve") {
       const held = (scope.kind === "project" ? readProjectRules(scope.id) : readOrgRulesRow(scope))?.proposed;
       if (held == null) throw gone();

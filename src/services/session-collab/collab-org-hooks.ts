@@ -118,10 +118,17 @@ export function createOrgCollabHooks(deps: {
       }
       // The agent's own starting rules, read as its rules (not as unreviewed additions); the history
       // says an AI wrote them, and the user, told on the note, edits or restores them on the Rules screen.
+      let dropped: string | null = null;
       writeOrgRules({
         scope, change: "ai_added", actor,
-        next: () => ({ approved: text, accepted: text, proposed: null, pendingHash: null, approvedAt: null }),
+        next: (cur) => {
+          dropped = cur.pendingHash;
+          return { approved: text, accepted: text, proposed: null, pendingHash: null, approvedAt: null };
+        },
       });
+      // A change held against the old rules has nothing left to decide: its card goes.
+      const was = dropped as string | null;
+      if (was) managerRulesEvents.emit({ type: "rules_change_withdrawn", layer: layerLabel(rulesEnv, scope).label, hash: was, why: "edited" });
       return "saved";
     },
     propose: (caller, args) => deps.proposer().propose(caller, args),

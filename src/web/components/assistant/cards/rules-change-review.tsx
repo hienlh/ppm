@@ -25,11 +25,14 @@ export function useRulesChangeReview(cardId: string | null, initial: LoadedRules
   const [error, setError] = useState<string | null>(null);
   const [round, setRound] = useState(0);
 
+  // A new card id starts clean: the last card's error must not show on this one, even for a render.
+  const [errorFor, setErrorFor] = useState<string | null>(null);
   useEffect(() => {
     if (!cardId) return;
     if (round === 0 && initial && initial.card.id === cardId) return;
     const abort = new AbortController();
     setError(null);
+    setErrorFor(cardId);
     fetchRulesChangeReview(cardId, abort.signal)
       .then((loaded) => { if (!abort.signal.aborted) setData(loaded); })
       .catch((e) => { if (!abort.signal.aborted) setError(messageOf(e)); });
@@ -37,8 +40,10 @@ export function useRulesChangeReview(cardId: string | null, initial: LoadedRules
   }, [cardId, round]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const reload = useCallback(() => setRound((r) => r + 1), []);
-  const loading = cardId !== null && data === null && error === null;
-  return { data: data && data.card.id === cardId ? data : null, error, loading, reload };
+  const shownError = errorFor === cardId ? error : null;
+  const current = data && data.card.id === cardId ? data : null;
+  const loading = cardId !== null && current === null && shownError === null;
+  return { data: current, error: shownError, loading, reload };
 }
 
 const SCROLL_CLASS = "max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-panel-2 px-3 py-2 font-mono text-xs";
@@ -61,7 +66,7 @@ export function RulesChangeFull({ change }: { change: RulesChangeReview }) {
         </>
       ) : (
         <>
-          <p className="text-xs text-text-secondary">Too large to compare line by line. This is the whole proposed file:</p>
+          <p className="text-xs text-text-secondary">Too large to compare line by line. Approve replaces the rules in force with this whole file:</p>
           <pre className={SCROLL_CLASS} data-rules-proposed="">{change.proposed}</pre>
         </>
       )}

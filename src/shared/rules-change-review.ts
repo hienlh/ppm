@@ -22,6 +22,11 @@ export interface RulesChangeReview {
   proposed: string | null;
   /** Some line holds characters that draw nothing; they are shown as `⟨U+XXXX⟩`. */
   hiddenCharacters: boolean;
+  /**
+   * The rules in force moved after an agent proposed this change: approving it would undo that
+   * move unseen, so it can only be reverted (and proposed again). Nothing is drawn then.
+   */
+  baseChanged: boolean;
 }
 
 /** The app address that opens one card's held change (the link on its Telegram copy). */

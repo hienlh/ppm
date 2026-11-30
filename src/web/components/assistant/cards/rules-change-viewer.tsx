@@ -4,7 +4,7 @@
  * desktop, a bottom sheet below `md`. Loaded only when such an address is opened
  * (`rules-change-viewer-host.tsx`), so the app's first load does not carry the card code.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "@/lib/icons";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
@@ -22,11 +22,22 @@ function ViewerBody({ cardId }: { cardId: string }) {
   const [loaded, setLoaded] = useState<LoadedRulesChange | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const request = useRef<AbortController | null>(null);
   const load = useCallback(() => {
+    // Only the newest request may answer: a slow one for an earlier card must not land on this one.
+    request.current?.abort();
+    const abort = new AbortController();
+    request.current = abort;
     setError(null);
-    fetchRulesChangeReview(cardId).then(setLoaded).catch((e) => setError(messageOf(e)));
+    fetchRulesChangeReview(cardId, abort.signal)
+      .then((data) => { if (!abort.signal.aborted) setLoaded(data); })
+      .catch((e) => { if (!abort.signal.aborted) setError(messageOf(e)); });
   }, [cardId]);
-  useEffect(() => { setLoaded(null); load(); }, [load]);
+  useEffect(() => {
+    setLoaded(null);
+    load();
+    return () => request.current?.abort();
+  }, [load]);
 
   const onCard = useCallback((card: AssistantCard) => {
     applyAssistantCard(card);

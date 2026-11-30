@@ -15,7 +15,7 @@ const proposed = [...base.split("\n").slice(1), ...Array.from({ length: 45 }, (_
 
 function sources(held: HeldRulesSource, seen: string[] = []): RulesChangeSources {
   return {
-    managerRules: (project) => { seen.push(`project:${project}`); return held; },
+    managerRules: (project, key) => { seen.push(`project:${project}:${key}`); return held; },
     layer: (scope) => { seen.push(`layer:${scope.kind}/${scope.id}`); return held; },
   };
 }
@@ -23,8 +23,8 @@ function sources(held: HeldRulesSource, seen: string[] = []): RulesChangeSources
 describe("reviewRulesChange", () => {
   it("gives every line in file order, uncut, past the 40 lines a card keeps", () => {
     const seen: string[] = [];
-    const review = reviewRulesChange({ projectName: "api", payload: { rulesHash: HASH } }, sources({ base, proposed, hash: HASH }, seen));
-    expect(seen).toEqual(["project:api"]);
+    const review = reviewRulesChange({ projectName: "api", projectKey: "k-api", payload: { rulesHash: HASH } }, sources({ base, proposed, hash: HASH }, seen));
+    expect(seen).toEqual(["project:api:k-api"]);
     expect(review.waiting).toBe(true);
     expect(review.changes?.length).toBe(46);
     expect(review.changes?.[0]).toEqual({ op: "remove", line: "- Rule 0." });
@@ -49,14 +49,30 @@ describe("reviewRulesChange", () => {
     expect(review.hiddenCharacters).toBe(true);
   });
 
-  it("gives the whole proposed file when the change cannot be compared line by line", () => {
-    // An empty file has no rule lines to compare.
-    const review = reviewRulesChange({ projectName: "api", payload: { rulesHash: HASH } }, sources({ base, proposed: "", hash: HASH }));
-    expect(review).toEqual({ waiting: true, changes: null, proposed: "", hiddenCharacters: false });
+  it("gives the whole proposed file, line endings as written, when the change is too large to compare line by line", () => {
+    const before = Array.from({ length: 1500 }, (_, i) => `- old ${i}`).join("\n");
+    const after = Array.from({ length: 1500 }, (_, i) => `- new ${i}`).join("\r\n");
+    const review = reviewRulesChange({ projectName: "api", payload: { rulesHash: HASH } }, sources({ base: before, proposed: after, hash: HASH }));
+    expect(review.waiting).toBe(true);
+    expect(review.changes).toBeNull();
+    expect(review.proposed).toBe(after.replace(/\r\n/g, "\n"));
+    expect(review.hiddenCharacters).toBe(false);
+  });
+
+  it("draws nothing to approve for a file with no rule lines: approving it would remove every rule", () => {
+    for (const proposed of ["", "\n  \n"]) {
+      const review = reviewRulesChange({ projectName: "api", payload: { rulesHash: HASH } }, sources({ base, proposed, hash: HASH }));
+      expect(review).toEqual({ waiting: true, changes: null, proposed: null, hiddenCharacters: false, baseChanged: false });
+    }
+  });
+
+  it("draws nothing to approve when the rules moved after an agent proposed the change: the route would refuse it", () => {
+    const review = reviewRulesChange({ projectName: "api", payload: { rulesHash: HASH } }, sources({ base, proposed, hash: HASH, baseChanged: true }));
+    expect(review).toEqual({ waiting: true, changes: null, proposed: null, hiddenCharacters: false, baseChanged: true });
   });
 
   it("offers nothing once the layer holds another change, or none", () => {
-    const gone = { waiting: false, changes: null, proposed: null, hiddenCharacters: false };
+    const gone = { waiting: false, changes: null, proposed: null, hiddenCharacters: false, baseChanged: false };
     expect(reviewRulesChange({ projectName: "api", payload: { rulesHash: HASH } }, sources({ base, proposed, hash: "d".repeat(64) }))).toEqual(gone);
     expect(reviewRulesChange({ projectName: "api", payload: { rulesHash: HASH } }, sources({ base, proposed: null, hash: null }))).toEqual(gone);
     expect(reviewRulesChange({ projectName: "api", payload: {} }, sources({ base, proposed, hash: HASH }))).toEqual(gone);
