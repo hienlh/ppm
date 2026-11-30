@@ -38,7 +38,8 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
   const [only, setOnly] = useState<OrgRuleScope | null>(null);
   const [selected, setSelected] = useState<OrgRuleScope | null>(request.layer ?? null);
   const [editing, setEditing] = useState<OrgRuleScope | null>(request.layer ?? null);
-  const [sheetFor, setSheetFor] = useState<OrgRuleScope | null>(null);
+  // A card asking for one layer opens its held change at once (the sheet shows only if that layer holds one).
+  const [sheetFor, setSheetFor] = useState<OrgRuleScope | null>(request.layer ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -46,7 +47,7 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
 
   // Asked again (the org chart's button, a card): start from what was asked for.
   const requestKey = `${request.requestedAt ?? ""}|${request.sessionId ?? ""}|${request.project ?? ""}|${request.layer?.kind ?? ""}|${request.layer?.id ?? ""}`;
-  useEffect(() => { setEditing(request.layer ?? null); setSelected(request.layer ?? null); setOnly(null); setError(null); setPage("merged"); }, [requestKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setEditing(request.layer ?? null); setSelected(request.layer ?? null); setOnly(null); setError(null); setPage("merged"); setSheetFor(request.layer ?? null); }, [requestKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const view = merged.data;
   const layers = view?.layers ?? [];

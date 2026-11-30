@@ -194,7 +194,8 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
 
   private async sendAll(cards: AssistantCard[], chats: string[], threads: Array<Map<string, Thread>>, header?: string): Promise<void> {
     // Links first, so every chat's lane gets the header and the cards in order.
-    if (cards.some((c) => c.payload.files?.length)) await this.refreshFileLinkBase();
+    // Files link to their viewer; a held rules change too long for the message links to its card.
+    if (cards.some((c) => c.payload.files?.length || c.kind === "rules_change")) await this.refreshFileLinkBase();
     const links = await Promise.all(cards.map((c) => this.linkFor(c).catch(() => null)));
     // Folder and file paths in a card's text become links into PPM's file browser once checked.
     await Promise.all(cards.map((c) => primeTelegramPathLinks(`${c.title}\n${c.body ?? ""}`)));

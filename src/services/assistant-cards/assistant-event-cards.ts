@@ -76,6 +76,9 @@ type LayerEvent = Extract<ManagerRulesEvent, { type: "rules_layer_changed" | "ru
  */
 function layerEventCard(deps: EventCardsDeps, e: LayerEvent): void {
   if (e.type === "rules_change_withdrawn") {
+    // A decision that named a change no longer held: the sweep that follows every rules event closes
+    // that card after checking its own layer, since a hash alone could name another layer's change.
+    if (e.why === "gone") return;
     const note = e.why === "replaced" ? "Replaced by a newer proposal" : "The rules were edited, so there is nothing left to decide";
     for (const row of deps.openBy("rules_change", "rulesHash", e.hash)) {
       deps.cards.transition(row.id, "resolved", { by: "ppm", channel: "ppm", at: deps.now(), note });

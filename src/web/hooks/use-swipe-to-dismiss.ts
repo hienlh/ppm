@@ -6,15 +6,21 @@ import { useRef, useCallback, useState } from "react";
 
 const DISMISS_THRESHOLD = 80;
 
-/** Nearest scrollable ancestor of `start` (within the sheet) that can actually scroll. */
-function findScrollableParent(start: HTMLElement | null): HTMLElement | null {
+/**
+ * Every scrollable ancestor of `start` that can actually scroll, innermost first. All of them count:
+ * a scroll box inside a scrolled sheet (a long diff in a long card) is at its top while the sheet
+ * below it is not, and only the innermost one used to be asked, so pulling down closed the sheet
+ * instead of scrolling it back.
+ */
+function findScrollableParents(start: HTMLElement | null): HTMLElement[] {
+  const found: HTMLElement[] = [];
   let el = start;
   while (el && el !== document.body) {
     const oy = getComputedStyle(el).overflowY;
-    if ((oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight) return el;
+    if ((oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight) found.push(el);
     el = el.parentElement;
   }
-  return null;
+  return found;
 }
 
 export function useSwipeToDismiss(onDismiss: () => void) {
@@ -22,7 +28,7 @@ export function useSwipeToDismiss(onDismiss: () => void) {
   const startYRef = useRef(0);
   const draggingRef = useRef(false);
   const dragYRef = useRef(0);
-  const scrollElRef = useRef<HTMLElement | null>(null);
+  const scrollElsRef = useRef<HTMLElement[]>([]);
 
   const handleTouchStart = useCallback((e: React.TouchEvent) => {
     // React passes a portal's events up the component tree, not the page: a touch in a sheet
@@ -36,7 +42,7 @@ export function useSwipeToDismiss(onDismiss: () => void) {
     startYRef.current = e.touches[0]!.clientY;
     draggingRef.current = true;
     dragYRef.current = 0;
-    scrollElRef.current = findScrollableParent(e.target as HTMLElement);
+    scrollElsRef.current = findScrollableParents(e.target as HTMLElement);
     setDragY(0);
   }, []);
 
@@ -46,8 +52,7 @@ export function useSwipeToDismiss(onDismiss: () => void) {
     // natively instead of dragging the sheet — otherwise scrolling back up from
     // the bottom would dismiss the sheet instead of scrolling the list.
     const currentY = e.touches[0]!.clientY;
-    const scrollEl = scrollElRef.current;
-    if (scrollEl && scrollEl.scrollTop > 0) {
+    if (scrollElsRef.current.some((el) => el.scrollTop > 0)) {
       // Content is still scrolling — rebase the start so the dismiss drag is only
       // measured from the moment the list reaches the top, not from touch start.
       // Without this, a single long swipe that scrolls to the top would then

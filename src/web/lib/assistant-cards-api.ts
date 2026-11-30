@@ -7,6 +7,7 @@ import { api, ApiError } from "@/lib/api-client";
 import { getDeviceId } from "@/lib/device-id";
 import type { AssistantCard, AssistantCardsPage, AssistantWaiting } from "../../shared/assistant-cards";
 import type { CardVoiceReply } from "@/lib/card-voice-reply";
+import type { RulesChangeReview } from "../../shared/rules-change-review";
 
 export const ASSISTANT_CARD_EVENT = "assistant:card";
 export const ASSISTANT_WAITING_EVENT = "assistant:waiting_changed";
@@ -79,6 +80,10 @@ export function cardRefusal(e: unknown): { error: string; question?: string; car
 /** A held rules change: approve or revert it, naming the change by its hash (the rules route). */
 export const decideRulesChange = (projectName: string, action: "approve" | "revert", hash: string) =>
   api.post<unknown>(`/api/assistant/managers/${encodeURIComponent(projectName)}/rules/decision`, { action, hash });
+
+/** A `rules_change` card and its held change read whole from the layer, for review before Approve. */
+export const fetchRulesChangeReview = (cardId: string, signal?: AbortSignal) =>
+  api.get<{ card: AssistantCard; change: RulesChangeReview }>(`/api/assistant/cards/${encodeURIComponent(cardId)}/rules-change`, { signal });
 
 /** A card from an event's detail, or null when it is not one. */
 export function cardFromEvent(detail: unknown): AssistantCard | null {

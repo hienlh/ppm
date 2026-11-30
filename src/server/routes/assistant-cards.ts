@@ -3,6 +3,8 @@ import { assistantCards } from "../../services/assistant-cards/assistant-cards.s
 import { answerCard, dismissCard, restoreCard, type CardActionResult } from "../../services/assistant-cards/assistant-card-actions.ts";
 import { chooseCardOption, okCard, replyToCard } from "../../services/assistant-cards/card-reply-actions.ts";
 import type { CardActor } from "../../services/assistant-cards/forward-verbatim.ts";
+import { reviewRulesChange } from "../../services/assistant-cards/rules-change-review.ts";
+import { liveRulesChangeSources } from "../../services/assistant-cards/rules-change-review-live.ts";
 import { createLogger } from "../../services/logger.ts";
 import { ok, err } from "../../types/api.ts";
 
@@ -53,6 +55,27 @@ assistantCardRoutes.get("/cards/open", (c) => {
     return c.json(ok({ cards: assistantCards.openCards(project) }));
   } catch (e) {
     return c.json(err((e as Error).message), 500);
+  }
+});
+
+/**
+ * A `rules_change` card's held change, read whole from its layer (`reviewRulesChange`): what the
+ * card and the page its Telegram copy links to show before Approve. Only reads; the decision
+ * routes keep their own checks.
+ */
+assistantCardRoutes.get("/cards/:id/rules-change", (c) => {
+  const id = c.req.param("id");
+  if (!CARD_ID_RE.test(id)) return c.json(err("No such card"), 404);
+  const card = assistantCards.get(id);
+  if (!card || card.kind !== "rules_change") return c.json(err("No such rules change"), 404);
+  try {
+    return c.json(ok({ card, change: reviewRulesChange(card, liveRulesChangeSources) }));
+  } catch (e) {
+    // A project with no manager chat any more (404), the org chart turned off (409): said as it is.
+    const status = (e as { status?: unknown }).status;
+    const known = status === 400 || status === 404 || status === 409 ? status : 500;
+    if (known === 500) log.warn(`rules change of card ${id} not read: ${(e as Error).message}`);
+    return c.json(err((e as Error).message), known);
   }
 });
 

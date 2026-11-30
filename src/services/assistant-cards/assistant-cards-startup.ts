@@ -17,7 +17,8 @@ import { assistantWakeQueue } from "../assistant-wake/assistant-wake-queue.ts";
 import { createCardWakeSource, createLateReplySource } from "../assistant-wake/manager-wake-sources.ts";
 import { createLogger } from "../logger.ts";
 import { assistantCards } from "./assistant-cards.service.ts";
-import { CARD_RETENTION_MS, countSessionCardsSince, findOpenCardsBy, findOpenRequestCard, pruneOldCardRows } from "./assistant-cards-db.ts";
+import { CARD_RETENTION_MS, countSessionCardsSince, findOpenCardsBy, findOpenRequestCard, listOpenCardRows, pruneOldCardRows } from "./assistant-cards-db.ts";
+import { sweepStaleRulesCards } from "./rules-card-sweep.ts";
 import { budgetEventCard, rulesEventCard, type EventCardsDeps } from "./assistant-event-cards.ts";
 import { orgChangeCard } from "./org-change-cards.ts";
 import { orgChangeEvents } from "../org/org-change-events.ts";
@@ -59,6 +60,25 @@ const mainSessionId = (): string | null => {
     return null;
   }
 };
+
+/**
+ * Closes the rules cards whose change their layer no longer holds (`rules-card-sweep.ts`). The live
+ * layer readers are loaded on use: they reach the manager and org rules services, which load after
+ * this module.
+ */
+async function runRulesCardSweep(): Promise<void> {
+  try {
+    const { heldHashFor } = await import("./rules-change-review-live.ts");
+    const closed = sweepStaleRulesCards({
+      openRulesCards: () => listOpenCardRows(["rules_change"]).map((row) => assistantCards.toCard(row)),
+      heldHash: heldHashFor,
+      close: (id, note) => { assistantCards.transition(id, "resolved", { by: "ppm", channel: "ppm", at: assistantClock.now(), note }); },
+    });
+    if (closed > 0) log.info(`${closed} rules card(s) closed: their layer no longer holds the change`);
+  } catch (e) {
+    log.warn(`could not check the open rules cards: ${(e as Error).message}`);
+  }
+}
 
 export function startAssistantCards(): void {
   if (signals) return;
@@ -105,7 +125,11 @@ export function startAssistantCards(): void {
         log.warn(`could not settle the sign-in cards of ${server}: ${(e as Error).message}`);
       }
     }),
-    managerRulesEvents.on((e) => rulesEventCard(eventDeps, e)),
+    managerRulesEvents.on((e) => {
+      rulesEventCard(eventDeps, e);
+      // Whatever path changed a layer, a card whose change it no longer holds goes with it.
+      if (e.type !== "rules_layer_foreign") void runRulesCardSweep();
+    }),
     // An agent an AI created or changed without asking: said after the fact, in PPM and on Telegram.
     orgChangeEvents.on((e) => orgChangeCard(assistantCards, e)),
     assistantBudgetEvents.on((e) => budgetEventCard(eventDeps, e)),
@@ -135,6 +159,8 @@ export function startAssistantCards(): void {
   } catch (e) {
     log.warn(`could not settle the cards a restart left: ${(e as Error).message}`);
   }
+  // A rules card left open by an older PPM whose change its layer no longer holds closes now.
+  void runRulesCardSweep();
   // News a restart left pending goes out on the queue's first tick.
   assistantWakeQueue.start();
   assistantWakeQueue.tick();

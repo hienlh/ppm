@@ -73,10 +73,11 @@ export type ManagerRulesEvent =
     scope: { kind: string; id: string }; hash: string; reason: RulesHeldReason; lines: string[]; diff: RulesChangeLine[] | null; detail?: string; note?: string;
   }
   /**
-   * A held change's card no longer has anything to decide: a newer proposal took its place, or the
-   * user wrote the layer themselves. Closes the layer's open card for that hash.
+   * A held change's card no longer has anything to decide: a newer proposal took its place, the
+   * user wrote the layer themselves, or (`gone`) a decision named a change the layer no longer
+   * holds. Closes the layer's open card for that hash.
    */
-  | { type: "rules_change_withdrawn"; layer: string; hash: string; why: "replaced" | "edited" }
+  | { type: "rules_change_withdrawn"; layer: string; hash: string; why: "replaced" | "edited" | "gone" }
   /** A held change of such a layer was approved or kept out, from any surface: its card is closed. */
   | { type: "rules_layer_decided"; layer: string; action: "approve" | "revert"; hash: string };
 

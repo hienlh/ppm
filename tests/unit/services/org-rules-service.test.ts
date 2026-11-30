@@ -158,6 +158,25 @@ describe("deciding a held change", () => {
     expect(readOrgRulesRow(scope)?.approved).toBe("- base");
   });
 
+  it("says a stale hash is gone, so the card still showing it closes; a decision that went through says it was decided", async () => {
+    const { scope, hash } = held();
+    const seen: Array<{ type: string; hash?: string; why?: string }> = [];
+    const off = managerRulesEvents.on((e) => { if (e.type === "rules_change_withdrawn" || e.type === "rules_layer_decided") seen.push(e as never); });
+    try {
+      const s = service();
+      await failure(s.decideLayer(scope, "revert", "older-change"));
+      await s.decideLayer(scope, "revert", hash);
+      await failure(s.decideLayer(scope, "approve", hash));
+    } finally {
+      off();
+    }
+    expect(seen).toEqual([
+      expect.objectContaining({ type: "rules_change_withdrawn", hash: "older-change", why: "gone" }),
+      expect.objectContaining({ type: "rules_layer_decided", hash, action: "revert" }),
+      expect.objectContaining({ type: "rules_change_withdrawn", hash, why: "gone" }),
+    ]);
+  });
+
   it("refuses to approve a held text that would break a limit", async () => {
     const manager = w.manager();
     const scope = { kind: "reports" as const, id: manager };

@@ -183,14 +183,72 @@ describe("assistant cards", () => {
     expect(ops).toEqual(["remove:−Removed: Never merge to master without the user's OK.", "add:+Added: Keep PRs small."]);
     expect(buttons()).toEqual(["Approve change", "Revert"]);
     await view.unmount();
-    // Not the whole change (or none at all): approved in Settings, never from the card.
-    for (const payload of [{ changes, rulesHash: "h" }, { changes: [], rulesHash: "h" }]) {
-      view = await mount(<AssistantCard card={base({ kind: "rules_change", payload })} />);
-      expect(buttons()).toEqual(["Review in Settings", "Revert"]);
-      expect(view.container.querySelector("[data-rules-incomplete]")).not.toBeNull();
-      await view.unmount();
-      view = null;
-    }
+  });
+
+  describe("a held rules change the card does not hold whole", () => {
+    const hash = "a".repeat(64);
+    const long = Array.from({ length: 45 }, (_, i) => ({ op: (i % 3 ? "add" : "remove") as "add" | "remove", line: `Rule ${i}` }));
+    const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0)); };
+    const answer = (change: unknown) => spies.push(spyOn(api, "get").mockImplementation((async (url: string) => {
+      gets.push(url);
+      if (change instanceof Error) throw change;
+      return { card: base({ kind: "rules_change" }), change };
+    }) as never));
+    let gets: string[] = [];
+    beforeEach(() => { gets = []; });
+
+    it("reads the whole change, shows it scrollable in file order, and approves it on the card", async () => {
+      answer({ waiting: true, changes: long, proposed: null, hiddenCharacters: false });
+      view = await mount(<AssistantCard card={base({ kind: "rules_change", payload: { changes: long.slice(0, 40), rulesHash: hash } })} />);
+      await settle();
+      expect(gets).toEqual(["/api/assistant/cards/11111111-1111-1111-1111-111111111111/rules-change"]);
+      expect(view.container.querySelectorAll("[data-rules-change-full] [data-diff-op]").length).toBe(45);
+      expect(view.container.querySelector("[data-rules-change-full] [data-diff-op]")?.textContent).toBe("−Removed: Rule 0");
+      expect(view.container.querySelector("[data-rules-change-full] pre")?.className).toContain("overflow-auto");
+      expect(buttons()).toEqual(["Approve change", "Revert", "Open in Settings"]);
+      await click([...view.container.querySelectorAll("button")].find((b) => b.textContent === "Approve change")!);
+      expect(posts).toEqual([{ url: "/api/assistant/managers/api/rules/decision", body: { action: "approve", hash } }]);
+    });
+
+    it("approves an org layer's change through that layer, and names the Rules screen", async () => {
+      answer({ waiting: true, changes: long, proposed: null, hiddenCharacters: false });
+      const scope = { kind: "self", id: "agent-1" };
+      view = await mount(<AssistantCard card={base({ kind: "rules_change", payload: { changes: [], rulesHash: hash, rulesScope: scope } })} />);
+      await settle();
+      expect(buttons()).toEqual(["Approve change", "Revert", "Open in Rules"]);
+      await click([...view.container.querySelectorAll("button")].find((b) => b.textContent === "Approve change")!);
+      expect(posts).toEqual([{ url: "/api/org/rules/layer/decision", body: { kind: "self", id: "agent-1", action: "approve", hash } }]);
+    });
+
+    it("shows the whole proposed file when the change cannot be compared line by line, and says so of hidden characters", async () => {
+      answer({ waiting: true, changes: null, proposed: "# Rules\n- A⟨U+200B⟩", hiddenCharacters: true });
+      view = await mount(<AssistantCard card={base({ kind: "rules_change", payload: { changes: [], rulesHash: hash } })} />);
+      await settle();
+      expect(view.container.querySelector("[data-rules-proposed]")?.textContent).toBe("# Rules\n- A⟨U+200B⟩");
+      expect(view.container.querySelector("[data-rules-hidden-characters]")).not.toBeNull();
+      expect(buttons()[0]).toBe("Approve change");
+    });
+
+    it("offers no Approve when the whole change cannot be read or is no longer waiting: it opens the screen instead", async () => {
+      for (const change of [new Error("offline"), { waiting: false, changes: null, proposed: null, hiddenCharacters: false }]) {
+        answer(change);
+        view = await mount(<AssistantCard card={base({ kind: "rules_change", payload: { changes: long.slice(0, 40), rulesHash: hash } })} />);
+        await settle();
+        expect(buttons()).toEqual(["Open in Settings", "Revert"]);
+        expect(view.container.querySelector("[data-rules-change-full]")).toBeNull();
+        expect(view.container.querySelector("[data-rules-incomplete]")?.textContent).toContain(change instanceof Error ? "offline" : "no longer waiting");
+        await view.unmount();
+        view = null;
+        for (const s of spies.splice(1)) s.mockRestore();
+      }
+    });
+
+    it("reads nothing once the card was answered", async () => {
+      answer({ waiting: true, changes: long, proposed: null, hiddenCharacters: false });
+      view = await mount(<AssistantCard card={base({ kind: "rules_change", status: "answered", payload: { changes: long.slice(0, 40), rulesHash: hash } })} />);
+      await settle();
+      expect(gets).toEqual([]);
+    });
   });
 
   it("draws every other kind with its own controls, 26 px tall on a phone like the chip row", async () => {
