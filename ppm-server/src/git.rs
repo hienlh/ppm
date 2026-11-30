@@ -1,5 +1,6 @@
 mod branch;
 mod remote;
+mod stash;
 use crate::{
     api::{self, bad, Failure, Reply},
     Server,
@@ -15,6 +16,11 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/stashes", get(stash::get_list))
+        .route("/api/project/{name}/git/stash", post(stash::change))
+        .route("/api/project/{name}/git/stash/pop", post(stash::change))
+        .route("/api/project/{name}/git/stash/apply", post(stash::change))
+        .route("/api/project/{name}/git/stash/drop", post(stash::change))
         .route(
             "/api/project/{name}/git/branch/create",
             post(branch::change),
@@ -62,6 +68,8 @@ async fn repo(s: Server, name: String, params: &Params) -> Result<PathBuf, Failu
 async fn git(repo: &std::path::Path, args: &[&str]) -> Result<String, Failure> {
     let output = tokio::process::Command::new("git")
         .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .current_dir(repo)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)

@@ -52,6 +52,17 @@ for (const [port, home, file, sql] of [
   assert.deepEqual(await action("tag",{name:"v1"}),[200,{ok:true,data:{tagged:"v1"}}]);
   assert.equal(git("rev-parse","v1"),git("rev-parse","HEAD"));
   console.log("PASS port",port,"branch creation, checkout, merge, delete and tagging");
+  const before=git("status","--porcelain");
+  const saved=(await action("stash",{message:"checkpoint",includeUntracked:true}))[1].data;
+  assert(saved.stashed);
+  assert.equal(saved.stash.message,"checkpoint");
+  assert.equal(saved.stash.branch,"main");
+  assert.deepEqual((await action("stashes"))[1].data,[saved.stash]);
+  assert.equal(git("status","--porcelain"),"?? ignored\n");
+  const restored=await action("stash/pop",{index:0,hash:saved.stash.hash});
+  assert.deepEqual(restored,[200,{ok:true,data:{pop:true,indexRestored:true}}]);
+  assert.equal(git("status","--porcelain"),before);
+  console.log("PASS port",port,"stash pop restores the staged rename and the unstaged edit");
   const origin=root+"/origin.git";
   execFileSync("git",["init","--quiet","--bare",origin]);
   git("remote","add","origin",origin);
