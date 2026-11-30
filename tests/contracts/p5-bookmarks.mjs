@@ -1,7 +1,7 @@
 // Run inside the disposable two-listener namespace with independent, empty data homes.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, writeFileSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -44,4 +44,10 @@ await compare(base+"/u:turn-0002","PUT",{label:"Other"},true,normalize);
 await compare(base+"/turn-0001","PUT",{label:"Renamed"},true,normalize);
 await compare(base+"/turn-0001","DELETE",undefined,true,normalize);
 await compare(base+"/u:turn-0002","DELETE",undefined,true,normalize);
+const effort="/api/project/fixture/chat/providers/claude/effort-status";
+await compare(effort);
+mkdirSync(join(dir,".claude"));
+writeFileSync(join(dir,".claude/settings.json"),JSON.stringify({env:{CLAUDE_CODE_EFFORT_LEVEL:"med"},maxEffortLevel:"low",modelSettings:{"claude-haiku-4-5":{maxEffortLevel:"high"}}}));
+await compare(effort+"?model=claude-haiku-4-5-20251001");
+await compare(effort+"?model=unmatched");
 assert.deepEqual(failures,[]);
