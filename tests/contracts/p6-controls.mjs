@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
 import {mkdtempSync,readFileSync,existsSync} from "node:fs";
+let footer,turnUsage;
 for(const [port,home,file,sql] of [
   [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
   [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"]]){
@@ -23,7 +24,7 @@ for(const [port,home,file,sql] of [
           const f=JSON.parse(e.data);seen[i].push(f);
           if(f.type==="session_migrated") thread=f.newSessionId;
           const send=(type,values)=>ws.send(JSON.stringify({type,...values}));
-          if(f.type==="session_state" && ++ready===2)sockets[0].send(JSON.stringify({type:"message",content:scenario==="allow"||scenario==="decline"?"approval fixture":scenario+" fixture",permissionMode:"default",clientMessageId:crypto.randomUUID()}));
+          if(f.type==="session_state" && ++ready===2)sockets[0].send(JSON.stringify({type:"message",content:scenario==="allow"||scenario==="decline"?"approval fixture":scenario+" fixture",permissionMode:"default",model:"fixture",clientMessageId:crypto.randomUUID()}));
           if(f.type==="approval_request"){
             approvals.push(f.requestId);
             if(approvals.length===2)send("approval_response",{requestId:f.requestId,approved:scenario==="allow"});
@@ -72,6 +73,11 @@ for(const [port,home,file,sql] of [
       if(scenario==="allow")assert.equal(readFileSync(root+"/fixture-marker","utf8"),"x");
     }
     if(scenario==="routing"){
+      const response=await fetch("http://127.0.0.1:"+port+"/api/project/controls/chat/usage?providerId=codex&refresh=1",{headers:{Authorization:"Bearer "+token}});
+      const {data}=await response.json();assert.equal(data.fiveHour,0.25);assert.equal(data.sevenDay,0.5);
+      const usage=seen.flat().find(f=>f.type==="done")?.usage;
+      assert.equal(usage.inputTokens,40);assert.equal(usage.cacheReadTokens,60);
+      if(port===8291){footer=data;turnUsage=usage;}else{assert.deepEqual(data,footer);assert.deepEqual(usage,turnUsage);console.log("PASS paired populated Codex footer and turn usage");}
       const frames=seen.flat();assert(!frames.some(f=>f.content==="foreign-thread"&&!f.parentToolUseId));
       assert(frames.some(f=>f.type==="status_update" && f.phase==="retrying"));
       assert(frames.some(f=>f.type==="tool_use" && f.tool==="Agent"));

@@ -1,3 +1,4 @@
+mod codex_usage;
 mod codex_events;
 mod rollout;
 pub mod codex_catalog;

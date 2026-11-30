@@ -380,6 +380,7 @@ impl Turn {
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut pending=HashMap::new();
+        let mut usage=None;
         loop {
             tokio::select!{
                 command=rx.recv()=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
@@ -412,10 +413,13 @@ impl Turn {
                     }
 
                     match method{
+                        "thread/tokenUsage/updated"=>{usage=super::codex_usage::turn(p,msg["model"].as_str().or(response["model"].as_str()).unwrap_or(""));}
                         "item/started"|"item/completed"=>if let Some(ev)=super::codex_events::item_event(method,&p["item"]){self.emit(ev);},
                         "item/agentMessage/delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
                         "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.emit(json!({"type":"error","message":err}));}
-                            self.emit(json!({"type":"done","sessionId":canonical,"resultSubtype":"success"}));break;}
+                            let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
+                            if let Some(value)=usage.take(){done["usage"]=value;}
+                            self.emit(done);break;}
                         "error" if p["willRetry"]==true=>self.emit(json!({"type":"status_update","phase":"retrying","message":p["error"]["message"]})),
                         "" if f.get("error").is_some()=>self.emit(json!({"type":"error","message":f["error"]["message"]})),_=>{}
                     }

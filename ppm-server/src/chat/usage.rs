@@ -13,6 +13,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Clone, Default)]
 pub struct Usage {
+    codex: Arc<Mutex<Value>>,
     cost: Arc<Mutex<f64>>,
     cached: Arc<Mutex<Value>>,
     refresh: Arc<AsyncMutex<()>>,
@@ -92,6 +93,22 @@ async fn read(
     Query(q): Query<HashMap<String, String>>,
 ) -> api::Reply {
     api::db(s.clone(), move |db| api::project_path(db, &project)).await?;
+    if q.get("providerId").is_some_and(|v| v == "codex") {
+        let forced = q.get("refresh").is_some_and(|v| !v.is_empty());
+        let _guard = s.usage.refresh.lock().await;
+        if forced || s.usage.codex.lock().unwrap().is_null() {
+            let cwd = s.home.join("one-shot");
+            std::fs::create_dir_all(&cwd).map_err(|e| api::bad(&e.to_string()))?;
+            if let Ok(mut cli) = crate::codex::Client::open(&cwd).await {
+                if let Ok(result) = cli.request("account/rateLimits/read", json!({})).await {
+                    *s.usage.codex.lock().unwrap() = super::codex_usage::quota(&result);
+                }
+                cli.close().await;
+            }
+        }
+        let value = s.usage.codex.lock().unwrap().clone();
+        return Ok(api::ok(if value.is_object() { value } else { json!({}) }));
+    }
     if q.get("providerId").is_some_and(|v| v != "claude") {
         return Ok(api::ok(json!({})));
     }

@@ -6,6 +6,8 @@ assert os.environ["CODEX_HOME"] == "/scratch/codex"
 thread = None
 turn = None
 scenario = None
+limits = {"primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":1700000000},
+          "secondary":{"usedPercent":50,"windowDurationMins":10080,"resetsAt":1700000000000},"planType":"plus"}
 def emit(frame):
     print(json.dumps(frame),flush=True)
 def notice(method,params):
@@ -56,6 +58,8 @@ for line in sys.stdin:
         elif scenario.endswith("routing fixture"):
             emit({"method":"item/agentMessage/delta","params":{"threadId":str(uuid.uuid4()),"itemId":"foreign","turnId":turn,"delta":"foreign-thread"}})
             notice("error",{"willRetry":True,"error":{"message":"Retry fixture"}})
+            notice("account/rateLimits/updated",{"rateLimits":limits})
+            notice("thread/tokenUsage/updated",{"tokenUsage":{"last":{"inputTokens":100,"cachedInputTokens":60,"outputTokens":3},"modelContextWindow":1000}})
             child=str(uuid.uuid4())
             for m,k in [("item/started","started"),("item/completed","completed")]:
                 notice(m,{"item":{"type":"subAgentActivity","id":k,"agentThreadId":child,"agentPath":"/root/fixture","kind":k},"turnId":turn})
@@ -72,6 +76,7 @@ for line in sys.stdin:
         assert p["turnId"]==turn
         reply({})
         notice("turn/completed",{"turn":{"id":turn,"status":"interrupted","items":[]}})
+    elif method=="account/rateLimits/read":reply({"rateLimits":limits})
     elif method=="skills/list":reply({"data":[]})
     elif method=="account/read":reply({"account":None,"requiresOpenaiAuth":False})
     else:reply({})
