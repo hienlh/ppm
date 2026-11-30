@@ -185,6 +185,16 @@ for (const [port,home,dbFile,sql] of [
   const osPath=join(root+"-moved","desktop résumé.txt");
   assert.deepEqual(await api("/api/fs/write","PUT",{path:osPath,content:"sample"}),[200,{ok:true,data:true}]);
   assert.deepEqual(await api("/api/fs/read?path="+encodeURIComponent(osPath)),[200,{ok:true,data:{content:"sample",path:osPath}}]);
+  const uploadPath = join(root + "-moved", "new-folder/upload.bin");
+  const putBytes = (overwrite, bytes) => fetch(base + "/api/fs/upload?path=" + encodeURIComponent(uploadPath) + "&overwrite=" + overwrite, {method:"PUT", headers, body:Uint8Array.from(bytes)});
+  const firstUpload = await putBytes(0, [0, 255, 1]);
+  assert.equal(firstUpload.status, 201);
+  assert.deepEqual(await firstUpload.json(), {ok:true,data:{path:uploadPath,size:3}});
+  assert.equal((await putBytes(0, [42])).status, 409);
+  assert.deepEqual([...readFileSync(uploadPath)], [0, 255, 1]);
+  assert.equal((await putBytes(1, [42])).status, 201);
+  assert.deepEqual([...readFileSync(uploadPath)], [42]);
+  console.log("PASS port", port, "raw binary upload creates parents, preserves colliding file, and overwrites on request");
   const folder=join(root+"-moved","os-ops");
   assert.deepEqual(await api("/api/fs/mkdir","POST",{path:folder,gitInit:false}),[201,{ok:true,data:{path:folder,gitInitialized:false}}]);
   const a=join(folder,"a"); const b=join(folder,"b"); const c=join(folder,"c");

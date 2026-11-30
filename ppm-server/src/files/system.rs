@@ -66,6 +66,7 @@ pub(super) fn routes() -> Router<Server> {
         .merge(mutate::routes())
         .route("/api/fs/read", get(read))
         .route("/api/fs/write", put(write))
+        .route("/api/fs/upload", put(upload))
         .route("/api/fs/raw", get(raw))
         .route("/api/fs/download/token", post(token))
 }
@@ -170,6 +171,77 @@ async fn write(State(s): State<Server>, Json(v): Json<Value>) -> Response {
     })
     .await
     .unwrap_or_else(failure)
+}
+async fn upload(
+    State(s): State<Server>,
+    Query(q): Query<Params>,
+    body: axum::body::Body,
+) -> Response {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let input = match query_path(&q) {
+        Ok(path) => path,
+        Err(e) => return e.into_response(),
+    };
+    let overwrite = q.get("overwrite").is_some_and(|v| v == "1");
+    let stage = with_path(s, input, move |root, path| {
+        let name = path.to_string_lossy();
+        let (dir, leaf) = root.parent(&name, true)?;
+        let target = descriptor_path(&dir).join(leaf);
+        match root.entry(&name) {
+            Ok((_, _, m)) if m.is_dir() => return Err(bad(format!("{name} is a directory"))),
+            Ok(_) if !overwrite => {
+                return Err(Failure(
+                    StatusCode::CONFLICT,
+                    format!("Already exists: {name}"),
+                ))
+            }
+            Err(e) if e.0 != StatusCode::NOT_FOUND => return Err(e),
+            _ => {}
+        }
+        let tmp = tempfile::NamedTempFile::new_in(descriptor_path(&dir))
+            .map_err(|e| bad(e.to_string()))?;
+        Ok((dir, target, path.to_owned(), tmp))
+    })
+    .await;
+    let (_dir, target, path, temp) = match stage {
+        Ok(stage) => stage,
+        Err(e) => return failure(e),
+    };
+    let (file, temp_path) = temp.into_parts();
+    let mut file = tokio::fs::File::from_std(file);
+    let mut size = 0u64;
+    let mut stream = body.into_data_stream();
+    while let Some(frame) = stream.next().await {
+        let bytes = match frame {
+            Ok(bytes) => bytes,
+            Err(e) => return failure(bad(e.to_string())),
+        };
+        if let Err(e) = file.write_all(&bytes).await {
+            return failure(bad(e.to_string()));
+        }
+        size += bytes.len() as u64;
+    }
+    if let Err(e) = file.flush().await {
+        return failure(bad(e.to_string()));
+    }
+    let result = if overwrite {
+        temp_path.persist(target)
+    } else {
+        temp_path.persist_noclobber(target)
+    };
+    match result {
+        Ok(()) => (
+            StatusCode::CREATED,
+            api::ok(json!({"path":path,"size":size})),
+        )
+            .into_response(),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => failure(Failure(
+            StatusCode::CONFLICT,
+            format!("Already exists: {}", path.display()),
+        )),
+        Err(e) => failure(bad(e.error.to_string())),
+    }
 }
 async fn token(State(s): State<Server>, Json(v): Json<Value>) -> Response {
     let Some(path) = v["path"].as_str().filter(|p| !p.is_empty()) else {

@@ -167,7 +167,7 @@ impl Project {
         }
         Ok((dir, path, m))
     }
-    fn parent(&self, name: &str, create: bool) -> Result<(File, OsString)> {
+    pub(super) fn parent(&self, name: &str, create: bool) -> Result<(File, OsString)> {
         let p = self.relative(name)?;
         let leaf = p.file_name().ok_or_else(|| forbidden(name))?.to_owned();
         let mut dir = self.root.try_clone().map_err(|e| io_error(e, name))?;
