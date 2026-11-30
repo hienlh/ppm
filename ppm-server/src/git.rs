@@ -3,6 +3,7 @@ mod blob;
 mod branch;
 mod draft;
 mod hunks;
+mod operation;
 mod refs;
 mod remote;
 mod stash;
@@ -21,6 +22,15 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route(
+            "/api/project/{name}/git/operation/abort",
+            post(operation::change),
+        )
+        .route(
+            "/api/project/{name}/git/operation/continue",
+            post(operation::change),
+        )
+        .route("/api/project/{name}/git/commit/undo", post(draft::undo))
         .route("/api/projects/git/clone", post(remote::clone_project))
         .route("/api/project/{name}/git/branch-diff", get(branch::compare))
         .route("/api/project/{name}/git/graph", get(refs::graph))

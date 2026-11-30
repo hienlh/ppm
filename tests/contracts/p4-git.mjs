@@ -108,6 +108,12 @@ for (const [port, home, file, sql] of [
   assert.equal(committed.hash,git("rev-parse","HEAD").trim());
   assert.deepEqual((await request(draftPath))[1].data,{message:"",updatedAt:null});
   console.log("PASS port",port,"persisted commit draft clears after a successful commit");
+  const undone=await action("commit/undo",{hash:committed.hash});
+  assert.equal(undone[0],200);assert.equal(undone[1].data.draft.message,draft.message);
+  assert.equal(git("rev-parse","HEAD").trim(),baseHash);
+  committed.hash=(await action("commit",{message:draft.message}))[1].data.hash;
+  assert.equal((await action("operation/abort",{}))[0],409);
+  console.log("PASS port",port,"undo keeps the staged change and restores the draft");
   const review=(await request(base+"branch-diff?base=v1&head=main&repo="+encodeURIComponent(repo)))[1].data;
   assert.equal(review.mergeBase,baseHash);assert.equal(review.headCommit,committed.hash);
   assert.equal(review.files[0].oldPath,"tracked");assert.equal(review.files[0].path,"renamed");
