@@ -126,7 +126,9 @@ async fn read(
 ) -> api::Reply {
     api::db(s.clone(),move|db|{
         let path=api::project_path(db,&project)?;
-        let all=transcript(&s,&path,&id)?;let total=all.len();
+        use rusqlite::OptionalExtension;
+        let thread:Option<String>=db.query_row("SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE s.project=?1 AND (c.id=?2 OR c.thread_id=?2)",rusqlite::params![project,id],|r|r.get(0)).optional()?.flatten();
+        let all=if thread.is_some() || q.get("providerId").is_some_and(|v|v=="codex"){super::rollout::read(&s,&path,thread.as_deref().unwrap_or(&id))?}else{transcript(&s,&path,&id)?};let total=all.len();
         let index=|name:&str|q.get(name)?.parse::<f64>().ok().filter(|n|n.is_finite()).map(|n|n.max(0.0) as usize);
         let (mut start,mut end)=(0,total);
         if let Some(from)=index("from").filter(|n|*n<total||total==0){start=from.min(total);}

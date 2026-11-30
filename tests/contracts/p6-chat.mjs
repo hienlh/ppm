@@ -55,7 +55,11 @@ for(const [port,home,file,sql] of [
   for(const suffix of ["/chat/providers/codex/models","/chat/slash-items?providerId=codex&sessionId="+session,"/chat/sessions/"+session+"/messages?providerId=codex","/chat/usage?providerId=codex"]){
     const response=await fetch("http://127.0.0.1:"+port+"/api/project/codex-fixture"+suffix,{headers:{Authorization:"Bearer "+token}});
     const body=await response.json();
-    if(suffix.includes("/messages"))continue;
+    if(suffix.includes("/messages")){
+      assert.equal(body.data.total,4);
+      assert.deepEqual(body.data.messages.map(m=>[m.role,m.content]),[["user","Say fixture hello"],["assistant","loopback Codex fixture"],["user","Say fixture hello"],["assistant","loopback Codex fixture"]]);
+      for(const m of body.data.messages){assert(m.turnId);assert(m.timestamp);delete m.timestamp;delete m.turnId;}
+    }
     assert.equal(response.status,200);
     const key=suffix.replace(session,"SESSION");
     if(port===8291)catalogs.set(key,body.data);

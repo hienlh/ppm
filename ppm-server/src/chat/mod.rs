@@ -1,3 +1,4 @@
+mod rollout;
 pub mod codex_catalog;
 mod recovery;
 mod definitions;
