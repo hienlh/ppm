@@ -44,6 +44,15 @@ for (const [port, home, file, sql] of [
   writeFileSync(repo + "/ignored","ignore me");
   const status=(await action("status"))[1].data;
   assert.deepEqual(status,{current:"main",ahead:0,behind:0,tracking:null,staged:[{path:"renamed",oldPath:"tracked",status:"R"}],unstaged:[{path:"renamed",status:"M"}],untracked:[".gitignore"]});
+  const origin=root+"/origin.git";
+  execFileSync("git",["init","--quiet","--bare",origin]);
+  git("remote","add","origin",origin);
+  assert.deepEqual(await action("publish",{}),[200,{ok:true,data:{remote:"origin",branch:"main"}}]);
+  assert.deepEqual(await action("fetch",{prune:true}),[200,{ok:true,data:{fetched:true}}]);
+  assert.deepEqual(await action("push",{remote:"origin",branch:"main"}),[200,{ok:true,data:{pushed:true}}]);
+  assert.deepEqual(await action("pull",{}),[200,{ok:true,data:{pulled:true}}]);
+  assert.equal(execFileSync("git",["--git-dir",origin,"rev-parse","main"],{encoding:"utf8"}),git("rev-parse","HEAD"));
+  console.log("PASS port",port,"publish, fetch, push and pull against private bare fixture");
   git("worktree","add","--quiet","--detach",root + "/linked");
   const trees=(await action("worktrees"))[1].data;
   assert.equal(trees.length,2);
