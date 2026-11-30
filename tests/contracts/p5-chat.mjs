@@ -29,13 +29,14 @@ for (const [port, home, file, sql] of [
   assert.equal(status,201);
   id=body.data.id; writeFileSync(record,id);
   }
-  for(const now of restarting?[]:[false,true]){
+  for(const variant of restarting?[]:(port===8291?["queue","now","change-mode"]:["queue","now"])){
+    const now=variant!=="queue";
     const [,other]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Queued follow-up"});
     const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/review/chat/"+other.data.id+"?providerId=claude&token="+encodeURIComponent(token));
     await new Promise((resolve,reject)=>{
       const frames=[]; let sent=false;
       const timer=setTimeout(()=>reject(Error("Claude queue timeout "+port+" "+frames.map(x=>x.type).join(","))),20000);
-      const send=(content,following=false)=>ws.send(JSON.stringify({type:"message",content,queued:following,sendNow:following&&now,permissionMode:"default",clientMessageId:crypto.randomUUID()}));
+      const send=(content,following=false)=>ws.send(JSON.stringify({type:"message",content,queued:following,sendNow:following&&now,permissionMode:following && variant==="change-mode"?"plan":"default",clientMessageId:crypto.randomUUID()}));
       ws.onmessage=e=>{
         const f=JSON.parse(e.data);frames.push(f);
         if(f.type==="session_state")send("slow fixture answer");
@@ -44,6 +45,12 @@ for (const [port, home, file, sql] of [
           try{
             assert(frames.some(x=>x.type==="queue_state" && x.queue.some(y=>y.content==="queued followup")));
             assert(!frames.some(f=>f.type==="error"||f.type==="turn_stop"));
+            if(now){
+              const queuedAt=frames.findIndex(f=>f.type==="queue_state" && f.queue.length);
+              const clearAt=frames.findIndex((f,i)=>i>queuedAt && f.type==="queue_state" && !f.queue.length);
+              assert(clearAt>frames.findIndex(f=>f.type==="done"),"steered message must stay queued while the interrupted turn is running");
+            }
+            if(now) assert.equal(frames.find(f=>f.type==="done").resultSubtype,"error_during_execution");
             const first=frames.slice(0,frames.findIndex(x=>x.type==="done")).filter(x=>x.type==="text").map(x=>x.content).join("");
             assert.equal(first.includes("eight, done."),!now,"Send now must interrupt the slow answer, plain send must finish it");
             const after=frames.slice(frames.findIndex(x=>x.type==="done")+1);
@@ -61,6 +68,7 @@ for (const [port, home, file, sql] of [
           reopen.onmessage=e=>{const f=JSON.parse(e.data);if(f.type==="session_state"){clearTimeout(timeout);resolve(f);}};
         });
         assert.equal(state.turnStop,null);
+        if(variant==="change-mode") assert.equal(state.permissionMode,"plan");
       }finally{reopen.close();}
     }
     console.log("PASS port",port,now?"Claude explicit Send now delivers the follow-up":"Claude plain send runs after the active turn");

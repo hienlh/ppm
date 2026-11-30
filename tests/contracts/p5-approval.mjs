@@ -50,12 +50,33 @@ for (const [port, home, file, sql] of [
             requestId=f.requestId;
             if(cards.size===2)observer.send(JSON.stringify({type:"approval_response",requestId,approved}));
           }
+          if(index===0 && !approved && f.type==="tool_result") assert.equal(f.isError,true);
           if(index===0 && f.type==="done"){clearTimeout(timer);resolve();}
         };
         socket.onerror=()=>{clearTimeout(timer);reject(new Error("socket failed"))};
       }
     }).finally(()=>{ws.close();observer.close()});
     assert.equal(cards.size,mode===undefined||mode==="bypassPermissions"?0:2,frames.join(","));
+    if(mode==="default" && !approved){
+      const second=new WebSocket(url);
+      let asked=false;
+      try{
+        await new Promise((resolve,reject)=>{
+          const timer=setTimeout(()=>reject(Error("no completion after reconnect")),20000);
+          second.onmessage=e=>{
+            const f=JSON.parse(e.data);
+            if(f.type==="session_state"){
+              assert.equal(f.permissionMode,"default");
+              second.send(JSON.stringify({type:"message",content:"RUN: printf x >> reopen",clientMessageId:crypto.randomUUID()}));
+            }
+            if(f.type==="approval_request"){asked=true;second.send(JSON.stringify({type:"approval_response",requestId:f.requestId,approved:false}));}
+            if(f.type==="done"){clearTimeout(timer);resolve();}
+          };
+        });
+      }finally{second.close();}
+      assert(asked,"omitting the mode must preserve Ask on reconnect");
+      console.log("PASS port",port,"reconnect restores Ask and the next tool requires approval");
+    }
     const file=Bun.file(root+"/"+marker);
     if(approved && mode!=="plan")assert.equal(await file.text(),"x");
     else assert.equal(await file.exists(),false);
@@ -82,9 +103,37 @@ for (const [port, home, file, sql] of [
     assert(frames.slice(0,frames.indexOf(done)).filter(f=>f.type==="text").map(f=>f.content).join("").includes("FOLLOW-UP RECEIVED"),"the model must read the queued message before the first done");
     const notification=await waitFor(f=>f.type==="subagent_status" && f.status==="completed");
     assert(frames.indexOf(notification)>frames.indexOf(done));
+    await waitFor(f=>frames.indexOf(f)>frames.indexOf(notification) && f.type==="text" && f.content);
+    await waitFor(f=>frames.indexOf(f)>frames.indexOf(notification) && f.type==="done");
     assert.equal(await Bun.file(root+"/sleep.finished").text(),"completed");
     assert(!frames.some(f=>f.type==="error"||f.type==="turn_stop"));
     console.log("PASS port",port,"Send now backgrounds live Bash, succeeds, and receives its completion");
   }finally{ws.close();}
+
+  if(port===8291){
+    const [,session]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Switch to Ask"});
+    const client=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/review/chat/"+session.data.id+"?providerId=claude&token="+encodeURIComponent(token));
+    const events=[];
+    client.onmessage=e=>events.push(JSON.parse(e.data));
+    const wait=async predicate=>{
+      for(let n=0;n<200;n++){const frame=events.find(predicate);if(frame)return frame;await Bun.sleep(50);}
+      throw Error("Permission change timeout: "+events.map(f=>f.type).join(","));
+    };
+    const send=(content,permissionMode,now=false)=>client.send(JSON.stringify({type:"message",content,permissionMode,queued:now,sendNow:now,clientMessageId:crypto.randomUUID()}));
+    try{
+      await wait(f=>f.type==="session_state");
+      send("RUN: sleep 8 && printf x > should-not-finish","bypassPermissions");
+      await wait(f=>f.type==="tool_use" && f.tool==="Bash");
+      await Bun.sleep(1000);
+      send("RUN: printf x > should-ask","default",true);
+      await wait(f=>f.type==="tool_result" && f.isError===true);
+      const approval=await wait(f=>f.type==="approval_request");
+      client.send(JSON.stringify({type:"approval_response",requestId:approval.requestId,approved:false}));
+      await wait(f=>f.type==="done" && f.resultSubtype==="success");
+      assert(!await Bun.file(root+"/should-not-finish").exists());
+      assert(!await Bun.file(root+"/should-ask").exists());
+      console.log("PASS Rust Send now interrupts Bash, marks its result as an error, and asks in the new mode");
+    }finally{client.close();}
+  }
 
 }
