@@ -2,6 +2,7 @@ mod blame;
 mod blob;
 mod branch;
 mod changes;
+mod discard;
 mod draft;
 mod hunks;
 mod operation;
@@ -23,6 +24,13 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/discards", get(discard::list))
+        .route("/api/project/{name}/git/discard", post(discard::discard))
+        .route(
+            "/api/project/{name}/git/discard-hunks",
+            post(discard::discard),
+        )
+        .route("/api/project/{name}/git/discard/undo", post(discard::undo))
         .route("/api/project/{name}/git/file-diff", get(blob::file_diff))
         .merge(changes::routes())
         .route(

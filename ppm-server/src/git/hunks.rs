@@ -210,7 +210,12 @@ fn span(start: i64, count: i64) -> String {
         format!("{start},{count}")
     }
 }
-fn patch(diff: &Diff, requested: &[Value], reverse: bool) -> Result<Vec<u8>, Failure> {
+fn patch(
+    diff: &Diff,
+    requested: &[Value],
+    reverse: bool,
+    refuse_moved: bool,
+) -> Result<Vec<u8>, Failure> {
     if diff.binary {
         return Err(fail(
             "A binary file cannot be staged by hunk — stage the whole file.",
@@ -231,6 +236,9 @@ fn patch(diff: &Diff, requested: &[Value], reverse: bool) -> Result<Vec<u8>, Fai
             .collect::<Vec<_>>();
         let hint = request["hunk"].as_u64().map(|v| v as usize);
         let at=hint.filter(|v|candidates.contains(v)).or_else(||candidates.first().copied()).ok_or_else(||fail("The file changed since these hunks were listed, so this selection no longer describes it. Reload and try again."))?;
+        if refuse_moved && Some(at) != hint {
+            return Err(fail("This change moved in the file since it was listed, and the same edit can appear more than once. Reload and pick it again."));
+        }
         let lines = request["lines"].as_array();
         if let Some(lines) = lines {
             for n in lines {
@@ -352,29 +360,8 @@ pub(super) async fn apply(
         }
         let reverse = uri.path().ends_with("/unstage-hunks");
         let diff = read(&path, file, reverse).await?;
-        let bytes = patch(&diff, hunks, reverse)?;
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.current_dir(&path).args(["apply", "--cached"]);
-        if reverse {
-            cmd.arg("--reverse");
-        }
-        let mut child = cmd
-            .arg("-")
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| fail(e.to_string()))?;
-        let mut stdin = child.stdin.take().unwrap();
-        let (write, output) = tokio::join!(
-            async move { stdin.write_all(&bytes).await },
-            child.wait_with_output()
-        );
-        let output = output.map_err(|e| fail(e.to_string()))?;
-        if !output.status.success() {
-            return Err(fail(String::from_utf8_lossy(&output.stderr).trim()));
-        }
-        write.map_err(|e| fail(e.to_string()))?;
+        let bytes = patch(&diff, hunks, reverse, false)?;
+        apply_bytes(&path, &bytes, true, reverse).await?;
         Ok(api::ok(if reverse {
             json!({"unstaged":file})
         } else {
@@ -443,4 +430,69 @@ pub(super) async fn side(
     v["added"] = json!(added);
     v["removed"] = json!(removed);
     Ok(v)
+}
+
+pub(super) async fn apply_bytes(
+    path: &Dir,
+    bytes: &[u8],
+    cached: bool,
+    reverse: bool,
+) -> Result<(), Failure> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(path).arg("apply");
+    if cached {
+        cmd.arg("--cached");
+    }
+    if reverse {
+        cmd.arg("--reverse");
+    }
+    let mut child = cmd
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| fail(e.to_string()))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let (write, output) = tokio::join!(
+        async move { stdin.write_all(bytes).await },
+        child.wait_with_output()
+    );
+    let output = output.map_err(|e| fail(e.to_string()))?;
+    if !output.status.success() {
+        return Err(fail(String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    write.map_err(|e| fail(e.to_string()))?;
+    Ok(())
+}
+
+pub(super) async fn discard_patch(
+    path: &Dir,
+    file: &str,
+    b: &Value,
+) -> Result<(Vec<u8>, Value), Failure> {
+    let hunks = b["hunks"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| bad("Missing: hunks"))?;
+    if hunks
+        .iter()
+        .any(|r| r["id"].as_str().is_none_or(str::is_empty))
+    {
+        return Err(bad("Each hunk needs the id it was listed with"));
+    }
+    let bytes = patch(&read(path, file, false).await?, hunks, true, true)?;
+    let data = parse(&bytes)
+        .hunks
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let mut v = h.display();
+            v["index"] = json!(i);
+            v["added"] = json!(h.lines.iter().filter(|l| l.kind == b'+').count());
+            v["removed"] = json!(h.lines.iter().filter(|l| l.kind == b'-').count());
+            v
+        })
+        .collect::<Vec<_>>();
+    Ok((bytes, json!(data)))
 }

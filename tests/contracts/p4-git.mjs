@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port, home, file, sql] of [
@@ -67,6 +67,23 @@ for (const [port, home, file, sql] of [
   assert.equal((await action("unstage-hunks",{path:"tracked",hunks:[{hunk:0,id:hunk.id}]}))[0],200);
   assert.equal(git("show",":tracked"),"one\n");
   console.log("PASS port",port,"fingerprinted hunk stage and unstage preserve index bytes");
+  for (const [route, payload] of [
+    ["discard-hunks", {path:"tracked", hunks:[{hunk:0,id:hunk.id}]}],
+    ["discard", {files:["tracked"]}],
+  ]) {
+    const [status, result] = await action(route,payload);
+    assert.equal(status,200,JSON.stringify(result));
+    const id = result.data.undo.id;
+    assert.equal(readFileSync(repo+"/tracked","utf8"),"one\n");
+    assert((await action("discards"))[1].data.some(item => item.id === id));
+    writeFileSync(repo+"/tracked","later edit\n");
+    assert.equal((await action("discard/undo",{id}))[0],409);
+    assert.equal(readFileSync(repo+"/tracked","utf8"),"later edit\n");
+    writeFileSync(repo+"/tracked","one\n");
+    assert.equal((await action("discard/undo",{id}))[0],200);
+    assert.equal(readFileSync(repo+"/tracked","utf8"),"two\n");
+    console.log("PASS port",port,route,"undo restores bytes and refuses a later edit");
+  }
   git("mv", "tracked", "renamed");
   writeFileSync(repo + "/.gitignore","ignored\n");
   writeFileSync(repo + "/ignored","ignore me");

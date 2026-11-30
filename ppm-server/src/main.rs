@@ -16,6 +16,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 #[derive(Clone)]
 pub struct Server {
     protected: std::sync::Arc<protected::Protected>,
+    discards:std::sync::Arc<tokio::sync::Mutex<()>>,
     db_id: (u64,u64),
     terminals:terminal::Sessions,
     players:files::media::Players,
@@ -65,6 +66,7 @@ async fn main() -> storage::Result<()> {
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let state = Server {
         protected,
+        discards:Default::default(),
         db_id:(m.dev(),m.ino()),
         terminals:Default::default(),
         players:Default::default(),
