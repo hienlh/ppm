@@ -91,6 +91,7 @@ pub(super) async fn read(
         };
         let mut counts=json!({"project":0,"global":0,"archived":0});
         let (mut total,mut vectors)=(0i64,0i64);
+        super::index::reconcile(&root).map_err(unavailable)?;
         let index=root.join("index.db");
         if index.try_exists().map_err(unavailable)? {
             let index=Connection::open_with_flags(index,OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(unavailable)?;

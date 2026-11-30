@@ -1,5 +1,6 @@
 mod embedding;
 mod status;
+mod index;
 pub mod install;
 use crate::{api, chat::prepare, Server};
 use axum::{body::Bytes, extract::State, routing::put, Router};

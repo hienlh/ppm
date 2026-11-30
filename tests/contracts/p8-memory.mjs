@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync,writeFileSync,readFileSync,existsSync } from "node:fs";
+import { mkdirSync,writeFileSync,readFileSync,existsSync,unlinkSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port, home, file, query] of [
@@ -44,6 +44,23 @@ for (const [port, home, file, query] of [
         reason:"No embedding source is set; search uses full text only",vectors:0,total:0,running:false,
         install:{state:"not-installed"}});
     console.log("PASS fresh memory status and public embedding metadata",port);
+    if(port===8303){
+        const dir=home+"/memory/global";
+        mkdirSync(dir,{recursive:true});
+        writeFileSync(dir+"/fixture.md","---\nname: Fixture\n---\nsearchable marker\n");
+        const view=async()=>(await request("memory/status","GET"))[1].data;
+        assert.deepEqual((await view()).counts,{project:0,global:1,archived:0});
+        const index=new Database(home+"/memory/index.db",{readonly:true});
+        assert.equal(index.query("SELECT count(*) AS n FROM memories_fts WHERE memories_fts MATCH 'searchable'").get().n,1);
+        writeFileSync(dir+"/fixture.md","---\narchived: true\n---\nrevised marker\n");
+        assert.deepEqual((await view()).counts,{project:0,global:0,archived:1});
+        assert.equal(index.query("SELECT count(*) AS n FROM memories_fts WHERE memories_fts MATCH 'searchable'").get().n,0);
+        unlinkSync(dir+"/fixture.md");
+        assert.equal((await view()).counts.archived,0);
+        assert.equal(index.query("SELECT count(*) AS n FROM memories_fts").get().n,0);
+        index.close();
+        console.log("PASS Markdown indexing, archive and removal",port);
+    }
     const probe = fields => request("memory/embedding/test","POST",fields);
     assert.deepEqual(await probe({}),[400,{ok:false,error:"Choose Local model or API to test"}]);
     assert.deepEqual(await probe({source:"local"}),[200,{ok:true,data:{ok:false,error:"The local model is not installed"}}]);
