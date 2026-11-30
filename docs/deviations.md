@@ -1,5 +1,7 @@
 # API differences from the TypeScript reference
 
+As in TS, the protected set guards PPM’s own file reads, writes, transfers, previews, downloads and uploads, including named raw working-tree files served directly by PPM. Commands the user runs, including native Git, have terminal filesystem authority.
+
 Each intentional difference has a contract test that checks both servers. Preserve UI-visible behavior unless a change has been reviewed.
 
 | Route | Request | TypeScript state after response | Rust state after response | Reason and test |
