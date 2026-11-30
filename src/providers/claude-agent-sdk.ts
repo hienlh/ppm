@@ -291,6 +291,11 @@ export function claudeChildBaseEnv(opts?: { assistantSession?: boolean }): Recor
   // AI_CHAT_MARK: `ppm db` run by the model then keeps to the connections available to the AI chat.
   // ppmInstanceEnv: a `ppm …` command the model runs reaches this PPM's database and server.
   const base: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_ENTRYPOINT: "ppm", ...AI_CHAT_MARK, ...ppmInstanceEnv() };
+  // With this variable set, the CLI (2.1.322) removes its Grep and Glob tools and points the
+  // model at `grep`/`find` in Bash instead. Listing both tools in `allowedTools` keeps them, but
+  // the Assistant and design chats list neither (their policy hooks decide each search), so
+  // they alone would lose both. No chat should, so no chat's CLI is handed the variable.
+  delete base.EMBEDDED_SEARCH_TOOLS;
   // The CLI's embedded ripgrep (Glob, Grep) reads a config file named by this variable, and
   // one holding `--follow` makes both tools walk through links out of a project. The
   // Assistant's read policy allows a search by the folder it names, so its CLI must never

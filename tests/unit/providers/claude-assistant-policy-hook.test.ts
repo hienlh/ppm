@@ -39,7 +39,7 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => {
     renameSession: mock(() => Promise.resolve()),
   };
 });
-const { ClaudeAgentSdkProvider } = await import("../../../src/providers/claude-agent-sdk.ts");
+const { ClaudeAgentSdkProvider, claudeChildBaseEnv } = await import("../../../src/providers/claude-agent-sdk.ts");
 
 const ALLOW = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } };
 const DENY = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "User denied tool execution" } };
@@ -249,6 +249,56 @@ describe("Claude Assistant session", () => {
       const session = await provider.createSession({ projectName: "p", projectPath: project });
       for await (const _ of provider.sendMessage(session.id, "hi", { permissionMode: "bypassPermissions" })) { /* consume */ }
       expect(mockQueryFn.mock.calls.at(-1)![0].options.env.RIPGREP_CONFIG_PATH).toBe(join(outside, "ripgreprc"));
+    });
+  });
+
+  // With EMBEDDED_SEARCH_TOOLS set, the CLI removes Grep and Glob from any chat that does not
+  // list them in allowedTools, which the Assistant and design chats never do.
+  describe("with EMBEDDED_SEARCH_TOOLS in PPM's environment", () => {
+    let saved: string | undefined;
+    beforeEach(() => {
+      saved = process.env.EMBEDDED_SEARCH_TOOLS;
+      process.env.EMBEDDED_SEARCH_TOOLS = "1";
+    });
+    afterEach(() => {
+      if (saved === undefined) delete process.env.EMBEDDED_SEARCH_TOOLS;
+      else process.env.EMBEDDED_SEARCH_TOOLS = saved;
+    });
+
+    const lastEnv = () => mockQueryFn.mock.calls.at(-1)![0].options.env as Record<string, string | undefined>;
+    async function chatTurn(extra: Record<string, unknown>) {
+      const session = await provider.createSession({ projectName: "p", projectPath: project });
+      for await (const _ of provider.sendMessage(session.id, "hi", extra)) { /* consume */ }
+      return lastEnv();
+    }
+
+    it("starts the Assistant's CLI without it, so Grep and Glob stay offered", async () => {
+      const opts = await startTurn();
+      expect("EMBEDDED_SEARCH_TOOLS" in opts.env).toBe(false);
+      expect(opts.allowedTools).toEqual([]);
+    });
+
+    it("starts a design chat's CLI without it", async () => {
+      const env = await chatTurn({ designSession: true, designInstructions: "# Design mode", permissionMode: "acceptEdits" });
+      expect("EMBEDDED_SEARCH_TOOLS" in env).toBe(false);
+    });
+
+    it("starts an ordinary chat's CLI without it, in any permission mode", async () => {
+      for (const permissionMode of ["bypassPermissions", "default"]) {
+        expect("EMBEDDED_SEARCH_TOOLS" in (await chatTurn({ permissionMode }))).toBe(false);
+      }
+    });
+
+    it("leaves it out of the base environment every chat kind starts from", () => {
+      expect("EMBEDDED_SEARCH_TOOLS" in claudeChildBaseEnv()).toBe(false);
+      expect("EMBEDDED_SEARCH_TOOLS" in claudeChildBaseEnv({ assistantSession: true })).toBe(false);
+      // Only that variable goes: the rest of PPM's environment still reaches the CLI.
+      process.env.PPM_TEST_NEIGHBOUR_VAR = "kept";
+      try {
+        expect(claudeChildBaseEnv().PPM_TEST_NEIGHBOUR_VAR).toBe("kept");
+      } finally {
+        delete process.env.PPM_TEST_NEIGHBOUR_VAR;
+      }
     });
   });
 
