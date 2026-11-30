@@ -119,6 +119,10 @@ fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failu
     }
     Ok(history)
 }
+pub(crate) fn last_assistant(s:&Server,path:&str,id:&str,codex:bool)->Result<Value,api::Failure>{
+    let messages=if codex { super::rollout::read(s,path,id)? } else { transcript(s,path,id)? };
+    Ok(messages.into_iter().rev().find(|m|m["role"]=="assistant" && m["content"].as_str().is_some_and(|text|!text.is_empty())).map(|m|m["content"].clone()).unwrap_or(Value::Null))
+}
 async fn read(
     State(s): State<Server>,
     Path((project, id)): Path<(String, String)>,

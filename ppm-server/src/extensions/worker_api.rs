@@ -72,6 +72,7 @@ pub fn call(ctx: &notify::Context, method: &str, p: &Value) -> crate::storage::R
     match method {
         "chat:createSession"|"chat:bind"|"chat:unbind"|"chat:getBinding"|
         "mcp:registerToolset"|"mcp:unregisterToolset"=> super::binding::worker(&mut db,&ctx.generation,method,&p[0]),
+        "chat:state"|"chat:lastAssistantText"|"chat:openTab" => super::chat_tab::request(&db,ctx,method,&p[0]),
         "presence:get" => Ok(ctx.presence.snapshot()),
         // This API lists enrolled accounts. The CLI-owned default has no enrollment.
         "usage:get" => Ok(json!({"now":jiff::Timestamp::now().to_string(),"accounts":[]})),

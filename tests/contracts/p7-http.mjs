@@ -43,7 +43,10 @@ for (const [port, home, file, query] of [
   }
   writeFileSync(dir+"/package.json",JSON.stringify({name,version:"1.0.0",main:"index.ts",ppm:{displayName:"Local Tree"},contributes:{commands:[{command:"tree.inspect",title:"Inspect tree"}]}}));
   writeFileSync(dir+"/index.ts",`export function activate(context,api){
+    let tabResult;
     context.subscriptions.push(api.commands.registerCommand("tree.inspect",async op=>{
+      if(op?.open){tabResult=await api.ppm.chat.openTab(op.open);return tabResult;}
+      if(op==="tabResult")return tabResult;
       if(op==="bind"){
         const reg=api.ppm.mcp.registerToolset({id:"sample",title:"Fixture",tools:[{name:"echo",description:"Return fixture marker",inputSchema:{type:"object",properties:{marker:{type:"string"}}}}]},(name,args,ctx)=>({text:"echo "+ctx.sessionId+" "+args.marker}));
         context.subscriptions.push(reg);
@@ -52,6 +55,8 @@ for (const [port, home, file, query] of [
         await api.ppm.chat.bind(session.sessionId,{toolsets:["sample"],toolPolicy:{readRoots:[],writeRoots:[]},instructions:"Echo the fixture marker."});
         return await api.ppm.chat.getBinding(session.sessionId);
       }
+      if(op?.state)return await api.ppm.chat.state(op.state);
+      if(op?.answer)return await api.ppm.chat.lastAssistantText(op.answer);
       if(op==="set"){await context.globalState.update("count",17);return true;}
       if(op==="get")return context.globalState.get("count");
       if(op==="secret")return await api.workspace.getConfiguration("auth").get("token",null);
@@ -94,7 +99,40 @@ for (const [port, home, file, query] of [
     assert(after.active && after.idleMs>=0 && Number.isFinite(Date.parse(after.lastInputAt)));
   }finally{activity.close();}
   const binding=await inspect("bind");
+  assert.deepEqual(await inspect({state:binding.sessionId}),{running:false,phase:"idle"});
+  assert.equal(await inspect({answer:binding.sessionId}),null);
   assert.deepEqual(binding.toolsets,["sample"]);
+  const createForeign=await fetch(new URL("/api/project/tree/chat/sessions",url),{method:"POST",
+    headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({providerId:"claude",title:"Personal fixture chat"})});
+  assert.equal(createForeign.status,201);
+  const foreign=(await createForeign.json()).data.id;
+  assert.deepEqual(await inspect({open:foreign}),{opened:false});
+  for(const op of [{state:foreign},{answer:foreign}]){
+    const [status,response]=await call("POST","/commands/execute",{command:"tree.inspect",args:[op]});
+    assert.equal(status,500);assert.match(response.error,/not created by this extension/);
+    assert.equal(response.data,undefined);
+  }
+  const connect=async()=>{
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/extensions?token="+encodeURIComponent(token));
+    const frames=[];
+    ws.onopen=()=>ws.send(JSON.stringify({type:"ready"}));
+    ws.onmessage=e=>frames.push(JSON.parse(e.data));
+    for(let i=0;i<200 && !frames.some(f=>f.type==="contributions:update");i++)await Bun.sleep(25);
+    const clientId=frames.find(f=>f.type==="client:hello")?.clientId;
+    assert(clientId);
+    return {ws,frames,clientId};
+  };
+  const a=await connect(),b=await connect();
+  try{
+    a.ws.send(JSON.stringify({type:"command:execute",command:"tree.inspect",args:[{open:foreign}]}));
+    for(let i=0;i<200 && !a.frames.some(f=>f.type==="tab:open");i++)await Bun.sleep(25);
+    const tab=a.frames.find(f=>f.type==="tab:open");
+    assert.equal(tab?.metadata.sessionId,foreign);
+    assert.equal(tab.clientId,a.clientId);
+    assert(!b.frames.some(f=>f.type==="tab:open" && f.clientId===b.clientId));
+    assert.deepEqual(await inspect("tabResult"),{opened:true});
+    console.log("PASS personal chat opens in invoking browser; extension reads denied",port);
+  }finally{a.ws.close();b.ws.close();}
   const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/tree/chat/"+binding.sessionId+"?providerId=claude&token="+encodeURIComponent(token));
   const frames=[];
   try{
@@ -110,6 +148,7 @@ for (const [port, home, file, query] of [
   }finally{ws.close();}
   assert(!frames.some(f=>f.type==="approval_request"),"bound policy decides the extension tool");
   assert(frames.some(f=>f.type==="tool_result" && JSON.stringify(f.output).includes("echo "+binding.sessionId+" fixture-only")),JSON.stringify(frames.filter(f=>["error","tool_result","done"].includes(f.type))));
+  assert.equal(typeof await inspect({answer:binding.sessionId}),"string");
   console.log("PASS session-bound extension MCP tool returns the bound chat ID",port);
   assert((await call("GET",""))[1].data.some(e=>e.id===name && !e.bundled));
   assert.equal((await call("PATCH","/"+name,{enabled:false}))[1].data.enabled,false);

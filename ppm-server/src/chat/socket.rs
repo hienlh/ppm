@@ -18,6 +18,16 @@ use tokio::sync::{broadcast, mpsc};
 
 #[derive(Clone, Default)]
 pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>);
+impl Chats {
+    pub(crate) fn phase(&self, project:&str, id:&str)->Value{
+        let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
+        let state=handle.map(|h|h.state.lock().unwrap().clone()).unwrap_or(Value::Null);
+        let phase=state["phase"].as_str().unwrap_or("idle");
+        let mut result=json!({"phase":phase,"running":phase!="idle"});
+        if let Some(error)=state["lastError"].as_str(){result["lastError"]=json!(error);}
+        result
+    }
+}
 #[derive(Clone)]
 struct Handle {
     commands: mpsc::Sender<Value>,

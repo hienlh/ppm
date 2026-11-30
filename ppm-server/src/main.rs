@@ -21,11 +21,13 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    weak:std::sync::Weak<Server>,
     lsp_install:std::sync::Arc<tokio::sync::Mutex<()>>,
     languages:lsp::catalog::Running,
     extension_changes:std::sync::Arc<tokio::sync::Mutex<()>>,
     ext_tokens:extensions::mcp::Tokens,
     extensions:extensions::Runtime,
+    extension_browser:extensions::chat_tab::Recent,
     presence:extensions::worker_api::Presence,
     notify_budget:extensions::notify::Budget,
     protected: std::sync::Arc<protected::Protected>,
@@ -86,12 +88,14 @@ async fn main() -> storage::Result<()> {
     })?;
     use std::os::unix::fs::MetadataExt;
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
-    let state = Server {
+    let root = std::sync::Arc::new_cyclic(|weak| Server {
+        weak:weak.clone(),
         lsp_install:Default::default(),
         languages:Default::default(),
         extension_changes:Default::default(),
         ext_tokens:Default::default(),
         extensions:Default::default(),
+        extension_browser:Default::default(),
         presence:Default::default(),
         notify_budget:Default::default(),
         protected,
@@ -109,7 +113,8 @@ async fn main() -> storage::Result<()> {
         home: home.into(),
         token: token.into(),
         events: tokio::sync::broadcast::channel(128).0,
-    };
+    });
+    let state=(*root).clone();
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(lsp::catalog::routes())

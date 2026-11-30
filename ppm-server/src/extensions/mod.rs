@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod chat_tab;
 mod command;
 pub(crate) mod worker_api;
 pub mod binding;
@@ -129,6 +130,13 @@ async fn serve(s: Server, mut socket: WebSocket) {
                     if socket.send(Message::Text(ev.to_string().into())).await.is_err(){break}
                     continue
                 }
+                if msg["type"]=="command:execute" {
+                    if let Ok(rows)=catalog::entries(&s).await{
+                        if let Some(owner)=rows.iter().find(|row|row.enabled && row.manifest["contributes"]["commands"].as_array().into_iter().flatten().any(|c|c["command"]==msg["command"])){
+                            s.extension_browser.remember(owner.manifest["id"].as_str().unwrap(),&id,&out);
+                        }
+                    }
+                }
                 let send=out.clone();
                 tokio::spawn(async move{
                     let (method,args)=match msg["type"].as_str(){
@@ -147,6 +155,7 @@ async fn serve(s: Server, mut socket: WebSocket) {
             Some(event)=outputs.recv()=>if socket.send(Message::Text(event.to_string().into())).await.is_err(){break}
         }
     }
+    s.extension_browser.disconnect(&id);
     if let Some(relay) = relay {
         relay.abort();
     }
