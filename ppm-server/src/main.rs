@@ -1,3 +1,4 @@
+mod accounts;
 mod bootstrap;
 mod terminal;
 mod api;
@@ -81,6 +82,7 @@ async fn main() -> storage::Result<()> {
     };
     let protected = Router::new()
         .merge(bootstrap::routes())
+        .merge(accounts::routes())
         .merge(files::routes())
         .merge(git::routes())
         .merge(metrics::routes())
