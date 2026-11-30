@@ -1,6 +1,7 @@
 mod filters;
 mod index;
 mod project;
+mod replace;
 mod resolve;
 mod tree;
 mod upload;
@@ -40,6 +41,10 @@ pub fn routes() -> Router<Server> {
         .route("/api/project/{name}/files/index/search", get(index::search))
         .route("/api/project/{name}/files/raw", get(raw))
         .route("/api/project/{name}/files/resolve", get(resolve::by_name))
+        .route(
+            "/api/project/{name}/files/replace",
+            post(replace::run).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/api/project/{name}/files/read", get(read))
         .route("/api/project/{name}/files/write", put(write))
         .route("/api/project/{name}/files/create", post(create))

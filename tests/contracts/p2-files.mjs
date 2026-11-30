@@ -86,6 +86,12 @@ for (const [port,home,dbFile,sql] of [
   assert.equal(tree.data.find(e=>e.name==="nested").children.find(e=>e.name==="blob.bin").ignored,true);
   if(port===8293)referenceTree=treeBytes;else assert.equal(treeBytes,referenceTree);
   console.log("PASS port",port,"recursive file tree ordering, sizes, UTC timestamps and ignored fields");
+  writeFileSync(join(root,'replace.txt'),'\ufeff🌱ab\r\nsecond');
+  const edits={files:[{file:'replace.txt',matches:[{line:1,column:2,text:'ab',replacement:'done'}]}]};
+  assert.deepEqual(await api(f+"replace","POST",edits),[200,{replaced:1,files:1,skipped:[],failed:[]}]);
+  await expect('read?path=replace.txt','GET',undefined,200,{content:'\ufeff🌱done\r\nsecond',encoding:'utf-8'});
+  assert.deepEqual(await api(f+"replace","POST",edits),[200,{replaced:0,files:0,skipped:[{file:'replace.txt',reason:'changed'}],failed:[]}]);
+  console.log('PASS port',port,'replace verifies UTF-16 columns, preserves BOM/CRLF and skips stale matches');
   const settings='/api/settings/files';
   const projectSettings='/api/projects/demo/settings';
   const globals={filesExclude:[],searchExclude:[],useIgnoreFiles:true};
