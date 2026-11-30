@@ -33,6 +33,17 @@ for (const [port, home, file, query] of [
         assert.equal(db.query("SELECT json_extract(value,'$.memory.embedding.api_key') = ? AS preserved FROM settings WHERE key='ai'").get(marker).preserved,1);
     }
     assert.deepEqual(await settings({}),expected);
+    const [statusCode,statusReply]=await request("memory/status","GET");
+    assert.equal(statusCode,200,JSON.stringify(statusReply));
+    const status=statusReply.data;
+    assert.equal(status.root,home+"/memory");
+    assert.deepEqual(status.counts,{project:0,global:0,archived:0});
+    assert.deepEqual(Object.keys(status.providers).sort(),["antigravity","claude","codex"]);
+    for(const provider of Object.values(status.providers)) assert.equal(provider.count,0);
+    assert.deepEqual(status.embedding,{...expected[1].data.embedding,model:null,ready:false,
+        reason:"No embedding source is set; search uses full text only",vectors:0,total:0,running:false,
+        install:{state:"not-installed"}});
+    console.log("PASS fresh memory status and public embedding metadata",port);
     const probe = fields => request("memory/embedding/test","POST",fields);
     assert.deepEqual(await probe({}),[400,{ok:false,error:"Choose Local model or API to test"}]);
     assert.deepEqual(await probe({source:"local"}),[200,{ok:true,data:{ok:false,error:"The local model is not installed"}}]);
