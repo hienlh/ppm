@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.26.49] - 2026-11-30
+
+### Added
+
+- **"AI rule changes wait for my approval"** in Settings → PPM Assistant → Manager chats, on by default: every AI change to rules, the manager's own rules file included, waits on a card in PPM and on Telegram.
+- **With it off, an AI's rule change applies at once and a note says so**, with Restore this version in the layer's history; only a new duty line in rules other chats read still waits.
+- **Team chats create and change agents at once**, followed by a Team changed note naming who did it and each field before and after; `org_member_update` can also archive an agent.
+- **The agent chart folds each node's child chats behind one pill**, the phone gets a floating Add agent button, and the manager chat can be given a title and icon.
+- **`/team` on Telegram links each agent to its chat in PPM.**
+- **The project rules layer holds 16 KB**, as `.ppm/manager.md` did before.
+
+### Fixed
+
+- **A rules card shows a long held change whole and is decided on the card**, instead of a Review in Settings button that opened the wrong tab.
+- **A rules card closes in PPM and on Telegram once its change is no longer held** (replaced, approved, reverted or edited).
+- **Rule diffs on cards read as a review**: the + or − sits in its own gutter, so a rule starting with a dash no longer looks added.
+- **`org_overview` hides title-only projects' details only when the answer goes to Telegram.**
+- **Manager chats settings buttons take the standard height.**
+
 ## [0.26.48] - 2026-11-29
 
 ### Added
