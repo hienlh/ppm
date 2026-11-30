@@ -1,0 +1,267 @@
+[
+  {
+    "id": "typescript",
+    "displayName": "TypeScript",
+    "languages": [
+      "typescript",
+      "typescriptreact",
+      "javascript",
+      "javascriptreact"
+    ],
+    "command": "typescript-language-server",
+    "args": [
+      "--stdio"
+    ],
+    "rootMarkers": [
+      "tsconfig.json",
+      "jsconfig.json",
+      "package.json"
+    ],
+    "initializationOptions": {
+      "preferences": {
+        "includeCompletionsForModuleExports": true,
+        "includeCompletionsWithSnippetText": true,
+        "includeCompletionsWithInsertText": true,
+        "importModuleSpecifierPreference": "shortest",
+        "includeInlayParameterNameHints": "all",
+        "includeInlayParameterNameHintsWhenArgumentMatchesName": false,
+        "includeInlayEnumMemberValueHints": true,
+        "includeInlayFunctionLikeReturnTypeHints": false,
+        "includeInlayFunctionParameterTypeHints": false,
+        "includeInlayVariableTypeHints": false,
+        "includeInlayPropertyDeclarationTypeHints": false
+      }
+    },
+    "installHint": "bun add -g typescript-language-server typescript@5",
+    "bundledPackage": "typescript-language-server",
+    "installWith": "bun"
+  },
+  {
+    "id": "pyright",
+    "displayName": "Pyright",
+    "languages": [
+      "python"
+    ],
+    "command": "pyright-langserver",
+    "args": [
+      "--stdio"
+    ],
+    "rootMarkers": [
+      "pyproject.toml",
+      "setup.py",
+      "setup.cfg",
+      "requirements.txt",
+      "Pipfile"
+    ],
+    "installHint": "bun add -g pyright",
+    "installWith": "bun"
+  },
+  {
+    "id": "gopls",
+    "displayName": "gopls",
+    "languages": [
+      "go"
+    ],
+    "command": "gopls",
+    "args": [],
+    "rootMarkers": [
+      "go.work",
+      "go.mod"
+    ],
+    "installHint": "go install golang.org/x/tools/gopls@latest",
+    "installWith": "go"
+  },
+  {
+    "id": "rust-analyzer",
+    "displayName": "rust-analyzer",
+    "languages": [
+      "rust"
+    ],
+    "command": "rust-analyzer",
+    "args": [],
+    "rootMarkers": [
+      "Cargo.toml"
+    ],
+    "installHint": "rustup component add rust-analyzer",
+    "installWith": "rustup"
+  },
+  {
+    "id": "clangd",
+    "displayName": "clangd",
+    "languages": [
+      "c",
+      "cpp"
+    ],
+    "command": "clangd",
+    "args": [
+      "--background-index"
+    ],
+    "rootMarkers": [
+      "compile_commands.json",
+      "compile_flags.txt",
+      ".clangd",
+      "CMakeLists.txt",
+      "Makefile"
+    ],
+    "installHint": "install clangd from your package manager (pacman -S clang, apt install clangd)",
+    "installWith": "download"
+  },
+  {
+    "id": "json",
+    "displayName": "JSON",
+    "languages": [
+      "json",
+      "jsonc"
+    ],
+    "command": "vscode-json-language-server",
+    "args": [
+      "--stdio"
+    ],
+    "rootMarkers": [
+      "package.json"
+    ],
+    "installHint": "bun add -g vscode-langservers-extracted",
+    "installWith": "bun"
+  },
+  {
+    "id": "html",
+    "displayName": "HTML",
+    "languages": [
+      "html"
+    ],
+    "command": "vscode-html-language-server",
+    "args": [
+      "--stdio"
+    ],
+    "rootMarkers": [
+      "package.json"
+    ],
+    "installHint": "bun add -g vscode-langservers-extracted",
+    "installWith": "bun"
+  },
+  {
+    "id": "css",
+    "displayName": "CSS",
+    "languages": [
+      "css",
+      "scss",
+      "less"
+    ],
+    "command": "vscode-css-language-server",
+    "args": [
+      "--stdio"
+    ],
+    "rootMarkers": [
+      "package.json"
+    ],
+    "installHint": "bun add -g vscode-langservers-extracted",
+    "installWith": "bun"
+  },
+  {
+    "id": "yaml",
+    "displayName": "YAML",
+    "languages": [
+      "yaml"
+    ],
+    "command": "yaml-language-server",
+    "args": [
+      "--stdio"
+    ],
+    "rootMarkers": [],
+    "installHint": "bun add -g yaml-language-server",
+    "installWith": "bun"
+  },
+  {
+    "id": "bash",
+    "displayName": "Bash",
+    "languages": [
+      "shellscript"
+    ],
+    "command": "bash-language-server",
+    "args": [
+      "start"
+    ],
+    "rootMarkers": [],
+    "installHint": "bun add -g bash-language-server",
+    "installWith": "bun"
+  },
+  {
+    "id": "intelephense",
+    "displayName": "Intelephense",
+    "languages": [
+      "php"
+    ],
+    "command": "intelephense",
+    "args": [
+      "--stdio"
+    ],
+    "rootMarkers": [
+      "composer.json"
+    ],
+    "installHint": "bun add -g intelephense",
+    "installWith": "bun"
+  },
+  {
+    "id": "solargraph",
+    "displayName": "Solargraph",
+    "languages": [
+      "ruby"
+    ],
+    "command": "solargraph",
+    "args": [
+      "stdio"
+    ],
+    "rootMarkers": [
+      "Gemfile",
+      ".solargraph.yml"
+    ],
+    "installHint": "gem install solargraph",
+    "installWith": "gem"
+  },
+  {
+    "id": "lua",
+    "displayName": "Lua",
+    "languages": [
+      "lua"
+    ],
+    "command": "lua-language-server",
+    "args": [],
+    "rootMarkers": [
+      ".luarc.json"
+    ],
+    "installHint": "install lua-language-server from your package manager",
+    "installWith": "download"
+  },
+  {
+    "id": "vue",
+    "displayName": "Vue",
+    "languages": [
+      "vue"
+    ],
+    "command": "vue-language-server",
+    "args": [
+      "--stdio"
+    ],
+    "rootMarkers": [
+      "package.json"
+    ],
+    "installHint": "bun add -g @vue/language-server",
+    "installWith": "bun"
+  },
+  {
+    "id": "svelte",
+    "displayName": "Svelte",
+    "languages": [
+      "svelte"
+    ],
+    "command": "svelteserver",
+    "args": [
+      "--stdio"
+    ],
+    "rootMarkers": [
+      "package.json"
+    ],
+    "installHint": "bun add -g svelte-language-server",
+    "installWith": "bun"
+  }
+]
