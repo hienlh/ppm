@@ -96,9 +96,16 @@ impl RunTree {
             }
             index += 1;
         }
-        for (_, fd) in handles.into_iter().rev() {
-            let _ = rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL);
+        for (_, fd) in handles.iter().rev() {
+            let _ = rustix::process::pidfd_send_signal(fd, rustix::process::Signal::TERM);
+            let _ = rustix::process::pidfd_send_signal(fd, rustix::process::Signal::CONT);
         }
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            for (_, fd) in handles.into_iter().rev() {
+                let _ = rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL);
+            }
+        });
     }
 }
 impl Drop for RunTree {
@@ -167,8 +174,7 @@ pub(crate) async fn run(
         .env("PPM_RS_HOME", s.home.as_path())
         .stdin(Stdio::null())
         .stdout(write.try_clone().map_err(|e| bad(e.to_string()))?)
-        .stderr(write)
-        .kill_on_drop(true);
+        .stderr(write);
     // Isolate the shell from other terminal sessions without signalling a process group.
     unsafe {
         cmd.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
