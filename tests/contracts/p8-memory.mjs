@@ -139,6 +139,19 @@ for (const [port, home, file, query] of [
     assert.equal((await sync())[1].data.results.find(r=>r.projectPath===project).archived,1);
     assert.equal((await projectStatus()).counts.archived,1);
     console.log("PASS project Claude memory sync, redaction, repeated sync and archive",port);
+    const codexDir="/scratch/home/.codex/memories";
+    mkdirSync(codexDir,{recursive:true});
+    writeFileSync(codexDir+"/memory_summary.md","v2\n# Shared conventions\nUse fixture data.\n");
+    await sync();
+    assert.equal((await projectStatus()).counts.global,1);
+    const globalCopy=readFileSync(home+"/memory/global/codex-summary.md","utf8");
+    assert.ok(globalCopy.includes("# Shared conventions"));
+    assert.ok(!globalCopy.includes("v2\n#"));
+    assert.equal((await sync())[1].data.results.reduce((n,r)=>n+r.written,0),0);
+    unlinkSync(codexDir+"/memory_summary.md");
+    await sync();
+    assert.equal((await projectStatus()).counts.global,0);
+    console.log("PASS shared Codex summary import and archive",port);
     db.close();
     console.log("PASS memory settings validation, secret preservation and public shape",port);
 }

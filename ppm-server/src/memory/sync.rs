@@ -87,13 +87,103 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>> {
     files.sort();
     Ok(files)
 }
-fn claude(root: &Path, project: &str, now: &str) -> Result<(Value, usize, usize)> {
-    let key = status::project_key(project);
-    let dest = root.join("projects").join(key);
-    atomic(
-        &dest.join("project.json"),
-        &json!({"path":project}).to_string(),
-    )?;
+struct Copies<'a> {
+    dest: &'a Path,
+    source: &'a str,
+    now: &'a str,
+    seen: HashSet<String>,
+    skipped: Vec<String>,
+    redacted: usize,
+    written: usize,
+}
+impl<'a> Copies<'a> {
+    fn new(dest: &'a Path, source: &'a str, now: &'a str) -> Self {
+        Self {
+            dest,
+            source,
+            now,
+            seen: HashSet::new(),
+            skipped: Vec::new(),
+            redacted: 0,
+            written: 0,
+        }
+    }
+    fn put(
+        &mut self,
+        id: &str,
+        mut record: Value,
+        body: &str,
+        hash: &str,
+        origin: &str,
+        updated: &str,
+    ) -> Result<()> {
+        if Path::new(id).file_name().and_then(|v| v.to_str()) != Some(id) {
+            return Err("Invalid memory id".into());
+        }
+        if !self.seen.insert(id.into()) {
+            return Ok(());
+        }
+        let (body, n) = redact::clean(body);
+        self.redacted += n;
+        for field in ["name", "description"] {
+            let (v, n) = redact::clean(record[field].as_str().unwrap_or(""));
+            record[field] = json!(v);
+            self.redacted += n;
+        }
+        let target = self.dest.join(format!("{id}.md"));
+        let prior = match fs::symlink_metadata(&target) {
+            Ok(_) => index::parse(&read(&target)?, &id).0,
+            Err(e) if e.kind() == ErrorKind::NotFound => Value::Null,
+            Err(e) => return Err(e.into()),
+        };
+        if !prior.is_null() && prior["source"] != self.source {
+            self.skipped.push(format!(
+                "{id}: a {} memory already has this id",
+                prior["source"].as_str().unwrap_or("ppm")
+            ));
+            return Ok(());
+        }
+        if prior["origin_hash"] == hash && prior["archived"] != true {
+            return Ok(());
+        }
+        record["created"] = json!(prior["created"].as_str().unwrap_or(self.now));
+        record["source"] = json!(self.source);
+        record["updated"] = json!(updated);
+        record["origin"] = json!(origin);
+        record["origin_hash"] = json!(hash);
+        record.as_object_mut().unwrap().remove("archived");
+        atomic(&target, &document(&record, &body)?)?;
+        self.written += 1;
+        Ok(())
+    }
+    fn finish(self, error: Option<String>) -> Result<(Value, usize, usize)> {
+        let mut archived = 0;
+        if error.is_none() {
+            for path in files(self.dest)? {
+                let Some(id) = path.file_stem().and_then(|v| v.to_str()) else {
+                    continue;
+                };
+                if self.seen.contains(id) {
+                    continue;
+                }
+                let text = read(&path)?;
+                let (mut record, body) = index::parse(&text, id);
+                if record["source"] == self.source && record["archived"] != true {
+                    record["archived"] = json!(true);
+                    record["updated"] = json!(self.now);
+                    atomic(&path, &document(&record, body)?)?;
+                    archived += 1;
+                }
+            }
+        }
+        Ok((
+            json!({"count":self.seen.len(),"syncedAt":self.now,"redacted":self.redacted,"skipped":self.skipped,"error":error}),
+            self.written,
+            archived,
+        ))
+    }
+}
+fn claude(copies: &mut Copies<'_>, project: &str) -> Result<()> {
     let home = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude"));
@@ -104,9 +194,6 @@ fn claude(root: &Path, project: &str, now: &str) -> Result<(Value, usize, usize)
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     let paths = files(&home.join("projects").join(slug).join("memory"))?;
-    let mut seen = HashSet::new();
-    let mut skipped = Vec::new();
-    let (mut redacted, mut written, mut archived) = (0, 0, 0);
     for path in paths {
         let Some(stem) = path.file_stem().and_then(|v| v.to_str()) else {
             continue;
@@ -115,70 +202,81 @@ fn claude(root: &Path, project: &str, now: &str) -> Result<(Value, usize, usize)
             continue;
         }
         let id = format!("claude-{stem}");
-        seen.insert(id.clone());
+
         let text = match read(&path) {
             Ok(t) => t,
             Err(e) => {
-                skipped.push(format!("{stem}.md: {e}"));
+                copies.skipped.push(format!("{stem}.md: {e}"));
+                copies.seen.insert(id);
                 continue;
             }
         };
         let hash = format!("{:x}", Sha256::digest(text.as_bytes()))[..16].to_owned();
-        let (mut record, body) = index::parse(&text, stem);
-        let (body, n) = redact::clean(body);
-        redacted += n;
-        for field in ["name", "description"] {
-            let (v, n) = redact::clean(record[field].as_str().unwrap_or(""));
-            record[field] = json!(v);
-            redacted += n;
-        }
-        let target = dest.join(format!("{id}.md"));
-        let prior = match fs::symlink_metadata(&target) {
-            Ok(_) => index::parse(&read(&target)?, &id).0,
-            Err(e) if e.kind() == ErrorKind::NotFound => Value::Null,
-            Err(e) => return Err(e.into()),
-        };
-        if !prior.is_null() && prior["source"] != "claude" {
-            skipped.push(format!(
-                "{id}: a {} memory already has this id",
-                prior["source"].as_str().unwrap_or("ppm")
-            ));
-            continue;
-        }
-        if prior["origin_hash"] == hash && prior["archived"] != true {
-            continue;
-        }
-        record["created"] = json!(prior["created"].as_str().unwrap_or(now));
-        record["source"] = json!("claude");
-        record["updated"] =
-            json!(jiff::Timestamp::try_from(fs::metadata(&path)?.modified()?)?.to_string());
-        record["origin"] = json!(path);
-        record["origin_hash"] = json!(hash);
-        record.as_object_mut().unwrap().remove("archived");
-        atomic(&target, &document(&record, &body)?)?;
-        written += 1;
+        let (record, body) = index::parse(&text, stem);
+        let updated = jiff::Timestamp::try_from(fs::metadata(&path)?.modified()?)?.to_string();
+        copies.put(&id, record, body, &hash, &path.to_string_lossy(), &updated)?;
     }
-    for path in files(&dest)? {
-        let Some(id) = path.file_stem().and_then(|v| v.to_str()) else {
-            continue;
-        };
-        if seen.contains(id) {
-            continue;
-        }
-        let text = read(&path)?;
-        let (mut record, body) = index::parse(&text, id);
-        if record["source"] == "claude" && record["archived"] != true {
-            record["archived"] = json!(true);
-            record["updated"] = json!(now);
-            atomic(&path, &document(&record, body)?)?;
-            archived += 1;
+    Ok(())
+}
+fn codex_summary(copies: &mut Copies<'_>) -> Result<()> {
+    let mut homes =
+        vec![PathBuf::from(std::env::var_os("HOME").ok_or("HOME missing")?).join(".codex")];
+    if let Some(path) = std::env::var_os("CODEX_HOME").map(PathBuf::from) {
+        if !homes.contains(&path) {
+            homes.push(path)
         }
     }
-    Ok((
-        json!({"count":seen.len(),"syncedAt":now,"redacted":redacted,"skipped":skipped,"error":null}),
-        written,
-        archived,
-    ))
+    let mut texts = Vec::new();
+    let mut paths = Vec::new();
+    for home in homes {
+        for store in ["memories", "memories_v2"] {
+            let source = home.join(store).join("memory_summary.md");
+            match fs::symlink_metadata(&source) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
+            let text = read(&source)?;
+            let text = text.trim_start_matches('\u{feff}');
+            let body = text
+                .split_once('\n')
+                .filter(|(header, _)| {
+                    header
+                        .trim_end()
+                        .strip_prefix('v')
+                        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .map_or(text, |(_, rest)| rest)
+                .trim();
+            if !body.is_empty() && !texts.iter().any(|t| t == body) {
+                texts.push(body.to_owned());
+                paths.push(source.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if !texts.is_empty() {
+        let body = texts.join("\n\n");
+        let description = body
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix('#')
+                    .and_then(|v| v.trim_start_matches('#').strip_prefix(' '))
+                    .map(str::trim)
+            })
+            .or_else(|| body.lines().next())
+            .unwrap_or("Codex memory summary");
+        let record =
+            json!({"name":"Codex memory summary","description":description,"type":"project"});
+        copies.put(
+            "codex-summary",
+            record,
+            &body,
+            &format!("{:x}", Sha256::digest(body.as_bytes())),
+            &paths.join(", "),
+            copies.now,
+        )?;
+    }
+    Ok(())
 }
 pub(super) fn all(root: &Path, projects: &[Value]) -> Result<Value> {
     let path = root.join("sync-status.json");
@@ -190,17 +288,31 @@ pub(super) fn all(root: &Path, projects: &[Value]) -> Result<Value> {
     let mut results = Vec::new();
     for project in projects.iter().filter_map(Value::as_str) {
         let now = jiff::Timestamp::now().to_string();
-        match claude(root,project,&now){
-            Ok((status,written,archived))=>{
-                let key=status::project_key(project);
-                file["projects"][&key]["path"]=json!(project);
-                file["projects"][&key]["providers"]["claude"]=status.clone();
-                file["providers"]["claude"]=status;
-                atomic(&path,&file.to_string())?;
-                results.push(json!({"projectPath":project,"written":written,"archived":archived,"ran":{"project":true,"global":false}}));
-            }
-            Err(e)=>results.push(json!({"projectPath":project,"written":0,"archived":0,"ran":{"project":false,"global":false},"error":e.to_string()}))
+        let key = status::project_key(project);
+        let dest = root.join("projects").join(&key);
+        atomic(
+            &dest.join("project.json"),
+            &json!({"path":project}).to_string(),
+        )?;
+        let mut copies = Copies::new(&dest, "claude", &now);
+        let error = claude(&mut copies, project).err().map(|e| e.to_string());
+        let (status, mut written, mut archived) = copies.finish(error)?;
+        file["projects"][&key]["path"] = json!(project);
+        file["projects"][&key]["providers"]["claude"] = status.clone();
+        file["providers"]["claude"] = status;
+        let global = results.is_empty();
+        if global {
+            let dir = root.join("global");
+            let mut copies = Copies::new(&dir, "codex", &now);
+            let error = codex_summary(&mut copies).err().map(|e| e.to_string());
+            let (status, w, a) = copies.finish(error)?;
+            file["global"]["providers"]["codex"] = status.clone();
+            file["providers"]["codex"] = status;
+            written += w;
+            archived += a;
         }
+        atomic(&path, &file.to_string())?;
+        results.push(json!({"projectPath":project,"written":written,"archived":archived,"ran":{"project":true,"global":global}}));
     }
     index::reconcile(root)?;
     Ok(json!({"results":results}))
