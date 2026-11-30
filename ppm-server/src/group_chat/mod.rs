@@ -1,0 +1,259 @@
+use crate::{api, Server};
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::get,
+    Router,
+};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+pub fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/group-chat", get(list).post(create))
+        .route(
+            "/api/group-chat/{id}",
+            get(detail).patch(settings).delete(remove),
+        )
+        .route("/api/group-chat/{id}/members", axum::routing::post(add))
+        .route(
+            "/api/group-chat/{id}/members/{member}",
+            axum::routing::patch(update).delete(remove_member),
+        )
+        .route("/api/group-chat/{id}/feed", get(feed))
+}
+fn parse(raw: &Bytes) -> Result<Value, api::Failure> {
+    serde_json::from_slice(raw).map_err(|_| api::bad("Invalid JSON body"))
+}
+fn valid(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+const GROUP:&str="SELECT json_object('id',id,'name',name,'projectName',project_name,'projectPath',project_path,'leaderSessionId',leader_session_id,'status',status,'maxTurns',max_turns,'maxCostUsd',max_cost_usd,'createdAt',created_at) FROM chat_groups";
+const MEMBER:&str="SELECT json_object('id',id,'groupId',group_id,'role',role,'persona',persona,'agentType',agent_type,'model',model,'sessionId',session_id,'name',name,'color',color,'status',status,'joinedAt',joined_at) FROM chat_group_members";
+const MESSAGE:&str="SELECT json_object('id',id,'groupId',group_id,'fromMember',from_member,'toMember',to_member,'kind',kind,'summary',summary,'fullSessionRef',full_session_ref,'data',json(CASE WHEN json_valid(data) THEN data END),'turnIndex',turn_index,'createdAt',created_at) FROM chat_group_messages";
+fn rows(db: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Value>, api::Failure> {
+    let mut q = db.prepare(sql)?;
+    let rs = q.query_map(p, |r| r.get::<_, String>(0))?;
+    rs.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+}
+fn group(db: &Connection, id: &str) -> Result<Value, api::Failure> {
+    if !valid(id) {
+        return Err(api::bad("Invalid group id"));
+    }
+    rows(db, &format!("{GROUP} WHERE id=?"), [id])?
+        .pop()
+        .ok_or(api::Failure(
+            StatusCode::NOT_FOUND,
+            "Group not found".into(),
+        ))
+}
+fn members(db: &Connection, id: &str) -> Result<Vec<Value>, api::Failure> {
+    rows(
+        db,
+        &format!("{MEMBER} WHERE group_id=? ORDER BY joined_at,id"),
+        [id],
+    )
+}
+fn with_members(db: &Connection, id: &str) -> Result<Value, api::Failure> {
+    let mut g = group(db, id)?;
+    g["members"] = json!(members(db, id)?);
+    Ok(g)
+}
+async fn list(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> api::Reply {
+    let path = q
+        .get("projectPath")
+        .filter(|p| !p.is_empty())
+        .cloned()
+        .ok_or_else(|| api::bad("projectPath is required"))?;
+    api::db(s, move |db| {
+        Ok(api::ok(json!(rows(
+            db,
+            &format!("{GROUP} WHERE project_path=? ORDER BY created_at DESC,id"),
+            [path]
+        )?)))
+    })
+    .await
+}
+fn insert(
+    db: &Connection,
+    group: &str,
+    m: &Value,
+    name: &str,
+    role: &str,
+) -> rusqlite::Result<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    db.execute("INSERT INTO chat_group_members(id,group_id,name,role,persona,agent_type,model,color) VALUES(?,?,?,?,?,?,?,?)",params![id,group,name,role,m["persona"].as_str(),m["agentType"].as_str(),m["model"].as_str(),m["color"].as_str()])?;
+    Ok(id)
+}
+async fn create(State(s): State<Server>, raw: Bytes) -> api::Reply {
+    let b = parse(&raw)?;
+    api::db(s,move|db|{
+        let (project,path,name)=(b["projectName"].as_str().unwrap_or(""),b["projectPath"].as_str().unwrap_or(""),b["name"].as_str().unwrap_or(""));
+        if project.is_empty()||path.is_empty()||name.is_empty(){return Err(api::bad("projectName, projectPath and name are required"));}
+        if name.contains("..")||name.chars().any(|c|matches!(c,'/'|'\\')||c<' '){return Err(api::bad("group name must not contain path separators or control characters"));}
+        let members=b["members"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if members.iter().filter(|m|m["role"]=="leader").count()!=1{return Err(api::bad("group must include exactly one leader"));}
+        if members.iter().any(|m|m["name"].as_str().unwrap_or("").is_empty()||!matches!(m["role"].as_str(),Some("leader"|"member"))){return Err(api::bad("each member needs a name and a valid role"));}
+        let tx=db.transaction()?;
+        let id=uuid::Uuid::new_v4().to_string();
+        tx.execute("INSERT INTO chat_groups(id,project_name,project_path,name,max_turns,max_cost_usd) VALUES(?,?,?,?,?,?)",params![id,project,path,name,b["maxTurns"].as_i64().unwrap_or(10),b["maxCostUsd"].as_f64().unwrap_or(5.)])?;
+        for m in members{insert(&tx,&id,m,m["name"].as_str().unwrap(),m["role"].as_str().unwrap())?;}
+        let g=group(&tx,&id)?;
+        tx.commit()?;
+        Ok(api::ok(g))
+    }).await
+}
+async fn detail(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
+    api::db(s, move |db| Ok(api::ok(with_members(db, &id)?))).await
+}
+async fn settings(State(s): State<Server>, Path(id): Path<String>, raw: Bytes) -> api::Reply {
+    api::db(s, move |db| {
+        let tx = db.transaction()?;
+        group(&tx, &id)?;
+        let b = parse(&raw)?;
+        if let Some(v) = b.get("maxTurns") {
+            let n = v
+                .as_f64()
+                .or_else(|| v.as_str()?.parse().ok())
+                .unwrap_or(0.)
+                .floor();
+            if !(1.0..=50.).contains(&n) {
+                return Err(api::bad("maxTurns must be 1–50"));
+            }
+            tx.execute(
+                "UPDATE chat_groups SET max_turns=? WHERE id=?",
+                params![n as i64, id],
+            )?;
+        }
+        let g = with_members(&tx, &id)?;
+        tx.commit()?;
+        Ok(api::ok(g))
+    })
+    .await
+}
+async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
+    api::db(s, move |db| {
+        let tx = db.transaction()?;
+        group(&tx, &id)?;
+        tx.execute("DELETE FROM chat_groups WHERE id=?", [&id])?;
+        tx.commit()?;
+        Ok(api::ok(json!({"deleted":id})))
+    })
+    .await
+}
+fn member(db: &Connection, id: &str, mid: &str) -> Result<Value, api::Failure> {
+    rows(
+        db,
+        &format!("{MEMBER} WHERE group_id=? AND id=?"),
+        params![id, mid],
+    )?
+    .pop()
+    .ok_or(api::Failure(
+        StatusCode::NOT_FOUND,
+        "Member not found".into(),
+    ))
+}
+async fn add(State(s): State<Server>, Path(id): Path<String>, raw: Bytes) -> api::Reply {
+    api::db(s, move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        group(&tx, &id)?;
+        let mut b = parse(&raw)?;
+        b["agentType"] = Value::Null;
+        let name = b["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| api::bad("member name is required"))?;
+        let role = if b["role"] == "leader" {
+            tx.execute(
+                "UPDATE chat_group_members SET role='member' WHERE group_id=? AND role='leader'",
+                [&id],
+            )?;
+            "leader"
+        } else {
+            "member"
+        };
+        let mid = insert(&tx, &id, &b, name, role)?;
+        let value = member(&tx, &id, &mid)?;
+        tx.commit()?;
+        Ok(api::ok(value))
+    })
+    .await
+}
+async fn update(
+    State(s): State<Server>,
+    Path((id, mid)): Path<(String, String)>,
+    raw: Bytes,
+) -> api::Reply {
+    api::db(s,move|db|{
+        if !valid(&id)||!valid(&mid){return Err(api::bad("Invalid id"));}
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;group(&tx,&id)?;
+        let mut m=member(&tx,&id,&mid)?;let b=parse(&raw)?;
+        if let Some(v)=b.get("name"){
+            m["name"]=json!(v.as_str().map(str::trim).filter(|s|!s.is_empty()).ok_or_else(||api::bad("member name cannot be empty"))?);
+        }
+        for k in ["persona","model","color"]{if let Some(v)=b.get(k){m[k]=json!(v.as_str().filter(|s|!s.is_empty()));}}
+        if let Some(role)=b.get("role"){
+            match role.as_str(){Some("member") if m["role"]=="leader"=>return Err(api::bad("promote another member to leader before demoting this one")),
+            Some("leader")=>{tx.execute("UPDATE chat_group_members SET role='member' WHERE group_id=? AND role='leader' AND id<>?",params![id,mid])?;},Some("member")=>{},_=>return Err(api::bad("invalid role"))}
+            m["role"]=role.clone();
+        }
+        tx.execute("UPDATE chat_group_members SET name=?,role=?,persona=?,model=?,color=? WHERE id=? AND group_id=?",params![m["name"].as_str(),m["role"].as_str(),m["persona"].as_str(),m["model"].as_str(),m["color"].as_str(),mid,id])?;
+        tx.commit()?;Ok(api::ok(m))
+    }).await
+}
+async fn remove_member(
+    State(s): State<Server>,
+    Path((id, mid)): Path<(String, String)>,
+) -> api::Reply {
+    api::db(s, move |db| {
+        if !valid(&id) || !valid(&mid) {
+            return Err(api::bad("Invalid id"));
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        group(&tx, &id)?;
+        let m = member(&tx, &id, &mid)?;
+        if members(&tx, &id)?.len() <= 1 {
+            return Err(api::bad("a group needs at least one member"));
+        }
+        if m["role"] == "leader" {
+            return Err(api::bad("reassign the leader before removing this member"));
+        }
+        tx.execute(
+            "DELETE FROM chat_group_members WHERE group_id=? AND id=?",
+            params![id, mid],
+        )?;
+        tx.commit()?;
+        Ok(api::ok(json!({"deleted":mid})))
+    })
+    .await
+}
+async fn feed(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> api::Reply {
+    api::db(s, move |db| {
+        group(db, &id)?;
+        let limit = q
+            .get("limit")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<i64>().unwrap_or(0).clamp(1, 500))
+            .unwrap_or(-1);
+        let since = q
+            .get("sinceTurn")
+            .map(|s| s.parse::<f64>().unwrap_or(f64::NAN));
+        let mut messages = rows(
+            db,
+            &format!(
+                "{MESSAGE} WHERE group_id=?1 AND (?2 OR turn_index>?3) ORDER BY seq DESC LIMIT ?4"
+            ),
+            params![id, since.is_none(), since, limit],
+        )?;
+        messages.reverse();
+        Ok(api::ok(json!({"messages":messages})))
+    })
+    .await
+}

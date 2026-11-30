@@ -87,6 +87,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth);")?;
     if known.is_none() {
         db.execute_batch(include_str!("tasks/schema.sql"))?;
+        db.execute_batch(include_str!("group_chat/schema.sql"))?;
     }
     Ok(db)
 }

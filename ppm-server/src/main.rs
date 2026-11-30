@@ -1,3 +1,4 @@
+mod group_chat;
 mod tasks;
 mod teams;
 mod journal;
@@ -131,6 +132,7 @@ async fn main() -> storage::Result<()> {
         .merge(journal::routes())
         .merge(teams::routes())
         .merge(tasks::routes())
+        .merge(group_chat::routes())
         .merge(lsp::catalog::routes())
         .merge(lsp::install::routes())
         .merge(extensions::catalog::routes())
