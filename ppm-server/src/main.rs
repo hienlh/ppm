@@ -1,3 +1,4 @@
+mod claude;
 mod accounts;
 mod bootstrap;
 mod terminal;
@@ -32,6 +33,12 @@ pub struct Server {
 }
 #[tokio::main]
 async fn main() -> storage::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("check-claude") {
+        let cli = std::env::args_os().nth(2).ok_or("expected Claude CLI path")?;
+        claude::check(std::path::Path::new(&cli), &std::env::current_dir()?).await?;
+        println!("Claude initialization succeeded");
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref()==Some("__search__"){return files::search::host::main().await;}
     let home = storage::data_home()?;
     if std::env::args().nth(1).as_deref() == Some("import-snapshot") {
