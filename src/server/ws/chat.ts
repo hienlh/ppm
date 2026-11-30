@@ -90,10 +90,11 @@ import { splitVoiceMessage } from "../../shared/voice-message.ts";
 import { collabCardForListeners, settleCollabApprovalFromServer } from "./chat-collab-approval-relay.ts";
 import { createApprovalOverdueTimers } from "./chat-approval-overdue.ts";
 import { rememberedApprovals, type RememberRequest } from "../../services/remembered-approvals/remembered-approvals.service.ts";
-import type { AutoApprovedEvent, SmartApprovalSource } from "../../shared/remembered-approvals.ts";
+import type { AiApprovedMark, AutoApprovedEvent, SmartApprovalSource } from "../../shared/remembered-approvals.ts";
 import { smartDecisionFor } from "./chat-smart-approval.ts";
 import { claudeSmartCall } from "../../services/smart-approval/smart-call.ts";
 import { traceServerEvent } from "../../services/session-trace/trace-recorder.ts";
+import { readAiApprovedMarks } from "../../services/session-trace/ai-approved-reader.ts";
 import type { HardLimitHit } from "../../shared/hard-limit-category.ts";
 import type { ApprovalRuleRow } from "../../services/remembered-approvals/remembered-approvals-db.ts";
 import { APPROVAL_OVERDUE_MS } from "../../shared/assistant-limits.ts";
@@ -1236,8 +1237,37 @@ async function judgeThenAnswer(
 function noteSmartApproved(sessionId: string, requestId: string, tool: string, source: SmartApprovalSource, reason: string): void {
   log.info(`session=${sessionId} ${tool.slice(0, 60)} approved by Smart (${source}): ${reason.slice(0, 200)}`);
   if (source !== "judge") return;
-  const event: AutoApprovedEvent = { type: "auto_approved", requestId, tool, source, label: reason, reason };
+  const entry = activeSessions.get(sessionId);
+  const toolUseId = entry ? approvedToolUseId(entry, tool) : undefined;
+  const event: AutoApprovedEvent = { type: "auto_approved", requestId, tool, source, label: reason, reason, ...(toolUseId ? { toolUseId } : {}) };
   bufferAndBroadcast(sessionId, event);
+  // Kept in the trace by the call it belongs to: the transcript has no record of how a call was
+  // approved, and a reload or another device reads the marks back from here (`aiApprovedMarks`).
+  if (toolUseId && entry) traceServerEvent(sessionId, entry.providerId, "ai_approved", { toolUseId, tool, reason, requestId });
+}
+
+/**
+ * The tool call an approval was asked for: the newest call of that tool this turn that no mark
+ * names yet. A provider streams the call before it asks to run it, which is what makes this safe.
+ */
+function approvedToolUseId(entry: SessionEntry, tool: string): string | undefined {
+  const marked = new Set<string>();
+  for (let i = entry.turnEvents.length - 1; i >= 0; i--) {
+    const ev = entry.turnEvents[i] as { type?: string; tool?: string; toolUseId?: string; parentToolUseId?: string };
+    if (ev?.type === "auto_approved" && ev.toolUseId) marked.add(ev.toolUseId);
+    if (ev?.type === "tool_use" && ev.tool === tool && typeof ev.toolUseId === "string" && !marked.has(ev.toolUseId)) return ev.toolUseId;
+  }
+  return undefined;
+}
+
+/** The session's "AI-approved" marks for a greeting; none when the trace cannot be read. */
+function aiApprovedMarks(sessionId: string): AiApprovedMark[] {
+  try {
+    return readAiApprovedMarks(sessionId);
+  } catch (e) {
+    log.warn(`session=${sessionId} could not read its AI-approved marks: ${(e as Error).message}`);
+    return [];
+  }
 }
 
 /**
@@ -3682,6 +3712,7 @@ export const chatWebSocket = {
         thinking: resolveSessionThinkingEnabled(sessionId),
         promptCache: promptCacheSnapshot(sessionId, existing),
         turnStop: existing.phase === "idle" ? lastTurnStop(sessionId) : null,
+        aiApproved: aiApprovedMarks(sessionId),
         ...greetingPermission(sessionId, existing.providerId),
         turnBindings: existing.turnBindings ?? [],
       }));
@@ -3741,6 +3772,7 @@ export const chatWebSocket = {
       compactStatus: null,
       model: resolveSessionModel(sessionId),
       turnStop: lastTurnStop(sessionId),
+      aiApproved: aiApprovedMarks(sessionId),
       ...greetingPermission(sessionId, providerId),
     }));
 
@@ -3901,6 +3933,7 @@ export const chatWebSocket = {
         thinking: resolveSessionThinkingEnabled(sessionId),
         promptCache: promptCacheSnapshot(sessionId, entry),
         turnStop: entry.phase === "idle" ? lastTurnStop(sessionId) : null,
+        aiApproved: aiApprovedMarks(sessionId),
         turnBindings: entry.turnBindings ?? [],
         boundPermissionMode: boundPermissionModeFor(sessionId, entry.permissionMode),
       }));

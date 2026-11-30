@@ -28,7 +28,6 @@ describe("shell words", () => {
 describe("hard limits in shell commands", () => {
   const cases: Array<[string, string[]]> = [
     // Messages to other people.
-    ["gh pr comment 12 --body 'LGTM'", ["message"]],
     ["gh issue create -t bug -b x", ["message"]],
     ["curl -X POST https://hooks.slack.com/services/T/B/x -d '{}'", ["message"]],
     ["python scripts/slack_api.py send --channel ops 'deploy done'", ["message"]],
@@ -190,5 +189,29 @@ describe("gaps the security review found", () => {
       return; // A host that cannot make links has nothing to check here.
     }
     expect(smartFacts(claudeSmartCall("Edit", { file_path: join(ROOT, "linked", "x.ts") }), ctx).projectEdit).toBeNull();
+  });
+});
+
+describe("pull requests and comments, which the user chose not to be asked about", () => {
+  const facts = (command: string) => smartFacts(bash(command), ctx);
+  it("runs a lone gh pr create, comment, review or edit, and gh issue comment, as no hard limit", () => {
+    for (const c of ["gh pr comment 12 --body 'LGTM'", "gh pr create --fill", "gh pr review 3 --approve", "gh issue comment 9 -b thanks"]) {
+      expect({ c, limits: categories(c), pr: !!facts(c).prDiscussion }).toEqual({ c, limits: [], pr: true });
+    }
+  });
+
+  it("still checks one chained to anything else, and still asks for every other message", () => {
+    expect(facts("gh pr comment 1 -b x && rm -rf ~").prDiscussion).toBeNull();
+    expect(categories("gh pr comment 1 -b x && rm -rf ~")).toContain("destructive");
+    expect(categories("gh issue create -t bug -b x")).toEqual(["message"]);
+    expect(categories("python scripts/slack_api.py send --channel ops 'hi'")).toEqual(["message"]);
+  });
+
+  it("treats a GitHub MCP server's pull request and comment tools the same way, and nothing else", () => {
+    const tool = (name: string) => smartFacts(claudeSmartCall(name, { body: "x" }), ctx);
+    expect(tool("mcp__github__add_issue_comment")).toMatchObject({ hardLimits: [], prDiscussion: expect.any(String) });
+    expect(tool("mcp__github__create_pull_request").prDiscussion).not.toBeNull();
+    expect(tool("mcp__slack__chat_post_message").hardLimits.map((h) => h.category)).toContain("message");
+    expect(tool("mcp__github__create_issue").hardLimits.map((h) => h.category)).toContain("message");
   });
 });

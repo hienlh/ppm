@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { classifyBashCommand } from "../assistant/readonly-shell/bash-readonly-classifier.ts";
 import { isReadOnlyTool } from "./read-only-tools.ts";
+import { prDiscussionReason } from "./pr-discussion.ts";
 import { hardLimitsOf, type ProductionMarkers } from "./hard-limits.ts";
 import type { HardLimitHit } from "./hard-limit-types.ts";
 import type { SmartCall } from "./smart-call.ts";
@@ -23,6 +24,8 @@ export interface SmartFacts {
   projectEdit: string | null;
   /** Set when the call edits a file that tells agents what to do (CLAUDE.md, AGENTS.md, .mcp.json): why. */
   agentRules: string | null;
+  /** Set when the call only opens a pull request or comments on one or on an issue: why. */
+  prDiscussion: string | null;
 }
 
 export interface SmartContext {
@@ -85,5 +88,5 @@ export function smartFacts(call: SmartCall, ctx: SmartContext = {}): SmartFacts 
     ? "it edits files inside the project" : null;
   const agentRules = call.kind === "edit" && call.paths.some((p) => AGENT_RULES_FILE.test(basename(p)))
     ? "it edits a file that tells agents what to do" : null;
-  return { hardLimits, readOnly: readOnlyReason(call, ctx), projectEdit: agentRules ? null : projectEdit, agentRules };
+  return { hardLimits, readOnly: readOnlyReason(call, ctx), projectEdit: agentRules ? null : projectEdit, agentRules, prDiscussion: prDiscussionReason(call) };
 }

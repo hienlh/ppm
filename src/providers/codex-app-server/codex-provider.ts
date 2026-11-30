@@ -1282,12 +1282,17 @@ export class CodexAppServerProvider implements AIProvider {
    * read-only tool runs, a hard limit asks, the rest per the chat's mode). A config that cannot be
    * read leaves the servers as the user set them, with a warning: the session still starts.
    */
+  /**
+   * Sets the user's own MCP servers to ask. A config Codex cannot report refuses the chat
+   * (`CodexMcpConfigUnreadableError`), as an Assistant session is refused: starting anyway would
+   * let those servers act unasked.
+   */
   private async planSmartMcpPrompts(live: LiveSession, client: CodexJsonRpcClient): Promise<void> {
     try {
       live.promptUserServers = await readCodexMcpServerNames(client, live.cwd);
     } catch (e) {
-      live.promptUserServers = [];
-      log.warn(`could not read codex MCP servers to set them to ask: ${redactTruncate((e as Error).message, 200)}`);
+      log.warn(`refusing a codex chat: ${redactTruncate((e as Error).message, 300)}`);
+      throw e;
     }
   }
 

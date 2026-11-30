@@ -91,9 +91,10 @@ export function shellHardLimits(command: string, ctx: { projectRoot?: string; cw
       add("message", "it looks like it sends a message");
     }
     if (prog === "gh") {
-      if ((sub === "pr" || sub === "issue") && /^(comment|review|create)$/.test(rest[0] ?? "") && !(sub === "pr" && rest[0] === "create")) {
-        add("message", `gh ${sub} ${rest[0]} writes where other people read it`);
-      }
+      // Opening a pull request and commenting on one or on an issue are the project's own work, which
+      // the user chose not to be asked about (decisions.md, after build): `pr-discussion.ts` lets
+      // them run. Opening an issue is still a message to other people.
+      if (sub === "issue" && rest[0] === "create") add("message", "gh issue create writes where other people read it");
       const writes = (has(args, /^(-X|--method)$/) && has(args, /^(POST|PATCH|PUT|DELETE)$/i)) || has(args, /^(-f|-F|--field|--raw-field|--input)$|^--(raw-)?field=/);
       if (sub === "api" && writes) add("message", "gh api writes to GitHub");
       if (sub === "release" && rest[0] === "create") add("production", "gh release create publishes a release");

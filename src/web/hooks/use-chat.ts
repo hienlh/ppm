@@ -41,6 +41,8 @@ import { idleGreetingNeedsHistory } from "@/lib/idle-greeting-refetch";
 import { noteScrollJumpEvent } from "@/lib/scroll-jump-log";
 import { noteServerTime, serverNowIso } from "@/lib/server-clock";
 import { VAULT_CARD_APPROVAL, VAULT_NOTIFICATION_BODY } from "../../shared/vault";
+import type { AutoApprovedEvent } from "../../shared/remembered-approvals";
+import { marksFromGreeting } from "../components/chat/ai-approved-marks-context";
 
 /** The toast a session-collaboration card raises while its chat is not on screen. */
 function collabApprovalToast(input: SessionCollabApprovalInput): string {
@@ -156,6 +158,8 @@ interface UseChatReturn {
    * the transcript, so every history reload would otherwise wipe it.
    */
   turnStop: TurnStop | null;
+  /** The calls Smart's judge let run, by tool call id: the "AI-approved" marks, kept across reloads. */
+  aiApprovedMarks: ReadonlyMap<string, AutoApprovedEvent>;
   /**
    * The mode an extension-bound chat really runs in ("default" or "acceptEdits" — the server
    * clamps out bypass and plan), from the server's own `session_state`. Null for every other
@@ -292,6 +296,7 @@ export function useChat(
   /** MCP servers this session's subprocess reported as needing a sign-in. */
   const [mcpNeedsAuth, setMcpNeedsAuth] = useState<string[]>([]);
   const [turnStop, setTurnStop] = useState<TurnStop | null>(null);
+  const [aiApprovedMarks, setAiApprovedMarks] = useState<ReadonlyMap<string, AutoApprovedEvent>>(() => new Map());
   /** The permission mode the server holds for the chat, from its connect greeting. */
   const [sessionPermission, setSessionPermission] = useState<SessionPermissionState | null>(null);
   // A ref, not state: nothing draws it, and every `turn_started` would redraw the whole chat tab.
@@ -677,6 +682,10 @@ export function useChat(
 
       case "auto_approved":
       case "session_recovered": {
+        const approved = ev as AutoApprovedEvent;
+        if (ev.type === "auto_approved" && approved.source === "judge" && approved.toolUseId) {
+          setAiApprovedMarks((prev) => new Map(prev).set(approved.toolUseId!, approved));
+        }
         // One line at the head of the answer: the turn goes on in a new Claude session.
         streamingEventsRef.current.push(ev as ChatEvent);
         syncMessages();
@@ -1352,6 +1361,8 @@ export function useChat(
       // says how the last turn ended. A greeting without the field (a model switch) keeps it.
       if (p !== "idle") setTurnStop(null);
       else if ("turnStop" in state) setTurnStop((state.turnStop as TurnStop | null) ?? null);
+      // Read back from the session trace on every connect: the transcript has no record of them.
+      if ("aiApproved" in state) setAiApprovedMarks(marksFromGreeting(state.aiApproved));
       // The server is the only holder of when the cache was last written and how big the
       // replayed prefix was — neither is in the transcript, so a reload has to be told.
       setPromptCache((state.promptCache as PromptCacheState | undefined) ?? null);
@@ -2083,6 +2094,7 @@ export function useChat(
     promptCache,
     mcpNeedsAuth,
     turnStop,
+    aiApprovedMarks,
     sessionPermission,
     boundPermissionMode,
     statusMessage,

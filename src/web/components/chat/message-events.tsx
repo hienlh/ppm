@@ -5,7 +5,7 @@
  * between those sections, so a turn reads as one answer with its work shown
  * inline rather than as a list of events.
  */
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useContext } from "react";
 import { ChevronRight, Loader2 } from "@/lib/icons";
 import type { ChatMessage, ChatEvent } from "../../../types/chat";
 import type { SessionPhase } from "../../../types/api";
@@ -20,6 +20,7 @@ import { ASYNC_QUESTION_TOOL, type ChatQuestion } from "../../../shared/chat-que
 import { SessionRecoveredNotice, type SessionRecoveredEvent } from "./session-recovered-notice";
 import { AutoApprovedNotice } from "./auto-approved-notice";
 import { AiApprovedMark } from "./ai-approved-mark";
+import { AiApprovedMarksContext } from "./ai-approved-marks-context";
 import type { AutoApprovedEvent } from "../../../shared/remembered-approvals";
 
 /**
@@ -41,6 +42,7 @@ export function InterleavedEvents({ events, isStreaming, projectName, bashPartia
   projectName?: string;
   bashPartialOutput?: React.RefObject<Map<string, BashPartialEntry>>;
 }) {
+  const aiApprovedMarks = useContext(AiApprovedMarksContext);
   // Group: consecutive text → merged text block; tool_use + tool_result paired by toolUseId
   const groups: EventGroup[] = [];
   let textBuffer = "";
@@ -209,8 +211,11 @@ export function InterleavedEvents({ events, isStreaming, projectName, bashPartia
           return <AsyncQuestionCard key={group.tool.toolUseId} itemId={group.tool.toolUseId!} questions={input.questions} />;
         }
         const card = <ToolCard key={`tool-${i}`} tool={group.tool} result={group.result} completed={group.completed} projectName={projectName} bashPartialOutput={bashPartialOutput} />;
-        return group.aiApproved
-          ? <div key={`tool-${i}`}>{card}<AiApprovedMark event={group.aiApproved} /></div>
+        // By the call's own id first (kept across reloads and devices), else the live event's guess.
+        const toolUseId = group.tool.type === "tool_use" ? group.tool.toolUseId : undefined;
+        const mark = (toolUseId ? aiApprovedMarks.get(toolUseId) : undefined) ?? group.aiApproved;
+        return mark
+          ? <div key={`tool-${i}`}>{card}<AiApprovedMark event={mark} /></div>
           : card;
       })}
     </>

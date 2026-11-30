@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { buildThreadParams, userServersPromptConfig } from "../../../src/providers/codex-app-server/codex-thread-params.ts";
-import { readCodexMcpServerNames } from "../../../src/providers/codex-app-server/codex-assistant-mcp-guard.ts";
+import { CodexMcpConfigUnreadableError, readCodexMcpServerNames } from "../../../src/providers/codex-app-server/codex-assistant-mcp-guard.ts";
 import { permissionModeToCodex } from "../../../src/providers/codex-app-server/codex-permission-map.ts";
 import { decideSmart } from "../../../src/services/smart-approval/smart-approval-decision.ts";
 import { claudeSmartCall } from "../../../src/services/smart-approval/smart-call.ts";
@@ -15,10 +15,14 @@ describe("Codex under Smart approvals", () => {
     expect(params.config?.["mcp_servers.slack.default_tools_approval_mode"]).toBe("prompt");
   });
 
-  it("reads the server names from the app-server's config, or none", async () => {
+  it("reads the server names from the app-server's config, and refuses the chat when it cannot", async () => {
     const client = (config: unknown) => ({ request: async () => ({ config }) }) as any;
-    expect(await readCodexMcpServerNames(client({ mcp_servers: { slack: {}, "x y": {} } }), "/p")).toEqual(["slack"]);
+    expect(await readCodexMcpServerNames(client({ mcp_servers: { slack: {}, "github-tools": {} } }), "/p")).toEqual(["slack", "github-tools"]);
     expect(await readCodexMcpServerNames(client({}), "/p")).toEqual([]);
+    // A server PPM cannot set to ask, or a config Codex cannot report: no chat, and a reason why.
+    await expect(readCodexMcpServerNames(client({ mcp_servers: { "x y": {} } }), "/p")).rejects.toThrow(CodexMcpConfigUnreadableError);
+    const failing = { request: async () => { throw new Error("unknown method config/read"); } } as any;
+    await expect(readCodexMcpServerNames(failing, "/p")).rejects.toThrow(/will not start this chat/);
   });
 
   it("brings every untrusted command to PPM in Bypass, which runs those without a hard limit", () => {

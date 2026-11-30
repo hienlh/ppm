@@ -49,7 +49,7 @@ describe("hard-limit waivers", () => {
   });
 
   it("never remembers a message to other people", () => {
-    expect(approvalPatternFor(req("gh pr comment 1 -b hi", [{ category: "message" }]))).toBeNull();
+    expect(approvalPatternFor(req("gh issue create -t x -b hi", [{ category: "message" }]))).toBeNull();
     expect(approvalPatternFor(req("x", [{ category: "message" }, { category: "production" }]))).toBeNull();
   });
 

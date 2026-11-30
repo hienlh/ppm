@@ -1,6 +1,7 @@
 import { callText, isPpmServer, mcpParts, type SmartCall } from "./smart-call.ts";
 import { shellHardLimits } from "./hard-limit-shell.ts";
 import { MESSAGE_HOSTS, PPM_PERMISSION_ROUTES, SQL_DESTRUCTIVE } from "./hard-limit-shell-tables.ts";
+import { isPrDiscussionTool } from "./pr-discussion.ts";
 import { SECRET_PATH, type HardLimitHit } from "./hard-limit-types.ts";
 
 /**
@@ -50,7 +51,8 @@ function toolHardLimits(tool: string, input: Record<string, unknown>): HardLimit
   const mcp = mcpParts(tool);
   if (mcp && !isPpmServer(mcp.server)) {
     const name = mcp.name;
-    if ((MESSAGE_SERVICE.test(mcp.server) || MESSAGE_SERVICE.test(name)) && MESSAGE_VERB.test(name) && !/draft/i.test(name)) {
+    if ((MESSAGE_SERVICE.test(mcp.server) || MESSAGE_SERVICE.test(name)) && MESSAGE_VERB.test(name) && !/draft/i.test(name)
+      && !isPrDiscussionTool(tool)) {
       hits.push({ category: "message", reason: `${mcp.server} ${name} sends to other people` });
     }
     if (DESTRUCTIVE_VERB.test(name)) hits.push({ category: "destructive", reason: `${name} deletes data` });

@@ -1347,8 +1347,11 @@ as **Smart** and is the default for new installs.
 3. **Smart only**: an edit inside the project runs (not under `.git`, `.claude`, `.codex`, `.ppm`,
    `.husky`, and judged by the real path, so a link cannot carry it out of the project); an edit to a
    file that tells agents what to do (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.mcp.json`, anywhere)
-   always asks, since the judge reads those as the project's rules; anything else goes to the
-   **judge**. Ask and Plan ask for anything else.
+   always asks, since the judge reads those as the project's rules; opening a pull request or
+   commenting on one or on an issue runs (`pr-discussion.ts`: one lone `gh pr create|comment|review|edit`
+   or `gh issue comment`, or a GitHub MCP server's pull request and comment tools; the user chose not to
+   be asked, so they are no hard limit either, and anything chained to them is checked as usual);
+   anything else goes to the **judge**. Ask and Plan ask for anything else.
 
 **The judge** (`approval-judge.ts`, `smart-judge.service.ts`): one `completeOnce` call to Claude Haiku
 on the user's account, no tools. It reads the call, `lastPersonRequest` (the last message a person
@@ -1362,7 +1365,11 @@ variant (`--env staging` vs `--env production`). Any error, timeout or malformed
 and is not cached. A hard limit the judge names asks,
 and may be waived like a rule-found one. An allow answers the provider and puts an "AI-approved" mark
 under the tool card (`auto_approved` with `source: "judge"`, `ai-approved-mark.tsx`), traced as
-`smart_judgement`. Nothing goes to Telegram.
+`smart_judgement`. Nothing goes to Telegram. The mark is pinned to the call it belongs to (the newest
+streamed call of that tool, `approvedToolUseId` in `ws/chat.ts`) and kept in the session trace as an
+`ai_approved` row; every chat socket's greeting carries the session's marks (`session_state.aiApproved`,
+`ai-approved-reader.ts`), so a reload and another device show the mark and its reason. The trace's
+retention limits (Settings → Storage) bound how long that lasts.
 
 **Claude.** Outside Bypass the permission hook lets only `READ_ONLY_TOOLS` without a hard limit through
 on its own and sends the rest to the pipeline (this fixed acceptEdits asking before every Edit/Write).
@@ -1376,9 +1383,18 @@ pipeline; `on-request` would let the model run anything inside its sandbox unask
 included. In Bypass the pipeline runs those without a hard limit at once (`bypassAsksForEverything`);
 PPM's side of that round trip measured p50 0.01 ms, p95 6 ms. The user's own MCP servers are set to
 ask (`userServersPromptConfig`, names from `config/read`) and MCP approvals reach the pipeline for
-every session. A request PPM cannot read whole asks: an MCP approval whose tool it cannot name, or
-an input Codex cut at 8 KB (`chat-smart-approval.ts`). Residual: codex still runs its own trusted
-read-only commands (`cat`, `ls`…) without asking, so `cat .env` in a Codex chat is not seen.
+every session. A Codex that cannot report its config, or one naming a server PPM cannot address,
+refuses the chat with that reason (`CodexMcpConfigUnreadableError`), as an Assistant session is
+refused: starting anyway would let those servers act unasked. A request PPM cannot read whole asks: an
+MCP approval whose tool it cannot name, or an input Codex cut at 8 KB (`chat-smart-approval.ts`).
+
+**Known limits.**
+- Codex runs its own trusted read-only commands (`cat`, `ls`, `grep`…) without asking anyone, in
+  every mode, so PPM never sees them: `cat .env` in a Codex chat is not caught as reading a secret.
+  No Codex setting turns this off.
+- A chat's running CLI keeps the mode it started in. A mode picked while it is warm, from the chip
+  or by `session_set_mode`, takes effect when that process next starts, at the first idle moment
+  (`applyChatPermissionMode`); the turn already running finishes in the old mode.
 
 **Bypass for a project.** Raising a chat to Bypass, or creating a child that the project's mode for
 new chats puts in Bypass above its creator, asks once per project; the allowed card records
@@ -1387,7 +1403,8 @@ that approval, because anything holding PPM's token can set it.
 
 **Upgrade.** `smart-approvals-2026-11` asks an existing install once: on moves Ask chats to Smart, makes
 Smart every provider's default and turns on Allow & remember (`smart-approvals-upgrade.ts`). A new
-install starts that way. Hard limits apply either way.
+install starts that way. Hard limits apply either way: answering off keeps them, because they
+protect every user (decisions.md, after build).
 
 ## Chat permission modes
 

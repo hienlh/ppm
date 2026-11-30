@@ -207,36 +207,42 @@ try {
   await api("/__cards-test/script", { method: "POST", body: JSON.stringify({ ops: [
     { tool: "Bash", approval: true, input: { command: "make lint" }, output: "lint: 0 problems" },
   ] }) });
-  // The phone watches the chat live: the mark comes with the turn's events, not from history.
-  await mobile.goto(`${web}/project/${NAME}`);
-  await mobile.locator("text=Lint chat").locator("visible=true").first().click({ timeout: 30000 });
-  // When the chat was already the open tab, that tap opened the tab switcher: pick it there.
-  if (await mobile.getByText("Open Tabs").isVisible().catch(() => false)) {
-    await mobile.locator("text=Lint chat").locator("visible=true").last().click();
-    await mobile.getByText("Open Tabs").waitFor({ state: "hidden", timeout: 10000 });
-  }
   await page.goto(`${web}/project/${NAME}`);
   await composer.waitFor({ timeout: 30000 });
   await composer.fill("lint the project");
   await composer.press("Enter");
   const mark = page.locator("[data-ai-approved]").first();
   await mark.waitFor({ timeout: 30000 });
-  await mark.getByRole("button", { name: /AI-approved/ }).click();
-  await page.getByText("routine work").first().waitFor();
   assert.equal(await page.locator("[data-approval-request]").count(), 0, "no card for what the judge allowed");
-  await mark.scrollIntoViewIfNeeded();
+  await page.getByText(/Turn \d+: done\./).first().waitFor({ timeout: 30000 });
+  // After a reload the chat is rebuilt from history, which knows nothing of approvals: the mark and
+  // its reason come back from the session trace, through the greeting.
+  await page.reload();
+  const kept = page.locator("[data-ai-approved]").first();
+  await kept.waitFor({ timeout: 30000 });
+  await kept.getByRole("button", { name: /AI-approved/ }).click();
+  await page.getByText("routine work").first().waitFor();
+  await kept.scrollIntoViewIfNeeded();
   await page.waitForTimeout(300);
-  await shot(page, "desktop-1440-ai-approved-mark");
-  const mobileMark = mobile.locator("[data-ai-approved]").first();
+  await shot(page, "desktop-1440-ai-approved-mark-after-reload");
+  // Another device that never saw the turn: a phone that first opens PPM now, on the lint chat.
+  await openChat(lintChat, "Lint chat");
+  const laterPhone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, serviceWorkers: "block" });
+  await laterPhone.addInitScript(dismissTour);
+  const later = await laterPhone.newPage();
+  await later.goto(`${web}/project/${NAME}`);
+  const mobile2 = later;
+  const mobileMark = mobile2.locator("[data-ai-approved]").first();
   await mobileMark.waitFor({ timeout: 30000 });
   await mobileMark.getByRole("button", { name: /AI-approved/ }).tap();
   await mobileMark.scrollIntoViewIfNeeded();
-  await mobile.waitForTimeout(300);
-  await shot(mobile, "phone-390-ai-approved-mark");
-  const overflow = await mobile.evaluate(() => [...document.querySelectorAll("[data-tool-ref], [data-ai-approved], [data-approval-request]")]
+  await mobile2.waitForTimeout(300);
+  await mobile2.getByText("routine work").first().waitFor();
+  await shot(mobile2, "phone-390-ai-approved-mark-after-reload");
+  const overflow = await mobile2.evaluate(() => [...document.querySelectorAll("[data-tool-ref], [data-ai-approved], [data-approval-request]")]
     .filter((el) => el.getBoundingClientRect().right > window.innerWidth + 1).length);
   assert.equal(overflow, 0, "nothing overflows a 390px screen");
-  record("in Smart the judge's allow runs the call and marks it AI-approved");
+  record("in Smart the judge's allow runs the call, and its AI-approved mark survives a reload and shows on another device");
 
   assert.deepEqual(pageErrors, [], `page errors: ${pageErrors.join("\n")}`);
   await writeFile(join(artifacts, "results.json"), JSON.stringify(results, null, 2));
