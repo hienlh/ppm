@@ -28,7 +28,8 @@ use std::{
 type Params = HashMap<String, String>;
 
 pub fn routes() -> Router<Server> {
-    Router::new().merge(filters::routes())
+    Router::new()
+        .merge(filters::routes())
         .route(
             "/api/project/{name}/files/upload",
             post(upload::receive).layer(axum::extract::DefaultBodyLimit::max(
@@ -43,6 +44,12 @@ pub fn routes() -> Router<Server> {
         .route("/api/project/{name}/files/write", put(write))
         .route("/api/project/{name}/files/create", post(create))
         .route("/api/project/{name}/files/rename", post(rename))
+        .route("/api/project/{name}/files/move", post(move_file))
+        .route(
+            "/api/project/{name}/files/delete",
+            axum::routing::delete(remove),
+        )
+        .route("/api/project/{name}/files/copy", post(copy_file))
         .route("/api/project/{name}/files/list", get(list))
         .route("/api/project/{name}/files/tree", get(tree::list))
         .route("/api/project/{name}/files/list-batch", post(batch))
@@ -124,6 +131,48 @@ async fn rename(State(s): State<Server>, Path(name): Path<String>, Json(v): Json
         let to = field(&v, "newPath", error)?;
         root.rename(from, to)?;
         Ok(api::ok(json!({"renamed":{"from":from,"to":to}})))
+    })
+    .await
+}
+async fn remove(
+    State(s): State<Server>,
+    Path(project): Path<String>,
+    Json(v): Json<Value>,
+) -> Reply {
+    let path = field(&v, "path", "Missing required field: path")?.to_owned();
+    in_project(s, project, path.clone(), move |root, _| {
+        root.remove(&path)?;
+        Ok(api::ok(json!({"deleted":path})))
+    })
+    .await
+}
+async fn move_file(
+    State(s): State<Server>,
+    Path(project): Path<String>,
+    Json(v): Json<Value>,
+) -> Reply {
+    transfer(s, project, v, true).await
+}
+async fn copy_file(
+    State(s): State<Server>,
+    Path(project): Path<String>,
+    Json(v): Json<Value>,
+) -> Reply {
+    transfer(s, project, v, false).await
+}
+async fn transfer(s: Server, project: String, v: Value, moving: bool) -> Reply {
+    let error = "Missing required fields: source, destination";
+    let from = field(&v, "source", error)?.to_owned();
+    let to = field(&v, "destination", error)?.to_owned();
+    in_project(s, project, from.clone(), move |root, _| {
+        let action = if moving {
+            root.rename(&from, &to)?;
+            "moved"
+        } else {
+            root.copy(&from, &to)?;
+            "copied"
+        };
+        Ok(api::ok(json!({action:{"from":from,"to":to}})))
     })
     .await
 }

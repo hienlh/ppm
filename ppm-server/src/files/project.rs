@@ -195,11 +195,148 @@ impl Project {
             .map_err(|e| io_error(e.error, name))?;
         Ok(())
     }
+    fn source(&self, name: &str) -> Result<(File, OsString)> {
+        let checked = (|| {
+            let pair = self.parent(name, false)?;
+            fs::statat(&pair.0, &pair.1, fs::AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| io_error(e.into(), name))?;
+            Ok(pair)
+        })();
+        checked.map_err(|e: Failure| {
+            if e.0 == StatusCode::NOT_FOUND {
+                Failure(e.0, format!("Not found: {name}"))
+            } else {
+                e
+            }
+        })
+    }
+    fn check_destination(&self, from: &str, to: &str) -> Result<()> {
+        let src = self.relative(from)?;
+        let dst = self.relative(to)?;
+        if self.private.starts_with(self.path.join(&src)) {
+            return Err(forbidden(from));
+        }
+        if src != dst && dst.starts_with(&src) {
+            return Err(bad(format!(
+                "Cannot place {} inside itself",
+                self.path.join(src).display()
+            )));
+        }
+        Ok(())
+    }
+    pub fn copy(&self, from: &str, to: &str) -> Result<()> {
+        self.source(from)?;
+        self.check_destination(from, to)?;
+        let (dst, leaf) = self.parent(to, true)?;
+        let dst_dir = descriptor_path(&dst);
+        if std::fs::symlink_metadata(dst_dir.join(&leaf)).is_ok() {
+            return Err(bad(format!("Already exists: {to}")));
+        }
+        let stage = tempfile::tempdir_in(&dst_dir).map_err(|e| io_error(e, to))?;
+        let item = stage.path().join("entry");
+        self.copy_into(&self.relative(from)?, &item)?;
+        fs::renameat_with(fs::CWD, &item, &dst, &leaf, fs::RenameFlags::NOREPLACE).map_err(|e| {
+            if e == rustix::io::Errno::EXIST {
+                bad(format!("Already exists: {to}"))
+            } else {
+                io_error(e.into(), to)
+            }
+        })
+    }
+    fn copy_into(&self, rel: &Path, dst: &Path) -> Result<()> {
+        let name = rel.to_string_lossy();
+        let (parent, leaf) = self.parent(&name, false)?;
+        let stat = fs::statat(&parent, &leaf, fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| io_error(e.into(), &name))?;
+        let copied = match fs::FileType::from_raw_mode(stat.st_mode) {
+            fs::FileType::Symlink => {
+                let target = std::fs::read_link(descriptor_path(&parent).join(leaf))
+                    .map_err(|e| io_error(e, &name))?;
+                std::os::unix::fs::symlink(target, dst)
+            }
+            fs::FileType::Directory => {
+                let dir = self.directory(&name)?;
+                std::fs::create_dir(dst).map_err(|e| io_error(e, &name))?;
+                for entry in
+                    std::fs::read_dir(descriptor_path(&dir)).map_err(|e| io_error(e, &name))?
+                {
+                    let child = entry.map_err(|e| io_error(e, &name))?.file_name();
+                    self.copy_into(&rel.join(&child), &dst.join(child))?;
+                }
+                std::fs::set_permissions(
+                    dst,
+                    dir.metadata()
+                        .map_err(|e| io_error(e, &name))?
+                        .permissions(),
+                )
+            }
+            fs::FileType::RegularFile => {
+                let mut src = self.file(&name)?;
+                let mut file = File::create_new(dst).map_err(|e| io_error(e, &name))?;
+                io::copy(&mut src, &mut file).map_err(|e| io_error(e, &name))?;
+                file.set_permissions(
+                    src.metadata()
+                        .map_err(|e| io_error(e, &name))?
+                        .permissions(),
+                )
+            }
+            _ => return Err(forbidden(&name)),
+        };
+        copied.map_err(|e| io_error(e, &name))
+    }
+    pub fn remove(&self, name: &str) -> Result<()> {
+        let (dir, leaf) = self.source(name)?;
+        let rel = self.relative(name)?;
+        self.check_tree(&rel)?;
+        let entry = descriptor_path(&dir).join(leaf);
+        let meta = std::fs::symlink_metadata(&entry).map_err(|e| io_error(e, name))?;
+        if meta.is_dir() {
+            std::fs::remove_dir_all(entry)
+        } else {
+            std::fs::remove_file(entry)
+        }
+        .map_err(|e| io_error(e, name))
+    }
+    fn check_tree(&self, rel: &Path) -> Result<()> {
+        let mut pending = vec![rel.to_owned()];
+        while let Some(path) = pending.pop() {
+            let name = path.to_string_lossy();
+            let (parent, leaf) = self.parent(&name, false)?;
+            if self.private.starts_with(self.path.join(&path)) {
+                return Err(forbidden(&name));
+            }
+            let meta = std::fs::symlink_metadata(descriptor_path(&parent).join(leaf))
+                .map_err(|e| io_error(e, &name))?;
+            if meta.is_dir() {
+                let dir = self.directory(&name)?;
+                for item in
+                    std::fs::read_dir(descriptor_path(&dir)).map_err(|e| io_error(e, &name))?
+                {
+                    let entry = item.map_err(|e| io_error(e, &name))?;
+                    let child = path.join(entry.file_name());
+                    if !self.visible(&child) {
+                        return Err(forbidden(&child.to_string_lossy()));
+                    }
+                    if entry.file_type().map_err(|e| io_error(e, &name))?.is_dir() {
+                        pending.push(child);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
-        let (src, src_name) = self.parent(from, false)?;
-        let (dst, dst_name) = self.parent(to, false)?;
-        fs::renameat_with(src, src_name, dst, dst_name, fs::RenameFlags::NOREPLACE)
-            .map_err(|e| io_error(e.into(), from))
+        let (src, src_name) = self.source(from)?;
+        self.check_tree(&self.relative(from)?)?;
+        self.check_destination(from, to)?;
+        let (dst, dst_name) = self.parent(to, true)?;
+        fs::renameat_with(src, src_name, dst, dst_name, fs::RenameFlags::NOREPLACE).map_err(|e| {
+            if e == rustix::io::Errno::EXIST {
+                bad(format!("Already exists: {to}"))
+            } else {
+                io_error(e.into(), from)
+            }
+        })
     }
 }
 pub fn descriptor_path(f: &File) -> PathBuf {

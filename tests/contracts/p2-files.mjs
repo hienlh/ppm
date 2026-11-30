@@ -46,6 +46,13 @@ for (const [port,home,dbFile,sql] of [
   assert.deepEqual((await upload.json()).data.uploaded,[{name:'résumé.txt',path:'drop/résumé.txt',size:15}]);
   await expect('read?path=drop/résumé.txt','GET',undefined,200,{content:'upload contents',encoding:'utf-8'});
   console.log('PASS port',port,'multipart Unicode filename and targetDir after file');
+  await expect('copy','POST',{source:'drop',destination:'transfers/copy'},200,{copied:{from:'drop',to:'transfers/copy'}});
+  await expect('move','POST',{source:'transfers/copy',destination:'transfers/moved'},200,{moved:{from:'transfers/copy',to:'transfers/moved'}});
+  await expect('read?path=transfers/moved/résumé.txt','GET',undefined,200,{content:'upload contents',encoding:'utf-8'});
+  assert.deepEqual(await api(f+'copy','POST',{source:'drop',destination:'drop'}),[400,{ok:false,error:'Already exists: drop'}]);
+  await expect('delete','DELETE',{path:'transfers'},200,{deleted:'transfers'});
+  assert.deepEqual(await api(f+'delete','DELETE',{path:'transfers'}),[404,{ok:false,error:'Not found: transfers'}]);
+  console.log('PASS port',port,'recursive copy, move to a new parent, collision and recursive delete');
   const partial=await fetch(base+f+'raw?path='+renamed,{headers:{...headers,Range:'bytes=0-2'}});
   assert.equal(partial.status,206);
   assert.equal(await partial.text(),'Xin');
