@@ -1,3 +1,18 @@
+pub(crate) const CLAUDE_MODELS: &[&str] = &[
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-opus-5",
+    "claude-fable-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5",
+    "claude-sonnet-4-6",
+    "claude-haiku-5-5",
+    "claude-haiku-4-5",
+];
 use crate::{api, Server};
 use axum::{
     body::Bytes,
@@ -87,23 +102,9 @@ fn validate_provider(id: &str, patch: &Value, current: &Value) -> Result<(), api
             ),
         }
     } else if !patch["model"].is_null() {
-        let models = [
-            "claude-opus-5-5",
-            "claude-fable-5-2",
-            "claude-fable-5-1",
-            "claude-opus-5",
-            "claude-fable-5",
-            "claude-opus-4-8",
-            "claude-opus-4-7",
-            "claude-opus-4-6",
-            "claude-sonnet-5-5",
-            "claude-sonnet-5",
-            "claude-sonnet-4-6",
-            "claude-haiku-5-5",
-            "claude-haiku-4-5",
-        ];
-        if !models.contains(&patch["model"].as_str().unwrap_or("")) {
-            errors.push(format!("model must be one of: {}", models.join(", ")));
+
+        if !CLAUDE_MODELS.contains(&patch["model"].as_str().unwrap_or("")) {
+            errors.push(format!("model must be one of: {}", CLAUDE_MODELS.join(", ")));
         }
     }
     if !patch["effort"].is_null()

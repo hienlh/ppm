@@ -14,8 +14,11 @@ pub fn routes() -> Router<Server> {
 }
 async fn models(State(s): State<Server>, Path(name): Path<String>) -> api::Reply {
     let path = api::db(s, move |db| api::project_path(db, &name)).await?;
+    Ok(api::ok(json!(model_rows(path.as_ref()).await)))
+}
+pub(crate) async fn model_rows(path:&FsPath)->Vec<Value>{
     let result=async {
-        let mut client=Client::open(path.as_ref()).await?;
+        let mut client=Client::open(path).await?;
         let mut out=vec![];let mut cursor=Value::Null;let mut seen=HashSet::new();
         loop{
             let page=client.request("model/list",json!({"cursor":cursor})).await?;
@@ -31,7 +34,7 @@ async fn models(State(s): State<Server>, Path(name): Path<String>) -> api::Reply
         }
         client.close().await;Ok::<_,std::io::Error>(out)
     }.await.unwrap_or_default();
-    Ok(api::ok(json!(result)))
+    result
 }
 pub async fn skills(cwd: &FsPath, s: &Server) -> Vec<Value> {
     let Ok(mut client) = Client::open(cwd).await else {

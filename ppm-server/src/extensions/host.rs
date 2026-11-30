@@ -41,8 +41,12 @@ impl Host {
             let reader = tokio::spawn(read_frames(stdout, frames));
             let mut next = 0u64;
             let mut pending = HashMap::<u64, Answer>::new();
+            let mut jobs=tokio::task::JoinSet::<Value>::new();
             loop {
                 tokio::select! {
+                    Some(Ok(reply))=jobs.join_next(),if !jobs.is_empty()=>{
+                        if write_frame(&mut stdin,&reply).await.is_err(){break;}
+                    }
                     request=rx.recv()=>{
                         let Some(request)=request else{break};
                         pending.retain(|_,answer| !answer.is_closed());
@@ -62,6 +66,15 @@ impl Host {
                             }
                             Some("event")=>{}
                             Some("request")=>{
+                                if frame["method"]=="ai:listModels" && jobs.len()<16 {
+                                    let cwd=server.home.clone();
+                                    jobs.spawn(async move{
+                                        let rows=tokio::time::timeout(Duration::from_secs(20),crate::chat::codex_catalog::model_rows(&cwd)).await.unwrap_or_default();
+                                        let codex:Vec<_>=rows.iter().filter_map(|row|row["value"].as_str()).collect();
+                                        json!({"type":"response","id":frame["id"],"result":{"claude":crate::chat::prepare::CLAUDE_MODELS,"codex":codex}})
+                                    });
+                                    continue;
+                                }
                                 let result=if let Some(event)=super::browser_event(&frame){
                                     let _=emit.send(event);Ok(json!({"ok":true}))
                                 }else{super::worker_api::call(&server,frame["method"].as_str().unwrap_or(""),&frame["params"])};

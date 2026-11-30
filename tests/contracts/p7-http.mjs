@@ -4,6 +4,7 @@ import {Database} from "bun:sqlite";
 import {mkdirSync,writeFileSync,existsSync} from "node:fs";
 const id = "@ppm/ext-git-graph";
 const results = [];
+let referenceModels;
 mkdirSync("/scratch/ppm-install-fixture");
 writeFileSync("/scratch/ppm-install-fixture/package.json",JSON.stringify({name:"ppm-install-fixture",version:"1.0.0",main:"index.ts",ppm:{displayName:"Installed fixture"}}));
 writeFileSync("/scratch/ppm-install-fixture/index.ts","export function activate(){}");
@@ -60,6 +61,7 @@ for (const [port, home, file, query] of [
       if(op==="set"){await context.globalState.update("count",17);return true;}
       if(op==="get")return context.globalState.get("count");
       if(op==="secret")return await api.workspace.getConfiguration("auth").get("token",null);
+      if(op==="models")return await api.ppm.ai.listModels();
       if(op==="usage")return await api.ppm.usage.get();
       if(op==="presence")return await api.ppm.presence.get();
       if(op==="projects")return await api.ppm.chat.listProjects();
@@ -78,6 +80,9 @@ for (const [port, home, file, query] of [
   assert.equal(await inspect("secret"),null);
   assert(Array.isArray(await inspect("projects")));
   assert.equal(await inspect("invalid"),"BAD_REQUEST");
+  const models=await inspect("models");
+  assert(models.claude.includes("claude-opus-5-5") && Array.isArray(models.codex));
+  if(referenceModels)assert.deepEqual(models,referenceModels);else referenceModels=models;
   const usage=await inspect("usage");
   assert.deepEqual(usage.accounts,[]);
   assert(Number.isFinite(Date.parse(usage.now)));
