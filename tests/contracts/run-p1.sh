@@ -64,6 +64,12 @@ fi
       export ANTHROPIC_API_KEY=fixture-only-key CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
     fi
     if [ "$PPM_CONTRACT" = p5-stop ]; then bun /fixtures/turn-limit.ts; fi
+    if [ "$PPM_CONTRACT" = p7-http ]; then
+      mkdir -p /scratch/bin
+      cp /contracts/local-package-bun.sh /scratch/bin/bun
+      chmod +x /scratch/bin/bun
+      export PATH=/scratch/bin:$PATH
+    fi
     bun src/server/index.ts __serve__ 8305 127.0.0.1 >/scratch/reference.log 2>&1 &
     old=$!
     if [ "$PPM_CONTRACT" = p7-http ]; then cd /app; fi

@@ -4,6 +4,9 @@ import {Database} from "bun:sqlite";
 import {mkdirSync,writeFileSync,existsSync} from "node:fs";
 const id = "@ppm/ext-git-graph";
 const results = [];
+mkdirSync("/scratch/ppm-install-fixture");
+writeFileSync("/scratch/ppm-install-fixture/package.json",JSON.stringify({name:"ppm-install-fixture",version:"1.0.0",main:"index.ts",ppm:{displayName:"Installed fixture"}}));
+writeFileSync("/scratch/ppm-install-fixture/index.ts","export function activate(){}");
 for (const [port, home, file, query] of [
   [8305, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
   [8303, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
@@ -24,6 +27,12 @@ for (const [port, home, file, query] of [
       body:body===undefined?undefined:JSON.stringify(body)});
     return [res.status,await res.json()];
   }
+  const [installCode,installed]=await call("POST","/install",{name:"ppm-install-fixture"});
+  assert.equal(installCode,201,JSON.stringify(installed));assert.equal(installed.data.id,"ppm-install-fixture");
+  assert.equal((await call("DELETE","/ppm-install-fixture"))[0],200);
+  assert(!existsSync(home+"/extensions/node_modules/ppm-install-fixture"));
+  assert(existsSync("/scratch/ppm-install-fixture/package.json"));
+  console.log("PASS offline fixture package installation and removal",port);
   const dir="/scratch/ext-"+port;
   mkdirSync(dir);
   const name="local-tree-fixture";

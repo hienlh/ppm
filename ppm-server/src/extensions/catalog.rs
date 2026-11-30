@@ -224,6 +224,64 @@ async fn link(
         api::ok(register(&s, &std::path::absolute(path).map_err(failure)?).await?),
     ))
 }
+async fn package_manager(root: &FsPath, verb: &str, name: &str) -> Result<(), api::Failure> {
+    let mut cmd = tokio::process::Command::new("bun");
+    cmd.args([verb, name, "--offline"])
+        .current_dir(root)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output())
+        .await
+        .map_err(failure)?
+        .map_err(failure)?;
+    if !output.status.success() {
+        return Err(failure(format!(
+            "Install failed (exit {}): {}",
+            output.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(500)
+                .collect::<String>()
+        )));
+    }
+    Ok(())
+}
+async fn install(
+    State(s): State<Server>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), api::Failure> {
+    let name = body["name"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or(api::bad("Missing 'name' field"))?;
+    let valid_part = |v: &str| {
+        v.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && v.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c))
+    };
+    let valid = match name.split_once('/') {
+        Some((scope, pkg)) => scope.strip_prefix('@').is_some_and(valid_part) && valid_part(pkg),
+        None => valid_part(name),
+    };
+    if !valid {
+        return Err(failure(format!("Invalid package name: {name}")));
+    }
+    let _guard = s.extension_changes.lock().await;
+    let root = s.home.join("extensions");
+    tokio::fs::create_dir_all(&root).await.map_err(failure)?;
+    let pkg = root.join("package.json");
+    if !pkg.try_exists().map_err(failure)? {
+        tokio::fs::write(
+            &pkg,
+            r#"{"name":"ppm-extensions","private":true,"dependencies":{}}"#,
+        )
+        .await
+        .map_err(failure)?;
+    }
+    package_manager(&root, "add", name).await?;
+    let folder = root.join("node_modules").join(name);
+    let m = register(&s, &folder).await?;
+    Ok((StatusCode::CREATED, api::ok(m)))
+}
 async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
     if id == ID {
         return Err(failure(format!(
@@ -235,6 +293,14 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
     h.call("ext:deactivate", json!([id]))
         .await
         .map_err(failure)?;
+    let root = s.home.join("extensions");
+    if entries(&s)
+        .await?
+        .iter()
+        .any(|e| e.manifest["id"] == id && e.folder == root.join("node_modules").join(&id))
+    {
+        package_manager(&root, "remove", &id).await?;
+    }
     let key = id.clone();
     api::db(s.clone(), move |db| {
         db.execute("DELETE FROM extension_catalog WHERE id=?", [key])?;
@@ -247,8 +313,12 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/extensions", get(list))
-        .route("/api/extensions/commands/execute",post(super::command::execute))
+        .route(
+            "/api/extensions/commands/execute",
+            post(super::command::execute),
+        )
         .route("/api/extensions/dev-link", post(link))
+        .route("/api/extensions/install", post(install))
         .route(
             "/api/extensions/{*id}",
             get(detail).patch(toggle).delete(remove),
