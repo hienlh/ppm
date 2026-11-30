@@ -1,4 +1,5 @@
 // Temporary read contracts. Each entry in routes.json names its replacement phase.
+mod choices;
 use crate::{api, Server};
 use axum::{
     extract::{Path, State},
@@ -6,7 +7,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use rusqlite::OptionalExtension;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -24,7 +25,7 @@ struct Read {
 pub fn routes() -> Router<Server> {
     let reads: Vec<Read> =
         serde_json::from_str(include_str!("routes.json")).expect("bootstrap contracts");
-    let mut router = Router::new();
+    let mut router = choices::routes();
     for read in reads {
         if read.deferred { continue; }
         let route = read.route.clone();
@@ -36,12 +37,8 @@ pub fn routes() -> Router<Server> {
                 if read.route == "/api/android/capabilities" {
                     data["sdk"]["avdHome"] = json!(std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".android/avd"));
                 }
-                if read.route == "/api/feature-intros" {
-                    let prefs: Option<String> = db.query_row("SELECT value FROM settings WHERE key='ui_prefs'",[],|r|r.get(0)).optional()?;
-                    let prefs: Value = serde_json::from_str(prefs.as_deref().unwrap_or("{}"))?;
-                    if let Some(pending)=data["pending"].as_array_mut(){
-                        pending.retain(|item| !item["uiPref"].as_str().is_some_and(|key| prefs[key].is_boolean()));
-                    }
+                if read.route == "/api/tunnel/named/status" {
+                    data["dismissed"]=json!(choices::read(db,"tunnel")?["dismissed"]==true);
                 }
                 Ok(api::ok(data))
             }).await

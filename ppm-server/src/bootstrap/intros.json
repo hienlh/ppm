@@ -1,0 +1,123 @@
+[
+  {
+    "id": "session-tools-2026-11",
+    "title": "Sessions that read and message each other",
+    "body": "The AI can search this project's other chats and read their turns, open new PPM sessions to hand work to, and message any session of the project. Everything it does shows up in PPM, where you can open or stop it. It stays off until you choose.",
+    "tools": [
+      "search_sessions",
+      "list_session_turns",
+      "read_session_turns",
+      "create_session",
+      "send_to_session",
+      "session_status",
+      "design_screenshot"
+    ],
+    "since": "2026-11"
+  },
+  {
+    "id": "session-schedules-2026-11",
+    "title": "Scheduled prompts in a chat",
+    "body": "The AI can schedule a prompt into its own chat — every morning, or once at a set time — and list or delete those schedules. They survive restarts and are delivered once the chat is idle; Settings → Schedules lists them. It stays off until you choose.",
+    "tools": [
+      "session_schedule_create",
+      "session_schedule_list",
+      "session_schedule_delete",
+      "session_schedule_set_enabled",
+      "session_schedule_claim"
+    ],
+    "since": "2026-11"
+  },
+  {
+    "id": "script-schedule-proposals-2026-11",
+    "title": "Script schedules the AI proposes",
+    "body": "The AI can propose a script schedule for its project: code PPM runs on this machine on a cron, which messages a chat only when something changed. Nothing is created until you allow a card in PPM that shows the whole script, where and when it runs, and which chats it messages. It stays off until you choose.",
+    "tools": [
+      "session_schedule_propose_script"
+    ],
+    "since": "2026-11"
+  },
+  {
+    "id": "assistant-full-mode-2026-11",
+    "title": "PPM Assistant does what you ask without cards",
+    "body": "In a turn you start, in PPM or on Telegram, the Assistant does what you ask without an approval card, like a chat in bypass mode. Pushing, publishing, sending to other people, database writes and the vault still ask, and turns PPM starts on its own never act. Switch back any time in Settings → PPM Assistant or from the Assistant window. It keeps asking until you choose.",
+    "tools": [],
+    "setting": "assistant_permission_mode",
+    "since": "2026-11"
+  },
+  {
+    "id": "voice-messages-2026-11",
+    "title": "Voice messages",
+    "body": "Record a message instead of typing it: PPM transcribes it on this machine with Whisper and tidies it with Claude Haiku using the chat's context, and you read the transcript before it is sent.",
+    "tools": [],
+    "setting": "voice_messages",
+    "since": "2026-11"
+  },
+  {
+    "id": "voice-self-learning-2026-11",
+    "title": "Voice messages that learn your words",
+    "body": "PPM picks up names and task codes from your projects for Whisper, and learns a word once the clean-up has fixed it, or the chat's AI has read it, the same way a few times — nobody has to edit a transcript. Learned words work at once; see and undo them in Settings → Voice. Everything stays on this machine apart from the clean-up and the chats you already use.",
+    "tools": [],
+    "setting": "voice_self_learning",
+    "since": "2026-11"
+  },
+  {
+    "id": "assistant-settings-tools-2026-11",
+    "title": "PPM Assistant changes settings for you",
+    "body": "Ask the Assistant to change PPM's settings — voice, notifications, theme, its own schedule — or to install Whisper or a language server. In Full mode ordinary settings change without a card; security, permissions, accounts and installs always ask, and tokens and passwords are never read. Every change can be undone in Settings → PPM Assistant → Changes. It stays off until you choose.",
+    "tools": [],
+    "setting": "assistant_settings_tools",
+    "since": "2026-11"
+  },
+  {
+    "id": "remembered-approvals-2026-11",
+    "title": "Approve a kind of request once, for good",
+    "body": "Approval cards get “Allow & remember”: the same kind of request in that project — a command like `git status`, edits in one folder, opening a chat — is then approved without a card, with one line in the chat saying so. After you allow the same kind three times, the card suggests it. Pushes, deploys, deletions, database changes and anything that leaves the machine are never remembered. See and remove rules in Settings → Approvals. It stays off until you choose.",
+    "tools": [],
+    "setting": "remembered_approvals",
+    "since": "2026-11"
+  },
+  {
+    "id": "web-browser-2026-11",
+    "title": "A web browser inside PPM",
+    "body": "PPM runs its own Chrome on this machine and shows it in a window (a tab on a phone), with sound. It uses a profile of its own, not your Chrome's logins. It can open this machine's local services and the devices on your network, it works over PPM's public link too, and AI chats can drive it after you allow each chat once. Each of those can be switched off in Settings → Web Browser.",
+    "tools": [],
+    "setting": "web_browser",
+    "since": "2026-11"
+  },
+  {
+    "id": "telegram-card-desk-2026-11",
+    "title": "One pinned list of the cards waiting for you on Telegram",
+    "body": "On Telegram, every card still waiting for you goes in one pinned message that keeps itself up to date: it lists them all and shows one whole, with its buttons, so you can answer them one after another instead of scrolling for them. New cards still arrive as their own messages, with a sound; /cards brings the list to the bottom. Switch it in Settings → PPM Assistant → Sessions & Telegram.",
+    "tools": [],
+    "setting": "telegram_card_desk",
+    "since": "2026-11"
+  },
+  {
+    "id": "agent-org-2026-11",
+    "title": "Your team of agents",
+    "body": "Give a chat a lasting job — QL Mail, QL Review PR — with a title, an icon and someone it reports to, and see every project's agents, departments and the chats they started as one org chart. Agents an AI proposes always wait for your approval. It stays off until you choose.",
+    "tools": [],
+    "setting": "agent_org",
+    "since": "2026-11"
+  },
+  {
+    "id": "ppm-memory-2026-11",
+    "title": "One memory for every provider",
+    "body": "PPM keeps one memory for Claude, Codex and Antigravity, filled from what each already remembers. The AI can search, read, write and forget memories, so what one chat learns is there for the next. It stays off until you choose.",
+    "tools": [
+      "memory_search",
+      "memory_read",
+      "memory_write",
+      "memory_forget"
+    ],
+    "since": "2026-11"
+  },
+  {
+    "id": "editor-gutter-changes-2026-11",
+    "title": "Changed lines in the editor's gutter",
+    "body": "The editor can mark lines that differ from what git has staged, as VS Code does: green added, blue changed, red where lines were removed. Each open editor checks git every few seconds while it is on screen. Settings → Appearance has the switch. It stays off until you choose.",
+    "tools": [],
+    "uiPref": "gutterChanges",
+    "since": "2026-11"
+  }
+]

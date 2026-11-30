@@ -1,0 +1,422 @@
+use crate::{api, Server};
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    routing::{get, post},
+    Router,
+};
+use rusqlite::OptionalExtension;
+use serde_json::{json, Value};
+use std::{collections::HashMap, time::Duration};
+
+pub fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/settings/ai", get(settings).put(update))
+        .route("/api/project/{name}/chat/providers", get(providers))
+        .route("/api/project/{name}/chat/prepare", post(prepare))
+}
+fn merge(base: &mut Value, patch: &Value) {
+    if let (Some(base), Some(patch)) = (base.as_object_mut(), patch.as_object()) {
+        for (key, value) in patch {
+            merge(base.entry(key).or_insert(Value::Null), value);
+        }
+    } else {
+        *base = patch.clone();
+    }
+}
+fn config(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
+    let mut result = json!({"default_provider":"claude","new_chat_provider_mode":"follow-focus","share_provider_context":true,
+        "providers":{"claude":{"type":"agent-sdk","model":"claude-opus-5-5","effort":"high","max_turns":1000,"permission_mode":"bypassPermissions","inherit_claude_mcp":true}},
+        "session_collab":{"askBeforeCreate":true,"maxDepth":3,"maxAutoMessagesPerPair":20,"maxRunningSpawned":5,"waitTimeoutMinutes":10}});
+    if let Some(raw) = db
+        .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        merge(&mut result, &serde_json::from_str(&raw)?);
+    }
+    Ok(result)
+}
+fn public(mut value: Value) -> Value {
+    for provider in value["providers"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|map| map.values_mut())
+    {
+        if let Some(map) = provider.as_object_mut() {
+            map.remove("api_key_env");
+            if let Some(key) = map
+                .get_mut("api_key")
+                .filter(|k| k.as_str().is_some_and(|s| !s.is_empty()))
+            {
+                let chars: Vec<char> = key.as_str().unwrap().chars().collect();
+                *key = json!(format!(
+                    "••••{}",
+                    chars[chars.len().saturating_sub(4)..]
+                        .iter()
+                        .collect::<String>()
+                ));
+            }
+        }
+    }
+    value
+}
+async fn settings(State(s): State<Server>) -> api::Reply {
+    api::db(s, |db| Ok(api::ok(public(config(db)?)))).await
+}
+fn validate_provider(id: &str, patch: &Value, current: &Value) -> Result<(), api::Failure> {
+    let mut errors = Vec::new();
+    let kind = patch
+        .get("type")
+        .or_else(|| current.get("type"))
+        .and_then(Value::as_str);
+    let command = patch
+        .get("cli_command")
+        .or_else(|| current.get("cli_command"))
+        .and_then(Value::as_str);
+    if kind.is_some_and(|t| !["agent-sdk", "cli", "mock"].contains(&t)) {
+        errors.push("type must be one of: agent-sdk, cli, mock".into());
+    }
+    if kind == Some("cli") {
+        match command {
+            None | Some("") => errors.push("cli_command is required for CLI providers".into()),
+            Some("cursor-agent" | "codex" | "gemini" | "agentapi" | "agy") => {}
+            _ => errors.push(
+                "cli_command must be one of: cursor-agent, codex, gemini, agentapi, agy".into(),
+            ),
+        }
+    } else if !patch["model"].is_null() {
+        let models = [
+            "claude-opus-5-5",
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-opus-5",
+            "claude-fable-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-4-6",
+            "claude-haiku-5-5",
+            "claude-haiku-4-5",
+        ];
+        if !models.contains(&patch["model"].as_str().unwrap_or("")) {
+            errors.push(format!("model must be one of: {}", models.join(", ")));
+        }
+    }
+    if !patch["effort"].is_null()
+        && !matches!(
+            patch["effort"].as_str(),
+            Some("" | "low" | "medium" | "high" | "xhigh" | "max")
+        )
+    {
+        errors.push("effort must be one of: low, medium, high, xhigh, max".into());
+    }
+    if !patch["max_turns"].is_null() && !patch["max_turns"].as_u64().is_some_and(|v| v <= 1000) {
+        errors.push("max_turns must be a whole number from 0 to 1000, 0 for no limit".into());
+    }
+    if !patch["max_budget_usd"].is_null()
+        && !patch["max_budget_usd"]
+            .as_f64()
+            .is_some_and(|v| (0.01..=50.0).contains(&v))
+    {
+        errors.push("max_budget_usd must be 0.01-50.00".into());
+    }
+    if !patch["thinking_budget_tokens"].is_null()
+        && patch["thinking_budget_tokens"].as_u64().is_none()
+    {
+        errors.push("thinking_budget_tokens must be integer >= 0".into());
+    }
+    if !patch["permission_mode"].is_null()
+        && !matches!(
+            patch["permission_mode"].as_str(),
+            Some("default" | "acceptEdits" | "plan" | "bypassPermissions")
+        )
+    {
+        errors.push(
+            "permission_mode must be one of: default, acceptEdits, plan, bypassPermissions".into(),
+        );
+    }
+    if !patch["base_url"].is_null() {
+        match patch["base_url"].as_str() {
+            None => errors.push("base_url must be a string".into()),
+            Some(s)
+                if !s.is_empty()
+                    && !["https://", "http://"]
+                        .iter()
+                        .any(|prefix| s.strip_prefix(prefix).is_some_and(|v| !v.is_empty())) =>
+            {
+                errors.push("base_url must be a valid HTTP(S) URL".into())
+            }
+            _ => {}
+        }
+    }
+    if !patch["system_prompt"].is_null() {
+        match patch["system_prompt"].as_str() {
+            None => errors.push("system_prompt must be a string".into()),
+            Some(s) if s.encode_utf16().count() > 10000 => {
+                errors.push("system_prompt must be 10000 characters or less".into())
+            }
+            _ => {}
+        }
+    }
+    let mut merged = current.clone();
+    merge(&mut merged, patch);
+    for k in ["model_context_window", "model_auto_compact_token_limit"] {
+        if !merged[k].is_null()
+            && !merged[k]
+                .as_u64()
+                .is_some_and(|n| (1..=9007199254740991).contains(&n))
+        {
+            errors.push(format!("{k} must be a positive safe integer or null"));
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        merged["model_context_window"].as_u64(),
+        merged["model_auto_compact_token_limit"].as_u64(),
+    ) {
+        if b > a {
+            errors
+                .push("model_auto_compact_token_limit must not exceed model_context_window".into());
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(api::bad(format!(
+            "Provider \"{id}\": {}",
+            errors.join(", ")
+        )))
+    }
+}
+
+fn apply_changes(
+    value: &mut Value,
+    changes: serde_json::Map<String, Value>,
+) -> Result<(), api::Failure> {
+    let default_changed = changes.contains_key("default_provider");
+    for (key, mut item) in changes {
+        match key.as_str() {
+            "providers" => {
+                let providers = item
+                    .as_object_mut()
+                    .ok_or_else(|| api::bad("providers must be an object"))?;
+                for (id, provider) in providers {
+                    let patch = provider
+                        .as_object_mut()
+                        .ok_or_else(|| api::bad("Expected a provider object"))?;
+                    if patch
+                        .get("api_key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.starts_with("••••"))
+                    {
+                        patch.remove("api_key");
+                    }
+                    validate_provider(id, provider, &value["providers"][id])?;
+                    let existing = &mut value["providers"][id];
+                    merge(existing, provider);
+                    for limit in ["model_context_window", "model_auto_compact_token_limit"] {
+                        if existing[limit].is_null() {
+                            existing.as_object_mut().unwrap().remove(limit);
+                        }
+                    }
+                }
+                continue;
+            }
+            "session_collab" => {
+                for (k, v) in item
+                    .as_object_mut()
+                    .ok_or_else(|| api::bad("session_collab must be an object"))?
+                {
+                    if k == "askBeforeCreate" {
+                        if !v.is_boolean() {
+                            return Err(api::bad(
+                                "session_collab.askBeforeCreate must be a boolean",
+                            ));
+                        }
+                        continue;
+                    }
+                    let upper = match k.as_str() {
+                        "maxDepth" => 5,
+                        "maxAutoMessagesPerPair" => 200,
+                        "maxRunningSpawned" => 20,
+                        "waitTimeoutMinutes" => 60,
+                        _ => {
+                            return Err(api::bad(format!(
+                                "session_collab has no setting named \"{k}\""
+                            )))
+                        }
+                    };
+                    let n = v
+                        .as_f64()
+                        .ok_or_else(|| api::bad(format!("session_collab.{k} must be a number")))?;
+                    *v = json!((n.round() as i64).clamp(1, upper));
+                }
+            }
+            "ppm_tools" => {
+                let allowed: Vec<String> = serde_json::from_str(include_str!("tool-names.json"))?;
+                let patch = item
+                    .as_object()
+                    .filter(|map| {
+                        map.iter()
+                            .all(|(k, v)| allowed.contains(k) && v.is_boolean())
+                    })
+                    .ok_or_else(|| api::bad("ppm_tools must map PPM's tool names to booleans"))?;
+                let current = value["ppm_tools"].clone();
+                let intros: Vec<Value> =
+                    serde_json::from_str(include_str!("../bootstrap/intros.json"))?;
+                for tools in intros.iter().filter_map(|row| row["tools"].as_array()) {
+                    if tools
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|t| patch.contains_key(t))
+                    {
+                        let any = tools
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|t| current[t] == true);
+                        for t in tools.iter().filter_map(Value::as_str) {
+                            value["ppm_tools"][t] = json!(current[t].as_bool().unwrap_or(any));
+                        }
+                    }
+                }
+            }
+            "default_provider" => {
+                if item.as_str().is_none_or(str::is_empty) {
+                    return Err(api::bad("default_provider must be a non-empty string"));
+                }
+            }
+            "new_chat_provider_mode" => {
+                if !matches!(item.as_str(), Some("default" | "follow-focus")) {
+                    return Err(api::bad(
+                        "new_chat_provider_mode must be one of: default, follow-focus",
+                    ));
+                }
+            }
+            "share_provider_context" | "tab_tools" | "hide_builtin_cron" | "resume_recovery" => {
+                if !item.is_boolean() {
+                    return Err(api::bad(format!("{key} must be a boolean")));
+                }
+            }
+            "leftover_processes_idle_minutes" | "idle_cli_release_minutes" => {
+                let max = if key == "idle_cli_release_minutes" {
+                    10080
+                } else {
+                    1440
+                };
+                if !item.as_u64().is_some_and(|v| v <= max) {
+                    return Err(api::bad(format!(
+                        "{key} must be a whole number from 0 to {max}, 0 for never"
+                    )));
+                }
+            }
+            "memory_warn_free_gb" | "memory_block_free_gb" => {
+                if !item
+                    .as_f64()
+                    .is_some_and(|n| (0.0..=512.0).contains(&n) && (n * 2.0).fract() == 0.0)
+                {
+                    return Err(api::bad(format!(
+                        "{key} must be a number of GB from 0 to 512 (halves allowed), 0 for off"
+                    )));
+                }
+            }
+            _ => continue,
+        }
+        merge(&mut value[&key], &item);
+    }
+    if default_changed {
+        let id = value["default_provider"].as_str().unwrap();
+        if value["providers"].get(id).is_none() {
+            return Err(api::bad(format!(
+                "default_provider \"{id}\" not found in providers"
+            )));
+        }
+    }
+    Ok(())
+}
+async fn update(State(s): State<Server>, body: Bytes) -> api::Reply {
+    let changes = serde_json::from_slice(&body).map_err(|e| api::bad(format!("{e}")))?;
+    api::db(s.clone(),move|db|{
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut value=config(&tx)?;
+        apply_changes(&mut value,changes)?;
+        tx.execute("INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[value.to_string()])?;
+        tx.commit()?;
+        let _=s.events.send(json!({"type":"settings:changed","section":"ai"}).to_string());
+        Ok(api::ok(public(value)))
+    }).await
+}
+fn available() -> Value {
+    let mut rows = vec![];
+    for (id, name, var) in [
+        ("claude", "Claude", "PPM_RS_CLAUDE_CLI"),
+        ("codex", "Codex", "PPM_RS_CODEX_CLI"),
+    ] {
+        let binary = std::env::var_os(var).unwrap_or_else(|| id.into());
+        if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .any(|dir| dir.join(&binary).is_file())
+        {
+            rows.push(json!({"id":id,"name":name,"supportsDesignInstructions":true,"supportsAssistantSessions":true}));
+        }
+    }
+    json!(rows)
+}
+async fn providers(State(s): State<Server>, Path(project): Path<String>) -> api::Reply {
+    api::db(s, move |db| api::project_path(db, &project)).await?;
+    Ok(api::ok(available()))
+}
+async fn prepare(State(s): State<Server>, Path(name): Path<String>, body: Bytes) -> api::Reply {
+    let input: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let ai = api::db(s.clone(), config_for_prepare).await?;
+    let mut settings = json!({"default_provider":ai["default_provider"],"new_chat_provider_mode":ai["new_chat_provider_mode"],"providers":{}});
+    for (id, provider) in ai["providers"].as_object().into_iter().flatten() {
+        let mut row = json!({});
+        for k in ["permission_mode", "model", "effort"] {
+            if let Some(v) = provider.get(k) {
+                row[k] = v.clone();
+            }
+        }
+        settings["providers"][id] = row;
+    }
+    let focused = input["focusedProvider"].as_str().filter(|v| {
+        !v.is_empty() && *v != "default" && ai["new_chat_provider_mode"] == "follow-focus"
+    });
+    let resolved = focused
+        .or(ai["default_provider"].as_str())
+        .unwrap_or("claude");
+    let provider = input["providerId"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .unwrap_or(resolved);
+    let providers = available();
+    if !providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["id"] == provider)
+    {
+        return Err(api::bad(format!("Provider \"{provider}\" not found")));
+    }
+    let tags = api::tags(State(s.clone()), Path(name.clone())).await?;
+    let draft =
+        super::drafts::load(State(s.clone()), Path((name.clone(), "__new__".to_owned()))).await?;
+    let q = HashMap::from([("providerId".into(), provider.to_owned())]);
+    let slash = tokio::time::timeout(
+        Duration::from_millis(400),
+        super::slash::list(State(s), Path(name), Query(q)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map(|r| r.0["data"].clone());
+    Ok(api::ok(
+        json!({"settings":settings,"providers":providers,"providerId":provider,"resolvedProviderId":resolved,
+        "pickedAccount":if input["skipPick"]==true{json!("skipped")}else{Value::Null},"usage":null,
+        "draft":draft.0["data"],"tags":tags.0["data"],"slash":slash}),
+    ))
+}
+fn config_for_prepare(db: &mut rusqlite::Connection) -> Result<Value, api::Failure> {
+    config(db)
+}

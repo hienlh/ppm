@@ -17,7 +17,7 @@ pub fn routes() -> Router<Server> {
         get(load).put(save).delete(remove),
     )
 }
-async fn load(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
+pub(super) async fn load(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
     api::db(s,move|db| {
         let path=api::project_path(db,&name)?;
         let draft=db.query_row("SELECT content,attachments,voice,updated_at FROM chat_drafts WHERE project_path=? AND session_id=?",[path,id],|r|{

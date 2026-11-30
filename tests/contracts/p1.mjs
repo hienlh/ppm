@@ -38,11 +38,32 @@ await compare('/api/project/contract/workspace','GET',undefined,true,([status,v]
 await compare('/api/settings/ui-prefs','PUT',{sidebarWidth:310});
 await compare('/api/settings/ui-prefs');
 for(const p of ['/api/settings/theme','/api/settings/themes','/api/settings/keybindings','/api/tasks/projects','/api/project/contract/chat/sessions','/api/project/contract/tags','/api/project/contract/git/repos','/api/project/contract/specs','/api/project/contract/designs','/api/chat/sessions/running','/api/assistant/main-session','/api/assistant/waiting','/api/schedules','/api/org','/api/logs/issues/summary','/api/feature-intros','/api/upgrade','/api/android/capabilities','/api/remote-desktop/capabilities','/api/web-browser/capabilities','/api/tunnel/named/status']) await compare(p);
+await compare('/api/trace','GET',undefined,false);
+await compare('/api/settings/ai');
+for(const patch of [
+  {default_provider:'missing'},
+  {providers:{claude:{permission_mode:'invalid'}}},
+  {session_collab:{maxDepth:100}},
+  {providers:{claude:{api_key:'fixture-only-1234'}}},
+  {providers:{claude:{api_key:'••••1234'}}},
+  {memory_warn_free_gb:2.25},
+  {ppm_tools:{invalid:true}},
+])await compare('/api/settings/ai','PUT',patch);
+await compare('/api/settings/ai');
+await compare('/api/project/contract/chat/providers');
+await compare('/api/project/contract/chat/prepare','POST',{providerId:'absent'});
+const noDates=([status,v])=>[status,JSON.parse(JSON.stringify(v,(key,val)=>["answeredAt","lastSkipAt"].includes(key)?typeof val:val))];
+for(const action of ['skip','skip','answer']){
+  await compare('/api/feature-intros/session-tools-2026-11/'+action,'POST',{answer:'off'},true,noDates);
+}
+await compare('/api/feature-intros');
+await compare('/api/tunnel/named/dismiss','POST',{});
+await compare('/api/tunnel/named/status');
 if(failures.length)throw Error(failures.length+' P1 contract differences');
-for (const path of ['/api/chat/sessions/running','/api/org','/api/feature-intros/example/answer','/api/tunnel/named/status']) {
+for (const path of ['/api/chat/sessions/running','/api/org','/api/tunnel/named/status']) {
   const [status,body]=await clients[1](path,'POST',{},true);
   assert.equal(status,501);
   assert.equal(body.ok,false);
   assert.equal(typeof body.error,'string');
 }
-console.log('Write guard verified on four bootstrap feature paths');
+console.log('Write guard verified on three bootstrap feature paths');

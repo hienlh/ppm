@@ -32,7 +32,7 @@ async fn cli_commands(cwd: &FsPath) -> std::io::Result<Value> {
     Ok(init["commands"].clone())
 }
 
-async fn list(
+pub(super) async fn list(
     State(s): State<Server>,
     Path(name): Path<String>,
     Query(q): Query<HashMap<String, String>>,

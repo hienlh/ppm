@@ -12,7 +12,7 @@ for port in 8291 8293; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
+case "$suite" in p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
 test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
@@ -25,12 +25,15 @@ if [ "$suite" = p5-recovery ]; then
     sdk="$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude"
     set -- --ro-bind "$sdk" /tools/real-claude --ro-bind "$tracked" /tools/claude --ro-bind "$tracked" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
 fi
-if [ "$suite" = p6-chat ] || [ "$suite" = p6-controls ]; then
+if [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] || [ "$suite" = p6-controls ]; then
     mkdir -p "$scratch/bin" "$scratch/codex" "$scratch/project"
     ln -s /tools/codex "$scratch/bin/codex"
     codex_binary=$(readlink -f "$(command -v codex)")
     if [ "$suite" = p6-controls ]; then codex_binary="$repo/tests/e2e/fixtures/replay-codex.py"; fi
     set -- --ro-bind "$codex_binary" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
+fi
+if [ "$suite" = p1-ui-new ]; then
+    set -- "$@" --ro-bind "${PLAYWRIGHT_DIR:?}" /playwright --ro-bind "${CHROMIUM_DIR:?}" /chrome --setenv PLAYWRIGHT_MODULE /playwright/index.mjs --setenv CHROME /chrome/chrome
 fi
   bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
@@ -42,13 +45,13 @@ fi
   --setenv SHELL /bin/bash --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
   --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
   "$@" /bin/sh -ec '
-    if [ "$PPM_CONTRACT" = p6-chat ]; then
+    if [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p1-ui-new ]; then
       python3 /contracts/p6-app-server.py --serve &
-      fake=$!
-      trap "kill $fake 2>/dev/null || true" EXIT
+      codex_fake=$!
+      trap "kill $codex_fake 2>/dev/null || true" EXIT
       for i in $(seq 1 100); do [ -s /scratch/codex/config.toml ] && break; sleep .05; done
     fi
-    if [ "$PPM_CONTRACT" = p5-missing ] || [ "$PPM_CONTRACT" = p5-recovery ] || [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-approval ] || [ "$PPM_CONTRACT" = p5-mcp ] || [ "$PPM_CONTRACT" = p5-stop ]; then
+    if [ "$PPM_CONTRACT" = p1-ui-new ] || [ "$PPM_CONTRACT" = p5-missing ] || [ "$PPM_CONTRACT" = p5-recovery ] || [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-approval ] || [ "$PPM_CONTRACT" = p5-mcp ] || [ "$PPM_CONTRACT" = p5-stop ]; then
       bun /fixtures/start-chat-fixture.ts &
       fake=$!
       trap "kill $fake 2>/dev/null || true" EXIT
@@ -61,11 +64,15 @@ fi
     old=$!
     ppm-server >/scratch/rust.log 2>&1 &
     new=$!
-    trap "kill $old $new ${fake:-} 2>/dev/null || true" EXIT
+    trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
     for i in $(seq 1 100); do
       if curl -fs http://127.0.0.1:8293/api/health >/dev/null && curl -fs http://127.0.0.1:8291/api/health >/dev/null; then break; fi
       sleep 0.1
     done
+    if [ "$PPM_CONTRACT" = p1-ui-new ]; then
+      PPM_UI_NEW_CHAT=1 bun /contracts/p1-ui.mjs
+      exit
+    fi
     bun "/contracts/$PPM_CONTRACT.mjs"
     if [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
       kill "$old" "$new"
@@ -75,7 +82,7 @@ fi
       old=$!
       ppm-server >>/scratch/rust.log 2>&1 &
       new=$!
-      trap "kill $old $new $fake 2>/dev/null || true" EXIT
+      trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
       for i in $(seq 1 100); do
         if curl -fs http://127.0.0.1:8293/api/health >/dev/null && curl -fs http://127.0.0.1:8291/api/health >/dev/null; then break; fi
         sleep .1

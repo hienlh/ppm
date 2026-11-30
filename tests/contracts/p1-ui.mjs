@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
 const browser = await chromium.launch({executablePath:process.env.CHROME,headless:true,args:["--no-sandbox","--disable-dev-shm-usage"]});
 import { readFileSync, statSync } from "node:fs";
-const ownership=JSON.parse(readFileSync(process.env.PPM_BOOTSTRAP_ROUTES || new URL("../../ppm-server/src/bootstrap/routes.json",import.meta.url)));
+const ownership=process.env.PPM_UI_NEW_CHAT?[]:JSON.parse(readFileSync(process.env.PPM_BOOTSTRAP_ROUTES || new URL("../../ppm-server/src/bootstrap/routes.json",import.meta.url)));
 const phase=Number(process.env.PPM_RS_PHASE||1);
 const preLogin401=new Set();
 const firstLoad401=new Set(["/api/auth/check","/api/settings/theme","/api/settings/themes","/api/settings/ui-prefs"]);
@@ -20,7 +20,35 @@ const socketPhases=new Map([
 ]);
 const failures=new Set();
 function publicPath(url){return new URL(url).pathname.replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi,"{id}") .replace(/(\/providers\/)[^/]+/g,"$1{provider}").replace(/(\/project\/)[^/]+/g,"$1{name}").replace(/(\/projects\/)[^/]+\/image/g,"$1{name}/image");}
-try{
+if(process.env.PPM_UI_NEW_CHAT){
+ try{
+   const base="http://127.0.0.1:8291";
+   const token=execFileSync("ppm-server",["token"],{encoding:"utf8"}).trim();
+   const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
+   assert.equal((await fetch(base+"/api/projects",{method:"POST",headers,body:JSON.stringify({name:"chat-browser",path:"/scratch/project"})})).status,201);
+   for(const provider of ["claude","codex"]){
+     assert.equal((await fetch(base+"/api/settings/ai",{method:"PUT",headers,body:JSON.stringify({default_provider:provider,new_chat_provider_mode:"default",...(provider==="codex"?{providers:{codex:{type:"cli",cli_command:"codex"}}}:{})})})).status,200);
+     const ctx=await browser.newContext({viewport:{width:1440,height:900}});
+     const page=await ctx.newPage();
+     await page.goto(base+"/project/chat-browser");
+     await page.locator('input[type=password]').fill(token);
+     await page.getByRole("button",{name:"Unlock",exact:true}).click();
+     await page.getByTitle("Switch project",{exact:true}).first().waitFor();
+     const closeTour=page.getByRole("button",{name:"Close",exact:true}).first();
+     try{await closeTour.click({timeout:2500});}catch(error){if(error.name!=="TimeoutError")throw error;}
+     await page.keyboard.press("Escape");await page.keyboard.press("F1");
+     const search=page.locator("input:visible").last();
+     await search.fill("New AI Chat",{timeout:5000});
+     await page.getByText("New AI Chat",{exact:true}).last().click({timeout:5000});
+     const text=page.locator("textarea:visible").last();
+     await text.fill("browser fixture hello",{timeout:10000});
+     await text.press("Enter");
+     await page.getByText(provider==="codex"?"loopback Codex fixture":"Reply to: browser fixture hello",{exact:true}).first().waitFor({timeout:20000});
+     console.log("PASS New AI Chat click, send and displayed reply",provider);
+     await ctx.close();
+   }
+ }finally{await browser.close();}
+}else try{
  const ctx=await browser.newContext({viewport:{width:1440,height:900}});
  const page=await ctx.newPage();
  page.on("console",m=>{if(m.type()!=="error")return;

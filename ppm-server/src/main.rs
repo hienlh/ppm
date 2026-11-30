@@ -97,6 +97,7 @@ async fn main() -> storage::Result<()> {
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(accounts::routes())
+        .merge(chat::prepare::routes())
         .merge(chat::bookmarks::routes())
         .merge(chat::sessions::routes())
         .merge(chat::codex_catalog::routes())
@@ -128,6 +129,7 @@ async fn main() -> storage::Result<()> {
             })
             .put(api::prefs),
         )
+        .route("/api/{*path}",axum::routing::any(||async{(axum::http::StatusCode::NOT_IMPLEMENTED,Json(json!({"ok":false,"error":"Feature unavailable in this build"})))}))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             api::protect,
@@ -140,7 +142,6 @@ async fn main() -> storage::Result<()> {
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
         .route("/ws/project/{project}/chat/{id}",get(chat::socket::upgrade))
         .route("/ws/global",get(api::socket))
-        .route("/api/{*path}",axum::routing::any(||async{(axum::http::StatusCode::NOT_IMPLEMENTED,Json(json!({"ok":false,"error":"Feature unavailable in this build"})))}))
         .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(|uri:axum::http::Uri,headers:axum::http::HeaderMap|async move{
             if uri.path().starts_with("/assets/") || uri.path().starts_with("/monacoeditorwork/") || headers.get("Sec-Fetch-Dest").and_then(|x|x.to_str().ok()).is_some_and(|v|!matches!(v,"empty"|"document")){
                 return (axum::http::StatusCode::NOT_FOUND,"Not found").into_response();
