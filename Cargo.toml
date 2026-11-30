@@ -1,5 +1,5 @@
 [workspace]
-members = ["ppm-walk"]
+members = ["ppm-walk", "ppm-server"]
 resolver = "2"
 
 [profile.release]

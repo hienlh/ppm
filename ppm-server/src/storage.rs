@@ -1,0 +1,57 @@
+use rusqlite::Connection;
+use std::{
+    env, fs, io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Component, Path, PathBuf},
+};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub fn data_home() -> Result<PathBuf> {
+    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is required")?).canonicalize()?;
+    let path = env::var_os("PPM_RS_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".ppm-rs"));
+    if !path.is_absolute()
+        || path.components().any(|c| c == Component::ParentDir)
+        || path == home
+        || path == Path::new("/")
+    {
+        return Err("choose an absolute, dedicated PPM_RS_HOME".into());
+    }
+    for p in path.ancestors() {
+        if p == home.join(".ppm") || fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink()) {
+            return Err("live and symlinked data paths are forbidden".into());
+        }
+    }
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&path)?;
+    Ok(path)
+}
+
+pub fn open(home: &Path) -> Result<Connection> {
+    let path = home.join("ppm-rs.db");
+    for name in [
+        "ppm-rs.db",
+        "ppm-rs.db-wal",
+        "ppm-rs.db-shm",
+        "ppm-rs.db-journal",
+    ] {
+        match fs::symlink_metadata(home.join(name)) {
+            Ok(m) if !m.is_file() || m.nlink() != 1 => return Err("unsafe database file".into()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
+    }
+    let db = Connection::open(path)?;
+    db.execute_batch("PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL, image TEXT, filters TEXT);
+        CREATE TABLE IF NOT EXISTS workspace(project TEXT PRIMARY KEY REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE, layout TEXT NOT NULL, updated TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS auth(token TEXT NOT NULL);
+        INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth);")?;
+    Ok(db)
+}
