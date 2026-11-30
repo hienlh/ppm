@@ -21,7 +21,7 @@ for (const [port,home,file,query] of [
         const result=await call("tasks?project=new-project");
         assert.equal(result[0],200);
         const task=result[1].data.tasks.find(row=>row.number===1);
-        assert.equal(task.revision,5);
+        assert.equal(task.revision,6);
         assert.equal(task.workingSession.session.sessionId,task.workingSessionId);
         assert.equal(task.workingSession.session.title,"Choose");
         const history=db.query("SELECT count(*) n FROM task_history WHERE task_id=? AND changes_json LIKE '%workingSessionId%'").get(task.id);
@@ -148,6 +148,8 @@ for (const [port,home,file,query] of [
     assert.deepEqual(links[1].data.tasks,{[created.id]:{linkStates:[],workingSession:{kind:"start_chat"}}});
     assert.equal((await call("tasks/deadbeef"))[1].code,"not_found");
     console.log("PASS task detail, children, persisted Jira site and batched link-state reads",port);
+    const decidePath="tasks/"+created.id+"/decide";
+    assert.equal((await call(decidePath,{revision:4,optionId:"b"}))[1].code,"no_session");
     const handoff="tasks/"+created.id+"/start-chat";
     const started=await call(handoff,{revision:4,title:"untrusted title"});
     assert.equal(started[0],200,JSON.stringify(started));
@@ -162,6 +164,16 @@ for (const [port,home,file,query] of [
     const foreign=await call("tasks/facade",{revision:3,workingSessionId:assigned.sessionId},"PATCH");
     assert.equal(foreign[1].error,"The working session must be a chat of the task's own project");
     console.log("PASS task handoff, stored chat title, stale retry and cross-project rejection",port);
+    const probe=async()=>(await (await fetch("http://127.0.0.1:8295")).json()).decisionTurns;
+    const prior=await probe();
+    const decided=await call(decidePath,{revision:5,optionId:"b"});
+    assert.equal(decided[0],200,JSON.stringify(decided));
+    assert.equal(decided[1].data.task.decision.chosen.optionId,"b");
+    assert.equal(decided[1].data.sessionId,assigned.sessionId);
+    assert.equal(decided[1].data.delivered,"started",JSON.stringify(decided));
+    for(let i=0;i<200 && await probe()===prior;i++)await Bun.sleep(100);
+    assert((await probe())>prior,"decision text missing from synthetic API");
+    console.log("PASS decision persisted and delivered verbatim to the assigned chat",port);
     const mover=siblings[1][1].data.task;
     const movePath="tasks/"+mover.id;
     const moved=await call(movePath+"/reorder",{revision:1,beforeId:siblings[0][1].data.task.id});

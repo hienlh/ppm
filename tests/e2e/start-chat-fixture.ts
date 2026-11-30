@@ -5,6 +5,7 @@ const target = ["p7-http","p5-approval","p5-mcp","p5-stop"].includes(process.env
 await Bun.write("/scratch/fixture-url", target.url);
 // Expose only a boolean about the synthetic marker, never the staged prompt.
 Bun.serve({hostname:"127.0.0.1", port:8295, fetch:() => Response.json({
+  decisionTurns:api.prompts.filter(p=>p.includes('Decision on new-project/1 "Choose": B — blue')).length,
   redacted:api.prompts.some(p=>p.includes("api_key=[REDACTED]")),
   leaked:api.prompts.some(p=>p.includes("fixture-secret-marker"))
 })});

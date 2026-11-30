@@ -252,7 +252,7 @@ pub(super) async fn create(State(s): State<Server>, bytes: Bytes) -> Reply {
     }).await
 }
 
-fn apply_revision(
+pub(super) fn apply_revision(
     db: &Connection,
     key: &str,
     id: &str,

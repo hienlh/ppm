@@ -65,6 +65,15 @@ pub async fn upgrade(
     }
 }
 pub(super) async fn open(s:Server,project:String,session:String,requested_codex:bool)->Result<Handle,api::Failure>{
+    open_session(s,project,session,requested_codex,false).await
+}
+
+pub(crate) async fn send_project_turn(s:Server,project:String,session:String,text:String)->Result<bool,api::Failure>{
+    let handle=open_session(s,project,session,false,true).await?;
+    handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text})).map_err(|e|api::bad(e.to_string()))
+}
+
+async fn open_session(s:Server,project:String,session:String,requested_codex:bool,ordinary_existing:bool)->Result<Handle,api::Failure>{
     let project_name=project.clone();
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
@@ -79,6 +88,9 @@ pub(super) async fn open(s:Server,project:String,session:String,requested_codex:
             "SELECT project,title FROM chat_sessions WHERE id=?",[&session],
             |r| Ok((r.get(0)?,r.get(1)?))
         ).optional()?;
+        if ordinary_existing && (row.is_none() || project=="__assistant__" || db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&session],|r|r.get::<_,bool>(0))?){
+            return Err(api::bad("No ordinary project chat for this task"));
+        }
         if row.as_ref().is_some_and(|(owner,_)|owner!=&project){
             return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));
         }

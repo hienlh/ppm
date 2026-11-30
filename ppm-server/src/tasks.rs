@@ -1,4 +1,5 @@
 mod config;
+mod decide;
 mod detail;
 mod history;
 mod input;
@@ -48,6 +49,10 @@ pub fn routes() -> Router<Server> {
         .route(
             "/api/tasks/{id}/reorder",
             axum::routing::post(write::reorder),
+        )
+        .route(
+            "/api/tasks/{id}/decide",
+            axum::routing::post(decide::decide),
         )
         .route("/api/tasks/projects", get(projects))
         .route(
