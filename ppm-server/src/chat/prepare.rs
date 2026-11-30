@@ -39,7 +39,7 @@ fn merge(base: &mut Value, patch: &Value) {
         *base = patch.clone();
     }
 }
-fn config(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
+pub(crate) fn config(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
     let mut result = json!({"default_provider":"claude","new_chat_provider_mode":"follow-focus","share_provider_context":true,
         "providers":{"claude":{"type":"agent-sdk","model":"claude-opus-5-5","effort":"high","max_turns":1000,"permission_mode":"bypassPermissions","inherit_claude_mcp":true}},
         "session_collab":{"askBeforeCreate":true,"maxDepth":3,"maxAutoMessagesPerPair":20,"maxRunningSpawned":5,"waitTimeoutMinutes":10}});
@@ -54,6 +54,9 @@ fn config(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
     Ok(result)
 }
 fn public(mut value: Value) -> Value {
+    if let Some(embedding) = value.pointer_mut("/memory/embedding").and_then(Value::as_object_mut) {
+        embedding.remove("api_key");
+    }
     for provider in value["providers"]
         .as_object_mut()
         .into_iter()

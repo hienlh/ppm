@@ -1,0 +1,94 @@
+use crate::{api, chat::prepare, Server};
+use axum::{body::Bytes, extract::State, routing::put, Router};
+use serde_json::{json, Value};
+
+pub fn routes() -> Router<Server> {
+    Router::new().route("/api/memory/settings", put(update))
+}
+fn public(ai: &Value) -> Value {
+    let memory = &ai["memory"];
+    let emb = &memory["embedding"];
+    let enabled = ai["share_provider_context"] != false
+        && memory["enabled"].as_bool().unwrap_or_else(|| {
+            [
+                "memory_search",
+                "memory_read",
+                "memory_write",
+                "memory_forget",
+            ]
+            .iter()
+            .any(|tool| ai["ppm_tools"][*tool] == true)
+        });
+    let mut view = json!({"source":emb["source"].as_str().unwrap_or("off"),"has_api_key":emb["api_key"].as_str().is_some_and(|s|!s.is_empty())});
+    for key in ["api_url", "api_model"] {
+        if let Some(value) = emb.get(key) {
+            view[key] = value.clone();
+        }
+    }
+    json!({"enabled":enabled,"embedding":view})
+}
+fn merge_embedding(current: &Value, patch: &Value) -> Result<Value, api::Failure> {
+    if !patch.is_object() {
+        return Err(api::bad("embedding must be an object"));
+    }
+    let mut next = current.clone();
+    if next["source"].is_null() {
+        next["source"] = json!("off");
+    }
+    if let Some(source) = patch.get("source") {
+        if !matches!(source.as_str(), Some("off" | "api" | "local")) {
+            return Err(api::bad("source must be \"off\", \"local\" or \"api\""));
+        }
+        next["source"] = source.clone();
+    }
+    for key in ["api_url", "api_model", "api_key"] {
+        if let Some(v) = patch.get(key) {
+            let value = v
+                .as_str()
+                .ok_or_else(|| api::bad(format!("{key} must be a string")))?
+                .trim();
+            if key != "api_key" || !value.is_empty() {
+                next[key] = json!(value);
+            }
+        }
+    }
+    let url = next["api_url"].as_str().unwrap_or("");
+    if !url.is_empty()
+        && !url.parse::<axum::http::Uri>().is_ok_and(|u| {
+            matches!(u.scheme_str(), Some("http" | "https"))
+                && u.host().is_some_and(|h| !h.is_empty())
+        })
+    {
+        return Err(api::bad("api_url must be an http(s) URL"));
+    }
+    if next["source"] == "api"
+        && (url.is_empty() || next["api_model"].as_str().unwrap_or("").is_empty())
+    {
+        return Err(api::bad("An API source needs a URL and a model"));
+    }
+    Ok(next)
+}
+async fn update(State(s): State<Server>, raw: Bytes) -> api::Reply {
+    let body = serde_json::from_slice::<Value>(&raw)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| api::bad("Expected a JSON object"))?;
+    let events = s.events.clone();
+    api::db(s,move|db|{
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut ai=prepare::config(&tx)?;
+        if ai["memory"].is_null(){ai["memory"]=json!({});}
+        if let Some(enabled)=body.get("enabled"){
+            if !enabled.is_boolean(){return Err(api::bad("enabled must be a boolean"))}
+            ai["memory"]["enabled"]=enabled.clone();
+        }
+        if let Some(fields)=body.get("embedding"){
+            ai["memory"]["embedding"]=merge_embedding(&ai["memory"]["embedding"],fields)?;
+        }
+        tx.execute("INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[ai.to_string()])?;
+        tx.commit()?;
+        let settings=public(&ai);
+        let _=events.send(json!({"type":"memory:changed","settings":settings}).to_string());
+        Ok(api::ok(settings))
+    }).await
+}
