@@ -201,10 +201,27 @@ pub async fn socket(
     }
     ws.on_upgrade(move|mut ws|async move{
         let mut events=s.events.subscribe();
+        let mut watch:Option<(String,std::sync::Arc<crate::files::watch::Subscription>)>=None;
         if ws.send(Message::Text(json!({"type":"global_ready"}).to_string().into())).await.is_err(){return;}
         loop{tokio::select!{
             event=events.recv()=>match event{Ok(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},Err(_)=>break},
-            msg=ws.recv()=>match msg{Some(Ok(Message::Text(t)))=>{if serde_json::from_str::<Value>(&t).is_ok_and(|v|v["type"]=="ping") && ws.send(Message::Text(json!({"type":"pong"}).to_string().into())).await.is_err(){break;}},Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,_=>()}
+            msg=ws.recv()=>match msg{Some(Ok(Message::Text(t)))=>{if let Ok(msg)=serde_json::from_str::<Value>(&t) {
+                    match msg["type"].as_str() {
+                        Some("watch") => {
+                            let name=msg["projectName"].as_str().unwrap_or("");
+                            if watch.as_ref().map(|(current,_)| current.as_str()) != Some(name) {
+                                watch=None;
+                                if !name.is_empty() {
+                                    if let Ok(handle)=crate::files::watch::subscribe(s.clone(),name.to_owned()).await {
+                                        watch=Some((name.to_owned(),handle));
+                                    }
+                                }
+                            }
+                        },
+                        Some("ping") => if ws.send(Message::Text(json!({"type":"pong"}).to_string().into())).await.is_err(){break;},
+                        _=>()
+                    }
+                }},Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,_=>()}
         }}
     })
 }

@@ -70,6 +70,32 @@ for (const [port,home,dbFile,sql] of [
     else assert.deepEqual(body,searchOracle.get(params));
   }
   console.log("PASS port",port,"ranked file search: Unicode, fuzzy, words, directories, limit and no match");
+  const clients=await Promise.all([1,2].map(()=>new Promise((resolve,reject)=>{
+    const socket=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
+    const timeout=setTimeout(()=>reject(new Error("watch handshake timed out")),5000);
+    socket.onmessage=({data})=>{
+      const event=JSON.parse(data);
+      if(event.type==="global_ready"){
+        socket.send(JSON.stringify({type:"watch",projectName:"demo"}));
+        socket.send(JSON.stringify({type:"ping"}));
+      }
+      if(event.type==="pong"){clearTimeout(timeout);resolve(socket);}
+    };
+  })));
+  try {
+    const received=clients.map(socket=>new Promise((resolve,reject)=>{
+      const deadline=setTimeout(()=>reject(new Error("external change timed out on "+port)),6000);
+      socket.onmessage=({data})=>{
+        const event=JSON.parse(data);
+        if(event.type==="file:changed" && event.projectName==="demo" && event.path===renamed){
+          clearTimeout(deadline);resolve();
+        }
+      };
+    }));
+    const change=setInterval(()=>writeFileSync(join(root,renamed),"external edit"),200);
+    try{await Promise.all(received);}finally{clearInterval(change);}
+    console.log("PASS port",port,"two global WebSocket clients observe external nested file edits");
+  } finally {for(const client of clients)client.close();}
   renameSync(root,root+'-moved');
   assert.deepEqual(await api(f+'read?path=missing'),[404,{ok:false,error:'File not found: missing'}]);
   assert.deepEqual(await api('/api/project/demo/git/repos'),[200,{ok:true,data:{root,rootIsRepo:false,repos:[]}}]);

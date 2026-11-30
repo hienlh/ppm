@@ -12,6 +12,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    watches: files::watch::Registry,
     leases: metrics::Leases,
     home: std::sync::Arc<std::path::PathBuf>,
     token: std::sync::Arc<String>,
@@ -43,6 +44,7 @@ async fn main() -> storage::Result<()> {
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     drop(db);
     let state = Server {
+        watches: Default::default(),
         leases: Default::default(),
         home: home.into(),
         token: token.into(),

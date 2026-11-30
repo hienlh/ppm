@@ -2,6 +2,7 @@ mod index;
 mod project;
 mod resolve;
 mod upload;
+pub(crate) mod watch;
 use crate::{
     api::{self, bad, Failure, Reply},
     Server,
