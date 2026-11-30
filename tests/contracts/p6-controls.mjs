@@ -10,14 +10,14 @@ for(const [port,home,file,sql] of [
   const root=mkdtempSync("/tmp/paired-controls-");
   async function post(path,body){const r=await fetch("http://127.0.0.1:"+port+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});assert(r.ok);return (await r.json()).data;}
   await post("/api/projects",{name:"controls",path:root});
-  for(const scenario of ["decline","allow","routing","steer","cancel"]){
+  for(const scenario of ["decline","allow","routing","steer","cancel","death"]){
     const {id}=await post("/api/project/controls/chat/sessions",{providerId:"codex",title:scenario});
     const addr="ws://127.0.0.1:"+port+"/ws/project/controls/chat/"+id+"?providerId=codex&token="+encodeURIComponent(token);
     const sockets=[new WebSocket(addr),new WebSocket(addr)];
     const seen=[[],[]];const approvals=[];
     await new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{reject(Error(port+" "+scenario+" timeout "+JSON.stringify(seen.map(s=>s.map(f=>f.type)))));},18000);
-      let ready=0,acted=false;
+      const timer=setTimeout(()=>{reject(Error(port+" "+scenario+" timeout "+JSON.stringify(seen.map(s=>s.map(f=>f.type==="phase_changed" ? f.type+"/"+f.phase : f.type)))));},18000);
+      let ready=0,acted=false, recovering=false;
       for(const [i,ws] of sockets.entries()){
         ws.onmessage=e=>{
           const f=JSON.parse(e.data);seen[i].push(f);
@@ -31,6 +31,24 @@ for(const [port,home,file,sql] of [
             acted=true;
             if(scenario==="steer")send("message",{content:"follow up",queued:true,sendNow:true,permissionMode:"default",clientMessageId:crypto.randomUUID()});
             if(scenario==="cancel")send("cancel",{});
+          }
+          if(scenario==="death"){
+            if(!i && f.content==="waiting for kill" && !acted){
+              acted=true;
+              const pid=Number(readFileSync(root+"/child.pid","utf8"));
+              assert(pid>1);
+              process.kill(pid,"SIGKILL");
+            }
+            if(!i && acted && (f.type==="done" || (f.type==="phase_changed" && f.phase==="idle")) && !recovering){
+              assert.equal(seen[0].filter(item=>item.type==="error").length,port===8291?1:0,"child exit visibility");
+              recovering=true;
+              send("message",{content:"recovered fixture",clientMessageId:crypto.randomUUID()});
+            }else if(!i && f.type==="done" && recovering){
+              assert(seen[0].some(item=>item.content==="recovered"),JSON.stringify(seen[0].map(({type,message,resultSubtype})=>({type,message,resultSubtype}))));
+              assert(!existsSync("/proc/"+readFileSync(root+"/child.pid","utf8")));
+              clearTimeout(timer);resolve();
+            }
+            return;
           }
           if(f.type==="done" || (scenario==="cancel" && acted && f.type==="phase_changed" && f.phase==="idle")){
             clearTimeout(timer);resolve();

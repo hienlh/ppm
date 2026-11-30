@@ -36,7 +36,18 @@ for line in sys.stdin:
         scenario=" ".join(part.get("text","") for part in p["input"]).strip()
         reply({"turn":{"id":turn,"status":"inProgress","items":[]}})
         notice("turn/started",{"turn":{"id":turn,"status":"inProgress","items":[]}})
-        if scenario.endswith("approval fixture"):
+        if scenario.endswith("death fixture"):
+            # The real CLI persists session_meta before streaming. TS verifies its cwd on resume.
+            folder=Path(os.environ["CODEX_HOME"])/"sessions/2026/01/01"
+            folder.mkdir(parents=True,exist_ok=True)
+            rollout=folder/f"rollout-2026-01-01T00-00-00-{thread}.jsonl"
+            rollout.write_text(json.dumps({"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":thread,"cwd":str(Path.cwd()),"timestamp":"2026-01-01T00:00:00Z"}})+"\n")
+            (Path.cwd()/"child.pid").write_text(str(os.getpid()))
+            notice("item/agentMessage/delta",{"delta":"waiting for kill","itemId":"a","turnId":turn})
+        elif scenario.endswith("recovered fixture"):
+            notice("item/agentMessage/delta",{"delta":"recovered","itemId":"b","turnId":turn})
+            done()
+        elif scenario.endswith("approval fixture"):
             emit({"id":"approval-fixture","method":"item/commandExecution/requestApproval","params":{"threadId":thread,"turnId":turn,"itemId":"marker","command":"printf fixture","cwd":str(Path.cwd()),"reason":"fixture decision"}})
         elif scenario.endswith("routing fixture"):
             emit({"method":"item/agentMessage/delta","params":{"threadId":str(uuid.uuid4()),"itemId":"foreign","turnId":turn,"delta":"foreign-thread"}})
