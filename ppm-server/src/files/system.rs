@@ -1,5 +1,6 @@
 mod browse;
 mod mutate;
+mod locate;
 use super::*;
 use axum::response::{IntoResponse, Response};
 use std::{
@@ -63,6 +64,7 @@ impl Downloads {
 pub(super) fn routes() -> Router<Server> {
     Router::new()
         .merge(browse::routes())
+        .route("/api/fs/locate", post(locate::run))
         .merge(mutate::routes())
         .route("/api/fs/read", get(read))
         .route("/api/fs/write", put(write))

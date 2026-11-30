@@ -214,6 +214,13 @@ for (const [port,home,dbFile,sql] of [
     unlinkSync(alias);
     console.log("PASS port",port,"scratch database inode denied and synthetic secret denied before and after rotation");
   }
+  const located = (await api("/api/fs/locate","POST",{project:"demo",paths:[renamed,"nested","not-here","/net/fixture",""]}))[1].data.results;
+  assert.deepEqual(located[0],{input:renamed,ok:true,dir:join(root,"nested"),select:join(root,renamed),kind:"file"});
+  assert.deepEqual(located[1],{input:"nested",ok:true,dir:join(root,"nested"),select:null,kind:"folder"});
+  assert.equal(located[2].error,"There is nothing at "+join(root,"not-here")+".");
+  assert.equal(located[3].error,"/net/fixture is on a network mount; PPM does not open it from here.");
+  assert.equal(located[4].ok,false);
+  console.log("PASS port",port,"batch file location preserves request order, selects files and refuses network roots");
   const workbook = join(root, "sample.xlsx");
   writeFileSync(workbook,readFileSync(join(import.meta.dir,"libreoffice.xlsx")));
   const sheet = await api(f+"xlsx-sheet?path=sample.xlsx");
