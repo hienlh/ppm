@@ -26,6 +26,7 @@ import { escapeHiddenCharacters } from "../../shared/reveal-hidden-characters.ts
 import { escapeTelegramHtml, truncateText } from "../notification-format.ts";
 import { markdownToTelegramHtml, redactSecretsForTelegram, splitTelegramHtml } from "../telegram/telegram-html-format.ts";
 import { REVIEW_FIT_MAX, TOO_LONG_NOTE } from "./assistant-telegram-card-format.ts";
+import { rulesChangeAppPath } from "../../shared/rules-change-review.ts";
 
 export type CardDetail = "full" | "title";
 export type CardButtonOp = "ok" | "choose" | "approve" | "revert";
@@ -40,7 +41,9 @@ const PREVIEW_MAX = 1200;
 const BODY_MAX = 1500;
 /** Said on a card whose choices cannot be pressed here (too long, or a part was hidden). */
 export const CHOICES_IN_PPM_NOTE = "Too long to choose from with a button, or a part was hidden — reply with your choice in your own words.";
-const RULES_IN_PPM_NOTE = "Not the whole change, or too long to review here — open the rules in PPM (Settings → Assistant) to approve it.";
+const RULES_IN_PPM_NOTE = "Not the whole change, or too long to review here — open it in PPM to see it whole and approve it.";
+/** The link under that note: the card in PPM, with the whole change and its buttons. */
+const RULES_IN_PPM_LINK = "Open the whole change in PPM";
 export const REPLY_HINT = "Reply to this message to answer in your own words.";
 
 const LOOK: Record<AssistantCard["kind"], { icon: string; label: string }> = {
@@ -188,7 +191,7 @@ export function telegramVisibleLength(html: string): number {
 
 /** The parts of a card the Telegram copy is built from. */
 export type CardForTelegram = Pick<AssistantCard, "kind" | "projectName" | "provenance" | "title" | "body" | "payload" | "okOffered">
-  & Partial<Pick<AssistantCard, "status" | "answer">>
+  & Partial<Pick<AssistantCard, "id" | "status" | "answer">>
   & {
     /** PPM's address for a link from the phone (`notificationLink`); each file then links to its viewer. */
     fileLinkBase?: string | null;
@@ -317,7 +320,11 @@ function renderCard(card: CardForTelegram, detail: CardDetail, offerWhole: boole
     const before = counter.hidden;
     const whole = offerWhole && card.payload.rulesComplete === true && diff.length <= REVIEW_FIT_MAX;
     if (full && diff) lines.push(`<pre>${clean(whole ? diff : preview(diff), counter)}</pre>`);
-    if (full && !whole) lines.push(`⚠️ ${escapeTelegramHtml(RULES_IN_PPM_NOTE)}`);
+    if (full && !whole) {
+      lines.push(`⚠️ ${escapeTelegramHtml(RULES_IN_PPM_NOTE)}`);
+      const base = card.fileLinkBase?.replace(/\/+$/, "");
+      if (base && card.id) lines.push(`<a href="${escapeTelegramHtml(`${base}${rulesChangeAppPath(card.id)}`)}">${escapeTelegramHtml(RULES_IN_PPM_LINK)}</a>`);
+    }
     if (full && whole && counter.hidden === before && card.payload.rulesHash) buttons.push({ text: "Approve change", op: "approve" });
     if (card.payload.rulesHash) buttons.push({ text: "Revert", op: "revert" });
   }

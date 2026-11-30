@@ -28,6 +28,7 @@ import { MANAGER_GRID, ManagerChatRow, type ManagerRowActions } from "./manager-
 import { AssignManagerDialog } from "./assign-manager-dialog";
 import { ManagerRulesDialog } from "./manager-rules-dialog";
 import { ManagerTemplateDialog } from "./manager-template-dialog";
+import { useAssistantSettingsTab } from "../assistant-settings-tab-store";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const HEAD = "hidden px-3.5 py-2 text-[11px] font-semibold uppercase tracking-wider text-text-subtle";
@@ -49,6 +50,14 @@ export function AssistantManagerChatsSection() {
   const [unsetting, setUnsetting] = useState<ManagerChatSummary | null>(null);
   const [confirmBypass, setConfirmBypass] = useState(false);
   const [editingTemplate, setEditingTemplate] = useState(false);
+
+  // A rules card asked for one project's rules: open its dialog, where the held change waits.
+  const rulesProject = useAssistantSettingsTab((s) => s.rulesProject);
+  useEffect(() => {
+    if (!rulesProject) return;
+    setEditingRules(rulesProject);
+    useAssistantSettingsTab.getState().setRulesProject(null);
+  }, [rulesProject]);
 
   useEffect(() => {
     // Each visit asks again: whether a chat's tools still wait for its next start is not announced.

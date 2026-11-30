@@ -1,11 +1,13 @@
 /**
  * Manager rules cards: a note (one muted line, the lines it quotes behind a disclosure) and a held
- * change waiting on the user, shown as every line it adds and removes in file order. Approve change
- * is offered only when the card holds the whole change, uncut (`rulesComplete`, decided by the
- * server); otherwise the change is approved in Settings, which shows the full text. Revert is
- * always offered: it keeps the rules in force. The rules route decides; the card follows its event.
+ * change waiting on the user, shown as every line it adds and removes in file order. When the
+ * card's stored copy is the whole change, uncut (`rulesComplete`, decided by the server), Approve
+ * acts on it. Otherwise the card reads the whole change from its layer and shows it, scrollable,
+ * with Approve on it (`rules-change-review.tsx`); only when that cannot be read does the card send
+ * the user to the screen where the change is decided. Revert is always offered: it keeps the rules
+ * in force. The rules routes decide (a hash no longer waiting is refused); the card follows their event.
  */
-import { Check, Layers, MessageCircle, ScrollText, Settings, Undo2, Users } from "@/lib/icons";
+import { Check, Layers, Loader2, MessageCircle, ScrollText, Settings, Undo2, Users } from "@/lib/icons";
 import { openManagerChat } from "../open-manager-chat";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -16,17 +18,10 @@ import type { OrgRuleScope } from "../../../../shared/org-rules";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton, CardShell, cardTime } from "./card-shell";
 import { useCardAction } from "./use-card-action";
+import { openRulesChangeScreen, RulesChangeFull, useRulesChangeReview, type LoadedRulesChange } from "./rules-change-review";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
 type Change = { op: "add" | "remove"; line: string };
-
-/**
- * Settings → PPM Assistant, where the whole change is shown. Loaded on use: the settings module
- * pulls in the app's stores, which a card list has no other reason to load.
- */
-const openRulesSettings = () => {
-  void import("@/components/settings/open-settings").then(({ openSettings }) => openSettings("assistant")).catch(() => {});
-};
 
 /** The Rules screen of the agent org chart, for a note that points at it. Loaded on use like the settings above. */
 const openOrgRulesFor = (project: string) => {
@@ -128,16 +123,36 @@ export function RulesNoteCard({ card }: Props) {
   );
 }
 
-export function RulesChangeCard({ card, onCard }: Props) {
+/** Where the change is decided when the card cannot show it whole: the button's words. */
+const screenLabel = (card: AssistantCard) => (card.payload.rulesScope ? "Open in Rules" : "Open in Settings");
+
+export function RulesChangeCard({ card, onCard, initialReview, onDecided }: Props & {
+  /** The change already loaded (the `/rules-change/<id>` page), so the card does not ask again. */
+  initialReview?: LoadedRulesChange | null;
+  /** Called once Approve or Revert went through. */
+  onDecided?: () => void;
+}) {
   const { busy, error, run } = useCardAction(onCard);
   const hash = card.payload.rulesHash;
   const whole = card.payload.rulesComplete === true;
   const scope = card.payload.rulesScope;
+  // The stored copy is not the whole change: read it whole from the layer while the card waits.
+  const review = useRulesChangeReview(!whole && card.status === "open" && hash ? card.id : null, initialReview ?? null);
+  const fresh = review.data?.change ?? null;
+  const shown = fresh?.waiting && (fresh.changes || fresh.proposed !== null) ? fresh : null;
+  const canApprove = whole || shown !== null;
   const decide = (action: "approve" | "revert") => {
     if (!hash) return;
     // A layer other than a managed project's is decided through the org rules; the manager's own change through its project.
-    if (scope) void run(() => decideRulesLayer({ kind: scope.kind as OrgRuleScope["kind"], id: scope.id }, action, hash));
-    else if (card.projectName) void run(() => decideRulesChange(card.projectName!, action, hash));
+    const work = scope
+      ? () => decideRulesLayer({ kind: scope.kind as OrgRuleScope["kind"], id: scope.id }, action, hash)
+      : card.projectName ? () => decideRulesChange(card.projectName!, action, hash) : null;
+    if (!work) return;
+    void run(async () => {
+      const result = await work();
+      onDecided?.();
+      return result;
+    });
   };
   return (
     <CardShell
@@ -146,13 +161,13 @@ export function RulesChangeCard({ card, onCard }: Props) {
       error={error}
       actions={(
         <>
-          {whole ? (
-            <CardButton variant="primary" disabled={busy || !hash} onClick={() => decide("approve")}>
-              <Check className="size-3.5" />Approve change
+          {canApprove || review.loading ? (
+            <CardButton variant="primary" disabled={busy || !hash || !canApprove} onClick={() => decide("approve")}>
+              {review.loading ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}Approve change
             </CardButton>
           ) : (
-            <CardButton variant="primary" onClick={openRulesSettings}>
-              <Settings className="size-3.5" />Review in Settings
+            <CardButton variant="primary" onClick={() => openRulesChangeScreen(card)}>
+              {scope ? <Layers className="size-3.5" /> : <Settings className="size-3.5" />}{screenLabel(card)}
             </CardButton>
           )}
           <CardButton variant="danger" disabled={busy || !hash} onClick={() => decide("revert")}>
@@ -160,13 +175,24 @@ export function RulesChangeCard({ card, onCard }: Props) {
           </CardButton>
         </>
       )}
+      secondary={canApprove && !whole ? (
+        <CardButton secondary onClick={() => openRulesChangeScreen(card)}>
+          {scope ? <Layers className="size-3.5" /> : <Settings className="size-3.5" />}{screenLabel(card)}
+        </CardButton>
+      ) : undefined}
     >
       <h4 className="text-sm font-semibold">{card.title}</h4>
       {card.body && <p className="text-text-secondary">{card.body}</p>}
-      <Lines changes={card.payload.changes ?? []} />
-      {!whole && (
+      {shown ? <RulesChangeFull change={shown} /> : <Lines changes={card.payload.changes ?? []} />}
+      {!whole && card.status === "open" && !shown && (
         <p className="text-xs text-text-secondary" data-rules-incomplete="">
-          This card does not show the whole change; review and approve it in Settings.
+          {review.loading
+            ? "Loading the whole change…"
+            : review.error
+            ? `The card shows part of the change and the rest could not be loaded (${review.error}). ${screenLabel(card)} to see it whole and decide.`
+            : fresh && !fresh.waiting
+            ? "This change is no longer waiting: it was decided, replaced or edited."
+            : `The card shows part of the change. ${screenLabel(card)} to see it whole and decide.`}
         </p>
       )}
       <p className="text-xs text-text-subtle">The rules in force stay as they are until you choose.</p>

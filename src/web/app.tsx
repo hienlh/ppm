@@ -26,7 +26,8 @@ import { hydrateProjectCache, peekLastProjectRef } from "@/lib/browser-cache/pro
 // otherwise loads this module sits in a lazy chunk.
 import "@/lib/slash-items-cache";
 import { CardFileViewer } from "@/components/assistant/cards/card-file-viewer";
-import { useUrlSync, parseUrlState, autoOpenFromUrl, openAssistantFromAddress, openCardFileFromAddress, openFileBrowserFromAddress, openSettingsFromAddress, openVaultFromAddress, requestTurnJumpFromUrl } from "@/hooks/use-url-sync";
+import { RulesChangeViewerHost } from "@/components/assistant/cards/rules-change-viewer-host";
+import { useUrlSync, parseUrlState, autoOpenFromUrl, openAssistantFromAddress, openCardFileFromAddress, openRulesChangeFromAddress, openFileBrowserFromAddress, openSettingsFromAddress, openVaultFromAddress, requestTurnJumpFromUrl } from "@/hooks/use-url-sync";
 import { vaultLinkFromSearch } from "@/lib/vault-deep-link";
 import { settingsLinkFromSearch } from "@/lib/settings-deep-link";
 import { useGlobalKeybindings } from "@/hooks/use-global-keybindings";
@@ -258,6 +259,8 @@ export function App() {
         if (urlState.filesPath) openFileBrowserFromAddress(urlState.filesPath);
         // A `/card-file/<id>` address (a Telegram card's file link) opens that file's viewer over the app.
         if (urlState.cardFileId) openCardFileFromAddress(urlState.cardFileId);
+        // A `/rules-change/<card id>` address (a Telegram rules card too long to approve there) opens that card.
+        if (urlState.rulesChangeCardId) openRulesChangeFromAddress(urlState.rulesChangeCardId);
         // ?openVault=<id> (a vault card's Telegram notice): Settings → Vault, on that item.
         const vaultLink = initialVaultLinkRef.current;
         initialVaultLinkRef.current = null;
@@ -443,6 +446,7 @@ export function App() {
             {/* Floating windows — desktop only, self-gated; covers the working area. */}
             <WindowLayer />
       <CardFileViewer />
+      <RulesChangeViewerHost />
           </div>
         </div>
 

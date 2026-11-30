@@ -83,7 +83,18 @@ describe("a rules change on Telegram", () => {
     const empty = card({ kind: "rules_change", provenance: null, body: "", title: "t", payload: { changes: [], rulesHash: "f".repeat(64) } });
     const f = formatManagerCard(empty, "full");
     expect(f.buttons.map((b) => b.op)).toEqual(["revert"]);
-    expect(visible(f.html)).toContain("open the rules in PPM");
+    expect(visible(f.html)).toContain("open it in PPM to see it whole and approve it");
+  });
+
+  it("links a change too long for the message to its card in PPM, which shows it whole", () => {
+    const long = { ...rules(Array.from({ length: 60 }, (_, i) => `Rule ${i}`), false), id: "22222222-2222-2222-2222-222222222222", fileLinkBase: "https://ppm.example.com/" };
+    const f = formatManagerCard(long, "full");
+    expect(f.html).toContain('<a href="https://ppm.example.com/rules-change/22222222-2222-2222-2222-222222222222">Open the whole change in PPM</a>');
+    expect(f.buttons.map((b) => b.op)).toEqual(["revert"]);
+    // No address for PPM (no tunnel, no Tailscale): the note stays, with no dead link.
+    expect(formatManagerCard({ ...long, fileLinkBase: null }, "full").html).not.toContain("<a href");
+    // A change that fits is approved right there, with no link.
+    expect(formatManagerCard({ ...rules(["Push to main when green."]), id: long.id, fileLinkBase: long.fileLinkBase }, "full").html).not.toContain("rules-change/");
   });
 
   it("offers no Approve when the change as shown would not fit one message", () => {
