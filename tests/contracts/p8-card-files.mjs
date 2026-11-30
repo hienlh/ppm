@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, appendFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for(const [port,home,file,sql] of [
@@ -34,6 +34,40 @@ for(const [port,home,file,sql] of [
     const smooth=await fetch(url+"?variant=smooth&download=1",{headers:auth});
     assert.ok(smooth.headers.get("content-disposition").startsWith('inline; filename="clip (smooth).mp4"'));
     assert.equal(await smooth.text(),"smooth");
+    const info=async()=>(await fetch(url+"/info",{headers:auth})).json();
+    const {projectPath,createdAt,...publicFile}=meta;
+    assert.deepEqual(await info(),{ok:true,data:{createdAt,file:publicFile,smooth:"ready"}});
+    unlinkSync(dir+"/"+id+".smooth.mp4");
+    assert.equal((await info()).data.smooth,"pending");
+    let state="pending";
+    for(let i=0;i<100 && state==="pending";i++){
+        await Bun.sleep(30);
+        state=(await info()).data.smooth;
+    }
+    assert.equal(state,"none","invalid video has a persisted failure marker");
+    const clip=dir+"/"+id+".bin";
+    const made=Bun.spawnSync(["ffmpeg","-loglevel","error","-y","-f","lavfi","-i","testsrc2=size=128x96:rate=10","-t","1","-threads","1","-c:v","libx264","-f","mp4",clip]);
+    assert.equal(made.exitCode,0,made.stderr.toString());
+    async function recover(expected){
+        unlinkSync(dir+"/"+id+".smooth.json");
+        assert.equal((await info()).data.smooth,"pending");
+        for(let n=0;n<200;n++){
+            await Bun.sleep(30);
+            const current=(await info()).data.smooth;
+            if(current!=="pending"){assert.equal(current,expected);return;}
+        }
+        assert.fail("video job did not finish");
+    }
+    await recover("none");
+    appendFileSync(clip,Buffer.alloc(800000));
+    await recover("ready");
+    const encoded=await fetch(url+"?variant=smooth",{headers:auth});
+    assert.equal(encoded.status,200);
+    assert.equal(Buffer.from(await encoded.arrayBuffer()).subarray(4,8).toString(),"ftyp");
+    const missing=await fetch(url.replace(id,"cd".repeat(16))+"/info",{headers:auth});
+    assert.equal(missing.status,404);
+    assert.deepEqual(await missing.json(),{ok:false,error:"This file is no longer kept (files stay 30 days)"});
+    console.log("PASS card viewer metadata, missing copy and pending encode recovery",port);
     writeFileSync(dir+"/"+id+".json",JSON.stringify({...meta,mime:"text/html",kind:"other"}));
     const download=await fetch(url,{headers:auth});
     assert.equal(download.headers.get("content-type"),"application/octet-stream");

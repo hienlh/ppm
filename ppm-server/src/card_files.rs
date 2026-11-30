@@ -1,3 +1,4 @@
+mod smooth;
 use crate::Server;
 use axum::{
     extract::{Path, Query, Request, State},
@@ -16,7 +17,9 @@ use std::{
 };
 
 pub fn routes() -> Router<Server> {
-    Router::new().route("/api/card-files/{id}", get(bytes))
+    Router::new()
+        .route("/api/card-files/{id}", get(bytes))
+        .route("/api/card-files/{id}/info", get(info))
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -26,12 +29,16 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Metadata {
     id: String,
     name: String,
     mime: String,
     kind: String,
+    size: u64,
+    sha256: String,
+    #[serde(rename = "createdAt", skip_serializing)]
+    created_at: String,
 }
 
 fn regular(path: PathBuf) -> Option<File> {
@@ -41,6 +48,36 @@ fn regular(path: PathBuf) -> Option<File> {
         .open(path)
         .ok()?;
     f.metadata().ok()?.is_file().then_some(f)
+}
+
+fn stored(dir: &std::path::Path, id: &str) -> Option<(Metadata, File)> {
+    if !valid_id(id) {
+        return None;
+    }
+    let meta: Metadata =
+        serde_json::from_reader(regular(dir.join(format!("{id}.json")))?.take(1024 * 1024)).ok()?;
+    if meta.id != id {
+        return None;
+    }
+    Some((meta, regular(dir.join(format!("{id}.bin")))?))
+}
+
+async fn info(State(s): State<Server>, Path(id): Path<String>) -> Response {
+    let dir = s.home.join("card-files");
+    let result = tokio::task::spawn_blocking(move || {
+        let (meta, file) = stored(&dir, &id)?;
+        let state = smooth::state(&dir, &meta);
+        Some((dir, meta, file, state))
+    })
+    .await;
+    let Ok(Some((dir, meta, file, state))) = result else {
+        return (StatusCode::NOT_FOUND,axum::Json(serde_json::json!({"ok":false,"error":"This file is no longer kept (files stay 30 days)"}))).into_response();
+    };
+    if state == "pending" {
+        smooth::start(dir, meta.id.clone(), file);
+    }
+    crate::api::ok(serde_json::json!({"file":meta,"createdAt":meta.created_at,"smooth":state}))
+        .into_response()
 }
 
 fn disposition(name: &str, attachment: bool) -> String {
@@ -80,13 +117,7 @@ async fn bytes(
     let dir = s.home.join("card-files");
     let smooth = q.get("variant").is_some_and(|v| v == "smooth");
     let data = tokio::task::spawn_blocking(move || {
-        let meta: Metadata =
-            serde_json::from_reader(regular(dir.join(format!("{id}.json")))?.take(1024 * 1024))
-                .ok()?;
-        if meta.id != id {
-            return None;
-        }
-        let original = regular(dir.join(format!("{id}.bin")))?;
+        let (meta, original) = stored(&dir, &id)?;
         let file = if smooth {
             if meta.kind != "video" {
                 return None;
