@@ -138,6 +138,16 @@ for (const [port,home,file,query] of [
     assert.deepEqual(updated[1].data.task.links,[]);
     assert.equal((await edit({revision:4,importance:"must"}))[1].data.task.revision,4);
     console.log("PASS HTTP task patch, optimistic concurrency, cycle rejection and decision rollback",port);
+    const [detailCode,detail]=await call("tasks/"+created.id);
+    assert.equal(detailCode,200,JSON.stringify(detail));
+    assert.equal(detail.data.task.revision,4);
+    assert.deepEqual(detail.data.children.map(t=>t.number),[2,3]);
+    assert.equal(detail.data.jiraSite,"https://issues.invalid");
+    assert.deepEqual(detail.data.linkStates,[]);
+    const links=await call("tasks/link-states?ids="+created.id+",deadbeef,"+created.id);
+    assert.deepEqual(links[1].data.tasks,{[created.id]:{linkStates:[],workingSession:{kind:"start_chat"}}});
+    assert.equal((await call("tasks/deadbeef"))[1].code,"not_found");
+    console.log("PASS task detail, children, persisted Jira site and batched link-state reads",port);
     const handoff="tasks/"+created.id+"/start-chat";
     const started=await call(handoff,{revision:4,title:"untrusted title"});
     assert.equal(started[0],200,JSON.stringify(started));

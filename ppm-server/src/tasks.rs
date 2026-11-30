@@ -1,4 +1,5 @@
 mod config;
+mod detail;
 mod input;
 mod lifecycle;
 mod list;
@@ -16,7 +17,7 @@ use serde_json::{json, Value};
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/tasks", get(list::list).post(write::create))
-        .route("/api/tasks/{id}", axum::routing::patch(write::patch))
+        .route("/api/tasks/{id}", get(detail::read).patch(write::patch))
         .route(
             "/api/tasks/{id}/close",
             axum::routing::post(lifecycle::close),
@@ -29,6 +30,7 @@ pub fn routes() -> Router<Server> {
             "/api/tasks/{id}/start-chat",
             axum::routing::post(write::start_chat),
         )
+        .route("/api/tasks/link-states", get(detail::links))
         .route("/api/tasks/projects", get(projects))
         .route(
             "/api/tasks/projects/{name}/settings",
