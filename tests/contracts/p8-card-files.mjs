@@ -16,6 +16,15 @@ for(const [port,home,file,sql] of [
     const url="http://127.0.0.1:"+port+"/api/card-files/"+id;
     const auth={Authorization:"Bearer "+token};
     const meta={id,name:"clip.mp4",mime:"video/mp4",kind:"video",size:6,sha256:"00".repeat(32),createdAt:"2026-10-01",projectPath:"/scratch/private"};
+    if(process.env.RESTARTED){
+        const reply=async()=>(await (await fetch(url+"/info",{headers:auth})).json()).data;
+        assert.equal((await reply()).smooth,"pending");
+        let smooth="pending";
+        for(let i=0;i<200 && smooth==="pending";i++){await Bun.sleep(30);smooth=(await reply()).smooth;}
+        assert.equal(smooth,"ready");
+        console.log("PASS pending card video recovers after server restart",port);
+        continue;
+    }
     writeFileSync(dir+"/"+id+".json",JSON.stringify(meta));
     writeFileSync(dir+"/"+id+".bin","abcdef");
     writeFileSync(dir+"/"+id+".smooth.mp4","smooth");
@@ -74,5 +83,7 @@ for(const [port,home,file,sql] of [
     assert.equal(download.headers.get("x-content-type-options"),"nosniff");
     assert.ok(download.headers.get("content-disposition").startsWith("attachment;"));
     assert.equal((await fetch(url+"?variant=smooth",{headers:auth})).status,404);
+    writeFileSync(dir+"/"+id+".json",JSON.stringify(meta));
+    unlinkSync(dir+"/"+id+".smooth.mp4");
     console.log("PASS card file auth, ranges, media variants and safe downloads",port);
 }
