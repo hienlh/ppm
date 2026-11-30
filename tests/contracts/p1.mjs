@@ -1,0 +1,41 @@
+// Run inside the disposable two-listener namespace with independent, empty data homes.
+import assert from "node:assert/strict";
+import { Database } from "bun:sqlite";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+const project = mkdtempSync(join(tmpdir(), "contract-"));
+const listeners = [
+  [8293, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8291, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+];
+const clients = listeners.map(([port, home, file, query]) => {
+  assert(home?.startsWith("/scratch/"), "run in the scratch namespace");
+  const db = new Database(join(home,file), {readonly:true});
+  const {token} = db.query(query).get();
+  db.close();
+  return async (path,method,body,login) => {
+    const r=await fetch('http://127.0.0.1:'+port+path,{method,headers:{'Content-Type':'application/json',...(login?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body)});
+    return [r.status,await r.json()];
+  };
+});
+const failures=[];
+async function compare(path,method='GET',body,login=true,normalize=v=>v) {
+  const [a,b]=await Promise.all(clients.map(c=>c(path,method,body,login)));
+  try {assert.deepEqual(normalize(b),normalize(a)); console.log('PASS',method,path);}
+  catch {failures.push(path);console.log('FAIL',method,path,'HTTP',a[0],b[0]);}
+}
+await compare('/api/auth/check','GET',undefined,false);
+await compare('/api/auth/check');
+await compare('/api/info');
+await compare('/api/projects','POST',{path:project,name:'contract'});
+await compare('/api/projects','POST',{path:project,name:'contract'});
+await compare('/api/projects');
+await compare('/api/project/contract/workspace');
+await compare('/api/project/contract/workspace','PUT',{layout:{panels:{},grid:[]}},true,([status,v])=>[status,typeof v.data?.updatedAt]);
+await compare('/api/project/contract/workspace','GET',undefined,true,([status,v])=>[status,v.data?.layout]);
+await compare('/api/settings/ui-prefs','PUT',{sidebarWidth:310});
+await compare('/api/settings/ui-prefs');
+for(const p of ['/api/settings/theme','/api/settings/themes','/api/settings/keybindings','/api/tasks/projects','/api/project/contract/chat/sessions','/api/project/contract/tags','/api/project/contract/git/repos','/api/project/contract/specs','/api/project/contract/designs','/api/chat/sessions/running','/api/assistant/main-session','/api/assistant/waiting','/api/schedules','/api/org','/api/logs/issues/summary','/api/feature-intros','/api/upgrade','/api/android/capabilities','/api/remote-desktop/capabilities','/api/web-browser/capabilities','/api/tunnel/named/status']) await compare(p);
+if(failures.length)throw Error(failures.length+' P1 contract differences');

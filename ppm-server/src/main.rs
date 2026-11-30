@@ -1,9 +1,18 @@
+mod api;
+mod git_repos;
 mod import;
 mod storage;
+use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+#[derive(Clone)]
+pub struct Server {
+    home: std::sync::Arc<std::path::PathBuf>,
+    token: std::sync::Arc<String>,
+    events: tokio::sync::broadcast::Sender<String>,
+}
 #[tokio::main]
 async fn main() -> storage::Result<()> {
     let home = storage::data_home()?;
@@ -20,12 +29,55 @@ async fn main() -> storage::Result<()> {
         return Err("choose a free odd scratch port".into());
     }
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+
+    let db = storage::open(&home)?;
+    let token: String = db.query_row("SELECT token FROM auth", [], |r| r.get(0))?;
+    if std::env::args().nth(1).as_deref() == Some("token") {
+        println!("{token}");
+        return Ok(());
+    }
+    let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+    drop(db);
+    let state = Server {
+        home: home.into(),
+        token: token.into(),
+        events: tokio::sync::broadcast::channel(128).0,
+    };
+    let protected = Router::new()
+        .route("/api/auth/check", get(|| async { api::ok(json!(true)) }))
+        .route("/api/projects", get(api::list).post(api::add))
+        .route(
+            "/api/project/{name}/workspace",
+            get(api::workspace).put(api::save_workspace),
+        )
+        .route("/api/tasks/projects", get(api::task_projects))
+        .route("/api/project/{name}/tags", get(api::tags))
+        .route("/api/project/{name}/git/repos", get(api::repos))
+        .route("/api/settings/{key}", get(api::setting))
+        .route(
+            "/api/settings/ui-prefs",
+            get(|s: axum::extract::State<Server>| {
+                api::setting(s, axum::extract::Path("ui-prefs".into()))
+            })
+            .put(api::prefs),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            api::protect,
+        ));
+    let app=protected
+        .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
+        .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))
+        .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
+        .route("/ws/global",get(api::socket))
+        .route("/api/{*path}",axum::routing::any(||async{(axum::http::StatusCode::NOT_IMPLEMENTED,Json(json!({"ok":false,"error":"Feature unavailable in this build"})))}))
+        .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(|uri:axum::http::Uri,headers:axum::http::HeaderMap|async move{
+            if uri.path().starts_with("/assets/") || uri.path().starts_with("/monacoeditorwork/") || headers.get("Sec-Fetch-Dest").and_then(|x|x.to_str().ok()).is_some_and(|v|!matches!(v,"empty"|"document")){
+                return (axum::http::StatusCode::NOT_FOUND,"Not found").into_response();
+            }
+            match tokio::fs::read_to_string("dist/web/index.html").await{Ok(body)=>axum::response::Html(body).into_response(),Err(_)=>axum::http::StatusCode::NOT_FOUND.into_response()}
+        }))).with_state(state);
     let listener = tokio::net::TcpListener::bind(address).await?;
-    let app = Router::new().route("/api/health", get(health));
     axum::serve(listener, app).await?;
     Ok(())
-}
-
-async fn health() -> Json<Value> {
-    Json(json!({"ok":true,"data":{"status":"running","instanceId":std::process::id().to_string()}}))
 }

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Run after building ppm-server and dist/web. Both listeners share only a private loopback.
+set -eu
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+reference=${PPM_REFERENCE:-"$repo/../ppm"}
+binary=${PPM_RS_BINARY:-"$repo/target/debug/ppm-server"}
+for port in 8291 8293; do
+    if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
+done
+test -f "$repo/dist/web/index.html"
+test -x "$binary"
+scratch=$(mktemp -d)
+trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
+mkdir -p "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/reference"
+git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages package.json | tar -x -C "$scratch/source"
+systemd-run --user --scope --slice=app.slice -p CPUWeight=20 -p MemoryMax=8G \
+  bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
+  --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+  --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp \
+  --bind "$scratch" /scratch --ro-bind "$scratch/source" /oracle \
+  --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$repo/dist/web" /oracle/dist/web \
+  --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
+  --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
+  --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
+  --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
+  /bin/sh -ec '
+    bun src/server/index.ts __serve__ 8293 127.0.0.1 >/scratch/reference.log 2>&1 &
+    old=$!
+    ppm-server >/scratch/rust.log 2>&1 &
+    new=$!
+    trap "kill $old $new 2>/dev/null || true" EXIT
+    for i in $(seq 1 100); do
+      if curl -fs http://127.0.0.1:8293/api/health >/dev/null && curl -fs http://127.0.0.1:8291/api/health >/dev/null; then break; fi
+      sleep 0.1
+    done
+    bun /contracts/p1.mjs
+  '

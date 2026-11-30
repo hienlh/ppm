@@ -88,7 +88,7 @@ fn layout(v: &Value) -> Value {
     out
 }
 
-fn config(key: &str, v: Value) -> Value {
+pub(crate) fn config(key: &str, v: Value) -> Value {
     match key {
         "files.exclude" | "files.searchExclude" => strings(&v),
         "files.useIgnoreFiles" => json!(v.as_bool().unwrap_or(true)),

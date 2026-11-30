@@ -21,7 +21,9 @@ pub fn data_home() -> Result<PathBuf> {
         return Err("choose an absolute, dedicated PPM_RS_HOME".into());
     }
     for p in path.ancestors() {
-        if p == home.join(".ppm") || fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink()) {
+        if p.file_name().is_some_and(|part| part == ".ppm")
+            || fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink())
+        {
             return Err("live and symlinked data paths are forbidden".into());
         }
     }
@@ -51,6 +53,7 @@ pub fn open(home: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, sort_order INTEGER NOT NULL, image TEXT, filters TEXT);
         CREATE TABLE IF NOT EXISTS workspace(project TEXT PRIMARY KEY REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE, layout TEXT NOT NULL, updated TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS project_tags(id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE, name TEXT NOT NULL, color TEXT NOT NULL, position INTEGER NOT NULL, UNIQUE(project,name));
         CREATE TABLE IF NOT EXISTS auth(token TEXT NOT NULL);
         INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth);")?;
     Ok(db)
