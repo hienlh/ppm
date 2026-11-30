@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod socket;
+mod transcript;
 use crate::{api, Server};
 use axum::{
     body::Bytes,
@@ -27,6 +28,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/group-chat/{id}/message", axum::routing::post(message))
         .route("/api/group-chat/{id}/stop", axum::routing::post(stop))
         .route("/api/group-chat/{id}/resume", axum::routing::post(resume))
+        .route("/api/group-chat/{id}/transcript", get(transcript::read))
         .route("/api/group-chat/{id}/feed", get(feed))
 }
 async fn message(State(s):State<Server>,Path(id):Path<String>,body:Bytes)->api::Reply {

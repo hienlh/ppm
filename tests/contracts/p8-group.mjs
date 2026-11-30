@@ -146,11 +146,26 @@ for (const [port,home,file,query] of [
         ws.close();
     }
     console.log("PASS group socket greeting and input errors",port);
+    const transcriptRef=(await call(path+"/feed"))[1].data.messages.find(m=>m.fromMember==="Lead").fullSessionRef;
+    const transcriptUrl="/transcript?sessionRef="+encodeURIComponent(transcriptRef);
+    const own=await call(path+transcriptUrl);
+    assert.equal(own[0],200,JSON.stringify(own));
+    assert.ok(own[1].data.messages.some(m=>m.role==="assistant" && m.content.includes("Reply to:")));
+    assert.equal(own[1].data.config.cwd,projectPath+"-historic");
+    const missing=[404,{ok:false,error:"Transcript not found"}];
+    assert.deepEqual(await call(path+"/transcript?sessionRef=no-fixture-here"),missing);
+    if(port===8303) {
+        const another=(await create([leader]))[1].data.id;
+        assert.deepEqual(await call("/"+another+transcriptUrl),missing);
+        await call("/"+another,"DELETE");
+    }
+    console.log("PASS own-group transcript and unavailable reference",port);
     const lead=members.find(m=>m.role==="leader");
     const reader=members.find(m=>m.role==="member");
     assert.equal((await call(path+"/members/"+lead.id,"DELETE"))[0],400);
     assert.equal((await call(path+"/members/"+reader.id,"PATCH",{role:"leader"}))[1].data.role,"leader");
     assert.equal((await call(path+"/members/"+lead.id,"DELETE"))[0],200);
+    assert.equal((await call(path+transcriptUrl))[0],200);
     assert.equal((await call(path+"/members/"+reader.id,"DELETE"))[0],400);
     const added=await call(path+"/members","POST",{role:"leader",name:" Next "});
     assert.equal(added[1].data.name,"Next");

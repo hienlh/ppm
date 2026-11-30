@@ -35,13 +35,18 @@ fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failu
         return Ok(Vec::new());
     }
     let path=transcript_path(path,id)?;
+    let Some((history,_)) = parse_transcript(s,&path,id)? else {return Ok(Vec::new())};
+    Ok(history)
+}
+
+pub(crate) fn parse_transcript(s:&Server,path:&std::path::Path,id:&str)->Result<Option<(Vec<Value>,Value)>,api::Failure>{
     let file = match File::options()
         .read(true)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)
     {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(api::bad(e.to_string())),
     };
     let meta = file.metadata().map_err(|e| api::bad(e.to_string()))?;
@@ -65,11 +70,20 @@ fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failu
     let mut history = Vec::<Value>::new();
     let mut turn = Value::Null;
     let mut ordinal = 0;
+    let mut config=json!({});
     for line in BufReader::new(file.take(meta.len())).lines() {
         let line = line.map_err(|e| api::bad(e.to_string()))?;
         let Ok(record) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        for key in ["cwd","gitBranch","version","permissionMode"] {
+            if config[key].is_null() && record[key].is_string() {config[key]=record[key].clone();}
+        }
+        if config["model"].is_null(){
+            if let Some(model)=record["message"]["model"].as_str().or(record["model"].as_str()).filter(|s|*s!="<synthetic>"){
+                config["model"]=json!(model);
+            }
+        }
         if record["sessionId"] != id || record["isSidechain"] == true || record["isMeta"] == true {
             continue;
         }
@@ -117,7 +131,8 @@ fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failu
         }
         history.push(m)
     }
-    Ok(history)
+    if config==json!({}) {config=Value::Null;}
+    Ok(Some((history, config)))
 }
 pub(crate) fn last_assistant(s:&Server,path:&str,id:&str,codex:bool)->Result<Value,api::Failure>{
     let messages=if codex { super::rollout::read(s,path,id)? } else { transcript(s,path,id)? };
