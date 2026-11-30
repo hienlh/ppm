@@ -342,11 +342,6 @@
     "deferred": true
   },
   {
-    "route": "/api/project/{name}/chat/sessions/{id}/links",
-    "phase": 5,
-    "deferred": true
-  },
-  {
     "route": "/api/speech/voice-settings",
     "phase": 10,
     "deferred": true

@@ -103,4 +103,30 @@ for (const client of clients) {
   assert.equal(status,200);
   assert.equal(body.data.count,1);
 }
+const links=id=>"/api/project/fixture/chat/sessions/"+id+"/links";
+const parent="parent-session", child="child-session";
+for(const [port,home,file] of listeners) {
+  const db=new Database(join(home,file));
+  try {
+    for(const id of [parent,child]) {
+      if(port===8291) db.query("INSERT INTO chat_sessions VALUES (?,?,?,?)").run(id,"fixture","fixture","now");
+      else db.query("INSERT INTO session_metadata(session_id,project_name,project_path,spawned_by) VALUES (?,?,?,?)").run(id,"fixture",dir,id===child?parent:null);
+    }
+    if(port===8291) {
+      db.query("INSERT INTO chat_spawns VALUES (?,?)").run(child,parent);
+      db.query("INSERT INTO chat_pairs VALUES (?,?,?)").run(child,parent,123456789);
+    } else {
+      mkdirSync(join(home,"session-collab"),{recursive:true});
+      writeFileSync(join(home,"session-collab/pairs.json"),JSON.stringify({version:1,pairs:{[child+" "+parent]:{auto:1,extra:0,lastAt:123456789}},allowCreate:[]}));
+    }
+  } finally {db.close();}
+}
+await compare(links("bad!"));
+await compare(links("unowned-session"));
+await compare(links(child));
+await compare(links(parent));
+for(const client of clients) {
+  const [,body]=await client(links(child),"GET",undefined,true);
+  assert.deepEqual(body.data,[{sessionId:parent,relations:["parent","messaged"],lastInteractionAt:123456789}]);
+}
 assert.deepEqual(failures,[]);
