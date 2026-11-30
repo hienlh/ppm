@@ -64,6 +64,7 @@ for (const [port, home, file, query] of [
       if(op==="set"){await context.globalState.update("count",17);return true;}
       if(op==="get")return context.globalState.get("count");
       if(op==="secret")return await api.workspace.getConfiguration("auth").get("token",null);
+      if(op==="claudeCompletion")return await api.ppm.ai.complete({provider:"claude",model:"haiku",system:"Answer briefly",prompt:"one-shot fixture"});
       if(op==="invalidCompletion")try{await api.ppm.ai.complete({provider:"unsupported",model:"test",system:"",prompt:"fixture"});}catch(e){return {code:e.code,message:e.message};}
       if(op==="models")return await api.ppm.ai.listModels();
       if(op==="usage")return await api.ppm.usage.get();
@@ -85,6 +86,11 @@ for (const [port, home, file, query] of [
   assert(Array.isArray(await inspect("projects")));
   assert.equal(await inspect("invalid"),"BAD_REQUEST");
   assert.deepEqual(await inspect("invalidCompletion"),{code:"BAD_REQUEST",message:"provider must be one of claude, codex"});
+  const completion=await inspect("claudeCompletion");
+  assert.equal(completion.provider,"claude");
+  assert.equal(completion.model,"haiku");
+  assert.equal(completion.text,"Scripted session");
+  assert(Number.isInteger(completion.inputTokens) && Number.isInteger(completion.outputTokens));
   const models=await inspect("models");
   assert(models.claude.includes("claude-opus-5-5") && Array.isArray(models.codex));
   if(referenceModels)assert.deepEqual(models,referenceModels);else referenceModels=models;

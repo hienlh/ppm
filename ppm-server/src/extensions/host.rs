@@ -41,6 +41,7 @@ impl Host {
             let reader = tokio::spawn(read_frames(stdout, frames));
             let mut next = 0u64;
             let mut pending = HashMap::<u64, Answer>::new();
+            let mut completions = HashMap::<String,(String,oneshot::Sender<()>)>::new();
             let mut jobs=tokio::task::JoinSet::<Value>::new();
             loop {
                 tokio::select! {
@@ -66,6 +67,42 @@ impl Host {
                             }
                             Some("event")=>{}
                             Some("request")=>{
+                                if matches!(frame["method"].as_str(),Some("ai:complete"|"ai:cancel")) {
+                                    completions.retain(|_,(_,cancel)| !cancel.is_closed());
+                                    let p = &frame["params"][0];
+                                    let call = p["callId"].as_str().unwrap_or("");
+                                    let extension = p["extensionId"].as_str().unwrap_or("");
+                                    let result = if frame["method"] == "ai:cancel" {
+                                        let owned = completions.get(call).is_some_and(|(id,_)|id==extension);
+                                        if owned {
+                                            if let Some((_,cancel)) = completions.remove(call) { let _ = cancel.send(()); }
+                                        }
+                                        json!({"cancelled":owned})
+                                    } else if uuid::Uuid::parse_str(call).is_err() || completions.contains_key(call) {
+                                        failure("BAD_REQUEST","Invalid or duplicate callId")
+                                    } else if !known_extension(&server,extension) {
+                                        failure("BAD_REQUEST","extensionId does not name an installed, enabled extension")
+                                    } else if p["request"]["accountId"].is_string() {
+                                        let name = if p["request"]["provider"]=="codex" { "Codex" } else { "Claude" };
+                                        failure("BAD_REQUEST",&format!("accountId does not name an active {name} account"))
+                                    } else if completions.len()>=8 || completions.values().filter(|(id,_)|id==extension).count()>=4 {
+                                        failure("QUEUE_FULL","No completion slot is available")
+                                    } else {
+                                        let (cancel, cancelled) = oneshot::channel();
+                                        completions.insert(call.to_owned(),(extension.to_owned(),cancel));
+                                        let home = server.home.clone();
+                                        jobs.spawn(async move {
+                                            let result = tokio::select! {
+                                                _ = cancelled => failure("ABORTED","The extension cancelled the call"),
+                                                result = run_completion(&home,&frame["params"][0]["request"]) => result,
+                                            };
+                                            json!({"type":"response","id":frame["id"],"result":result})
+                                        });
+                                        continue;
+                                    };
+                                    if write_frame(&mut stdin,&json!({"type":"response","id":frame["id"],"result":result})).await.is_err(){break;}
+                                    continue;
+                                }
                                 if frame["method"]=="chat:send" && jobs.len()<32 {
                                     let runtime=server.server.upgrade();
                                     jobs.spawn(async move{
@@ -154,5 +191,27 @@ async fn read_frames(mut output: ChildStdout, frames: mpsc::Sender<Value>) -> io
         if frames.send(frame["message"].clone()).await.is_err() {
             return Ok(());
         }
+    }
+}
+
+fn failure(code: &str, message: &str) -> Value {
+    json!({"ok":false,"error":{"code":code,"message":message}})
+}
+
+fn known_extension(ctx: &super::notify::Context, id: &str) -> bool {
+    crate::storage::open_known(&ctx.home,Some(ctx.db_id)).ok().and_then(|db|
+        db.query_row("SELECT EXISTS(SELECT 1 FROM extension_catalog WHERE id=? AND enabled=1)",[id],|row|row.get(0)).ok()
+    ).unwrap_or(false)
+}
+
+async fn run_completion(home: &Path, request: &Value) -> Value {
+    let cwd = home.join("one-shot");
+    if let Err(e) = std::fs::create_dir_all(&cwd) { return failure("PROVIDER_ERROR",&e.to_string()); }
+    if request["provider"] != "claude" { return failure("PROVIDER_UNAVAILABLE","The Codex provider is not available"); }
+    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(||"claude".into());
+    match crate::claude::extension_completion(Path::new(&cli),&cwd,&crate::accounts::CliLogin::default(),request).await {
+        Ok(v) => json!({"ok":true,"result":v}),
+        Err(e) if e.kind()==io::ErrorKind::TimedOut => failure("TIMEOUT","The call ran out of time"),
+        Err(e) => failure("PROVIDER_ERROR",&e.to_string()),
     }
 }

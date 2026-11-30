@@ -146,8 +146,29 @@ pub async fn complete_once(
     system: &str,
     prompt: &str,
 ) -> io::Result<String> {
-    tokio::time::timeout(std::time::Duration::from_secs(120), async {
-        let mut conn = Connection::spawn(cli, cwd, login, &["--model","haiku","--tools","","--strict-mcp-config","--setting-sources","","--no-session-persistence","--max-turns","1","--system-prompt",system])?;
+    let options = json!({"model":"haiku","timeoutMs":120000,"system":system,"prompt":prompt});
+    let result = extension_completion(cli, cwd, login, &options).await?;
+    result["text"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        .map(str::to_owned).ok_or_else(||io::Error::other("The AI returned an empty commit message"))
+}
+
+pub async fn extension_completion(
+    cli: &Path, cwd: &Path, login: &CliLogin, request: &Value,
+) -> io::Result<Value> {
+    let required = |key: &str| request[key].as_str().ok_or_else(||io::Error::other(format!("Missing {key}")));
+    let model = required("model")?;
+    let prompt = required("prompt")?;
+    let system = required("system")?;
+    let web = request["webSearch"] == true;
+    let schema = request.get("jsonSchema").map(ToString::to_string);
+    let tools = if web { "WebSearch" } else { "" };
+    let turns = if web { "12" } else if schema.is_some() { "3" } else { "1" };
+    let mut args = vec!["--model",model,"--tools",tools,"--strict-mcp-config","--setting-sources","","--no-session-persistence","--max-turns",turns,"--system-prompt",system];
+    if web { args.extend(["--allowedTools","WebSearch"]); }
+    if let Some(schema) = &schema { args.extend(["--json-schema",schema]); }
+    let deadline = std::time::Duration::from_millis(request["timeoutMs"].as_u64().ok_or_else(||io::Error::other("Missing timeout"))?);
+    tokio::time::timeout(deadline, async {
+        let mut conn = Connection::spawn(cli, cwd, login, &args)?;
         conn.initialize().await?;
         conn.send(&json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":prompt}})).await?;
         loop {
@@ -160,7 +181,12 @@ pub async fn complete_once(
                     if frame["subtype"] != "success" || frame["is_error"] == true {
                         return Err(io::Error::other("Claude did not complete the request"));
                     }
-                    let result = frame["result"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(||io::Error::other("The AI returned an empty commit message"))?.trim().to_owned();
+                    let usage = &frame["usage"];
+                    let input: u64 = ["input_tokens","cache_creation_input_tokens","cache_read_input_tokens"]
+                        .iter().filter_map(|key| usage[*key].as_u64()).sum();
+                    let mut result = json!({"text":frame["result"].as_str().unwrap_or(""),"model":model,
+                        "provider":"claude","inputTokens":input,"outputTokens":usage["output_tokens"].as_u64().unwrap_or(0)});
+                    if let Some(value) = frame.get("structured_output") { result["json"] = value.clone(); }
                     conn.finish().await?;
                     return Ok(result);
                 }
