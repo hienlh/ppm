@@ -1,0 +1,295 @@
+mod project;
+use crate::{
+    api::{self, bad, Failure, Reply},
+    Server,
+};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{get, post, put},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ignore::gitignore::GitignoreBuilder;
+use project::{descriptor_path, Project};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+};
+type Params = HashMap<String, String>;
+
+pub fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/project/{name}/files/raw", get(raw))
+        .route("/api/project/{name}/files/read", get(read))
+        .route("/api/project/{name}/files/write", put(write))
+        .route("/api/project/{name}/files/create", post(create))
+        .route("/api/project/{name}/files/rename", post(rename))
+        .route("/api/project/{name}/files/list", get(list))
+        .route("/api/project/{name}/files/list-batch", post(batch))
+}
+async fn in_project<T: Send + 'static>(
+    s: Server,
+    name: String,
+    requested: String,
+    run: impl FnOnce(Project, &Connection) -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    let private = s.home.clone();
+    api::db(s, move |db| {
+        let path = api::project_path(db, &name)?;
+        let root = Project::open(path.into(), &private, &requested)?;
+        run(root, db)
+    })
+    .await
+}
+async fn read(State(s): State<Server>, Path(name): Path<String>, Query(q): Query<Params>) -> Reply {
+    let path = q
+        .get("path")
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| bad("Missing query parameter: path"))?
+        .clone();
+    in_project(s, name, path.clone(), move |root, _| {
+        let bytes = root.bytes(&path)?;
+        let data = if bytes.iter().take(8192).any(|b| *b == 0) {
+            json!({"content":STANDARD.encode(bytes),"encoding":"base64"})
+        } else {
+            json!({"content":String::from_utf8_lossy(&bytes),"encoding":"utf-8"})
+        };
+        Ok(api::ok(data))
+    })
+    .await
+}
+fn field<'a>(v: &'a Value, key: &str, error: &str) -> Result<&'a str, Failure> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad(error))
+}
+async fn write(State(s): State<Server>, Path(name): Path<String>, Json(v): Json<Value>) -> Reply {
+    let path = field(&v, "path", "Missing required fields: path, content")?.to_owned();
+    let events = s.events.clone();
+    in_project(s, name.clone(), path.clone(), move |root, _| {
+        root.write(
+            &path,
+            v["content"]
+                .as_str()
+                .ok_or_else(|| bad("Missing required fields: path, content"))?
+                .as_bytes(),
+        )?;
+        let _ =
+            events.send(json!({"type":"file:changed","projectName":name,"path":path}).to_string());
+        Ok(api::ok(json!({"written":path})))
+    })
+    .await
+}
+async fn create(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    Json(v): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let path = field(&v, "path", "Missing required fields: path, type")?.to_owned();
+    in_project(s, name, path.clone(), move |root, _| {
+        let kind = field(&v, "type", "Missing required fields: path, type")?;
+        root.create(&path, kind == "directory")?;
+        Ok((
+            StatusCode::CREATED,
+            api::ok(json!({"created":path,"type":kind})),
+        ))
+    })
+    .await
+}
+async fn rename(State(s): State<Server>, Path(name): Path<String>, Json(v): Json<Value>) -> Reply {
+    in_project(s, name, String::new(), move |root, _| {
+        let error = "Missing required fields: oldPath, newPath";
+        let from = field(&v, "oldPath", error)?;
+        let to = field(&v, "newPath", error)?;
+        root.rename(from, to)?;
+        Ok(api::ok(json!({"renamed":{"from":from,"to":to}})))
+    })
+    .await
+}
+fn project_filters(db: &Connection, root: &Project) -> Result<(Vec<String>, bool), Failure> {
+    let stored: Option<String> = db.query_row(
+        "SELECT filters FROM projects WHERE path=?1",
+        [root.path.to_string_lossy().as_ref()],
+        |r| r.get(0),
+    )?;
+    let per: Value = serde_json::from_str(stored.as_deref().unwrap_or("{}"))?;
+    let setting = |key: &str| -> Result<Value, Failure> {
+        let raw: Option<String> = db
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(serde_json::from_str(raw.as_deref().unwrap_or("null"))?)
+    };
+    let mut excluded = vec![
+        "**/.git".into(),
+        "**/.DS_Store".into(),
+        "**/Thumbs.db".into(),
+    ];
+    for value in [setting("files.exclude")?, per["filesExclude"].clone()] {
+        excluded.extend(
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(String::from),
+        );
+    }
+    Ok((
+        excluded,
+        per["useIgnoreFiles"]
+            .as_bool()
+            .or(setting("files.useIgnoreFiles")?.as_bool())
+            .unwrap_or(true),
+    ))
+}
+fn entries(root: &Project, db: &Connection, path: &str) -> Result<Value, Failure> {
+    let dir = root.directory(path).map_err(|e| {
+        if e.0 == StatusCode::NOT_FOUND {
+            Failure(
+                e.0,
+                format!(
+                    "Directory not found: {}",
+                    if path.is_empty() { "/" } else { path }
+                ),
+            )
+        } else {
+            e
+        }
+    })?;
+    let (patterns, use_ignore) = project_filters(db, root)?;
+    let exclude: Vec<_> = patterns
+        .iter()
+        .map(|p| ppm_walk::glob_to_regex(p))
+        .collect();
+    let mut builder = GitignoreBuilder::new(&root.path);
+    let _ = builder.case_insensitive(true);
+    if use_ignore {
+        if let Ok(file) = root.file(".gitignore") {
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                let _ = builder.add_line(None, &line);
+            }
+        }
+    }
+    let ignore = builder.build().ok();
+    let mut rows = Vec::new();
+    for entry in std::fs::read_dir(descriptor_path(&dir))
+        .map_err(|e| bad(e.to_string()))?
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = PathBuf::from(path).join(&name);
+        if !root.visible(&rel)
+            || exclude
+                .iter()
+                .any(|r| r.is_match(&name) || r.is_match(&rel.to_string_lossy()))
+        {
+            continue;
+        }
+        let directory = entry.file_type().is_ok_and(|f| f.is_dir());
+        let ignored = ignore
+            .as_ref()
+            .is_some_and(|i| i.matched_path_or_any_parents(&rel, directory).is_ignore());
+        rows.push((!directory, name, ignored));
+    }
+    rows.sort_by_key(|(file, name, _)| (*file, name.to_lowercase()));
+    Ok(Value::Array(rows.into_iter().map(|(file,name,ignored)|json!({"name":name,"type":if file{"file"}else{"directory"},"isIgnored":ignored})).collect()))
+}
+async fn list(State(s): State<Server>, Path(name): Path<String>, Query(q): Query<Params>) -> Reply {
+    let path = q.get("path").map(|s| s.trim()).unwrap_or("").to_owned();
+    if path.contains("..") {
+        return Err(bad("Invalid path: traversal not allowed"));
+    }
+    in_project(s, name, path.clone(), move |root, db| {
+        Ok(api::ok(entries(&root, db, &path)?))
+    })
+    .await
+}
+async fn batch(State(s): State<Server>, Path(name): Path<String>, Json(v): Json<Value>) -> Reply {
+    let paths = v["paths"]
+        .as_array()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| bad("paths must be a non-empty array"))?;
+    if paths.len() > 50 {
+        return Err(bad("paths: max 50 per request"));
+    }
+    let paths = paths
+        .iter()
+        .map(|p| {
+            p.as_str()
+                .filter(|s| !s.contains(".."))
+                .map(|s| s.trim().to_string())
+                .ok_or_else(|| bad("Invalid path in batch"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    in_project(s, name, String::new(), move |root, db| {
+        Ok(api::ok(Value::Array(
+            paths
+                .into_iter()
+                .map(|path| match entries(&root, db, &path) {
+                    Ok(rows) => json!({"path":path,"entries":rows}),
+                    Err(e) => json!({"path":path,"error":e.1}),
+                })
+                .collect(),
+        )))
+    })
+    .await
+}
+
+async fn raw(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    Query(q): Query<Params>,
+    req: axum::extract::Request,
+) -> Result<axum::response::Response, Failure> {
+    use axum::response::IntoResponse;
+    let path = q
+        .get("path")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| bad("Missing query parameter: path"))?
+        .clone();
+    let source = path.clone();
+    let file = in_project(s, name, path.clone(), move |root, _| root.file(&source)).await?;
+    let download = q.get("download").is_some_and(|v| v == "true");
+    let mime = if download {
+        mime_guess::mime::APPLICATION_OCTET_STREAM
+    } else {
+        mime_guess::from_path(&path).first_or_octet_stream()
+    };
+    let mut svc = tower_http::services::ServeFile::new_with_mime(descriptor_path(&file), &mime);
+    let mut response = svc
+        .try_call(req)
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .into_response();
+    let filename = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let disposition = if download {
+        format!(
+            "attachment; filename=\"{}\"",
+            filename
+                .chars()
+                .map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' {
+                    c
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        )
+    } else {
+        "inline".to_owned()
+    };
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_DISPOSITION,
+        disposition.parse().map_err(|_| bad("Invalid filename"))?,
+    );
+    Ok(response)
+}

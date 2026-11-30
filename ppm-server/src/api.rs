@@ -10,7 +10,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 pub type Reply = std::result::Result<Json<Value>, Failure>;
-pub struct Failure(StatusCode, String);
+pub struct Failure(pub(crate) StatusCode, pub(crate) String);
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         (self.0, Json(json!({"ok":false,"error":self.1}))).into_response()
@@ -26,7 +26,7 @@ impl From<serde_json::Error> for Failure {
         Self(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     }
 }
-fn bad(s: impl Into<String>) -> Failure {
+pub(crate) fn bad(s: impl Into<String>) -> Failure {
     Failure(StatusCode::BAD_REQUEST, s.into())
 }
 fn missing(name: &str) -> Failure {
@@ -36,7 +36,8 @@ pub fn ok(v: Value) -> Json<Value> {
     Json(json!({"ok":true,"data":v}))
 }
 pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Response {
-    if req
+    let stream_token = req.method()==axum::http::Method::GET && (req.uri().path()=="/api/system/resources/stream" || (req.uri().path().starts_with("/api/project/") && req.uri().path().ends_with("/files/raw"))) && axum::extract::Query::<std::collections::HashMap<String,String>>::try_from_uri(req.uri()).ok().and_then(|q|q.get("token").cloned()).as_deref()==Some(s.token.as_str());
+    if !stream_token && req
         .headers()
         .get("Authorization")
         .and_then(|x| x.to_str().ok())

@@ -340,16 +340,6 @@
     }
   },
   {
-    "route": "/api/system/resources/stream",
-    "phase": 2,
-    "deferred": true
-  },
-  {
-    "route": "/api/project/{name}/files/read",
-    "phase": 2,
-    "deferred": true
-  },
-  {
     "route": "/api/project/{name}/chat/sessions/{id}/bookmarks",
     "phase": 5,
     "deferred": true

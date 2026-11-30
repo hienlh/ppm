@@ -1,5 +1,7 @@
 mod bootstrap;
 mod api;
+mod files;
+mod metrics;
 mod git_repos;
 mod import;
 mod storage;
@@ -10,6 +12,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    leases: metrics::Leases,
     home: std::sync::Arc<std::path::PathBuf>,
     token: std::sync::Arc<String>,
     events: tokio::sync::broadcast::Sender<String>,
@@ -40,12 +43,15 @@ async fn main() -> storage::Result<()> {
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     drop(db);
     let state = Server {
+        leases: Default::default(),
         home: home.into(),
         token: token.into(),
         events: tokio::sync::broadcast::channel(128).0,
     };
     let protected = Router::new()
         .merge(bootstrap::routes())
+        .merge(files::routes())
+        .merge(metrics::routes())
         .route("/api/auth/check", get(|| async { api::ok(json!(true)) }))
         .route("/api/projects", get(api::list).post(api::add))
         .route(

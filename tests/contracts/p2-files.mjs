@@ -1,0 +1,58 @@
+// Each scratch server gets its own writable tree. All fixture paths and tokens stay in the namespace.
+import assert from "node:assert/strict";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+for (const [port,home,dbFile,sql] of [
+  [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+]) {
+  assert(home.startsWith("/scratch/"));
+  const db=new Database(join(home,dbFile),{readonly:true});
+  const {token}=db.query(sql).get();
+  db.close();
+  const base='http://127.0.0.1:'+port;
+  const root=mkdtempSync(join(tmpdir(),"ppm-files-"));
+  const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
+  const api=async(path,method='GET',body)=> {
+    const r=await fetch(base+path,{headers,method,body:body===undefined?undefined:JSON.stringify(body)});
+    return [r.status,await r.json()];
+  };
+  assert.equal((await api('/api/projects','POST',{path:root,name:'demo'}))[0],201);
+  const f='/api/project/demo/files/';
+  const expect=async(path,method,body,status,data)=>assert.deepEqual(await api(f+path,method,body),[status,{ok:true,data}]);
+  await expect('create','POST',{path:'nested',type:'directory'},201,{created:'nested',type:'directory'});
+  await expect('write','PUT',{path:'nested/đọc.txt',content:'Xin chào\n'},200,{written:'nested/đọc.txt'});
+  await expect('read?path=nested/đọc.txt','GET',undefined,200,{content:'Xin chào\n',encoding:'utf-8'});
+  const renamed='nested/renamed.txt';
+  await expect('rename','POST',{oldPath:'nested/đọc.txt',newPath:renamed},200,{renamed:{from:'nested/đọc.txt',to:renamed}});
+  writeFileSync(join(root,'.gitignore'),'*.bin\n');
+  writeFileSync(join(root,'nested/blob.bin'),Buffer.from([0,1,2]));
+  await expect('list?path=nested','GET',undefined,200,[{name:'blob.bin',type:'file',isIgnored:true},{name:'renamed.txt',type:'file',isIgnored:false}]);
+  await expect('read?path=nested/blob.bin','GET',undefined,200,{content:'AAEC',encoding:'base64'});
+  const partial=await fetch(base+f+'raw?path='+renamed,{headers:{...headers,Range:'bytes=0-2'}});
+  assert.equal(partial.status,206);
+  assert.equal(await partial.text(),'Xin');
+  const [missing,err]=await api(f+'read?path=missing');
+  assert.deepEqual([missing,err],[404,{ok:false,error:'File not found: missing'}]);
+  assert.equal((await api(f+'read?path=.git/config'))[0],403);
+  console.log('PASS port',port,'nested create, Unicode edit, rename, ignored listing, binary read, byte range, missing and denied paths');
+  const abort=new AbortController();
+  const stream=await fetch(base+'/api/system/resources/stream?token='+token,{signal:abort.signal});
+  assert.equal(stream.status,200);
+  const reader=stream.body.getReader();const decoder=new TextDecoder();let text='';
+  const deadline=setTimeout(()=>abort.abort(),12000);
+  try{
+    while(!text.includes('event: snapshot')||!text.match(/event: session\s+data: /)){const part=await reader.read();if(part.done)break;text+=decoder.decode(part.value);}
+    const session=JSON.parse(text.match(/event: session\s+data: ([^\n]+)/)[1]);
+    assert.equal(session.tier,'light');
+    assert.equal(session.intervalMs,5000);
+    const event=JSON.parse(text.match(/event: snapshot\s+data: ([^\n]+)/)[1]);
+    assert(event.system.mem.totalMB>0 && event.system.cpu.cores.length>0);
+    assert.equal((await api('/api/system/resources/stream/'+session.sid+'/ping','POST'))[0],200);
+    assert.deepEqual(await api('/api/system/resources/stream/'+session.sid,'DELETE'),[200,{ok:true,data:{stopped:true}}]);
+    console.log('PASS port',port,'SSE session, host metrics, authenticated lease renewal and teardown');
+  }finally{clearTimeout(deadline);abort.abort();}
+}

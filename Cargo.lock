@@ -568,7 +568,13 @@ name = "ppm-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
+ "futures-util",
+ "ignore",
+ "mime_guess",
+ "ppm-walk",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

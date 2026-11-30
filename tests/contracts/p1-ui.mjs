@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
 const browser = await chromium.launch({executablePath:process.env.CHROME,headless:true,args:["--no-sandbox","--disable-dev-shm-usage"]});
 import { readFileSync } from "node:fs";
-const ownership=JSON.parse(readFileSync(new URL("../../ppm-server/src/bootstrap/routes.json",import.meta.url)));
+const ownership=JSON.parse(readFileSync(process.env.PPM_BOOTSTRAP_ROUTES || new URL("../../ppm-server/src/bootstrap/routes.json",import.meta.url)));
 const phase=Number(process.env.PPM_RS_PHASE||1);
 const preLogin401=new Set();
 const firstLoad401=new Set(["/api/auth/check","/api/settings/theme","/api/settings/themes","/api/settings/ui-prefs"]);

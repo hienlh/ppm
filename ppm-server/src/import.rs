@@ -230,7 +230,8 @@ pub fn newest(backup_dir: &Path, home: &Path) -> Result<usize> {
         let raw = r
             .get::<_, Option<String>>(4)?
             .unwrap_or_else(|| "{}".into());
-        let f = filters(&serde_json::from_str(&raw)?);
+        let settings: Value = serde_json::from_str(&raw)?;
+        let f = filters(&settings["files"]);
         let image = r.get::<_, Option<String>>(3)?.filter(|s| {
             s.strip_suffix(".webp")
                 .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))

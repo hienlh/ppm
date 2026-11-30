@@ -7,6 +7,8 @@ binary=${PPM_RS_BINARY:-"$repo/target/debug/ppm-server"}
 for port in 8291 8293; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
+suite=${1:-p1}
+case "$suite" in p1|p2-files) ;; *) exit 2;; esac
 test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
@@ -21,7 +23,7 @@ systemd-run --user --scope --slice=app.slice -p CPUWeight=20 -p MemoryMax=8G \
   --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$repo/dist/web" /oracle/dist/web \
   --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
   --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
-  --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
+  --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
   --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
   /bin/sh -ec '
     bun src/server/index.ts __serve__ 8293 127.0.0.1 >/scratch/reference.log 2>&1 &
@@ -33,5 +35,5 @@ systemd-run --user --scope --slice=app.slice -p CPUWeight=20 -p MemoryMax=8G \
       if curl -fs http://127.0.0.1:8293/api/health >/dev/null && curl -fs http://127.0.0.1:8291/api/health >/dev/null; then break; fi
       sleep 0.1
     done
-    bun /contracts/p1.mjs
+    bun "/contracts/$PPM_CONTRACT.mjs"
   '
