@@ -153,4 +153,13 @@ for (const [port, home, file, sql] of [
   console.log("PASS port",port,"full working-tree diff and documented Git blob size limit");
   console.log("PASS port",port,"ignored and renamed status plus detached worktree");
   console.log("PASS port", port, "nested repo diff, diff-stat, stage and unstage with index readback");
+  const published=git("rev-parse","HEAD").trim();
+  git("push","--quiet","origin","HEAD:refs/heads/review-copy");
+  const reviewHead=(await action("changes"))[1].data;
+  assert.equal(reviewHead.branch.ahead,1);
+  assert.equal(reviewHead.lastCommit.pushed,false);
+  assert.equal((await action("commit/undo",{hash:published}))[0],200);
+  assert.notEqual(git("rev-parse","HEAD").trim(),published);
+  assert.equal(git("rev-parse","origin/review-copy").trim(),published);
+  console.log("PASS port",port,"Undo of a tip ahead of its upstream preserves the published review copy");
 }

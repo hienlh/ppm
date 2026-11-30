@@ -387,3 +387,60 @@ pub(super) async fn apply(
         .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
     result
 }
+
+pub(super) fn whole(reason: &str, detail: bool) -> Value {
+    json!({(if detail{"hunks"}else{"blocks"}):[],"added":0,"removed":0,"whole":reason})
+}
+pub(super) async fn side(
+    repo: &Dir,
+    file: &str,
+    index: bool,
+    detail: bool,
+) -> Result<Value, Failure> {
+    let diff = read(repo, file, index).await?;
+    let mut added = 0;
+    let mut removed = 0;
+    let mut rows = vec![];
+    for (i, h) in diff.hunks.iter().enumerate() {
+        let plus = h.lines.iter().filter(|l| l.kind == b'+').count();
+        let minus = h.lines.iter().filter(|l| l.kind == b'-').count();
+        added += plus;
+        removed += minus;
+        let mut block = if detail {
+            h.display()
+        } else {
+            json!({"id":h.id(),"oldStart":h.old,"newStart":h.new,"oldLines":h.old_count,"newLines":h.new_count})
+        };
+        block["added"] = json!(plus);
+        block["removed"] = json!(minus);
+        block["index"] = json!(i);
+        rows.push(block)
+    }
+    let why = if diff.binary {
+        Some("binary")
+    } else if rows.len() > 400 || added + removed > 20000 {
+        Some("large")
+    } else if rows.is_empty() {
+        if diff
+            .header
+            .iter()
+            .any(|l| l.starts_with(b"new file mode") || l.starts_with(b"deleted file mode"))
+        {
+            Some("empty")
+        } else if diff.header.iter().any(|l| l.starts_with(b"old mode")) {
+            Some("mode")
+        } else {
+            Some("unread")
+        }
+    } else {
+        None
+    };
+    let mut v = if let Some(why) = why {
+        whole(why, detail)
+    } else {
+        json!({(if detail{"hunks"}else{"blocks"}):rows})
+    };
+    v["added"] = json!(added);
+    v["removed"] = json!(removed);
+    Ok(v)
+}

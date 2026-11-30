@@ -78,6 +78,10 @@ pub(super) async fn commit(
     let result = async {
         let message = b["message"].as_str().unwrap_or("");
         let amend = b["amend"] == true;
+        if amend {
+            let head=git(&path,&["rev-parse","--verify","HEAD"]).await?;
+            if changes::pushed(&path,head.trim()).await? {return Err(Failure(StatusCode::CONFLICT,"This commit is already on the remote, so amending it would rewrite pushed history.".into()))}
+        }
         if !amend && message.is_empty() {
             return Err(bad("Missing: message"));
         }
@@ -169,21 +173,7 @@ pub(super) async fn undo(
         let parent = git(&path, &["rev-parse", "--verify", &format!("{head}~1")])
             .await
             .map_err(|_| refuse("The first commit of a repository cannot be undone this way."))?;
-        if !git(
-            &path,
-            &[
-                "for-each-ref",
-                "--count=1",
-                "--contains",
-                head,
-                "--format=%(refname)",
-                "refs/remotes",
-            ],
-        )
-        .await?
-        .trim()
-        .is_empty()
-        {
+        if changes::pushed(&path, head).await? {
             return Err(refuse(
                 "This commit is already on the remote, so undoing it would rewrite pushed history.",
             ));

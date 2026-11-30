@@ -1,6 +1,7 @@
 mod blame;
 mod blob;
 mod branch;
+mod changes;
 mod draft;
 mod hunks;
 mod operation;
@@ -22,6 +23,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .merge(changes::routes())
         .route(
             "/api/project/{name}/git/operation/abort",
             post(operation::change),
