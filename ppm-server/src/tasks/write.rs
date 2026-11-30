@@ -338,18 +338,53 @@ fn patch_row(
 }
 
 pub(super) async fn patch(State(s): State<Server>, Path(id): Path<String>, bytes: Bytes) -> Reply {
-    edit(s, id, bytes, false).await
+    edit(s, id, bytes, Action::Patch).await
 }
 pub(super) async fn start_chat(
     State(s): State<Server>,
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> Reply {
-    edit(s, id, bytes, true).await
+    edit(s, id, bytes, Action::StartChat).await
 }
-async fn edit(s: Server, id: String, bytes: Bytes, start_chat: bool) -> Reply {
+enum Action {
+    Patch,
+    StartChat,
+    AddLink,
+    RemoveLink(String),
+    Reorder,
+}
+pub(super) async fn add_link(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Reply {
+    edit(s, id, bytes, Action::AddLink).await
+}
+pub(super) async fn remove_link(
+    State(s): State<Server>,
+    Path((id, link)): Path<(String, String)>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Reply {
+    edit(
+        s,
+        id,
+        Bytes::from(json!({"revision":q.get("revision")}).to_string()),
+        Action::RemoveLink(link),
+    )
+    .await
+}
+pub(super) async fn reorder(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Reply {
+    edit(s, id, bytes, Action::Reorder).await
+}
+async fn edit(s: Server, id: String, bytes: Bytes, action: Action) -> Reply {
+    let start_chat = matches!(action, Action::StartChat);
     let b = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
-    if !start_chat && !b.is_object() {
+    if matches!(action, Action::Patch) && !b.is_object() {
         return Ok(config::fail(
             StatusCode::BAD_REQUEST,
             "invalid",
@@ -363,6 +398,33 @@ async fn edit(s: Server, id: String, bytes: Bytes, start_chat: bool) -> Reply {
             "revision is required: the task's revision as last read",
         ));
     };
+    if matches!(action, Action::AddLink) {
+        if !matches!(b["kind"].as_str(), Some("jira" | "pr" | "session" | "url")) {
+            return Ok(config::fail(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "kind must be one of jira, pr, session, url",
+            ));
+        }
+        if b["ref"].as_str().unwrap_or("").trim().is_empty() {
+            return Ok(config::fail(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "ref is required",
+            ));
+        }
+    }
+    if matches!(action, Action::Reorder)
+        && ["beforeId", "afterId"]
+            .iter()
+            .all(|k| b[k].as_str().unwrap_or("").is_empty())
+    {
+        return Ok(config::fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Name beforeId or afterId",
+        ));
+    }
     let chats = s.chats.clone();
     let events = s.events.clone();
     api::db(s,move|db|{
@@ -379,8 +441,24 @@ async fn edit(s: Server, id: String, bytes: Bytes, start_chat: bool) -> Reply {
             let title=task["title"].as_str().unwrap_or("").chars().take(120).collect::<String>();
             Some(crate::chat::sessions::insert_session(&tx,task["project"].as_str().unwrap(),&title,false)?.0)
         }else{None};
-        let b=if let Some(session)=&session {json!({"workingSessionId":session})}else{b};
-        let changed=match patch_row(&tx,&chats,&id,&b,&task){Err(e) if e.0==StatusCode::BAD_REQUEST=>return Ok(config::fail(e.0,"invalid",e.1)),rest=>rest?};
+        let result=match action {
+            Action::StartChat=>patch_row(&tx,&chats,&id,&json!({"workingSessionId":session}),&task),
+            Action::Patch=>patch_row(&tx,&chats,&id,&b,&task),
+            Action::AddLink=>{
+                let mut links=task["links"].as_array().cloned().unwrap_or_default();
+                links.push(json!({"kind":b["kind"],"ref":b["ref"],"label":b["label"].as_str()}));
+                patch_row(&tx,&chats,&id,&json!({"links":links}),&task)
+            }
+            Action::RemoveLink(link)=>{
+                let mut links=task["links"].as_array().cloned().unwrap_or_default();
+                let n=links.len();
+                links.retain(|l|format!("{}:{}",l["kind"].as_str().unwrap_or(""),l["ref"].as_str().unwrap_or(""))!=link);
+                if links.len()==n{return Ok(config::fail(StatusCode::NOT_FOUND,"not_found","No such link on this task"));}
+                patch_row(&tx,&chats,&id,&json!({"links":links}),&task)
+            }
+            Action::Reorder=>move_rank(&tx,&task,&b),
+        };
+        let changed=match result{Err(e) if e.0==StatusCode::BAD_REQUEST=>return Ok(config::fail(e.0,"invalid",e.1)),rest=>rest?};
         let task=if changed{list::one(&tx,&chats,&id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?}else{task};
         let manager:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[task["projectKey"].as_str()],|r|r.get(0))?;
         tx.commit()?;
@@ -389,4 +467,67 @@ async fn edit(s: Server, id: String, bytes: Bytes, start_chat: bool) -> Reply {
         if let Some(session)=session{answer["sessionId"]=json!(session);}
         Ok((StatusCode::OK,api::ok(answer)))
     }).await
+}
+
+fn move_rank(db: &Connection, t: &Value, b: &Value) -> R<bool> {
+    let id = t["id"].as_str().unwrap();
+    let before = b["beforeId"].as_str().filter(|s| !s.is_empty());
+    let after = b["afterId"].as_str().filter(|s| !s.is_empty());
+    let anchor = match (before, after) {
+        (Some(s), None) | (None, Some(s)) => s,
+        _ => return Err(api::bad("Name exactly one of beforeId or afterId")),
+    };
+    if anchor == id {
+        return Err(api::bad("A task cannot be moved next to itself"));
+    }
+    let mut query=db.prepare("SELECT id,rank FROM tasks WHERE project_key=? AND urgency=? AND importance=? AND deleted_at IS NULL ORDER BY rank,number")?;
+    let mut cell = query
+        .query_map(
+            params![
+                t["projectKey"].as_str(),
+                t["urgency"].as_str(),
+                t["importance"].as_str()
+            ],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let neighbours = |cell: &[(String, f64)]| -> R<(Option<f64>, Option<f64>)> {
+        let others: Vec<_> = cell.iter().filter(|(k, _)| k != id).collect();
+        let index=others.iter().position(|(k,_)|k==anchor).ok_or_else(||api::bad("Tasks can only be reordered within the same urgency and importance; change those instead"))?+usize::from(before.is_none());
+        Ok((
+            index.checked_sub(1).map(|i| others[i].1),
+            others.get(index).map(|r| r.1),
+        ))
+    };
+    let (mut prev, mut next) = neighbours(&cell)?;
+    if matches!((prev,next),(Some(a),Some(b)) if b-a<1e-6) {
+        for (i, (id, r)) in cell.iter_mut().enumerate() {
+            *r = (i + 1) as f64;
+            db.execute(
+                "UPDATE tasks SET rank=? WHERE id=?",
+                params![*r, id.as_str()],
+            )?;
+        }
+        (prev, next) = neighbours(&cell)?;
+    }
+    let rank = match (prev, next) {
+        (Some(a), Some(b)) => (a + b) / 2.,
+        (Some(a), None) => a + 1.,
+        (None, Some(b)) => b - 1.,
+        _ => 1.,
+    };
+    let now = jiff::Timestamp::now().as_millisecond();
+    db.execute(
+        "UPDATE tasks SET rank=?,revision=revision+1,updated_at=? WHERE id=?",
+        params![rank, now, id],
+    )?;
+    record(
+        db,
+        id,
+        t["projectKey"].as_str().unwrap(),
+        "reordered",
+        &[json!({"field":"rank","before":t["rank"],"after":rank})],
+        now,
+    )?;
+    Ok(true)
 }

@@ -37,6 +37,18 @@ pub fn routes() -> Router<Server> {
             "/api/tasks/history/{id}/undo",
             axum::routing::post(history::undo),
         )
+        .route(
+            "/api/tasks/{id}/links",
+            axum::routing::post(write::add_link),
+        )
+        .route(
+            "/api/tasks/{id}/links/{link}",
+            axum::routing::delete(write::remove_link),
+        )
+        .route(
+            "/api/tasks/{id}/reorder",
+            axum::routing::post(write::reorder),
+        )
         .route("/api/tasks/projects", get(projects))
         .route(
             "/api/tasks/projects/{name}/settings",
