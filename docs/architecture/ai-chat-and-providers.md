@@ -1328,25 +1328,38 @@ as **Smart** and is the default for new installs.
 **One pipeline.** Every approval request a provider makes passes `smartDecisionFor`
 (`src/server/ws/chat-smart-approval.ts`) where remembered rules already ran (`ws/chat.ts`), in order:
 
-1. **Hard limit** (`hard-limits.ts`, `hard-limit-shell.ts`): a message to other people, production
-   (deploy/publish/release commands, a push to a release branch, or a word or host the project lists as
-   production), a hard-to-recover delete (`rm` outside the project, forced or deleting pushes, `DROP`,
-   `git reset --hard`…), money, or secrets (credential files, secret stores, `$…TOKEN`). Asks in every
-   mode, Bypass included. A remembered rule of kind `hard_limit` (`approvalPatternFor` with
-   `hardLimits`) waives exactly those categories for that command prefix or tool in that project;
-   nothing waives a message to people, whose card shows the exact draft.
+1. **Hard limit** (`hard-limits.ts`, `hard-limit-shell.ts`, tables in `hard-limit-shell-tables.ts`):
+   a message to other people, production (deploy/publish/release commands, a push to a release branch,
+   `--env production`, a release script given `prod`, or a word or host the project lists as
+   production), a hard-to-recover delete (`rm` outside the project or of `.git`, `find -delete`,
+   `xargs rm`, forced or deleting pushes, `DROP`/`DELETE FROM`, cloud deletes, `prisma migrate
+   reset`…), money, secrets (credential files, also inside pipes and `$(…)`, secret stores,
+   `$…_TOKEN`), or **permissions**: anything that changes what an AI may do (`ppm chat mode`,
+   `ppm config set`, `ppm projects settings set`, PPM's approval and permission routes, `ppm.db`).
+   A `cd` earlier in the command moves the folder deletes are judged from, and `bash -c`/`eval` are
+   read as commands of their own. MCP inputs are searched for SQL that deletes, messaging hosts and
+   PPM's permission routes; only PPM's own servers, by exact name, are trusted. Asks in every mode,
+   Bypass included. A remembered rule of kind `hard_limit` waives exactly those categories for
+   **exactly that command** (or that tool with exactly those arguments) in that project: a waiver for
+   `kubectl apply -f staging.yaml` never covers production. Nothing waives a message to people, whose
+   card shows the exact draft, or a permission change.
 2. **Read-only** (`read-only-tools.ts`, plus the Assistant's `classifyBashCommand`): runs in every mode.
 3. **Smart only**: an edit inside the project runs (not under `.git`, `.claude`, `.codex`, `.ppm`,
-   `.husky`); anything else goes to the **judge**. Ask and Plan ask for anything else.
+   `.husky`, and judged by the real path, so a link cannot carry it out of the project); an edit to a
+   file that tells agents what to do (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.mcp.json`, anywhere)
+   always asks, since the judge reads those as the project's rules; anything else goes to the
+   **judge**. Ask and Plan ask for anything else.
 
 **The judge** (`approval-judge.ts`, `smart-judge.service.ts`): one `completeOnce` call to Claude Haiku
 on the user's account, no tools. It reads the call, `lastPersonRequest` (the last message a person
 typed in the chat, browser or Telegram, never another AI's) and the project's agent rules (`CLAUDE.md`,
 `AGENTS.md`, `.ppm/manager.md`), all quoted as JSON data, and answers
 `{"verdict","hard_limit","reason"}`. Strictness (Project menu → Permissions: strict, balanced, relaxed)
-changes only its instructions. Verdicts are cached in memory per project, strictness and kind of call
-for 30 minutes (`judge-cache.ts`); a compound shell command has no kind and is judged each time. Any
-error, timeout or malformed answer shows the card and is not cached. A hard limit the judge names asks,
+changes only its instructions. Verdicts are cached in memory for 30 minutes per project, strictness,
+hash of the project's rules and **exact call** (`judge-cache.ts`: the whole command and its folder,
+the edited files, a tool's every argument); anything coarser let one verdict approve a riskier
+variant (`--env staging` vs `--env production`). Any error, timeout or malformed answer shows the card
+and is not cached. A hard limit the judge names asks,
 and may be waived like a rule-found one. An allow answers the provider and puts an "AI-approved" mark
 under the tool card (`auto_approved` with `source: "judge"`, `ai-approved-mark.tsx`), traced as
 `smart_judgement`. Nothing goes to Telegram.
@@ -1357,10 +1370,20 @@ In Bypass a hook of its own (`hardLimit` in `buildToolHooks`, appended after the
 hooks, forwarded to warm spares) asks only about hard limits; any other Claude request reaching the
 pipeline in Bypass is unexpected and gets a card.
 
-**Codex.** Same rules. The user's own MCP servers are set to ask (`userServersPromptConfig`, names from
-`config/read`) and MCP approvals reach the pipeline for every session. Bypass is `danger-full-access` +
-`untrusted`: codex brings every untrusted command, and the pipeline runs those without a hard limit at
-once (`bypassAsksForEverything`). PPM's side of that round trip measured p50 0.01 ms, p95 6 ms.
+**Codex.** Same rules. Every mode but Plan is `untrusted` (Smart `workspace-write`, Ask `read-only`,
+Bypass `danger-full-access`), so every command outside codex's own trusted read-only set reaches the
+pipeline; `on-request` would let the model run anything inside its sandbox unasked, hard limits
+included. In Bypass the pipeline runs those without a hard limit at once (`bypassAsksForEverything`);
+PPM's side of that round trip measured p50 0.01 ms, p95 6 ms. The user's own MCP servers are set to
+ask (`userServersPromptConfig`, names from `config/read`) and MCP approvals reach the pipeline for
+every session. A request PPM cannot read whole asks: an MCP approval whose tool it cannot name, or
+an input Codex cut at 8 KB (`chat-smart-approval.ts`). Residual: codex still runs its own trusted
+read-only commands (`cat`, `ls`…) without asking, so `cat .env` in a Codex chat is not seen.
+
+**Bypass for a project.** Raising a chat to Bypass, or creating a child that the project's mode for
+new chats puts in Bypass above its creator, asks once per project; the allowed card records
+`bypassApproval`, which only the server writes. The project's mode for new chats does not count as
+that approval, because anything holding PPM's token can set it.
 
 **Upgrade.** `smart-approvals-2026-11` asks an existing install once: on moves Ask chats to Smart, makes
 Smart every provider's default and turns on Allow & remember (`smart-approvals-upgrade.ts`). A new

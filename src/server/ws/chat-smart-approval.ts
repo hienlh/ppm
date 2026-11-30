@@ -17,6 +17,20 @@ const log = createLogger("smart-approval");
 
 /** Tools that are a question or a plan to approve, never a call Smart could run for the user. */
 const ALWAYS_THE_USERS = new Set(["AskUserQuestion", "ExitPlanMode"]);
+/** Codex cuts each field of a card's input at 8 KB and marks the cut: the rest was never checked. */
+const CUT_MARK = "… [truncated ";
+
+/** Why PPM cannot check this request whole, or null when it can. */
+function uncheckable(tool: string, input: unknown): string | null {
+  // An MCP approval whose server or tool Codex named only in its wording, and PPM could not read.
+  if (tool === "MCP tool" || (tool.startsWith("mcp__") && !/^mcp__.+?__.+$/.test(tool))) return "PPM could not tell which tool this is";
+  try {
+    if (JSON.stringify(input ?? null).includes(CUT_MARK)) return "it is too long for PPM to check in full";
+  } catch {
+    return "PPM could not read what it would do";
+  }
+  return null;
+}
 
 export interface SmartChat {
   providerId?: string;
@@ -36,6 +50,8 @@ export function smartDecisionFor(
     const mode = chat.liveMode ?? chat.permissionMode;
     // A Design chat keeps its own policy, except in Bypass, where only the hard limits ask.
     if (getSessionDesignSlug(sessionId) && mode !== "bypassPermissions") return null;
+    const unchecked = chat.providerId === "codex" ? uncheckable(tool, input) : null;
+    if (unchecked) return { action: "ask", hardLimits: [], reason: unchecked };
     const facts = smartFacts(claudeSmartCall(tool, input), smartContextFor(chat.projectPath));
     // Codex brings every untrusted command and MCP call to PPM in Bypass; Claude only hard limits.
     return decideSmart(facts, mode, { bypassAsksForEverything: chat.providerId === "codex" });

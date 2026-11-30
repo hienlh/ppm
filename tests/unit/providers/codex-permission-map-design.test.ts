@@ -21,6 +21,6 @@ describe("permissionModeToCodex for design sessions", () => {
       expect(permissionModeToCodex(mode, { designSession: false })).toEqual(permissionModeToCodex(mode));
       expect(permissionModeToCodex(mode, {})).toEqual(permissionModeToCodex(mode));
     }
-    expect(permissionModeToCodex("acceptEdits")).toEqual({ sandbox: "workspace-write", approvalPolicy: "on-request" });
+    expect(permissionModeToCodex("acceptEdits")).toEqual({ sandbox: "workspace-write", approvalPolicy: "untrusted" });
   });
 });

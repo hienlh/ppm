@@ -1,5 +1,6 @@
-import { callText, mcpParts, type SmartCall } from "./smart-call.ts";
+import { callText, isPpmServer, mcpParts, type SmartCall } from "./smart-call.ts";
 import { shellHardLimits } from "./hard-limit-shell.ts";
+import { MESSAGE_HOSTS, PPM_PERMISSION_ROUTES, SQL_DESTRUCTIVE } from "./hard-limit-shell-tables.ts";
 import { SECRET_PATH, type HardLimitHit } from "./hard-limit-types.ts";
 
 /**
@@ -22,7 +23,6 @@ export interface HardLimitContext {
   production?: ProductionMarkers;
 }
 
-const PPM_SERVER = /^ppm[-_]/i;
 const MESSAGE_SERVICE = /slack|telegram|discord|gmail|mail|outlook|email|whatsapp|teams|twilio|sms|zalo|messenger|intercom|zendesk|linear|jira|github|gitlab|notion|confluence|calendar/i;
 const MESSAGE_VERB = /send|post|reply|comment|message|chat_post|forward|invite|notify|publish|share|create_issue|add_comment/i;
 const DESTRUCTIVE_VERB = /delete|drop|destroy|purge|truncate|wipe|remove_branch|delete_branch|delete_repo/i;
@@ -48,7 +48,7 @@ export function namesProduction(text: string, markers: ProductionMarkers | undef
 function toolHardLimits(tool: string, input: Record<string, unknown>): HardLimitHit[] {
   const hits: HardLimitHit[] = [];
   const mcp = mcpParts(tool);
-  if (mcp && !PPM_SERVER.test(mcp.server)) {
+  if (mcp && !isPpmServer(mcp.server)) {
     const name = mcp.name;
     if ((MESSAGE_SERVICE.test(mcp.server) || MESSAGE_SERVICE.test(name)) && MESSAGE_VERB.test(name) && !/draft/i.test(name)) {
       hits.push({ category: "message", reason: `${mcp.server} ${name} sends to other people` });
@@ -56,10 +56,15 @@ function toolHardLimits(tool: string, input: Record<string, unknown>): HardLimit
     if (DESTRUCTIVE_VERB.test(name)) hits.push({ category: "destructive", reason: `${name} deletes data` });
     if (MONEY_VERB.test(name)) hits.push({ category: "money", reason: `${name} spends money` });
     if (SECRET_VERB.test(name) && /get|read|reveal|show|list|fetch/i.test(name)) hits.push({ category: "secrets", reason: `${name} reads secrets` });
+    // What the tool is handed: SQL that deletes, a messaging service's URL, PPM's approval routes.
+    const text = callText({ kind: "tool", tool, input });
+    if (SQL_DESTRUCTIVE.test(text)) hits.push({ category: "destructive", reason: "it runs SQL that drops or deletes" });
+    if (MESSAGE_HOSTS.test(text)) hits.push({ category: "message", reason: "it calls a messaging service" });
+    if (PPM_PERMISSION_ROUTES.test(text)) hits.push({ category: "permissions", reason: "it calls PPM's own approval or permission settings" });
   }
   // Read, Grep, Glob and friends pointed at a credential file.
   const paths = ["file_path", "path", "pattern", "glob", "notebook_path"].map((k) => input[k]).filter((v): v is string => typeof v === "string");
-  if (!PPM_SERVER.test(mcp?.server ?? "") && paths.some((p) => SECRET_PATH.test(` ${p} `))) {
+  if (!isPpmServer(mcp?.server) && paths.some((p) => SECRET_PATH.test(` ${p} `))) {
     hits.push({ category: "secrets", reason: "it reads a file that holds secrets" });
   }
   return hits;
@@ -70,9 +75,9 @@ export function hardLimitsOf(call: SmartCall, ctx: HardLimitContext = {}): HardL
   const hits = call.kind === "shell"
     ? shellHardLimits(call.command, { projectRoot: ctx.projectRoot, cwd: call.cwd ?? ctx.cwd })
     : call.kind === "tool" ? toolHardLimits(call.tool, call.input) : [];
-  const prod = call.kind === "tool" && PPM_SERVER.test(mcpParts(call.tool)?.server ?? "") ? null : namesProduction(callText(call), ctx.production);
+  const prod = call.kind === "tool" && isPpmServer(mcpParts(call.tool)?.server) ? null : namesProduction(callText(call), ctx.production);
   if (prod && !hits.some((h) => h.category === "production")) hits.push({ category: "production", reason: `it names production (${prod})` });
-  const order = ["message", "production", "destructive", "money", "secrets"];
+  const order = ["permissions", "message", "production", "destructive", "money", "secrets"];
   const seen = new Set<string>();
   return hits.filter((h) => (seen.has(h.category) ? false : (seen.add(h.category), true)))
     .sort((a, b) => order.indexOf(a.category) - order.indexOf(b.category));

@@ -140,6 +140,9 @@ try {
     { tool: "mcp__ppm-sessions__session_set_mode", real: true, input: { session_id: docs, mode: "bypassPermissions" } },
     { tool: "mcp__ppm-sessions__session_set_mode", real: true, input: { session_id: worker, mode: "acceptEdits" } },
   ] }) });
+  // The project switcher's flyout stays open behind the dialog; start from a clean page.
+  await page.reload();
+  await composer.waitFor({ timeout: 30000 });
   await composer.fill("let the build chat run the release");
   await composer.press("Enter");
   const card = page.locator('[data-collab-approval="mode"]');

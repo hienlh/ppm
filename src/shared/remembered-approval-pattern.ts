@@ -54,6 +54,8 @@ const SESSION_COLLAB_TOOL = "ppm:session_collab";
 const SHELL_TOOLS = new Set(["Bash", "PowerShell", "Shell", "shell", "bash"]);
 const FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const MAX_PATTERN = 200;
+/** A waiver names its whole command or input, so it may be longer than an ordinary rule. */
+const MAX_WAIVER_PATTERN = 2000;
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
@@ -81,28 +83,46 @@ export function matchesRule(rule: { kind: string; pattern: string }, req: Approv
   return now.pattern === rule.pattern;
 }
 
+/** Object keys in a fixed order, so the same input always reads the same. */
+function stableJson(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => stableJson(v, depth + 1));
+  return Object.fromEntries(Object.keys(value as Record<string, unknown>).sort()
+    .map((k) => [k, stableJson((value as Record<string, unknown>)[k], depth + 1)]));
+}
+
 /**
- * A hard-limit waiver: these categories, for this command (its first word and a subcommand) or this
- * tool, in one project. Compared exactly, so a waiver for `production|kubectl apply` never covers a
- * call that also deletes, and nothing waives a message to other people.
+ * A hard-limit waiver: these categories, for exactly this command or this tool call, in one project.
+ * The whole command and every argument are part of it: a waiver for `kubectl apply -f staging.yaml`
+ * must not cover `kubectl apply -f production.yaml`, nor one for `rm -rf /tmp/x` cover `rm -rf ~`.
+ * Compared exactly, so a waiver for production never covers a call that also deletes, and nothing
+ * waives a message to other people or a change to what an AI may do.
  */
 function hardLimitPattern(req: ApprovalRequestShape): ApprovalPattern | null {
   const categories = [...new Set((req.hardLimits ?? []).map((h) => h.category))].sort();
   if (categories.length === 0 || categories.some((c) => !isWaivableHardLimit(c))) return null;
   let base: string;
+  let shown: string;
   if (SHELL_TOOLS.has(req.tool)) {
-    const words = commandWords(isObj(req.input) ? req.input.command : undefined);
-    if (!words) return null;
-    const next = words[1] && !words[1].startsWith("-") ? words[1] : null;
-    base = next ? `${commandName(words[0]!)} ${next}` : commandName(words[0]!);
+    const command = isObj(req.input) && typeof req.input.command === "string" ? req.input.command.trim().replace(/[ \t]+/g, " ") : "";
+    if (!command) return null;
+    base = `${req.tool}:${command}`;
+    shown = command.length > 120 ? `${command.slice(0, 117)}...` : command;
   } else {
     if (req.tool === SESSION_COLLAB_TOOL || !req.tool) return null;
-    base = req.tool;
+    let args: string;
+    try {
+      args = JSON.stringify(stableJson(req.input ?? {}));
+    } catch {
+      return null;
+    }
+    base = `${req.tool}:${args}`;
+    shown = `${req.tool} with these exact arguments`;
   }
   const pattern = `${categories.join("+")}|${base}`;
-  if (pattern.length > MAX_PATTERN) return null;
+  if (pattern.length > MAX_WAIVER_PATTERN) return null;
   const what = categories.map((c) => HARD_LIMIT_LABELS[c].toLowerCase()).join(" and ");
-  return { kind: "hard_limit", pattern, label: `Allow \`${base}\` here even though it counts as ${what}` };
+  return { kind: "hard_limit", pattern, label: `Allow \`${shown}\` here, exactly as written, even though it counts as ${what}` };
 }
 
 function collabPattern(input: unknown): ApprovalPattern | null {

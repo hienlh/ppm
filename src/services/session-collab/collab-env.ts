@@ -38,7 +38,7 @@ import { collabWaits } from "./collab-waits.ts";
 import { collabUnread } from "./collab-unread.ts";
 import { markChildStarting, reserveChildSlot, reservedChildSlots, startingChildren } from "./collab-turn-events.ts";
 import { pairCounter } from "./pair-counter.ts";
-import { projectDefaultModeForPath } from "../chat-mode/project-chat-mode.ts";
+import { projectBypassAllowed, projectDefaultModeForPath, recordProjectBypassApproval } from "../chat-mode/project-chat-mode.ts";
 import { childrenOf, depthOf, isSpawned, linkedSessions, parentOf, recordSpawn } from "./session-links.service.ts";
 import { CREATE_SESSION_TOOL, SEND_TO_SESSION_TOOL, type SessionCollabApprovalInput } from "../../shared/session-collab.ts";
 
@@ -125,6 +125,8 @@ export const collabEnv: CollabEnv = {
   storedPermissionMode: getStoredPermissionModeAnyAlias,
   providerDefaultPermissionMode: (providerId) => configService.get("ai").providers?.[providerId]?.permission_mode ?? null,
   projectDefaultPermissionMode: projectDefaultModeForPath,
+  projectBypassAllowed,
+  recordProjectBypassApproval,
   storedModel: (sessionId) => firstOf(sessionId, getSessionModel),
   storedProjectPath: (sessionId) => firstOf(sessionId, getSessionProjectPath),
   storedProvider: (sessionId) => firstOf(sessionId, getSessionProvider),

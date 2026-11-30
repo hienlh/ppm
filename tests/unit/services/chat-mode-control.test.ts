@@ -315,6 +315,16 @@ describe("create_session under a project's mode for new chats", () => {
     expect(fake.created).toEqual([]);
   });
 
+  it("asks once before a child takes Bypass from the project above its creator, even with create cards off", async () => {
+    const w = world("default", "bypassPermissions", ["allow_once"]);
+    await createSessionTool(w.env, w.caller, { title: "t", task: "x" }, signal());
+    expect(w.asked).toEqual([expect.objectContaining({ kind: "create", permissionMode: "bypassPermissions" })]);
+    expect(w.deliveries[0]!.permissionMode).toBe("bypassPermissions");
+    // Allowed once for the project: the next Bypass child is not asked about again.
+    await createSessionTool(w.env, w.caller, { title: "t2", task: "y" }, signal());
+    expect(w.asked).toHaveLength(1);
+  });
+
   it("keeps today's behaviour when the project sets no mode", async () => {
     const w = world("acceptEdits", null);
     await createSessionTool(w.env, w.caller, { title: "t", task: "x" }, signal());

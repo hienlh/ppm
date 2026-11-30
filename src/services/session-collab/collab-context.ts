@@ -55,6 +55,12 @@ export interface CollabEnv extends AssistantCollabHooks {
    * folder; null when it sets none. Optional: an environment without it has no project defaults.
    */
   projectDefaultPermissionMode?(projectPath: string): string | null;
+  /**
+   * Whether the user allowed Bypass for the project's chats once on a card, and the way to record
+   * that they just did. Optional: an environment without them asks for every Bypass child.
+   */
+  projectBypassAllowed?(projectPath: string): boolean;
+  recordProjectBypassApproval?(projectPath: string): void;
   storedModel(sessionId: string): string | null;
   storedProjectPath(sessionId: string): string | null;
   storedProvider(sessionId: string): string | null;

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { askClaudeJudge, judgeCall, type JudgeAsk, type JudgeVerdict } from "./approval-judge.ts";
@@ -7,7 +8,7 @@ import type { SmartCall } from "./smart-call.ts";
 import { isHardLimitCategory, type HardLimitCategory } from "../../shared/hard-limit-category.ts";
 
 /**
- * Smart's judge for one chat's call: the cached verdict for that kind of call when there is one,
+ * Smart's judge for one chat's call: the cached verdict for that call when there is one,
  * else one judge call with the project's strictness and rules. A failed judgement asks the user and
  * is not kept. The project's rules are its own instructions for agents, read from the files agents
  * already read (`CLAUDE.md`, `AGENTS.md`) and the manager's rules (`.ppm/manager.md`).
@@ -50,7 +51,10 @@ export async function judgeChatCall(
   ask: JudgeAsk = defaultAsk,
 ): Promise<ChatJudgement> {
   const { strictness } = projectApprovalSettings(input.projectPath);
-  const kind = callKind(input.call, input.projectPath);
+  const rules = await projectRules(input.projectPath);
+  const call = callKind(input.call, input.projectPath);
+  // The rules the verdict was given under are part of what it was about.
+  const kind = call && JSON.stringify([call, createHash("sha256").update(rules ?? "").digest("hex")]);
   const cached = judgeCache.get(input.projectPath, strictness, kind);
   if (cached) {
     return cached.allow
@@ -59,7 +63,7 @@ export async function judgeChatCall(
   }
   const verdict: JudgeVerdict = await judgeCall({
     call: input.call, projectName: input.projectName, userRequest: input.userRequest,
-    projectRules: await projectRules(input.projectPath), strictness,
+    projectRules: rules, strictness,
   }, ask);
   if (!verdict.ok) return { allow: false, reason: `The judge could not decide (${verdict.error}), so you are asked.`, hardLimit: null, failed: true, cached: false };
   judgeCache.set(input.projectPath, strictness, kind, { allow: verdict.allow, hardLimit: verdict.hardLimit, reason: verdict.reason });

@@ -43,6 +43,17 @@ export function mcpParts(tool: string): { server: string; name: string } | null 
   return codex ? { server: codex[1]!, name: codex[2]! } : null;
 }
 
+/**
+ * PPM's own MCP servers, by their exact names (Claude's and Codex's spelling). A server the user
+ * named `ppm-something` is not one: only these carry PPM's own cards for what they do.
+ */
+const PPM_SERVERS = new Set([
+  "ppm-sessions", "ppm_sessions", "ppm-tabs", "ppm_tabs", "ppm-db", "ppm_db",
+  "ppm-assistant", "ppm_assistant", "ppm-design", "ppm_design",
+]);
+
+export const isPpmServer = (server: string | undefined): boolean => !!server && PPM_SERVERS.has(server);
+
 /** The text a rule may search: the command, the paths, or the input as JSON. */
 export function callText(call: SmartCall): string {
   if (call.kind === "shell") return call.command;

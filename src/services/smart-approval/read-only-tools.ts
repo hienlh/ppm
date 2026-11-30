@@ -1,4 +1,4 @@
-import { mcpParts } from "./smart-call.ts";
+import { isPpmServer, mcpParts } from "./smart-call.ts";
 
 /**
  * Tools that only read or only show something, so Smart runs them without asking. A curated list of
@@ -9,10 +9,15 @@ import { mcpParts } from "./smart-call.ts";
  * that says what it is (`playwright`, `chrome-devtools`) together with the tool's own name.
  */
 
-/** Claude Code built-ins that read, list, search, plan or report, and change nothing outside the chat. */
+/**
+ * Claude Code built-ins that read, list, search, plan or report, and change nothing outside the chat.
+ * A subagent (`Agent`, `Task`) and a skill (`Skill`) are here too: they act only through tool calls
+ * of their own, and every one of those passes the same checks.
+ */
 export const READ_ONLY_BUILTINS: ReadonlySet<string> = new Set([
   "Read", "Glob", "Grep", "LS", "NotebookRead", "WebSearch", "WebFetch", "ToolSearch",
   "TodoWrite", "TodoRead", "BashOutput", "TaskOutput", "ListMcpResourcesTool", "ReadMcpResourceTool",
+  "Agent", "Task", "Skill", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet",
 ]);
 
 /** Playwright MCP tools that look at the page without acting on it. */
@@ -40,6 +45,6 @@ export function isReadOnlyTool(tool: string): boolean {
   const server = mcp.server.toLowerCase();
   if (/playwright/.test(server)) return PLAYWRIGHT_READS.has(mcp.name);
   if (/chrome[-_]?devtools|devtools/.test(server)) return DEVTOOLS_READS.has(mcp.name);
-  if (/^ppm[-_]/.test(server)) return PPM_READS.has(mcp.name);
+  if (isPpmServer(mcp.server)) return PPM_READS.has(mcp.name);
   return false;
 }

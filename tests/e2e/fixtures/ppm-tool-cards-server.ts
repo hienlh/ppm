@@ -41,6 +41,13 @@ const { answerFeatureIntro } = await import("../../../src/services/feature-intro
 const { FEATURE_INTROS } = await import("../../../src/shared/feature-intros");
 // An e2e that screenshots a question leaves it unanswered (comma-separated ids).
 const leaveUnanswered = new Set((process.env.PPM_FEATURE_INTROS_LEAVE ?? "").split(",").filter(Boolean));
+// A fresh PPM_HOME is a new install, which starts with Smart approvals already chosen; an e2e that
+// screenshots the upgrade question needs an install from before it.
+if (leaveUnanswered.has("smart-approvals-2026-11")) {
+  const config = (configService as unknown as { config: Record<string, unknown> }).config;
+  delete config.smart_approvals;
+  configService.set("remembered_approvals", { enabled: false });
+}
 for (const intro of FEATURE_INTROS) if (!leaveUnanswered.has(intro.id)) answerFeatureIntro(intro.id, "on");
 // Smart's judge answers from the e2e instead of a model, when the e2e gives an answer.
 if (process.env.PPM_SMART_JUDGE_ANSWER) {

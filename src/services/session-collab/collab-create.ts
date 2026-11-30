@@ -170,7 +170,11 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
   const assistant = caller.kind === "assistant";
   // An agent is made without asking (the user chose to be told after instead): no card, whatever Settings say.
   const asks = assistant || (env.settings().askBeforeCreate && !env.pairs.canCreateWithoutAsking(caller.sessionId));
-  if (!role && asks) {
+  // A child the project's mode puts in Bypass above its creator is the project's first Bypass chat
+  // until the user allows it once (the same one approval a chat raised to Bypass needs): it asks
+  // whatever the create settings say, an agent included.
+  const bypassUnallowed = !!moreRightsThanCreator && permissionMode === "bypassPermissions" && !env.projectBypassAllowed?.(project.path);
+  if ((!role && asks) || bypassUnallowed) {
     const card: SessionCollabApprovalInput = {
       kind: "create", title, providerId, model, task, depth,
       ...(assistant ? { askedBy: "assistant" as const, projectName: project.name, permissionMode, modeSource: plan.assistantModeSource } : {}),
@@ -180,6 +184,7 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
     const answer = await env.approve(caller.sessionId, card, signal);
     if (!answer.allowed) return textResult(`The session was not created. ${answer.message}`, true);
     if (answer.answer === "allow_session" && !assistant) env.pairs.setAllowCreate(caller.sessionId);
+    if (bypassUnallowed) env.recordProjectBypassApproval?.(project.path);
     // Time passed while the user read the card; this create's own slot is still held.
     const nowBusy = runningLimitHit(env, project.name, 1);
     if (nowBusy) return textResult(nowBusy, true);

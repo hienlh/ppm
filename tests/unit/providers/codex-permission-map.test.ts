@@ -5,11 +5,11 @@ describe("permissionModeToCodex", () => {
   it("maps bypassPermissions → Full access", () => {
     expect(permissionModeToCodex("bypassPermissions")).toEqual({ sandbox: "danger-full-access", approvalPolicy: "untrusted" });
   });
-  it("maps acceptEdits → workspace-write + on-request", () => {
-    expect(permissionModeToCodex("acceptEdits")).toEqual({ sandbox: "workspace-write", approvalPolicy: "on-request" });
+  it("maps acceptEdits (Smart) → workspace-write + untrusted, so every command reaches PPM's rules", () => {
+    expect(permissionModeToCodex("acceptEdits")).toEqual({ sandbox: "workspace-write", approvalPolicy: "untrusted" });
   });
-  it("maps default → read-only + on-request", () => {
-    expect(permissionModeToCodex("default")).toEqual({ sandbox: "read-only", approvalPolicy: "on-request" });
+  it("maps default → read-only + untrusted", () => {
+    expect(permissionModeToCodex("default")).toEqual({ sandbox: "read-only", approvalPolicy: "untrusted" });
   });
   it("maps plan → read-only + never", () => {
     expect(permissionModeToCodex("plan")).toEqual({ sandbox: "read-only", approvalPolicy: "never" });

@@ -34,11 +34,15 @@ describe("hard-limit waivers", () => {
   const req = (command: string, hardLimits: Array<{ category: "production" | "destructive" | "message" }>) =>
     ({ tool: "Bash", input: { command }, projectPath: "/p", hardLimits });
 
-  it("remembers a waiver for exactly these limits and this command", () => {
+  it("remembers a waiver for exactly these limits and exactly this command", () => {
     const pattern = approvalPatternFor(req("kubectl apply -f k8s/staging", [{ category: "production" }]));
-    expect(pattern).toMatchObject({ kind: "hard_limit", pattern: "production|kubectl apply" });
+    expect(pattern).toMatchObject({ kind: "hard_limit", pattern: "production|Bash:kubectl apply -f k8s/staging" });
     const rule = { kind: pattern!.kind, pattern: pattern!.pattern };
-    expect(matchesRule(rule, req("kubectl apply -f other", [{ category: "production" }]))).toBe(true);
+    expect(matchesRule(rule, req("kubectl  apply -f k8s/staging", [{ category: "production" }]))).toBe(true);
+    // A waiver for staging is not one for production, nor one for /tmp one for the home folder.
+    expect(matchesRule(rule, req("kubectl apply -f k8s/production", [{ category: "production" }]))).toBe(false);
+    const rm = approvalPatternFor(req("rm -rf /tmp/x", [{ category: "destructive" }]))!;
+    expect(matchesRule(rm, req("rm -rf ~", [{ category: "destructive" }]))).toBe(false);
     // Another limit on top is not covered; neither is the same command with no hard limit as a plain rule.
     expect(matchesRule(rule, req("kubectl apply -f x", [{ category: "production" }, { category: "destructive" }]))).toBe(false);
     expect(matchesRule({ kind: "command", pattern: "kubectl apply" }, req("kubectl apply -f x", [{ category: "production" }]))).toBe(false);
@@ -49,9 +53,16 @@ describe("hard-limit waivers", () => {
     expect(approvalPatternFor(req("x", [{ category: "message" }, { category: "production" }]))).toBeNull();
   });
 
-  it("waives an MCP tool by its full name", () => {
-    expect(approvalPatternFor({ tool: "mcp__github__delete_branch", input: {}, projectPath: "/p", hardLimits: [{ category: "destructive" }] }))
-      .toMatchObject({ kind: "hard_limit", pattern: "destructive|mcp__github__delete_branch" });
+  it("never remembers a change to what an AI may do", () => {
+    expect(approvalPatternFor({ tool: "Bash", input: { command: "ppm chat mode abc bypass" }, projectPath: "/p", hardLimits: [{ category: "permissions" }] })).toBeNull();
+  });
+
+  it("waives an MCP tool for exactly these arguments", () => {
+    const call = (input: Record<string, unknown>) => ({ tool: "mcp__github__delete_branch", input, projectPath: "/p", hardLimits: [{ category: "destructive" as const }] });
+    const pattern = approvalPatternFor(call({ repo: "a", branch: "tmp" }))!;
+    expect(pattern).toMatchObject({ kind: "hard_limit", pattern: 'destructive|mcp__github__delete_branch:{"branch":"tmp","repo":"a"}' });
+    expect(matchesRule(pattern, call({ branch: "tmp", repo: "a" }))).toBe(true);
+    expect(matchesRule(pattern, call({ repo: "a", branch: "main" }))).toBe(false);
   });
 });
 

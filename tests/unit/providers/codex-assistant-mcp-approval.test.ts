@@ -148,10 +148,10 @@ describe("Codex provider", () => {
     expect(responses).toEqual([{ id: 13, result: { answers: { env: { answers: ["prod"] }, note: { answers: [] } } } }]);
   });
 
-  it("declines the same elicitation in an ordinary session, as before", async () => {
+  it("brings the same elicitation to PPM in an ordinary session too, where Smart approvals decide it", async () => {
     const { session, pushed } = await live({ permissionMode: "default" });
     (provider as any).handleServerRequest(session, { id: 10, method: "mcpServer/elicitation/request", params: ELICITATION });
-    expect(pushed).toHaveLength(0);
-    expect(responses).toEqual([{ id: 10, error: "unsupported server request" }]);
+    expect(pushed).toEqual([expect.objectContaining({ type: "approval_request", tool: "mcp__github__create_issue" })]);
+    expect(responses).toEqual([]);
   });
 });

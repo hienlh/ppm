@@ -1155,11 +1155,18 @@ function liveApprovalCard(ev: PendingApprovalEvent): LiveApprovalCard {
  * A card's request as remembered approvals see it; null for a chat with no project folder, and for
  * the PPM Assistant's own sessions, whose requests are answered one at a time by design.
  */
-function rememberRequest(entry: SessionEntry, tool: string, input: unknown, sessionId?: string): RememberRequest | null {
+function rememberRequest(
+  entry: SessionEntry, tool: string, input: unknown, sessionId?: string, cardHardLimits?: readonly HardLimitHit[],
+): RememberRequest | null {
   if (!entry.projectPath || isAssistantProject(entry.projectName)) return null;
-  // A request that hits a Smart hard limit is remembered only as a waiver of exactly those limits.
-  const smart = sessionId ? smartDecisionFor(sessionId, entry, tool, input, { boundByExtension: boundPermissionModeFor(sessionId, undefined) !== null }) : null;
-  const hardLimits = smart?.action === "ask" && smart.hardLimits.length > 0 ? smart.hardLimits : undefined;
+  // A request that hits a Smart hard limit is remembered only as a waiver of exactly those limits:
+  // the ones its card showed (the judge may have named one the fixed rules did not), else the
+  // fixed rules' own.
+  const smart = !cardHardLimits?.length && sessionId
+    ? smartDecisionFor(sessionId, entry, tool, input, { boundByExtension: boundPermissionModeFor(sessionId, undefined) !== null })
+    : null;
+  const hardLimits = cardHardLimits?.length ? [...cardHardLimits]
+    : smart?.action === "ask" && smart.hardLimits.length > 0 ? smart.hardLimits : undefined;
   return { tool, input, projectPath: entry.projectPath, projectName: entry.projectName ?? "", ...(hardLimits ? { hardLimits } : {}) };
 }
 
@@ -1247,8 +1254,11 @@ function noteAutoApproved(sessionId: string, requestId: string, tool: string, ru
  * A person answered a card: an approval counts towards the "remember this?" suggestion, and a
  * press of "approve this kind next time" makes the rule. Never for an AI's answer (`origin`).
  */
-function recordPersonAnswer(sessionId: string, entry: SessionEntry, tool: string, input: unknown, approved: boolean, remember: boolean | undefined, origin: ChatMessageOrigin): void {
-  const req = rememberRequest(entry, tool, input, sessionId);
+function recordPersonAnswer(
+  sessionId: string, entry: SessionEntry, tool: string, input: unknown, approved: boolean, remember: boolean | undefined,
+  origin: ChatMessageOrigin, cardHardLimits?: readonly HardLimitHit[],
+): void {
+  const req = rememberRequest(entry, tool, input, sessionId, cardHardLimits);
   if (!req) return;
   try {
     rememberedApprovals.recordAnswer(req, { approved, ...(remember ? { remember } : {}), origin });
@@ -2967,7 +2977,7 @@ function answerApprovalCore(
     }
     chatService.resolveApproval(entry.providerId, sessionId, requestId, approved, data, { origin, traceData: traced });
     recordAnswer();
-    if (card && !questions) recordPersonAnswer(sessionId, entry, card.tool, card.input, approved, answer.remember, origin);
+    if (card && !questions) recordPersonAnswer(sessionId, entry, card.tool, card.input, approved, answer.remember, origin, card.hardLimits);
     // Tell every connected device this approval was resolved so their live prompt clears —
     // even the device that didn't answer — and show the next card waiting, if any.
     approvals.clear(sessionId, entry, requestId, APPROVAL_END.answered, { announce: true, approved, answers: shown ?? null });

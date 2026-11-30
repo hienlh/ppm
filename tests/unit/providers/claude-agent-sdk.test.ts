@@ -457,10 +457,10 @@ describe("ClaudeAgentSdkProvider", () => {
       }
     });
 
-    it("includes Agent, Skill, TodoWrite, ToolSearch in allowedTools", async () => {
+    it("includes Agent, Skill, TodoWrite, ToolSearch in allowedTools in Bypass", async () => {
       mockQueryFn.mockReturnValue(createMockQueryIterator([{ type: "result" }]));
       const session = await provider.createSession({});
-      for await (const _ of provider.sendMessage(session.id, "hi")) { /* consume */ }
+      for await (const _ of provider.sendMessage(session.id, "hi", { permissionMode: "bypassPermissions" })) { /* consume */ }
 
       const opts = mockQueryFn.mock.calls[0]![0].options;
       expect(opts.allowedTools).toContain("Agent");

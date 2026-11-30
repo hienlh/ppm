@@ -26,14 +26,15 @@ export function projectDefaultModeForPath(projectPath: string | null | undefined
 
 /**
  * Whether raising a chat of the project to Bypass needs no card: the user allowed it once for the
- * project on a mode card, or chose Bypass as the mode its new chats start in. False when unreadable.
+ * project on a card, which only the server records. The project's mode for new chats is not enough,
+ * because anything holding PPM's token can set that one (an AI chat through `ppm projects settings`).
+ * False when unreadable.
  */
 export function projectBypassAllowed(projectPath: string | null | undefined): boolean {
   if (!projectPath) return false;
   try {
     if (!configService.get("projects").some((p) => p.path === projectPath)) return false;
-    const settings = configService.getProjectSettings(projectPath);
-    return projectDefaultModeOf(settings) === "bypassPermissions" || projectBypassApprovalOf(settings) !== null;
+    return projectBypassApprovalOf(configService.getProjectSettings(projectPath)) !== null;
   } catch {
     return false;
   }

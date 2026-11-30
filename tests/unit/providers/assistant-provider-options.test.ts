@@ -185,9 +185,10 @@ describe("Codex Assistant session start", () => {
     expect(requests.some((r) => r.method === "thread/start")).toBe(false);
   });
 
-  it("does not ask config/read for an ordinary session", async () => {
+  it("reads the config of an ordinary session only to set its MCP servers to ask", async () => {
     await (provider as any).connect((await provider.createSession({})).id, { permissionMode: "default" });
-    expect(requests.map((r) => r.method)).toEqual(["initialize", "thread/start"]);
+    // An ordinary session reads the config too: Smart approvals set the user's MCP servers to ask.
+    expect(requests.map((r) => r.method)).toEqual(["initialize", "config/read", "thread/start"]);
     expect(env?.[CODEX_ASSISTANT_MCP_TOKEN_ENV]).toBeUndefined();
   });
 

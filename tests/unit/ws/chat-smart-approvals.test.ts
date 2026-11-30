@@ -114,7 +114,7 @@ it("asks for a hard limit in Bypass, and a remembered waiver of exactly it runs 
     { tool: "Bash", input: { command: "npm publish" }, projectPath, projectName: "app", hardLimits: [{ category: "production" }] } as any,
     { approved: true, remember: true, origin: "ws" },
   );
-  const second = await chatAsking("bypassPermissions", [bash("p2", "npm publish --tag next")]);
+  const second = await chatAsking("bypassPermissions", [bash("p2", "npm publish")]);
   try {
     expect(second.cards()).toEqual([]);
     expect(second.resolved).toEqual([{ requestId: "p2", approved: true }]);
