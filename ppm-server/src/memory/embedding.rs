@@ -14,6 +14,7 @@ pub(super) async fn test(State(s): State<Server>, raw: Bytes) -> api::Reply {
             .filter(Value::is_object)
             .ok_or_else(|| api::bad("Expected a JSON object"))?
     };
+    let dir = s.home.join("memory-embed");
     let stored = api::db(s, |db| {
         Ok(prepare::config(db)?["memory"]["embedding"].clone())
     })
@@ -21,12 +22,17 @@ pub(super) async fn test(State(s): State<Server>, raw: Bytes) -> api::Reply {
     let config = merge_embedding(&stored, &fields)?;
     match config["source"].as_str() {
         Some("off") => Err(api::bad("Choose Local model or API to test")),
-        Some("local") => Ok(api::ok(
+        Some("local") if !dir.join("installed.json").is_file() => Ok(api::ok(
             json!({"ok":false,"error":"The local model is not installed"}),
         )),
         _ => {
             let start = Instant::now();
-            let result = match dimensions(&config).await {
+            let probe = if config["source"] == "local" {
+                local_dimensions(&dir).await
+            } else {
+                dimensions(&config).await
+            };
+            let result = match probe {
                 Ok(dims) => json!({"ok":true,"dims":dims,"ms":start.elapsed().as_millis()}),
                 Err(mut err) => {
                     let mut keys: Vec<_> = [&config, &stored]
@@ -44,6 +50,30 @@ pub(super) async fn test(State(s): State<Server>, raw: Bytes) -> api::Reply {
             Ok(api::ok(result))
         }
     }
+}
+
+async fn local_dimensions(dir: &std::path::Path) -> Result<usize, String> {
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(std::time::Duration::from_secs(60),async{
+        let mut child=Command::new("bun").arg("embed-host.mjs").current_dir(dir)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .kill_on_drop(true).spawn().map_err(|e|format!("Could not start the local embedding host: {e}"))?;
+        let request=json!({"id":1,"texts":["query: PPM keeps memories that every provider can read."],"kind":"query"});
+        child.stdin.take().unwrap().write_all(format!("{request}\n").as_bytes()).await.map_err(|e|e.to_string())?;
+        let mut output=Vec::new();
+        child.stdout.take().unwrap().take(1024*1024+1).read_to_end(&mut output).await.map_err(|e|e.to_string())?;
+        if output.len()>1024*1024{return Err("Local embedding response exceeds 1 MiB".into())}
+        let status=child.wait().await.map_err(|e|e.to_string())?;
+        if !status.success(){return Err("Local embedding host exited before answering".into());}
+        for line in output.split(|b|*b==b'\n'){
+            if let Ok(v)=serde_json::from_slice::<Value>(line){
+                if v["id"]!=1 {continue;}
+                if let Some(e)=v["error"].as_str(){return Err(e.into());}
+                if let Some(vector)=v["vectors"][0].as_array(){return Ok(vector.len());}
+            }
+        }
+        Err("Local embedding host returned no vector".into())
+    }).await.map_err(|_|"No answer from the local model after 60 s".to_owned())?
 }
 
 async fn dimensions(config: &Value) -> Result<usize, String> {

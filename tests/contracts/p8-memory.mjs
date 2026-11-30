@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdirSync,writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port, home, file, query] of [
@@ -35,6 +36,20 @@ for (const [port, home, file, query] of [
     const probe = fields => request("memory/embedding/test","POST",fields);
     assert.deepEqual(await probe({}),[400,{ok:false,error:"Choose Local model or API to test"}]);
     assert.deepEqual(await probe({source:"local"}),[200,{ok:true,data:{ok:false,error:"The local model is not installed"}}]);
+    const localDir=home+"/memory-embed";
+    mkdirSync(localDir,{recursive:true});
+    writeFileSync(localDir+"/installed.json","{}");
+    writeFileSync(localDir+"/embed-host.mjs",`
+        import {createInterface} from "node:readline";
+        const lines=createInterface({input:process.stdin});
+        for await(const line of lines) {
+            const req=JSON.parse(line);
+            const valid=req.kind==="query" && req.texts[0].startsWith("query: PPM keeps");
+            console.log(JSON.stringify({id:req.id,vectors:valid?[[1,2]]:[]}));
+        }
+    `);
+    const local=await probe({source:"local"});
+    assert.equal(local[1].data.dims,2,JSON.stringify(local));
     let received;
     const typed = "fixture-typed-"+port;
     const endpoint = Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
