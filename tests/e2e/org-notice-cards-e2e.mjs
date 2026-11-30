@@ -234,6 +234,8 @@ try {
   ok("phone: the note, the waiting change and the Settings switch");
 
   // ---- Turned off: the change is in force at once, a note after ----
+  await page.goto(`${web}/?openSettings=assistant:managers`);
+  await approval.waitFor({ timeout: 30000 });
   await toggle.click();
   await until("setting saved off", async () => (await fx.api("/api/assistant/settings")).data.settings.rule_changes_need_approval === false, 15000);
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
