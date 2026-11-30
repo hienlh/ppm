@@ -223,7 +223,7 @@ export function createManagerRulesGuard(overrides: Partial<RulesGuardEnv> = {}) 
     }
     if (!change) await hold(t, rules, read.text, hash, "too_large", []);
     // The user asked to see every change first: no judgement lets any part of it in alone.
-    else if (env.needsApproval()) await hold(t, rules, read.text, hash, "approval_required", change.kind === "same" ? [] : change.lines);
+    else if (env.needsApproval()) await hold(t, rules, read.text, hash, "approval_required", change.lines);
     else {
       const judged = await judgeRulesChange({ approved: rules.approved ?? "", accepted, next: read.text, ask: env.ask, timeoutMs: env.checkTimeoutMs, reachesOthers: isOrgEnabled() });
       if (judged.kind === "hold") await hold(t, rules, read.text, hash, judged.reason, judged.lines, judged.detail);
