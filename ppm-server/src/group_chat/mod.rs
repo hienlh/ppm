@@ -1,3 +1,5 @@
+pub mod engine;
+pub mod socket;
 use crate::{api, Server};
 use axum::{
     body::Bytes,
@@ -60,6 +62,15 @@ fn with_members(db: &Connection, id: &str) -> Result<Value, api::Failure> {
     let mut g = group(db, id)?;
     g["members"] = json!(members(db, id)?);
     Ok(g)
+}
+/// Resolve the launch directory from the durable group record. Project registration
+/// can change after creation, so an existing group's stored path is authoritative.
+fn launch_directory(group: &Value) -> Result<std::path::PathBuf, api::Failure> {
+    let path = std::path::PathBuf::from(group["projectPath"].as_str().unwrap_or_default());
+    if !path.is_dir() {
+        return Err(api::bad("Group working directory is no longer a directory"));
+    }
+    Ok(path)
 }
 async fn list(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> api::Reply {
     let path = q
@@ -259,4 +270,20 @@ async fn feed(
         Ok(api::ok(json!({"messages":messages})))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historic_group_uses_its_stored_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let stored = json!({"projectName":"retired-project", "projectPath":directory.path()});
+        assert_eq!(launch_directory(&stored).ok().as_deref(), Some(directory.path()));
+        directory.close().unwrap();
+        let error = launch_directory(&stored).unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(error.1, "Group working directory is no longer a directory");
+    }
 }

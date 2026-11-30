@@ -65,6 +65,53 @@ for (const [port,home,file,query] of [
     assert.equal(group.maxCostUsd,5);assert.equal(group.projectPath,projectPath);
     const path="/"+group.id;
     const members=(await call(path))[1].data.members;
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/project/fixture/group/${group.id}?token=${encodeURIComponent(token)}`);
+    const frames = [];
+    async function receive() {
+        const deadline = Date.now()+30000;
+        while (Date.now()<deadline && ws.readyState!==WebSocket.CLOSED) {
+            if (frames.length) return frames.shift();
+            await Bun.sleep(10);
+        }
+        throw new Error("Missing group socket frame on "+port);
+    }
+    ws.onmessage = event => frames.push(JSON.parse(event.data));
+    try {
+        const state = await receive();
+        assert.equal(state.type, "group_state");
+        assert.equal(state.status, "idle");
+        assert.equal(state.groupId, group.id);
+        assert.deepEqual(state.members, members.map(({id,name,role,status,color}) => ({id,name,role,status,color})));
+        ws.send(JSON.stringify({type:"ready"}));
+        ws.send("{");
+        assert.deepEqual(await receive(), {type:"error",message:"invalid JSON"});
+        ws.send(JSON.stringify({type:"message",content:" "}));
+        assert.deepEqual(await receive(), {type:"error",message:"empty message"});
+        await call(path,"PATCH",{maxTurns:1});
+        if(port===8303){
+            db.query("UPDATE chat_groups SET project_path=? WHERE id=?").run("/scratch/vanished-group-directory",group.id);
+            ws.send(JSON.stringify({type:"message",content:"historic missing"}));
+            assert.deepEqual(await receive(),{type:"error",message:"Group working directory is no longer a directory"});
+        }
+        const historicPath=projectPath+"-historic";
+        mkdirSync(historicPath);
+        db.query("UPDATE chat_groups SET project_path=? WHERE id=?").run(historicPath,group.id);
+        ws.send(JSON.stringify({type:"message",content:"@Lead reply to the group"}));
+        const events=[];
+        while(events.at(-1)?.type!=="group_done"){
+            const frame=await receive();
+            assert.notEqual(frame.type,"error",JSON.stringify(frame));
+            events.push(frame);
+        }
+        const posts=events.filter(e=>e.type==="group_message").map(e=>e.message);
+        assert.deepEqual(posts.map(p=>p.fromMember),["user","Lead"]);
+        assert.ok(posts[1].data.full);
+        assert.equal(events.at(-1).turns,1);
+        db.query("UPDATE chat_groups SET project_path=? WHERE id=?").run(projectPath,group.id);
+    } finally {
+        ws.close();
+    }
+    console.log("PASS group socket greeting and input errors",port);
     const lead=members.find(m=>m.role==="leader");
     const reader=members.find(m=>m.role==="member");
     assert.equal((await call(path+"/members/"+lead.id,"DELETE"))[0],400);

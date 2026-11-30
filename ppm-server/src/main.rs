@@ -25,6 +25,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    group_runs:group_chat::engine::Runs,
     team_outbound:teams::OutboundCache,
     journal_schedule:tokio::sync::watch::Sender<()>,
     journal_runs: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -97,6 +98,7 @@ async fn main() -> storage::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
+        group_runs:Default::default(),
         team_outbound:Default::default(),
         weak:weak.clone(),
         journal_schedule:tokio::sync::watch::channel(()).0,
@@ -181,6 +183,7 @@ async fn main() -> storage::Result<()> {
         .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
+        .route("/ws/project/{project}/group/{id}",get(group_chat::socket::upgrade))
         .route("/ws/project/{project}/chat/{id}",get(chat::socket::upgrade))
         .route("/ws/project/{name}/lsp",get(lsp::socket::upgrade))
         .route("/ws/extensions",get(extensions::upgrade))
