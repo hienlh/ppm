@@ -10,6 +10,7 @@ pub struct Context {
     pub(super) generation:String,
     pub(super) home: Arc<std::path::PathBuf>,
     pub(super) db_id: (u64, u64),
+    pub(super) presence: super::worker_api::Presence,
     notify_budget: Budget,
 }
 impl From<&Server> for Context {
@@ -18,6 +19,7 @@ impl From<&Server> for Context {
             generation:uuid::Uuid::new_v4().to_string(),
             home: server.home.clone(),
             db_id: server.db_id,
+            presence: server.presence.clone(),
             notify_budget: server.notify_budget.clone(),
         }
     }
@@ -202,6 +204,7 @@ mod tests {
             generation:"fixture".into(),
             home: Arc::new("/unused".into()),
             db_id: (0, 0),
+            presence: Default::default(),
             notify_budget: Budget::default(),
         };
         let m = json!({"id":"sample","contributes":{"commands":[{"command":"show"}],"deepLinkCommands":["show"]}});

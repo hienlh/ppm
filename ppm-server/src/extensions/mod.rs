@@ -1,6 +1,6 @@
 pub mod catalog;
 mod command;
-mod worker_api;
+pub(crate) mod worker_api;
 pub mod binding;
 pub mod mcp;
 pub mod host;

@@ -55,6 +55,8 @@ for (const [port, home, file, query] of [
       if(op==="set"){await context.globalState.update("count",17);return true;}
       if(op==="get")return context.globalState.get("count");
       if(op==="secret")return await api.workspace.getConfiguration("auth").get("token",null);
+      if(op==="usage")return await api.ppm.usage.get();
+      if(op==="presence")return await api.ppm.presence.get();
       if(op==="projects")return await api.ppm.chat.listProjects();
       if(op==="invalid")try{await api.ppm.notify({title:"",body:"fixture"});}catch(e){return e.code;}
       return 42;
@@ -71,6 +73,26 @@ for (const [port, home, file, query] of [
   assert.equal(await inspect("secret"),null);
   assert(Array.isArray(await inspect("projects")));
   assert.equal(await inspect("invalid"),"BAD_REQUEST");
+  const usage=await inspect("usage");
+  assert.deepEqual(usage.accounts,[]);
+  assert(Number.isFinite(Date.parse(usage.now)));
+  assert.deepEqual(await inspect("presence"),{active:false,idleMs:null,lastInputAt:null,activeWindowMs:600000});
+  const activity=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
+  try{
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(Error("presence input timeout")),5000);
+      activity.onmessage=e=>{
+        const frame=JSON.parse(e.data);
+        if(frame.type==="global_ready"){
+          activity.send(JSON.stringify({type:"presence:input"}));
+          activity.send(JSON.stringify({type:"ping"}));
+        }
+        if(frame.type==="pong"){clearTimeout(timer);resolve();}
+      };
+    });
+    const after=await inspect("presence");
+    assert(after.active && after.idleMs>=0 && Number.isFinite(Date.parse(after.lastInputAt)));
+  }finally{activity.close();}
   const binding=await inspect("bind");
   assert.deepEqual(binding.toolsets,["sample"]);
   const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/tree/chat/"+binding.sessionId+"?providerId=claude&token="+encodeURIComponent(token));

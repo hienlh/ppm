@@ -2,6 +2,32 @@ use super::notify;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
+#[derive(Clone)]
+pub struct Presence {
+    last: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    window_ms: i64,
+}
+impl Default for Presence {
+    fn default() -> Self {
+        Self {
+            last: Default::default(),
+            window_ms: std::env::var("PPM_PRESENCE_ACTIVE_MS").ok()
+                .and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(600_000),
+        }
+    }
+}
+impl Presence {
+    pub fn record(&self) {
+        self.last.store(jiff::Timestamp::now().as_millisecond(), std::sync::atomic::Ordering::Relaxed);
+    }
+    fn snapshot(&self) -> Value {
+        let ms = self.last.load(std::sync::atomic::Ordering::Relaxed);
+        let last = (ms != 0).then(|| jiff::Timestamp::from_millisecond(ms).unwrap());
+        let idle = last.map(|t| jiff::Timestamp::now().as_millisecond() - t.as_millisecond());
+        json!({"lastInputAt":last.map(|t|t.to_string()),"idleMs":idle,
+            "active":idle.is_some_and(|age|age<=self.window_ms),"activeWindowMs":self.window_ms})
+    }
+}
 fn secret(key: &str) -> bool {
     let keys: Vec<_> = key.split('.').collect();
     [
@@ -46,6 +72,9 @@ pub fn call(ctx: &notify::Context, method: &str, p: &Value) -> crate::storage::R
     match method {
         "chat:createSession"|"chat:bind"|"chat:unbind"|"chat:getBinding"|
         "mcp:registerToolset"|"mcp:unregisterToolset"=> super::binding::worker(&mut db,&ctx.generation,method,&p[0]),
+        "presence:get" => Ok(ctx.presence.snapshot()),
+        // This API lists enrolled accounts. The CLI-owned default has no enrollment.
+        "usage:get" => Ok(json!({"now":jiff::Timestamp::now().to_string(),"accounts":[]})),
         "chat:listProjects" => {
             let mut stmt = db.prepare("SELECT name,path FROM projects ORDER BY sort_order,name")?;
             let all = stmt

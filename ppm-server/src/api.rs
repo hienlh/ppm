@@ -213,6 +213,7 @@ pub async fn socket(
             event=events.recv()=>match event{Ok(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},Err(_)=>break},
             msg=ws.recv()=>match msg{Some(Ok(Message::Text(t)))=>{if let Ok(msg)=serde_json::from_str::<Value>(&t) {
                     match msg["type"].as_str() {
+                        Some("presence:input") => s.presence.record(),
                         Some("watch") => {
                             let name=msg["projectName"].as_str().unwrap_or("");
                             if watch.as_ref().map(|(current,_)| current.as_str()) != Some(name) {
