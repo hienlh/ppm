@@ -374,7 +374,10 @@ and re-sent like every entry there: when it changes, after a compaction, after a
 holds the fixed manager block (the chat's role, who may authorize what, how to report), then
 **Approved rules (authoritative)** — what the user approved, or the template — then, when there
 are any, **Rules the manager added since**, labelled unreviewed and told it may only add caution.
-Rules text has PPM's message-block markers broken, like every other door.
+That label stays on lines an AI put in force through `org_rules_propose` with the agent org chart
+on, even one that loosens: the tool applies them without asking, and the reader is still told an
+unreviewed line cannot relax an approved one. Rules text has PPM's message-block markers broken,
+like every other door.
 
 **The guard** (`manager-rules-guard.ts`) runs at every manager turn start, one rules operation per
 project at a time, and keeps the file and the prompt in agreement. The file is read only when it is
@@ -393,7 +396,8 @@ most 16 KB (`RULES_FILE_MAX_BYTES`), and judged against the rules in force with 
 
 A held change is kept off disk (`rules_proposed`, `rules_pending_hash`) and the file goes back to
 the rules in force, so the manager never reads rules that are not in force. Writing the same change
-again is put back without a second announcement. A missing file is written back. A file git tracks
+again is put back without a second announcement. A different held change takes the waiting one's
+place, and the older card is withdrawn ("Replaced by a newer proposal"). A missing file is written back. A file git tracks
 is never read or written ("Untrack .ppm/manager.md (git rm --cached) to use it as manager rules"):
 a cloned repository may ship one and `git pull` may rewrite it. A file that already exists when the
 project gets its manager is untrusted the same way: the template goes in force and the old text

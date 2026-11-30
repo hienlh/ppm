@@ -34,8 +34,10 @@ import { collabTextTooLarge, MAX_COLLAB_TITLE_CHARS } from "./session-collab-too
  * creator. It cannot call the session tools itself; its answer is what a wait hands back.
  *
  * With `role: { title, icon?, department?, rules? }` the chat becomes an agent of the project's team
- * (`collab-create-role.ts`). That never asks, whatever Settings say: the agent is made at once and
- * the user is told after, on a note card that states the whole role and names the chat that made it.
+ * (`collab-create-role.ts`). That never asks, whatever Settings say, the PPM Assistant's create
+ * included: the agent is made at once and the user is told after, on a note card that states the
+ * whole role and names the chat that made it. (An unattended Assistant turn creates nothing at all:
+ * `collab-caller-policy.ts`.)
  */
 
 const isMode = (mode: string | null): mode is string =>
@@ -188,7 +190,11 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
   // An agent from its first moment, so its first turn already carries the team's rules. A chat whose
   // id may still change (a new Codex chat is renamed during its first turn) gets its own rules after.
   const agent: BecameAgent | null = role ? becomeAgent(env, { role, project }, childId, providerId, providerId === "claude") : null;
-  if (role && agent?.ok) announceAgentCreated(role, project, { sessionId: childId, providerId, permissionMode });
+  // A Claude chat has its rules already (or a problem saving them); a Codex chat's are saved once its
+  // id settles, below, and its note waits for that, so it never names rules that were not saved.
+  if (role && agent?.ok && providerId === "claude") {
+    announceAgentCreated(role, project, { sessionId: childId, providerId, permissionMode }, !agent.problem);
+  }
   if (assistant) {
     // A chat the user allowed the Assistant to open is the user's chat, as if opened by hand: not
     // AI-created (so it notifies, and leaves the running limit once its first turn ends) and not
@@ -217,6 +223,7 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
   });
   const rulesPending = !!role?.rules && !!agent?.ok && providerId !== "claude";
   if (!out.ok) {
+    if (role && agent?.ok && providerId !== "claude") announceAgentCreated(role, project, { sessionId: childId, providerId, permissionMode }, false);
     const rules = rulesPending ? " Its rules were not saved yet: the user can write them on the Rules screen." : "";
     return textResult(`Session ${childId} ("${title}") was created, but its task was not delivered: ${out.message} Send it again with send_to_session.${rules}`, true);
   }
@@ -225,6 +232,7 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
   const settled = assistant || rulesPending ? env.settledSessionId?.(childId, providerId) : undefined;
   const sessionId = settled ? await settled.catch(() => childId) : childId;
   const rules = rulesPending && role ? saveRoleRules(env, role, sessionId) : null;
+  if (role && agent?.ok && providerId !== "claude") announceAgentCreated(role, project, { sessionId, providerId, permissionMode }, !!rules && !rules.problem);
   const problems = [agent?.problem, rules?.problem].filter((p): p is string => !!p);
   const result: CreateSessionResult & {
     project?: string; design?: string; agent?: { title: string; icon: string; department: string | null; reportsTo: string }; note?: string;

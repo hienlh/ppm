@@ -88,7 +88,8 @@ export function parseRole(env: CollabEnv, caller: CollabCaller, project: { name:
     ? (managerId ? "The project's manager chat" : "PPM Assistant")
     : managerId === caller.sessionId ? "The project's manager chat" : org.member(caller.sessionId)?.title ?? caller.title;
   const actor = assistant ? "assistant" : managerId === caller.sessionId ? "manager" : "agent";
-  const byChat = assistant ? "PPM Assistant" : org.member(caller.sessionId)?.title ?? caller.title;
+  // The chart's title, never the chat's: the note reaches Telegram, where a "title" project hides chat titles.
+  const byChat = assistant ? "PPM Assistant" : org.member(caller.sessionId)?.title ?? (actor === "manager" ? "The project's manager chat" : "An agent");
   return {
     title, icon, departmentId, departmentName, rules, superiorSessionId, reportsTo, actor, byChat,
     createdBy: { kind: assistant ? "assistant" : "session", sessionId: caller.sessionId },
@@ -154,6 +155,7 @@ const MODE_LABELS: Record<string, string> = {
 /** Tells the user, after the fact, that an AI made this agent: the note card in PPM and on Telegram. */
 export function announceAgentCreated(
   role: RolePlan, project: { name: string; path: string }, agent: { sessionId: string; providerId: string; permissionMode: string },
+  rulesSaved: boolean,
 ): void {
   const changes: OrgFieldChange[] = [
     { label: "Title", from: null, to: role.title },
@@ -165,7 +167,8 @@ export function announceAgentCreated(
   orgChangeEvents.emit({
     type: "agent_created", projectName: project.name, projectKey: keyOfPath(project.path),
     agentSessionId: agent.sessionId, agentProviderId: agent.providerId, agentTitle: role.title, byChat: role.byChat,
-    changes, rules: role.rules,
-    ...(agent.permissionMode === "bypassPermissions" ? { warning: "This agent runs every tool without asking." } : {}),
+    changes, rules: rulesSaved ? role.rules : null,
+    ...(role.rules && !rulesSaved ? { warning: "Its first rules were not saved: write them on the Rules screen." } : {}),
+    ...(agent.permissionMode === "bypassPermissions" ? { warning: `This agent runs every tool without asking.${role.rules && !rulesSaved ? " Its first rules were not saved: write them on the Rules screen." : ""}` } : {}),
   });
 }

@@ -226,26 +226,46 @@ describe("a new line that orders an action, in a layer other chats read", () => 
     expect(events.filter((e) => e.type === "rules_layer_pending")).toHaveLength(2);
   });
 
-  it("is held alone: a prohibition and a deleted line in the same change are in force at once", async () => {
+  it("is held alone: a new prohibition in the same change is in force at once, and nothing it removes goes yet", async () => {
     const manager = w.manager();
     const lead = w.agent(w.A, { superior: manager });
     w.rules({ kind: "reports", id: lead }, "- report in one line\n- old rule");
     dutyLines = ["- Post a summary every evening"];
     const out = await call(lead, { scope: "reports", mode: "replace", text: "- report in one line\n- Never push to main\n- Post a summary every evening" });
     expect(out).toMatchObject({
-      status: "held", reason: "duty", lines: ["- Post a summary every evening"], added: ["- Never push to main"], removed: ["- old rule"],
+      status: "held", reason: "duty", lines: ["- Post a summary every evening"], added: ["- Never push to main"], removed: [],
     });
+    // A removed line may be the old wording of a held one: it stays until the user decides.
     const row = readOrgRulesRow({ kind: "reports", id: lead })!;
-    expect(row.accepted).toBe("- report in one line\n- Never push to main\n");
+    expect(row.accepted).toBe("- report in one line\n- old rule\n- Never push to main\n");
     expect(events.map((e) => e.type)).toEqual(["rules_layer_changed", "rules_layer_pending"]);
-    // The card shows only what waits.
-    expect((events[1] as Pending).diff).toEqual([{ op: "add", line: "- Post a summary every evening" }]);
-    // Approving it puts the duty in force, on top of what already applied.
+    // The card shows what waits: the duty, and the removal that goes with it.
+    expect((events[1] as Pending).diff).toEqual(expect.arrayContaining([{ op: "add", line: "- Post a summary every evening" }, { op: "remove", line: "- old rule" }]));
+    // Approving it puts the whole change in force.
     const s = createOrgRulesService(w.env, { managedProject: () => null, save: async () => {}, decide: async () => {} });
     await s.decideLayer({ kind: "reports", id: lead }, "approve", (out as { hash: string }).hash, "same-origin");
     expect(readOrgRulesRow({ kind: "reports", id: lead })).toMatchObject({
       accepted: "- report in one line\n- Never push to main\n- Post a summary every evening\n", proposed: null,
     });
+  });
+
+  it("keeps a reworded rule in force while its new wording waits: the old line is not dropped", async () => {
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    w.rules({ kind: "reports", id: lead }, "- Never push to main");
+    verdict = "throw";
+    const out = await call(lead, { scope: "reports", mode: "replace", text: "- Never push to main or release branches" });
+    expect(out).toMatchObject({ status: "held", reason: "check_failed", removed: [] });
+    expect(readOrgRulesRow({ kind: "reports", id: lead })?.accepted).toContain("- Never push to main");
+  });
+
+  it("holds a new line with hidden characters, in any layer, without asking the model about it", async () => {
+    const manager = w.manager();
+    const lead = w.agent(w.A, { superior: manager });
+    const out = await call(lead, { scope: "self", text: "- Never push\u202e to main" });
+    expect(out).toMatchObject({ status: "held", reason: "hidden_characters" });
+    expect(asked).toBe(0);
+    expect(readOrgRulesRow({ kind: "self", id: lead })?.accepted ?? "").not.toContain("Never push");
   });
 
   it("applies at once when the check calls every new line something else", async () => {

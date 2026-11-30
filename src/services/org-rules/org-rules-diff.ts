@@ -87,6 +87,9 @@ export function diffRuleLines(before: string, after: string): RulesDiffOp[] | nu
   return ops;
 }
 
+/** Whether a line holds characters a reader cannot see (controls, bidi marks, zero-width spaces). */
+export const hasHiddenCharacters = (line: string): boolean => HIDDEN_CHARS.test(line);
+
 /** Why an added line may not be judged by the check, or null for a plain line. */
 export function addedLineHoldReason(line: string): "structural" | "keyword" | null {
   if (HIDDEN_CHARS.test(line)) return "structural";
@@ -161,11 +164,4 @@ export function linesRemovedSince(base: string, next: string): string[] {
 export function approvedLinesKept(approved: string, next: string): string {
   const kept = new Set(ruleLines(next).map(normalizeRulesLine));
   return approved.split(/\r?\n/).filter((line) => normalizeRulesLine(line) === "" || kept.has(normalizeRulesLine(line))).join("\n");
-}
-
-/** `next` without the lines named in `drop` that `base` does not already hold (the added ones). */
-export function withoutAddedLines(base: string, next: string, drop: readonly string[]): string {
-  const held = new Set(ruleLines(base).map(normalizeRulesLine));
-  const gone = new Set(drop.map(normalizeRulesLine).filter((line) => !held.has(line)));
-  return next.split(/\r?\n/).filter((line) => !gone.has(normalizeRulesLine(line))).join("\n");
 }

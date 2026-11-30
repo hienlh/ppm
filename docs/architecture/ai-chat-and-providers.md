@@ -1117,16 +1117,23 @@ log are the record. The `org` approval card kind is no longer raised by these to
   or `replace` (`text` is the whole new layer). The proposal is read and judged under the project's
   lock, and its base is checked again when it is written. The change is in force at once, whatever
   it does: added lines, a rewrite, deleted lines, a loosening. Lines it deletes also leave the
-  approved text (`approvedLinesKept`); new lines sit apart as AI-added. The user gets a
+  approved text (`approvedLinesKept`); new lines sit apart as AI-added, under the merge's
+  "unreviewed: may only add caution" heading. The user gets a
   `rules_note` card naming the chat, the layer, the lines and the reason (`rules_layer_changed`),
   and restores an earlier version from the layer's History on the Rules screen. One part still
   waits: in a layer other chats read (`project`, `dept`, `reports`), a new line that orders an
-  action is held, with reason `duty`. The rest of the same change applies; only those lines go to a
-  `rules_change` card with `payload.rulesScope`, decided through `POST /api/org/rules/layer/decision`.
+  action is held, with reason `duty`. So is a new line holding characters nobody can see, in any
+  layer (`hidden_characters`). The other new lines of the same change apply; while anything is held,
+  no line is removed yet, because a removed line may be the old wording of a held one. The held part
+  goes to a `rules_change` card with `payload.rulesScope`, decided through
+  `POST /api/org/rules/layer/decision`.
   The duty check is one Haiku question through `completeOnce` (`org-rules-duty-check.ts`). It fails
   closed: an error, a timeout or an unreadable answer holds every new line, with reason
-  `check_failed`. The own `self` layer is never checked. A proposal that arrives while another
-  waits on the same layer withdraws the older card ("Replaced by a newer proposal"). A manager's own
+  `check_failed`. The own `self` layer is never checked for duties. Any write by a proposal to a
+  layer where a change waits withdraws the older card ("Replaced by a newer proposal"), whether the
+  new change is held or applied, and the tool answer tells the AI to propose those lines again if
+  still wanted. The notes name the chat by its chart title, else "The project's manager chat",
+  never by its chat title, because they reach Telegram. A manager's own
   edit of `.ppm/manager.md` still goes through the guard's judgement (`org-rules-judge.ts`), and a
   newer held edit there withdraws the older card the same way.
 

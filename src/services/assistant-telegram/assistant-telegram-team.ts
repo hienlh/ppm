@@ -23,6 +23,8 @@ import type { BridgeAction, TeamPress } from "./assistant-telegram-actions.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
 import type { CardDetail } from "./assistant-telegram-card-kinds.ts";
 import { chatLink, placeLink, type PlacedLink } from "./assistant-telegram-links.ts";
+import { notificationLink } from "../notification-link.ts";
+import { notificationPath } from "../notification-format.ts";
 import { outcomeOf, sendMessageTask, type AssistantTelegramSendQueue } from "./assistant-telegram-send-queue.ts";
 import { drawTeam, findTeamRow, type TeamDeckView } from "./assistant-telegram-team-draw.ts";
 import { teamDetail } from "./assistant-telegram-team-facts.ts";
@@ -252,9 +254,20 @@ export class AssistantTelegramTeam {
       const url = await urlOf(shown);
       return { detail: url ? placeLink(url) : null, rows: new Map() };
     }
+    // PPM's address is looked up once per page, not per member: finding it may run the Tailscale CLI.
+    const page = pageOf(teamRows(view, deck.projectName), deck.page).rows;
+    let base: string | null = null;
+    if (!this.deps.chatLink) {
+      try { base = (await notificationLink({ path: "/", project: "", sessionId: "" })).replace(/\/+$/, ""); } catch (e) {
+        log.warn(`/team: no PPM address for the member links: ${(e as Error).message}`);
+        return { detail: null, rows: new Map() };
+      }
+    }
     const rows = new Map<string, string>();
-    for (const row of pageOf(teamRows(view, deck.projectName), deck.page).rows) {
-      const url = await urlOf(row);
+    for (const row of page) {
+      const url = base !== null
+        ? `${base}${notificationPath({ project: row.projectName, sessionId: row.sessionId, ...(row.providerId ? { providerId: row.providerId } : {}) })}`
+        : await urlOf(row);
       if (url) rows.set(row.sessionId, url);
     }
     return { detail: null, rows };

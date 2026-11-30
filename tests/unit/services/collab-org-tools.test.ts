@@ -152,7 +152,7 @@ describe("create_session with a role", () => {
     // The note names the chat that did it and states the whole role.
     expect(notes).toHaveLength(1);
     expect(notes[0]).toMatchObject({
-      type: "agent_created", projectName: "app", agentSessionId: result.sessionId, agentTitle: "Mail manager", byChat: "QL app",
+      type: "agent_created", projectName: "app", agentSessionId: result.sessionId, agentTitle: "Mail manager", byChat: "The project's manager chat",
       rules: "- never send without asking",
     });
     expect(noteFact(notes[0], "Icon")).toEqual({ label: "Icon", from: null, to: "send" });
@@ -262,7 +262,7 @@ describe("org_member_update", () => {
     expect(w.asked).toHaveLength(0);
     expect(JSON.parse(textOf(out))).toMatchObject({ updated: true, agent: { session: lead, title: "Release manager" } });
     expect(getOrgMemberRow([lead])).toMatchObject({ title: "Release manager", icon: "git-merge" });
-    expect(notes).toEqual([expect.objectContaining({ type: "agent_changed", agentSessionId: lead, agentProviderId: "claude", agentTitle: "Reviewer", byChat: "QL app" })]);
+    expect(notes).toEqual([expect.objectContaining({ type: "agent_changed", agentSessionId: lead, agentProviderId: "claude", agentTitle: "Reviewer", byChat: "The project's manager chat" })]);
     expect(noteFact(notes[0], "Title")).toEqual({ label: "Title", from: "Reviewer", to: "Release manager" });
     expect(noteFact(notes[0], "Icon")).toEqual({ label: "Icon", from: "bot", to: "git-merge" });
   });
@@ -289,7 +289,7 @@ describe("org_member_update", () => {
     expect(JSON.parse(textOf(out))).toMatchObject({ updated: true, agent: { changed: ["Archived"] } });
     expect(getOrgMemberRow([a])?.archivedAt).not.toBeNull();
     expect(getOrgMemberRow([b])?.archivedAt).toBeNull();
-    expect(notes).toEqual([expect.objectContaining({ type: "agent_changed", agentSessionId: a, changes: [{ label: "Status", from: "Active", to: "Archived" }] })]);
+    expect(notes).toEqual([expect.objectContaining({ type: "agent_changed", agentSessionId: a, changes: [{ label: "Status", from: "Active", to: expect.stringContaining("Archived") }] })]);
   });
 
   it("refuses what the chart refuses (a loop), changing nothing", async () => {

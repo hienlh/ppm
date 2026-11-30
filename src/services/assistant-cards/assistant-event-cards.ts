@@ -36,6 +36,7 @@ const HELD_TEXT: Record<string, string> = {
   check_failed: "The check could not run, so the change waits for you.",
   over_org_limit: "The change is over a size limit of the agent rules.",
   duty: "An added line orders an action, and these rules are read by other chats as PPM's own.",
+  hidden_characters: "An added line holds characters you cannot see, so it is not put in force as written.",
 };
 
 const MAX_LINE = 500;

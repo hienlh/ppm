@@ -18,17 +18,17 @@
  * turn would read the old file as an edit of its own and hold it.
  */
 import { OrgError } from "../org/org-checks.ts";
-import { findOrgDepartmentByName, getOrgDepartmentRow } from "../org/org-db.ts";
+import { findOrgDepartmentByName, getOrgDepartmentRow, getOrgMemberRow } from "../org/org-db.ts";
 import { ORG_PROPOSE_REASON_MAX, ORG_PROPOSE_SCOPES, ORG_PROPOSE_TEXT_MAX_BYTES } from "../../shared/org-tools.ts";
 import { RULES_CHECK_TIMEOUT_MS } from "../../shared/assistant-limits.ts";
 import type { OrgRuleScope } from "../../shared/org-rules.ts";
 import type { ManagerRulesEvent, RulesChangeLine } from "../assistant-managers/manager-rules-events.ts";
 import {
-  addedLinesWithHeading, approvedLinesKept, heldChangeLines, linesAddedSince, linesRemovedSince, normalizeRulesLine, withoutAddedLines,
+  addedLinesWithHeading, approvedLinesKept, hasHiddenCharacters, heldChangeLines, linesAddedSince, linesRemovedSince, normalizeRulesLine,
 } from "./org-rules-diff.ts";
 import type { RulesCheckAsk } from "./org-rules-check.ts";
 import { checkForDuties } from "./org-rules-duty-check.ts";
-import { chatLabel, layerLabel, layerInput, projectNameOfKey } from "./org-rules-compose.ts";
+import { layerLabel, layerInput, projectNameOfKey } from "./org-rules-compose.ts";
 import { subjectOf, type OrgRulesEnv } from "./org-rules-layers.ts";
 import { checkOrgRulesLimits, OrgRulesLimitError } from "./org-rules-limits.ts";
 import { readOrgRulesRow, readProjectRules, scopeKey, writeOrgRules, type OrgRulesValues } from "./org-rules-store.ts";
@@ -56,15 +56,22 @@ export interface ProposeArgs {
 
 export type ProposeOutcome =
   /** In force now: the lines added and removed against the rules in force before. */
-  | { status: "applied"; layer: string; added: string[]; removed: string[] }
+  | { status: "applied"; layer: string; added: string[]; removed: string[]; withdrew?: boolean }
   /**
    * New lines that order an action wait for the user, who got a card (`lines`); whatever else the
    * change did (`added`, `removed`) is in force already.
    */
-  | { status: "held"; layer: string; reason: "duty" | "check_failed"; hash: string; lines: string[]; added: string[]; removed: string[] }
+  | {
+    status: "held"; layer: string; reason: HeldReason; hash: string; lines: string[]; added: string[]; removed: string[];
+    /** A change that waited on this layer before was withdrawn: its lines are in no card any more. */
+    withdrew?: boolean;
+  }
   /** The very same change already waits for the user. */
   | { status: "already_held"; layer: string }
   | { status: "unchanged"; layer: string };
+
+/** Why part of a proposal waits for the user. */
+type HeldReason = "duty" | "check_failed" | "hidden_characters";
 
 /** The manager rules file of a managed project, for the layer that is both it and a project layer. */
 export interface ManagedProject {
@@ -108,6 +115,12 @@ function appended(accepted: string, text: string): string | null {
   if (fresh.length === 0) return null;
   const head = accepted.replace(/\s+$/, "");
   return `${head}${head ? "\n" : ""}${fresh.join("\n")}\n`;
+}
+
+/** `accepted` whole, with the lines of `added` that are not in `held` on the end. */
+function keepAndAdd(accepted: string, added: readonly string[], held: readonly string[]): string {
+  const waiting = new Set(held.map(normalizeRulesLine));
+  return appended(accepted, added.filter((line) => !waiting.has(normalizeRulesLine(line))).join("\n")) ?? accepted;
 }
 
 export function createRulesProposer(deps: ProposeDeps) {
@@ -163,7 +176,10 @@ export function createRulesProposer(deps: ProposeDeps) {
       }
       const { text, reason, mode } = parseText(args);
       const managed = scope.kind === "project" ? deps.managed(scope.id) : null;
-      const byChat = chatLabel(env, env.resolve(caller.sessionId));
+      // Named by its title in the chart, never its chat title: the note reaches Telegram, where a
+      // project set to "title" must not show what a chat is called.
+      const self = env.resolve(caller.sessionId);
+      const byChat = getOrgMemberRow([self])?.title ?? (actor === "manager" ? "The project's manager chat" : "An agent");
       const work = () => decide({ scope, projectKey, actor, byChat, label: layerLabel(env, scope).label, text, reason, mode, managed });
       return managed ? managed.lock(work) : work();
     },
@@ -194,14 +210,21 @@ export function createRulesProposer(deps: ProposeDeps) {
     if (heldChangeLines(input.accepted, next)?.length === 0) return { status: "unchanged", layer: c.label };
 
     // A new line that orders an action, in a layer other chats read as PPM's own rules, waits for the
-    // user; everything else is in force at once. The writer's own layer is never asked about.
-    let held: { reason: "duty" | "check_failed"; lines: string[]; detail?: string } | null = null;
+    // user; so does any new line with characters nobody can see, in any layer. Everything else is in
+    // force at once. The writer's own layer is never asked about duties.
+    let held: { reason: HeldReason; lines: string[]; detail?: string } | null = null;
+    const addedAll = addedLinesWithHeading(input.accepted, next);
+    const hidden = addedAll.filter((a) => hasHiddenCharacters(a.line)).map((a) => a.line);
     if (scope.kind !== "self") {
-      const added = addedLinesWithHeading(input.accepted, next);
-      const verdict = await checkForDuties(input.approved, added, deps.ask, deps.checkTimeoutMs ?? RULES_CHECK_TIMEOUT_MS);
-      if (!verdict.ok) held = { reason: verdict.reason, lines: verdict.lines, ...(verdict.reason === "check_failed" ? { detail: verdict.detail } : {}) };
+      const visible = addedAll.filter((a) => !hasHiddenCharacters(a.line));
+      const verdict = await checkForDuties(input.approved, visible, deps.ask, deps.checkTimeoutMs ?? RULES_CHECK_TIMEOUT_MS);
+      if (!verdict.ok) held = { reason: verdict.reason, lines: [...verdict.lines, ...hidden], ...(verdict.reason === "check_failed" ? { detail: verdict.detail } : {}) };
     }
-    const applied = held ? withoutAddedLines(input.accepted, next, held.lines) : next;
+    if (!held && hidden.length > 0) held = { reason: "hidden_characters", lines: hidden };
+    // With part of it held, the change keeps every line in force and only adds the lines that are
+    // not held: a removed line may be the old wording of a held one, and dropping it now would leave
+    // the layer with neither (a prohibition gone until the user approves its rewording).
+    const applied = held ? keepAndAdd(input.accepted, linesAddedSince(input.accepted, next), held.lines) : next;
     const added = linesAddedSince(input.accepted, applied);
     const removed = linesRemovedSince(input.accepted, applied);
     const changesNow = added.length > 0 || removed.length > 0;
@@ -237,6 +260,7 @@ export function createRulesProposer(deps: ProposeDeps) {
       throw changedMeanwhile();
     }
     // Whatever waited before was drawn against the old rules: its card has nothing left to decide.
+    const withdrew = !!replaced;
     if (replaced) deps.emit({ type: "rules_change_withdrawn", layer: c.label, hash: replaced, why: "replaced" });
     const projectName = c.projectKey ? projectNameOfKey(env, c.projectKey) : null;
     if (changesNow) {
@@ -245,7 +269,7 @@ export function createRulesProposer(deps: ProposeDeps) {
         added, removed, note: c.reason,
       });
     }
-    if (!held || !hash) return { status: "applied", layer: c.label, added, removed };
+    if (!held || !hash) return { status: "applied", layer: c.label, added, removed, ...(withdrew ? { withdrew } : {}) };
 
     const diff: RulesChangeLine[] | null = heldChangeLines(inForce, next);
     if (managed) {
@@ -259,7 +283,7 @@ export function createRulesProposer(deps: ProposeDeps) {
         hash, reason: held.reason, lines: held.lines, diff, note: c.reason, ...(held.detail ? { detail: held.detail } : {}),
       });
     }
-    return { status: "held", layer: c.label, reason: held.reason, hash, lines: held.lines, added, removed };
+    return { status: "held", layer: c.label, reason: held.reason, hash, lines: held.lines, added, removed, ...(withdrew ? { withdrew } : {}) };
   }
 }
 

@@ -25,20 +25,27 @@ const log = createLogger("org");
 const json = (value: unknown, isError = false): Json => textResult(JSON.stringify(value, null, 1), isError);
 const fail = (message: string): Json => textResult(message, true);
 
+/** Said when this change withdrew one that waited on the layer: its lines are in no card now. */
+const WITHDREW = (withdrew: boolean | undefined): string => withdrew
+  ? " A change that was waiting for the user on this layer was withdrawn by this one: if its lines are still wanted, propose them again."
+  : "";
+
 function proposeAnswer(o: ProposeOutcome): Json {
   switch (o.status) {
     case "applied":
       return json({
         applied: true, layer: o.layer, added: o.added.length, removed: o.removed.length,
-        note: "The change is in force from your next turn. The user was told on a card and can restore an earlier version from the layer's history.",
+        note: `The change is in force from your next turn. The user was told on a card and can restore an earlier version from the layer's history.${WITHDREW(o.withdrew)}`,
       });
     case "held":
       return json({
         applied: o.added.length > 0 || o.removed.length > 0, held: true, layer: o.layer, reason: o.reason,
         waiting: o.lines, added: o.added.length, removed: o.removed.length,
-        note: o.reason === "duty"
-          ? "The lines in `waiting` order an action, and other chats read this layer as PPM's own rules, so they wait for the user, who got a card. The rest of the change is in force. Do not propose those lines again while the card waits."
-          : "PPM could not check whether the new lines order an action, so they wait for the user, who got a card (lines it removed are in force). Do not propose them again while the card waits.",
+        note: (o.reason === "duty"
+          ? "The lines in `waiting` order an action, and other chats read this layer as PPM's own rules, so they wait for the user, who got a card. New lines that do not are in force; lines you removed stay until the user decides. Do not propose those lines again while the card waits."
+          : o.reason === "hidden_characters"
+          ? "The lines in `waiting` hold characters nobody can see, so they wait for the user, who got a card. Write rules as plain text."
+          : "PPM could not check whether the new lines order an action, so they wait for the user, who got a card; lines you removed stay until the user decides. Do not propose them again while the card waits.") + WITHDREW(o.withdrew),
       });
     case "already_held":
       return json({ applied: false, held: true, layer: o.layer, note: "This very change already waits for the user's decision. Nothing new was sent." });
@@ -82,9 +89,10 @@ function departmentArg(env: CollabEnv, member: OrgMemberFacts, asked: unknown): 
 }
 
 /** The chat that made a change, in words for the note: its agent title, else its chat title. */
-function callerName(env: CollabEnv, caller: CollabCaller): string {
+function callerName(env: CollabEnv, caller: CollabCaller, managerId: string | null): string {
   if (caller.kind === "assistant") return "PPM Assistant";
-  return env.org?.member(caller.sessionId)?.title ?? caller.title;
+  // The chart's title, never the chat's: the note reaches Telegram, where a "title" project hides chat titles.
+  return env.org?.member(caller.sessionId)?.title ?? (caller.sessionId === managerId ? "The project's manager chat" : "An agent");
 }
 
 export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, args: Json): Promise<Json> {
@@ -107,7 +115,7 @@ export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, 
   const managerId = (env.managers?.() ?? []).find((m) => m.projectName === member.projectName)?.sessionId ?? null;
   const announce = (changes: OrgFieldChange[]) => orgChangeEvents.emit({
     type: "agent_changed", projectName: member.projectName, projectKey: member.projectKey,
-    agentSessionId: memberId, agentProviderId: member.providerId, agentTitle: member.title, byChat: callerName(env, caller), changes,
+    agentSessionId: memberId, agentProviderId: member.providerId, agentTitle: member.title, byChat: callerName(env, caller, managerId), changes,
   });
 
   if (archive) {
@@ -120,7 +128,7 @@ export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, 
       return fail(e instanceof OrgError ? e.message : "The agent could not be archived.");
     }
     log.info(`chat ${caller.sessionId} archived agent ${memberId}`);
-    announce([{ label: "Status", from: "Active", to: "Archived" }]);
+    announce([{ label: "Status", from: "Active", to: "Archived (restore it on the chart; those who reported to it stay with its superior)" }]);
     return json({
       updated: true, agent: { session: memberId, title: member.title, changed: ["Archived"] },
       note: "The agent is archived: off the active team, its chat kept. Those who reported to it now report to its superior. The user was told and can restore it on the chart.",

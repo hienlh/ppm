@@ -22,7 +22,7 @@ export interface RulesChangeLine {
 
 export type RulesHeldReason =
   | "existing_file" | "removed" | "structural" | "keyword" | "too_complex" | "too_large"
-  | "relaxes_or_unclear" | "duty" | "check_failed" | "over_org_limit";
+  | "relaxes_or_unclear" | "duty" | "check_failed" | "over_org_limit" | "hidden_characters";
 
 export type ManagerRulesEvent =
   /** The manager added lines PPM let through, quoted verbatim. */
