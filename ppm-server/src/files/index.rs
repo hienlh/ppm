@@ -44,6 +44,13 @@ pub(super) async fn list(
             .unwrap())
     })
     .await
+    .or_else(|failure| {
+        if failure.0 == StatusCode::NOT_FOUND && failure.1 == "File not found: " {
+            Ok(api::ok(json!([])).into_response())
+        } else {
+            Err(failure)
+        }
+    })
 }
 
 fn scan(root: &Project, db: &Connection) -> Result<(Vec<ppm_walk::Entry>, bool), Failure> {

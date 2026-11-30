@@ -100,6 +100,13 @@ for (const [port,home,dbFile,sql] of [
   assert.deepEqual(await api(f+'read?path=missing'),[404,{ok:false,error:'File not found: missing'}]);
   assert.deepEqual(await api('/api/project/demo/git/repos'),[200,{ok:true,data:{root,rootIsRepo:false,repos:[]}}]);
   console.log('PASS port',port,'registered directory absent: files/read 404, git/repos 200 with empty repos');
+  const absent=mkdtempSync(join(tmpdir(),"unmounted-"));
+  assert.equal((await api('/api/projects','POST',{path:absent,name:"unmounted"}))[0],201);
+  renameSync(absent,absent+'-hidden');
+  for(const route of ["list","index"]){
+    const reply=await api('/api/project/unmounted/files/'+route);
+    assert.deepEqual(reply,route==="index"?[200,{ok:true,data:[]}]:[404,{ok:false,error:"Directory not found: /"}]);
+  }
   const abort=new AbortController();
   const stream=await fetch(base+'/api/system/resources/stream?token='+token,{signal:abort.signal});
   assert.equal(stream.status,200);

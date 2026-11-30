@@ -171,7 +171,10 @@ fn project_filters(
             ]
             .map(|name| format!("**/{name}")),
         );
-        for v in [setting("files.searchExclude")?, per["searchExclude"].clone()] {
+        for v in [
+            setting("files.searchExclude")?,
+            per["searchExclude"].clone(),
+        ] {
             excluded.extend(
                 v.as_array()
                     .into_iter()
@@ -246,10 +249,22 @@ async fn list(State(s): State<Server>, Path(name): Path<String>, Query(q): Query
     if path.contains("..") {
         return Err(bad("Invalid path: traversal not allowed"));
     }
+    let display = if path.is_empty() {
+        "/".to_owned()
+    } else {
+        path.clone()
+    };
     in_project(s, name, path.clone(), move |root, db| {
         Ok(api::ok(entries(&root, db, &path)?))
     })
     .await
+    .map_err(|e| {
+        if e.0 == StatusCode::NOT_FOUND && e.1.starts_with("File not found: ") {
+            Failure(e.0, format!("Directory not found: {display}"))
+        } else {
+            e
+        }
+    })
 }
 async fn batch(State(s): State<Server>, Path(name): Path<String>, Json(v): Json<Value>) -> Reply {
     let paths = v["paths"]

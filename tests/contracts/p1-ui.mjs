@@ -32,9 +32,9 @@ try{
      if(socketPhases.get(route)>phase)return;
    }
    const status=m.text().match(/status of (\d+)/)?.[1]||"console error";
-   const fileRoute=new URL(m.location().url||"http://localhost").pathname.match(/^\/api\/project\/([^/]+)\/files\/read$/);
+   const fileRoute=new URL(m.location().url||"http://localhost").pathname.match(/^\/api\/project\/([^/]+)\/files\/(read|list)$/);
    if(status==="404" && fileRoute && absentProjects.has(decodeURIComponent(fileRoute[1]))){
-     absentReads.add(decodeURIComponent(fileRoute[1]));
+     absentReads.add(decodeURIComponent(fileRoute[1])+" files/"+fileRoute[2]);
      return;
    }
    if(!enteringPassword && status==="401" && firstLoad401.has(path))preLogin401.add(path);
@@ -74,7 +74,7 @@ try{
 } finally{
  await browser.close();
  console.log("Pre-login 401:",[...preLogin401].sort().join(", "));
- console.log("Projects absent from fixture with files/read 404:",[...absentReads].sort().join(", ")||"none");
+ console.log("Verified unmounted project 404s:",[...absentReads].sort().join(", ")||"none");
  console.log("Remaining HTTP 5xx:",[...failures].join(", ")||"none");
  console.log("Failed WebSocket upgrades:",[...socketErrors].join(", "));
  console.log("Console errors:",JSON.stringify([...new Set(errors.map(e=>e.join(" ")))]));
