@@ -14,6 +14,7 @@ type Answer = (StatusCode, Json<Value>);
 type Reply = Result<Answer, api::Failure>;
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/journal/days", get(days))
         .route(
             "/api/journal/today",
             get(|| async { api::ok(json!({"day":jiff::Zoned::now().date().to_string()})) }),
@@ -198,5 +199,34 @@ async fn undo(State(s): State<Server>, Path(id): Path<String>) -> Reply {
         let name=if key=="__all__"{"all"}else if let Some(name)=name.as_deref(){name}else{return Ok((StatusCode::NOT_FOUND,Json(json!({"ok":false,"code":"project_not_found","error":"That page's project is no longer in PPM"}))));};
         let old=page(&tx,&key,name,&day)?;
         change(tx,&key,name,&day,old,&body,Some(id),&events)
+    }).await
+}
+
+async fn days(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
+    api::db(s,move|db|{
+        let name=q.get("project").map(String::as_str).unwrap_or("");
+        let Some(key)=scope(db,name)? else{return Ok(missing(name));};
+        let before=q.get("before");
+        if before.is_some_and(|d|!valid(d)){return Ok(invalid("before must be YYYY-MM-DD"));}
+        let limit=q.get("limit").and_then(|x|x.parse::<f64>().ok()).filter(|n| !n.is_nan() && *n!=0.0).unwrap_or(120.0).clamp(1.0,400.0) as usize;
+        let mut stmt=db.prepare("SELECT j.day,j.project,p.name FROM journal_pages j LEFT JOIN projects p ON p.path=j.project
+            WHERE j.body<>'' AND (?1 IS NULL OR j.day<?1) AND (j.project=?2 OR (?2='__all__' AND p.name IS NOT NULL))
+            ORDER BY j.day DESC,j.project")?;
+        let mut rows=stmt.query(params![before,key])?;
+        let mut days:Vec<Value>=vec![];
+        let mut next=Value::Null;
+        while let Some(r)=rows.next()? {
+            let day:String=r.get(0)?;
+            if days.last().is_none_or(|v|v["day"]!=day) {
+                if days.len()==limit {next=days.last().unwrap()["day"].clone();break;}
+                days.push(if name=="all"{json!({"day":day,"projects":[],"summary":false})}else{json!({"day":day})});
+            }
+            if name=="all" {
+                let entry=days.last_mut().unwrap();
+                if r.get::<_,String>(1)?=="__all__" {entry["summary"]=json!(true);}
+                else if let Some(project)=r.get::<_,Option<String>>(2)? {entry["projects"].as_array_mut().unwrap().push(json!(project));}
+            }
+        }
+        Ok(success(json!({"days":days,"nextBefore":next})))
     }).await
 }

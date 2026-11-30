@@ -39,6 +39,12 @@ for (const [port,home,file,query] of [
     const [undone,original]=(await call("GET",history))[1].data.items;
     assert.equal(undone.undoOf,first.id);assert.equal(original.undoneBy,undone.id);
     assert.equal((await call("POST","journal/history/"+undone.id+"/undo"))[1].data.body,"one\ntwo");
+    const older="2026-11-29";
+    await call("PUT","journal/day/"+older+"?project=all",{revision:0,body:"Summary"});
+    const firstDay=(await call("GET","journal/days?project=all&limit=1"))[1].data;
+    assert.deepEqual(firstDay,{days:[{day:"2026-11-30",summary:false,projects:["journal"]}],nextBefore:"2026-11-30"});
+    const olderDays=(await call("GET","journal/days?project=all&before="+firstDay.nextBefore))[1].data;
+    assert.deepEqual(olderDays,{days:[{day:older,summary:true,projects:[]}],nextBefore:null});
   }finally{ws.close();}
   console.log("PASS journal edit, second-device event, stale revision and all-projects page",port);
 }
