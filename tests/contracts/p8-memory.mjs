@@ -121,7 +121,21 @@ for (const [port, home, file, query] of [
     writeFileSync(native+"/topic.md","---\nname: Release notes\n---\npassword=fixture000123\n");
     writeFileSync(native+"/MEMORY.md","index only");
     await settings({enabled:true});
+    const socket=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
+    await new Promise((resolve,reject)=>{socket.onopen=resolve; socket.onerror=reject;});
+    const changes=[];
+    socket.onmessage=({data})=>{
+        const frame=JSON.parse(data);
+        if(frame.type==="memory:changed" && Array.isArray(frame.scopes)) changes.push(frame);
+    };
+    async function expectChange(scopes,projectPath) {
+        for(let n=0;!changes.length && n<100;n++) await Bun.sleep(20);
+        const event=changes.shift();
+        assert.deepEqual(event?.scopes,scopes);
+        if(projectPath) assert.equal(event.projectPath,projectPath);
+    }
     const first=await sync();
+    await expectChange(["project"],project);
     assert.equal(first[0],200,JSON.stringify(first));
     assert.equal(first[1].data.results.find(r=>r.projectPath===project)?.written,1,JSON.stringify(first));
     const second=await sync();
@@ -137,12 +151,15 @@ for (const [port, home, file, query] of [
     assert.ok(!copy.includes("fixture000123"));
     unlinkSync(native+"/topic.md");
     assert.equal((await sync())[1].data.results.find(r=>r.projectPath===project).archived,1);
+    await expectChange(["project"],project);
     assert.equal((await projectStatus()).counts.archived,1);
     console.log("PASS project Claude memory sync, redaction, repeated sync and archive",port);
     const codexDir="/scratch/home/.codex/memories";
     mkdirSync(codexDir,{recursive:true});
     writeFileSync(codexDir+"/memory_summary.md","v2\n# Shared conventions\nUse fixture data.\n");
     await sync();
+    await expectChange(["global"]);
+    socket.close();
     assert.equal((await projectStatus()).counts.global,1);
     const globalCopy=readFileSync(home+"/memory/global/codex-summary.md","utf8");
     assert.ok(globalCopy.includes("# Shared conventions"));
