@@ -5,6 +5,85 @@ use axum::{
 };
 use std::path::Path as FsPath;
 
+use axum::body::Bytes;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Snapshot {
+    entries: Vec<ppm_walk::Entry>,
+    plain: Bytes,
+    gzip: Bytes,
+    large: bool,
+    truncated: bool,
+    built: Instant,
+    project_path: PathBuf,
+    filters: (Vec<String>, bool),
+}
+
+type Slot = Arc<Mutex<Option<Arc<Snapshot>>>>;
+#[derive(Default, Clone)]
+pub(crate) struct Cache(Arc<Mutex<HashMap<String, Slot>>>);
+impl Cache {
+    pub(crate) fn invalidate(&self, project: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(project);
+        }
+    }
+    fn get(
+        &self,
+        name: &str,
+        root: &Project,
+        db: &Connection,
+        watched: bool,
+    ) -> Result<Arc<Snapshot>, Failure> {
+        let filters = project_filters(db, root, true)?;
+        let slot = self
+            .0
+            .lock()
+            .map_err(|_| bad("File index unavailable"))?
+            .entry(name.to_owned())
+            .or_default()
+            .clone();
+        let mut slot = slot.lock().map_err(|_| bad("File index unavailable"))?;
+        if let Some(cached) = slot.as_ref() {
+            if cached.project_path == root.path
+                && cached.filters == filters
+                && (watched || cached.built.elapsed() < Duration::from_secs(2))
+            {
+                return Ok(cached.clone());
+            }
+        }
+        let (entries, truncated) = scan(root, &filters)?;
+        let build = ppm_walk::pack(&entries, truncated);
+        let snapshot = Arc::new(Snapshot {
+            entries,
+            plain: build.json.into(),
+            gzip: build.gzip.into(),
+            large: build.large,
+            truncated,
+            built: Instant::now(),
+            project_path: root.path.clone(),
+            filters,
+        });
+        *slot = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+}
+
+async fn snapshot(s: Server, project: String) -> Result<Arc<Snapshot>, Failure> {
+    let cache = s.indexes.clone();
+    let watches = s.watches.clone();
+    in_project(s, project.clone(), String::new(), move |root, db| {
+        let watched = watches
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&project).and_then(std::sync::Weak::upgrade))
+            .is_some();
+        cache.get(&project, &root, db, watched)
+    })
+    .await
+}
+
 pub(super) async fn list(
     State(s): State<Server>,
     Path(project): Path<String>,
@@ -19,47 +98,46 @@ pub(super) async fn list(
         .get("accept-encoding")
         .and_then(|h| h.to_str().ok())
         .is_some_and(|v| v.contains("gzip"));
-    in_project(s, project, String::new(), move |root, db| {
-        let (entries, truncated) = scan(&root, db)?;
-        let build = ppm_walk::pack(&entries, truncated);
-        if build.large || (max > 0. && build.count as f64 > max) {
-            let mut data = json!({"tooLarge":true,"count":build.count});
-            if build.truncated {
-                data["truncated"] = true.into();
-            }
-            return Ok(api::ok(data).into_response());
+    let build = match snapshot(s, project).await {
+        Ok(build) => build,
+        Err(e) if e.0 == StatusCode::NOT_FOUND && e.1 == "File not found: " => {
+            return Ok(api::ok(json!([])).into_response())
         }
-        let mut response = Response::builder().header("content-type", "application/json");
-        if gzip {
-            response = response
-                .header("content-encoding", "gzip")
-                .header("vary", "Accept-Encoding");
+        Err(e) => return Err(e),
+    };
+    let count = build.entries.len();
+    if build.large || (max > 0. && count as f64 > max) {
+        let mut data = json!({"tooLarge":true,"count":count});
+        if build.truncated {
+            data["truncated"] = true.into();
         }
-        Ok(response
-            .body(axum::body::Body::from(if gzip {
-                build.gzip
-            } else {
-                build.json
-            }))
-            .unwrap())
-    })
-    .await
-    .or_else(|failure| {
-        if failure.0 == StatusCode::NOT_FOUND && failure.1 == "File not found: " {
-            Ok(api::ok(json!([])).into_response())
+        return Ok(api::ok(data).into_response());
+    }
+    let mut response = Response::builder().header("content-type", "application/json");
+    if gzip {
+        response = response
+            .header("content-encoding", "gzip")
+            .header("vary", "Accept-Encoding");
+    }
+    Ok(response
+        .body(axum::body::Body::from(if gzip {
+            build.gzip.clone()
         } else {
-            Err(failure)
-        }
-    })
+            build.plain.clone()
+        }))
+        .unwrap())
 }
 
-fn scan(root: &Project, db: &Connection) -> Result<(Vec<ppm_walk::Entry>, bool), Failure> {
-    let (patterns, use_ignore) = project_filters(db, &root, true)?;
+fn scan(
+    root: &Project,
+    filters: &(Vec<String>, bool),
+) -> Result<(Vec<ppm_walk::Entry>, bool), Failure> {
+    let (patterns, use_ignore) = filters;
     let excludes = patterns
         .iter()
         .map(|p| ppm_walk::glob_to_regex(p))
         .collect::<Vec<_>>();
-    let ignore = ignore_rules(root, use_ignore);
+    let ignore = ignore_rules(root, *use_ignore);
     Ok(ppm_walk::walk_with(
         FsPath::new(""),
         &excludes,
@@ -134,8 +212,9 @@ pub(super) async fn search(
     .into_iter()
     .map(|s| s.encode_utf16().collect())
     .collect();
-    in_project(s, project, String::new(), move |root, db| {
-        let (entries, _) = scan(&root, db)?;
+    let build = snapshot(s, project).await?;
+    tokio::task::spawn_blocking(move || {
+        let entries = &build.entries;
         let mut best = std::collections::BinaryHeap::new();
         for (i, e) in entries.iter().enumerate().filter(|(_, e)| all || !e.dir) {
             if blank {
@@ -185,4 +264,5 @@ pub(super) async fn search(
         Ok(api::ok(json!(rows)))
     })
     .await
+    .map_err(|e| bad(e.to_string()))?
 }

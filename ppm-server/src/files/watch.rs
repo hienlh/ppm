@@ -49,6 +49,7 @@ fn ignored(name: &str) -> bool {
 pub(crate) async fn subscribe(s: Server, name: String) -> Result<Arc<Subscription>, Failure> {
     let watches = s.watches.clone();
     let events = s.events.clone();
+    let cache = s.indexes.clone();
     in_project(s, name.clone(), String::new(), move |root, _| {
         let mut registry = watches
             .lock()
@@ -123,7 +124,7 @@ pub(crate) async fn subscribe(s: Server, name: String) -> Result<Arc<Subscriptio
                             }
                         }
                         pending.insert(path);
-                        changed_index |= added || removed;
+                        changed_index |= added || removed || file == ".gitignore";
                     }
                     if last.elapsed() >= Duration::from_millis(500) {
                         for path in std::mem::take(&mut pending) {
@@ -133,6 +134,7 @@ pub(crate) async fn subscribe(s: Server, name: String) -> Result<Arc<Subscriptio
                             );
                         }
                         if changed_index {
+                            cache.invalidate(&project);
                             let _ = events.send(
                                 json!({"type":"files:index-changed","projectName":project})
                                     .to_string(),

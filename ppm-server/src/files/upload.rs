@@ -1,4 +1,4 @@
-use super::in_project;
+use super::mutate;
 use crate::{
     api::{self, bad, Failure},
     Server,
@@ -68,7 +68,7 @@ pub(super) async fn receive(
     if staged.is_empty() {
         return Err(bad("No files provided"));
     }
-    in_project(s, project, target.clone(), move |root, _| {
+    mutate(s, project, target.clone(), move |root, _| {
         let mut uploaded = Vec::new();
         for (name, size, file) in staged {
             let dst = std::path::Path::new(&target).join(&name);

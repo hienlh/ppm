@@ -1,5 +1,5 @@
 mod filters;
-mod index;
+pub(crate) mod index;
 mod project;
 mod replace;
 mod resolve;
@@ -75,6 +75,17 @@ async fn in_project<T: Send + 'static>(
     })
     .await
 }
+async fn mutate<T: Send + 'static>(
+    s: Server,
+    name: String,
+    requested: String,
+    run: impl FnOnce(Project, &Connection) -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    let cache = s.indexes.clone();
+    let result = in_project(s, name.clone(), requested, run).await;
+    cache.invalidate(&name);
+    result
+}
 async fn read(State(s): State<Server>, Path(name): Path<String>, Query(q): Query<Params>) -> Reply {
     let path = q
         .get("path")
@@ -143,7 +154,7 @@ fn field<'a>(v: &'a Value, key: &str, error: &str) -> Result<&'a str, Failure> {
 async fn write(State(s): State<Server>, Path(name): Path<String>, Json(v): Json<Value>) -> Reply {
     let path = field(&v, "path", "Missing required fields: path, content")?.to_owned();
     let events = s.events.clone();
-    in_project(s, name.clone(), path.clone(), move |root, _| {
+    mutate(s, name.clone(), path.clone(), move |root, _| {
         root.write(
             &path,
             v["content"]
@@ -163,7 +174,7 @@ async fn create(
     Json(v): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), Failure> {
     let path = field(&v, "path", "Missing required fields: path, type")?.to_owned();
-    in_project(s, name, path.clone(), move |root, _| {
+    mutate(s, name, path.clone(), move |root, _| {
         let kind = field(&v, "type", "Missing required fields: path, type")?;
         root.create(&path, kind == "directory")?;
         Ok((
@@ -174,7 +185,7 @@ async fn create(
     .await
 }
 async fn rename(State(s): State<Server>, Path(name): Path<String>, Json(v): Json<Value>) -> Reply {
-    in_project(s, name, String::new(), move |root, _| {
+    mutate(s, name, String::new(), move |root, _| {
         let error = "Missing required fields: oldPath, newPath";
         let from = field(&v, "oldPath", error)?;
         let to = field(&v, "newPath", error)?;
@@ -189,7 +200,7 @@ async fn remove(
     Json(v): Json<Value>,
 ) -> Reply {
     let path = field(&v, "path", "Missing required field: path")?.to_owned();
-    in_project(s, project, path.clone(), move |root, _| {
+    mutate(s, project, path.clone(), move |root, _| {
         root.remove(&path)?;
         Ok(api::ok(json!({"deleted":path})))
     })
@@ -213,7 +224,7 @@ async fn transfer(s: Server, project: String, v: Value, moving: bool) -> Reply {
     let error = "Missing required fields: source, destination";
     let from = field(&v, "source", error)?.to_owned();
     let to = field(&v, "destination", error)?.to_owned();
-    in_project(s, project, from.clone(), move |root, _| {
+    mutate(s, project, from.clone(), move |root, _| {
         let action = if moving {
             root.rename(&from, &to)?;
             "moved"
