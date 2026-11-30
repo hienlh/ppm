@@ -129,11 +129,11 @@ export function registerProjectEditCommands(projects: Command): void {
       const { setNestedValue } = await import("../utils/config-key-path.ts");
       if (!/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)*$/.test(key)) fail(`"${key}" is not a settings key`);
       // Advisory, like `ai set providers.*.permission_mode`: the mode every new chat of a project
-      // starts in is the user's choice (Project menu → New chat mode).
+      // starts in is the user's choice (Project menu → Permissions).
       const { PROJECT_DEFAULT_MODE_KEY } = await import("../../shared/chat-permission-mode.ts");
       if (key === PROJECT_DEFAULT_MODE_KEY) {
         const { aiChatRefusal } = await import("../utils/ai-chat-refusal.ts");
-        const refusal = aiChatRefusal(`"${key}"`, "the project's menu → New chat mode");
+        const refusal = aiChatRefusal(`"${key}"`, "the project's menu → Permissions");
         if (refusal) fail(refusal);
       }
       const patch: Record<string, unknown> = {};

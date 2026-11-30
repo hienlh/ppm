@@ -1,7 +1,7 @@
 /**
  * What a project says about its own approvals, in its settings JSON (`projects.settings`): how
  * strict Smart's judge is there, and what counts as production there. Read by the server's approval
- * pipeline and edited in the project's New chat mode dialog.
+ * pipeline and edited in the project's Permissions dialog.
  *
  * Strictness tunes only the judge's in-between calls; no level relaxes a hard limit.
  */

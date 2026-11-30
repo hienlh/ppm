@@ -27,7 +27,7 @@ export const PROJECT_BYPASS_APPROVAL_KEY = "bypassApproval";
 export const CHAT_MODE_LABELS: Record<ChatPermissionMode, string> = {
   plan: "Plan mode",
   default: "Ask before edits",
-  acceptEdits: "Edit automatically",
+  acceptEdits: "Smart",
   bypassPermissions: "Bypass permissions",
 };
 

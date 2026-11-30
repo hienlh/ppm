@@ -17,7 +17,7 @@ import type { SettingEntry, WriteCall } from "./settings-catalog-types.ts";
 const BOOL = { type: "boolean" } as const;
 const EFFORT = { type: "enum", values: ASSISTANT_EFFORTS } as const;
 const MODE_LABELS = {
-  default: "Ask before risky tools", acceptEdits: "Accept edits", plan: "Plan first", bypassPermissions: "Bypass permissions — every tool runs unasked",
+  default: "Ask before risky tools", acceptEdits: "Smart", plan: "Plan first", bypassPermissions: "Bypass permissions — every tool runs unasked",
 } as const;
 const providerName = (id: string) => (id === "codex" ? "Codex" : id === "claude" ? "Claude" : id);
 

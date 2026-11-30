@@ -115,14 +115,14 @@ try {
   await page.locator('button[title="Switch project"]:visible').first().click();
   await page.locator(`text=${project.replace(/\\/g, "\\\\")}`).first().waitFor({ timeout: 10000 }).catch(() => {});
   await page.getByText(NAME, { exact: true }).last().click({ button: "right" });
-  await page.getByRole("menuitem", { name: /New Chat Mode/ }).click();
+  await page.getByRole("menuitem", { name: /Permissions/ }).click();
   const dialog = page.locator("[data-project-chat-mode]");
   await dialog.waitFor({ timeout: 10000 });
   // Bypass first, to show its warning; then the mode this project keeps.
   await dialog.getByRole("radio", { name: /^Bypass permissions/ }).click();
   await page.waitForTimeout(300);
   await shot(page, "desktop-1440-project-chat-mode");
-  await dialog.getByRole("radio", { name: /^Edit automatically/ }).click();
+  await dialog.getByRole("radio", { name: /^Smart/ }).click();
   await page.getByRole("button", { name: "Save" }).click();
   await until("project default saved", async () => (await api(`/api/projects/${NAME}/settings`)).data?.defaultPermissionMode === "acceptEdits");
   const prepared = (await api(`/api/project/${NAME}/chat/prepare`, { method: "POST", body: JSON.stringify({ skipPick: true }) })).data;
@@ -166,8 +166,8 @@ try {
   await until("every mode card answered", async () => (await toolCards.count()) === 3 && /you allowed it/.test(await toolCards.first().innerText()));
   const text = async (i) => (await toolCards.nth(i).innerText()).replace(/\s+/g, " ");
   assert.match(await text(0), /Changed chat mode.*Fix the build.*Plan → Bypass.*you allowed it/);
-  assert.match(await text(1), /Changed chat mode.*Write the docs.*Auto-edit → Bypass.*Bypass allowed for this project/);
-  assert.match(await text(2), /Changed chat mode.*Fix the build.*Bypass → Auto-edit/);
+  assert.match(await text(1), /Changed chat mode.*Write the docs.*Smart → Bypass.*Bypass allowed for this project/);
+  assert.match(await text(2), /Changed chat mode.*Fix the build.*Bypass → Smart/);
   assert.equal(await page.locator('[data-collab-approval="mode"]').count(), 0, "only the first Bypass asked");
   const real = (await api("/__cards-test/real")).answers;
   await writeFile(join(artifacts, "real-answers.json"), JSON.stringify(real, null, 2));
@@ -192,10 +192,10 @@ try {
   await row.waitFor({ timeout: 10000 });
   await row.dispatchEvent("touchstart");
   await mobile.waitForTimeout(600);
-  await mobile.getByText("New Chat Mode…").click();
+  await mobile.getByText("Permissions…").click();
   const sheet = mobile.locator("[data-project-chat-mode]");
   await sheet.waitFor({ timeout: 10000 });
-  assert.equal(await sheet.getByRole("radio", { name: /^Edit automatically/ }).getAttribute("aria-checked"), "true", "the saved mode is ticked");
+  assert.equal(await sheet.getByRole("radio", { name: /^Smart/ }).getAttribute("aria-checked"), "true", "the saved mode is ticked");
   const approval = mobile.locator("[data-project-bypass-approval]");
   await approval.waitFor({ timeout: 10000 });
   await approval.scrollIntoViewIfNeeded();

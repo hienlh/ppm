@@ -363,7 +363,7 @@ export const ProjectSwitcher = memo(function ProjectSwitcher() {
                         </ContextMenuItem>
                       )}
                       <ContextMenuItem onClick={() => setChatModeTarget(p.name)}>
-                        <ShieldCheck className="size-3.5 mr-2" /> New Chat Mode…
+                        <ShieldCheck className="size-3.5 mr-2" /> Permissions…
                       </ContextMenuItem>
                       <ContextMenuItem onClick={() => void copyToClipboard(p.path)}>
                         <Copy className="size-3.5 mr-2" /> Copy Path

@@ -42,7 +42,7 @@ describe("ModeSelector, allowedModeIds", () => {
     try {
       const labels = optionLabels(view.container).join(" | ");
       expect(labels).toContain("Ask before edits");
-      expect(labels).toContain("Edit automatically");
+      expect(labels).toContain("Smart");
       expect(labels).toContain("Plan mode");
       expect(labels).toContain("Bypass permissions");
     } finally {
@@ -65,7 +65,7 @@ describe("ModeSelector, allowedModeIds", () => {
       expect(options).toHaveLength(2);
       const labels = options.map((el) => el.textContent ?? "").join(" | ");
       expect(labels).toContain("Ask before edits");
-      expect(labels).toContain("Edit automatically");
+      expect(labels).toContain("Smart");
       expect(labels).not.toContain("Plan mode");
       expect(labels).not.toContain("Bypass permissions");
     } finally {

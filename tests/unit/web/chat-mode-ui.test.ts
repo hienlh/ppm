@@ -37,7 +37,7 @@ describe("session_set_mode's card", () => {
     expect(ppmToolSummary(TOOL, { session_id: "s-1", mode: "plan" }, { output: blocks(same), isError: false }))
       .toMatchObject({ label: "Chat mode unchanged", detail: "Fix · already Plan" });
     expect(ppmToolSummary(TOOL, { session_id: "s-1", mode: "acceptEdits" }, { output: "Only PPM Assistant and a project's manager chat…", isError: true }))
-      .toMatchObject({ label: "Change chat mode", detail: "→ Auto-edit" });
+      .toMatchObject({ label: "Change chat mode", detail: "→ Smart" });
   });
 });
 

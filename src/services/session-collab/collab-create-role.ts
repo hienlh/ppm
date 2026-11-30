@@ -150,7 +150,7 @@ export function saveRoleRules(env: CollabEnv, role: RolePlan, childId: string): 
 
 const PROVIDER_LABELS: Record<string, string> = { claude: "Claude", codex: "Codex" };
 const MODE_LABELS: Record<string, string> = {
-  plan: "Plan", default: "Ask", acceptEdits: "Accept edits", bypassPermissions: "Bypass permissions",
+  plan: "Plan", default: "Ask", acceptEdits: "Smart", bypassPermissions: "Bypass permissions",
 };
 
 /** Tells the user, after the fact, that an AI made this agent: the note card in PPM and on Telegram. */

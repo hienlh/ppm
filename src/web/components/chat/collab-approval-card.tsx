@@ -22,7 +22,7 @@ import type { CardRememberOffer } from "../../../shared/remembered-approvals";
 const MODE_LABELS: Record<string, string> = {
   plan: "Plan",
   default: "Ask",
-  acceptEdits: "Accept edits",
+  acceptEdits: "Smart",
   bypassPermissions: "Bypass permissions",
 };
 const modeLabel = (mode: string) => MODE_LABELS[mode] ?? mode;

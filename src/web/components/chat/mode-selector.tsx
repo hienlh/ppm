@@ -1,9 +1,9 @@
 import { useRef, useEffect, useCallback, type KeyboardEvent } from "react";
-import { Hand, Code, ClipboardList, ShieldOff, Check } from "@/lib/icons";
+import { Hand, Sparkles, ClipboardList, ShieldOff, Check } from "@/lib/icons";
 
 const MODES = [
   { id: "default", label: "Ask before edits", short: "Ask", icon: Hand, description: "Claude will ask for approval before making each edit" },
-  { id: "acceptEdits", label: "Edit automatically", short: "Auto-edit", icon: Code, description: "Claude will edit files without asking first" },
+  { id: "acceptEdits", label: "Smart", short: "Smart", icon: Sparkles, description: "Edits automatically: reads and edits in the project run, a small AI decides the rest, and messages, production, deletes, money and secrets always ask" },
   { id: "plan", label: "Plan mode", short: "Plan", icon: ClipboardList, description: "Claude will present a plan before editing" },
   { id: "bypassPermissions", label: "Bypass permissions", short: "Bypass", icon: ShieldOff, description: "Claude will not ask before running commands" },
 ] as const;

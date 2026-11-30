@@ -1327,7 +1327,7 @@ The rules live in `src/shared/chat-permission-mode.ts`; the server side in `src/
 
 **The mode a chat with none of its own runs in**: the mode it was given, else its project's mode
 for new chats, else the provider's configured default, else bypass. The project's mode is the
-`defaultPermissionMode` key of the project's settings JSON (Project menu → New chat mode,
+`defaultPermissionMode` key of the project's settings JSON (Project menu → Permissions,
 `project-chat-mode-dialog.tsx`; `ppm projects settings set <p> defaultPermissionMode <mode|null>`,
 refused from an AI chat's shell; the `PATCH /api/projects/:name/settings` route takes only a mode or
 `null`). Unset keeps today's behaviour. It is read by `chat.service.ts` before a turn,
@@ -1357,7 +1357,7 @@ reaches Telegram the way that chat's cards do, is answered once, and neither Ful
 rule answers it. **Bypass is asked once per project**: allowing a card that moves a chat to Bypass records
 `bypassApproval: { at }` in the project's settings (`recordProjectBypassApproval`; the settings route
 accepts only `null` for it, a revoke), and later raises to Bypass in that project ask nothing
-(`allowedBy: "project"`); a project whose new chats start in Bypass counts as allowed. The New chat mode
+(`allowedBy: "project"`); a project whose new chats start in Bypass counts as allowed. The Permissions
 dialog shows the approval with Revoke. Every other raise asks each time. A raise is refused when nobody can be asked (an unattended turn, no PPM running), and
 when the chat moved to another mode while the card was open. PPM Assistant chats and chats an extension
 bound with a tool policy are refused: their policy decides the mode. The tool is behind the

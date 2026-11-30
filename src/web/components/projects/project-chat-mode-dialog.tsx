@@ -1,5 +1,5 @@
 /**
- * Project menu → New chat mode: the permission mode every new chat of one project starts in
+ * Project menu → Permissions: the permission mode every new chat of one project starts in
  * (`defaultPermissionMode` in the project's settings). "Provider's default" keeps today's
  * behaviour. Existing chats keep their own mode; a chat another chat creates follows the rule in
  * `childPermissionMode` (`src/shared/chat-permission-mode.ts`). When the user once allowed a chat
@@ -23,6 +23,10 @@ import {
   CHAT_MODE_LABELS, CHAT_PERMISSION_MODES, PROJECT_BYPASS_APPROVAL_KEY, PROJECT_DEFAULT_MODE_KEY, isChatPermissionMode,
   projectBypassApprovalOf, projectDefaultModeOf, type ChatPermissionMode,
 } from "../../../shared/chat-permission-mode";
+import {
+  PROJECT_PROD_HOSTS_KEY, PROJECT_PROD_KEYWORDS_KEY, PROJECT_STRICTNESS_KEY, projectApprovalSettingsOf,
+} from "../../../shared/project-approval-settings";
+import { ProjectApprovalFields, splitMarkers, type ApprovalFieldsValue } from "./project-approval-fields";
 
 const DESCRIPTIONS: Record<ChatPermissionMode, string> = {
   plan: "Plans first; makes no changes until you approve the plan.",
@@ -66,6 +70,8 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
   const [choice, setChoice] = useState<Choice>(null);
   const [providerDefault, setProviderDefault] = useState<string | null>(null);
   const [bypassAllowedAt, setBypassAllowedAt] = useState<string | null>(null);
+  const [fields, setFields] = useState<ApprovalFieldsValue>({ strictness: "balanced", keywords: "", hosts: "" });
+  const [savedFields, setSavedFields] = useState<ApprovalFieldsValue>({ strictness: "balanced", keywords: "", hosts: "" });
   const [revoking, setRevoking] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -85,6 +91,10 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
       setSaved(current);
       setChoice(current);
       setBypassAllowedAt(projectBypassApprovalOf(settings));
+      const approval = projectApprovalSettingsOf(settings);
+      const loaded = { strictness: approval.strictness, keywords: approval.productionKeywords.join(", "), hosts: approval.productionHosts.join(", ") };
+      setFields(loaded);
+      setSavedFields(loaded);
       const mode = ai?.providers?.[ai.default_provider]?.permission_mode;
       setProviderDefault(isChatPermissionMode(mode) ? mode : null);
     }).catch((e: unknown) => {
@@ -98,10 +108,13 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
     setSaving(true);
     setError(null);
     try {
-      await api.patch(`/api/projects/${encodeURIComponent(projectName)}/settings`, { [PROJECT_DEFAULT_MODE_KEY]: choice });
-      toast.success(choice
-        ? `New chats in ${projectName} start in ${CHAT_MODE_LABELS[choice]}`
-        : `New chats in ${projectName} start in the provider's default mode`);
+      await api.patch(`/api/projects/${encodeURIComponent(projectName)}/settings`, {
+        [PROJECT_DEFAULT_MODE_KEY]: choice,
+        [PROJECT_STRICTNESS_KEY]: fields.strictness,
+        [PROJECT_PROD_KEYWORDS_KEY]: splitMarkers(fields.keywords),
+        [PROJECT_PROD_HOSTS_KEY]: splitMarkers(fields.hosts),
+      });
+      toast.success(`Saved permissions for ${projectName}`);
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -125,10 +138,12 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
     }
   };
 
-  const title = "New chat mode";
-  const description = projectName ? `The permission mode new chats in ${projectName} start in. Chats that already exist keep theirs.` : "";
+  const title = "Project permissions";
+  const description = projectName ? `How chats in ${projectName} ask you. Chats that already exist keep their own mode.` : "";
+  const changed = choice !== saved || JSON.stringify(fields) !== JSON.stringify(savedFields);
   const body = (
-    <div className="flex flex-col gap-1.5" role="radiogroup" aria-label={title} data-project-chat-mode="">
+    <div className="flex flex-col gap-1.5" role="radiogroup" aria-label="New chats start in" data-project-chat-mode="">
+      <span className="text-[13px] font-medium text-text">New chats start in</span>
       <ModeOption
         selected={choice === null}
         onSelect={() => setChoice(null)}
@@ -161,13 +176,16 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
           </Button>
         </div>
       )}
+      <div className="mt-2 border-t border-border pt-3">
+        <ProjectApprovalFields value={fields} onChange={setFields} />
+      </div>
       {error && <p className="text-xs text-error">{error}</p>}
     </div>
   );
   const buttons = (
     <>
       <Button variant="ghost" className={TEXT_BUTTON} onClick={onClose} disabled={saving}>Cancel</Button>
-      <Button className={TEXT_BUTTON} onClick={() => void save()} disabled={saving || loading || choice === saved}>
+      <Button className={TEXT_BUTTON} onClick={() => void save()} disabled={saving || loading || !changed}>
         {saving ? "Saving…" : "Save"}
       </Button>
     </>

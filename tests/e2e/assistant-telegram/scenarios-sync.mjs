@@ -191,7 +191,7 @@ export async function s4(ctx, dev, chat, sessionId) {
   const target = await until("new chat ran", () => fx.turnOf(`s4-target-${dev.name}`));
   assert.equal(target.sessionId, started.sessionId);
   assert.equal(target.assistant, false, "an ordinary chat, not an Assistant session");
-  const LABEL_START = { default: "Ask", acceptEdits: "Accept edits", bypassPermissions: "Bypass permissions", plan: "Plan" };
+  const LABEL_START = { default: "Ask", acceptEdits: "Smart", bypassPermissions: "Bypass permissions", plan: "Plan" };
   assert.ok(mode.startsWith(LABEL_START[target.mode] ?? "?"), `its first turn ran in the mode the card named (${target.mode} vs "${mode}")`);
   const listed = (await fx.api("/api/project/alpha/chat/sessions")).data.sessions.map((s) => s.id);
   assert.ok(listed.includes(started.sessionId), "the new chat is one of alpha's");

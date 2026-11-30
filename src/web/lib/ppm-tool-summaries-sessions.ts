@@ -188,7 +188,7 @@ function openFileBrowser(ctx: PpmToolContext): PpmToolSummary {
   return { label: labelFor(ctx, "Open file browser", "Opened file browser"), detail: shown && oneLine(shown, 80) };
 }
 
-const MODE_NAMES: Record<string, string> = { plan: "Plan", default: "Ask", acceptEdits: "Auto-edit", bypassPermissions: "Bypass" };
+const MODE_NAMES: Record<string, string> = { plan: "Plan", default: "Ask", acceptEdits: "Smart", bypassPermissions: "Bypass" };
 const modeName = (mode: string | undefined): string | undefined => (mode ? MODE_NAMES[mode] ?? mode : undefined);
 
 /**

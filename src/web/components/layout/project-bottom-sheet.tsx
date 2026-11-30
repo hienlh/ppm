@@ -175,7 +175,7 @@ export function ProjectBottomSheet({ isOpen, onClose }: ProjectBottomSheetProps)
       },
     }] : []),
     {
-      label: "New Chat Mode…",
+      label: "Permissions…",
       icon: ShieldCheck,
       onClick: () => {
         setChatModeTarget(actionTarget);

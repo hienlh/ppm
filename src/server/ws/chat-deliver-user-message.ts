@@ -13,7 +13,7 @@ import { projectDefaultModeForSession } from "../../services/chat-mode/project-c
  * subprocess is running takes a new message in the mode that subprocess started in, whatever
  * the message asks for. Otherwise a new turn starts in the chat's saved mode, else the mode it
  * last ran in during this server's life, else its project's default for new chats (Project menu →
- * New chat mode), else the provider's configured default.
+ * Permissions), else the provider's configured default.
  */
 
 /** A provider's configured default, as the provider itself falls back to it. */

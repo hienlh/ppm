@@ -536,7 +536,7 @@ class ChatService {
     // A mode stored for the session is what it runs under when the caller names none (the CLI,
     // a schedule, another session's message): a created session inherits its creator's this way.
     // An Assistant session always names one: its policy, not a stored mode, decides.
-    // With neither, its project's default for new chats (Project menu → New chat mode) comes before
+    // With neither, its project's default for new chats (Project menu → Permissions) comes before
     // the provider's own default, which the provider applies when this leaves the mode unset.
     if (!design.permissionMode) {
       const { getStoredPermissionModeAnyAlias } = await import("./db.service.ts");

@@ -55,7 +55,7 @@ export class UnknownProviderError extends Error {
 
 /**
  * Only provider selection, permissions and the default model/effort are retained; never api_key/api_key_env.
- * A project that sets a mode for its new chats (Project menu → New chat mode) sends it beside the
+ * A project that sets a mode for its new chats (Project menu → Permissions) sends it beside the
  * providers' own modes, which stay account-wide: the browser keeps those in a cache every project
  * reads. The new chat's first message carries the project's mode, so it is the one the chat keeps.
  */

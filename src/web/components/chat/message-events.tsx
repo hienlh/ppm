@@ -19,6 +19,7 @@ import { AsyncQuestionCard } from "./async-question-card";
 import { ASYNC_QUESTION_TOOL, type ChatQuestion } from "../../../shared/chat-questions";
 import { SessionRecoveredNotice, type SessionRecoveredEvent } from "./session-recovered-notice";
 import { AutoApprovedNotice } from "./auto-approved-notice";
+import { AiApprovedMark } from "./ai-approved-mark";
 import type { AutoApprovedEvent } from "../../../shared/remembered-approvals";
 
 /**
@@ -29,7 +30,7 @@ import type { AutoApprovedEvent } from "../../../shared/remembered-approvals";
 type EventGroup =
   | { kind: "text"; content: string }
   | { kind: "thinking"; content: string }
-  | { kind: "tool"; tool: ChatEvent; result?: ChatEvent; completed?: boolean }
+  | { kind: "tool"; tool: ChatEvent; result?: ChatEvent; completed?: boolean; aiApproved?: AutoApprovedEvent }
   | { kind: "notice"; event: SessionRecoveredEvent | AutoApprovedEvent };
 
 export function InterleavedEvents({ events, isStreaming, projectName, bashPartialOutput, voiceAnswer }: {
@@ -65,6 +66,16 @@ export function InterleavedEvents({ events, isStreaming, projectName, bashPartia
       const reason = (event as any).reason ?? "Auth failed";
       groups.push({ kind: "text", content: `\n\n> ↻ ${reason} — retrying with **${label}**...\n\n` });
       continue;
+    }
+    // Smart's judge let a call run: a mark on that call's card rather than a line of its own.
+    if (event.type === "auto_approved" && (event as AutoApprovedEvent).source === "judge") {
+      const approved = event as AutoApprovedEvent;
+      const card = [...groups].reverse().find((g): g is EventGroup & { kind: "tool" } =>
+        g.kind === "tool" && g.tool.type === "tool_use" && (g.tool as any).tool === approved.tool && !g.aiApproved);
+      if (card) {
+        card.aiApproved = approved;
+        continue;
+      }
     }
     if (event.type === "session_recovered" || event.type === "auto_approved") {
       if (textBuffer) { groups.push({ kind: "text", content: textBuffer }); textBuffer = ""; }
@@ -197,7 +208,10 @@ export function InterleavedEvents({ events, isStreaming, projectName, bashPartia
           const input = group.tool.input as { questions: ChatQuestion[] };
           return <AsyncQuestionCard key={group.tool.toolUseId} itemId={group.tool.toolUseId!} questions={input.questions} />;
         }
-        return <ToolCard key={`tool-${i}`} tool={group.tool} result={group.result} completed={group.completed} projectName={projectName} bashPartialOutput={bashPartialOutput} />;
+        const card = <ToolCard key={`tool-${i}`} tool={group.tool} result={group.result} completed={group.completed} projectName={projectName} bashPartialOutput={bashPartialOutput} />;
+        return group.aiApproved
+          ? <div key={`tool-${i}`}>{card}<AiApprovedMark event={group.aiApproved} /></div>
+          : card;
       })}
     </>
   );

@@ -51,7 +51,7 @@ export interface CollabEnv extends AssistantCollabHooks {
   storedPermissionMode(sessionId: string): string | null;
   providerDefaultPermissionMode(providerId: string): string | null;
   /**
-   * The mode the project starts its new chats in (Project menu → New chat mode), by the project's
+   * The mode the project starts its new chats in (Project menu → Permissions), by the project's
    * folder; null when it sets none. Optional: an environment without it has no project defaults.
    */
   projectDefaultPermissionMode?(projectPath: string): string | null;

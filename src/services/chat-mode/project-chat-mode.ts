@@ -5,7 +5,7 @@ import {
 } from "../../shared/chat-permission-mode.ts";
 
 /**
- * The mode a project starts its new chats in (Project menu → New chat mode), as the server reads
+ * The mode a project starts its new chats in (Project menu → Permissions), as the server reads
  * it: the `defaultPermissionMode` key of the project's settings JSON. Null when the project sets
  * none, when the path is not a registered project (the PPM Assistant's own work dir is not one),
  * and when the settings cannot be read — a failed read must never pick a mode.

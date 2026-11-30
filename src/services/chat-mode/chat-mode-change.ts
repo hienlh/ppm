@@ -14,7 +14,7 @@ import type { ApprovalSummary } from "../../shared/assistant-approval.ts";
  *   kind. Refused when nobody can be asked.
  * - Bypass is allowed once per project: the first card allowing a chat of the project into Bypass
  *   records it (`recordBypassAllowed`), and later raises to Bypass there ask nothing. A project whose
- *   new chats start in Bypass counts as allowed. Revoked in Project menu → New chat mode. Every other
+ *   new chats start in Bypass counts as allowed. Revoked in Project menu → Permissions. Every other
  *   raise asks each time.
  * - The PPM Assistant's own chats and chats an extension bound with a tool policy are refused:
  *   their mode is decided by their policy, not by a stored mode.
@@ -81,7 +81,7 @@ const ASKER: Record<ChatModeAskedBy, string> = {
 };
 /** What allowing a Bypass card also allows, stated on it. */
 const BYPASS_FOR_PROJECT = (project: string): string =>
-  `Chats in ${project} can be moved to Bypass without asking again. Revoke it in the project's menu → New chat mode.`;
+  `Chats in ${project} can be moved to Bypass without asking again. Revoke it in the project's menu → Permissions.`;
 const BYPASS_WARNING = "Bypass runs every tool without asking: whatever this chat does next will not ask you first.";
 const REASON_MAX = 500;
 
