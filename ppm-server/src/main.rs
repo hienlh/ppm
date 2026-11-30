@@ -1,3 +1,4 @@
+mod lsp;
 mod codex;
 mod chat;
 mod claude;
