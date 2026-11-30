@@ -1,0 +1,158 @@
+/**
+ * Column (Miller) view fetch state: one entry per breadcrumb ancestor, each cached and
+ * fetched independently so drilling one level deeper never re-fetches the columns already
+ * on screen. The deepest column always mirrors the window's own (already fetched, sorted,
+ * filtered) entries instead of fetching a second time.
+ *
+ * The reducer is a plain function — given the same paths/state it does the same thing —
+ * so "selecting a divergent branch truncates and aborts every column after it" is
+ * unit-testable without a DOM or a real network call. It does not call `.abort()` itself
+ * (that would be a side effect inside a reducer, and React may invoke a reducer more than
+ * once per dispatch under StrictMode); it only *identifies* which controllers went stale,
+ * and the hook's effect is the one thing that actually aborts them. The hook is likewise
+ * the only thing that calls `fsApi.browse`.
+ */
+
+import { useEffect, useReducer, useRef } from "react";
+import { fsApi, type FsEntry } from "@/lib/fs-api";
+
+export interface ColumnState {
+  path: string;
+  entries: FsEntry[];
+  loading: boolean;
+  error: string | null;
+  abort: AbortController;
+}
+
+interface ColumnsState {
+  columns: ColumnState[];
+  /** Controllers the last `sync` replaced or truncated; consumed once by an effect. */
+  staleControllers: AbortController[];
+}
+
+type ColumnsAction =
+  | { type: "sync"; paths: string[]; lastEntries: FsEntry[]; lastLoading: boolean; makeAbort(): AbortController }
+  | { type: "loaded"; path: string; entries: FsEntry[] }
+  | { type: "error"; path: string; message: string };
+
+export function reduceColumns(state: ColumnsState, action: ColumnsAction): ColumnsState {
+  switch (action.type) {
+    case "sync": {
+      const { paths, lastEntries, lastLoading, makeAbort } = action;
+      const lastIndex = paths.length - 1;
+      const next: ColumnState[] = paths.map((path, index) => {
+        const existing = state.columns[index];
+        const isLast = index === lastIndex;
+        if (existing && existing.path === path) {
+          // Unchanged column: keep its cache. The deepest column still mirrors the
+          // caller's live copy since sort/filter/hidden-toggle may have changed it.
+          return isLast ? { ...existing, entries: lastEntries, loading: lastLoading, error: null } : existing;
+        }
+        return isLast
+          ? { path, entries: lastEntries, loading: lastLoading, error: null, abort: makeAbort() }
+          : { path, entries: [], loading: true, error: null, abort: makeAbort() };
+      });
+      // Anything at an index whose path changed — including a truncated tail, where there
+      // is no replacement at all — had its own fetch in flight and must stop. Collected
+      // here, aborted by the hook's effect (this function stays a pure computation).
+      const staleControllers: AbortController[] = [];
+      for (let i = 0; i < state.columns.length; i++) {
+        const stale = state.columns[i]!;
+        const replacement = next[i];
+        if (!replacement || replacement.path !== stale.path) staleControllers.push(stale.abort);
+      }
+      return { columns: next, staleControllers };
+    }
+    case "loaded": {
+      return {
+        columns: state.columns.map((c) =>
+          c.path === action.path ? { ...c, entries: action.entries, loading: false, error: null } : c,
+        ),
+        staleControllers: [],
+      };
+    }
+    case "error": {
+      return {
+        columns: state.columns.map((c) =>
+          c.path === action.path ? { ...c, loading: false, error: action.message } : c,
+        ),
+        staleControllers: [],
+      };
+    }
+  }
+}
+
+export interface UseColumnViewState {
+  columns: ColumnState[];
+}
+
+/**
+ * Ties the reducer to real fetches. `paths` is the breadcrumb chain (root … current); the
+ * last path's entries always come from `lastEntries`/`lastLoading`, already owned by the
+ * window's own navigation hook.
+ */
+export function useColumnViewState(
+  paths: string[],
+  lastEntries: FsEntry[],
+  lastLoading: boolean,
+): UseColumnViewState {
+  const [state, dispatch] = useReducer(reduceColumns, { columns: [], staleControllers: [] });
+  // Keyed by controller identity, not path: re-entering a path whose earlier attempt was
+  // aborted (drill A -> B -> back to A before B's abort settles) gets a *fresh* controller
+  // from the reducer, so it must not be blocked by the guard entry the stale attempt left
+  // behind — a path-keyed Set left that fresh column stuck on "Loading…" forever.
+  const fetching = useRef(new Set<AbortController>());
+
+  // A literal NUL separator (never a legal path character on any OS PPM targets) so two
+  // paths whose own text happens to contain a space still produce distinct keys.
+  const pathsKey = paths.join("\u0000");
+  useEffect(() => {
+    dispatch({ type: "sync", paths, lastEntries, lastLoading, makeAbort: () => new AbortController() });
+    // `pathsKey` is the real dependency for `paths`; `lastEntries`/`lastLoading` are objects
+    // that change on every fetch tick, which is exactly when this should re-run too.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pathsKey, lastEntries, lastLoading]);
+
+  // The one place that actually aborts a stale fetch — the reducer only identified it.
+  useEffect(() => {
+    for (const controller of state.staleControllers) controller.abort();
+  }, [state.staleControllers]);
+
+  // Whatever is still live when this view unmounts (switched to List/Icons, window closed)
+  // must stop fetching too; nothing else ever aborts a column that simply falls out of view.
+  const columnsRef = useRef(state.columns);
+  columnsRef.current = state.columns;
+  useEffect(() => {
+    return () => {
+      for (const column of columnsRef.current) column.abort.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    const lastIndex = state.columns.length - 1;
+    state.columns.forEach((column, index) => {
+      // The deepest column is never fetched here — it mirrors the window's own listing.
+      if (index === lastIndex) return;
+      if (!column.loading || fetching.current.has(column.abort)) return;
+      fetching.current.add(column.abort);
+      fsApi
+        .browse(column.path, { signal: column.abort.signal })
+        .then((result) => {
+          fetching.current.delete(column.abort);
+          if (column.abort.signal.aborted) return;
+          dispatch({ type: "loaded", path: column.path, entries: result.entries });
+        })
+        .catch((e: unknown) => {
+          fetching.current.delete(column.abort);
+          if (column.abort.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
+          dispatch({
+            type: "error",
+            path: column.path,
+            message: e instanceof Error ? e.message : "Failed to read directory",
+          });
+        });
+    });
+  }, [state.columns]);
+
+  return { columns: state.columns };
+}

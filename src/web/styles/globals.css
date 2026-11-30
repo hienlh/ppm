@@ -1,0 +1,725 @@
+@import "tailwindcss";
+@import "../components/os-explorer/skins/skins.css";
+
+/* Only apply hover-dependent styles when device has real pointer (mouse/trackpad) */
+@custom-variant can-hover (@media (hover: hover) and (pointer: fine));
+
+/*
+ * Theme engine (Phase 0). Utilities map to runtime CSS vars set by
+ * src/web/theme/apply-theme.ts, so switching themes needs no rebuild.
+ * `@theme inline` keeps the var reference (not the value) in each utility.
+ *
+ * Brand blue lives in `primary` (--color-primary → --accent). shadcn's
+ * `accent` is intentionally a hover *surface* (→ --panel-2), not the brand
+ * color, so shadcn New York components keep their subtle hover states.
+ */
+@theme inline {
+  /* semantic tokens (new contract) */
+  --color-bg: var(--bg-solid);
+  --color-rail: var(--rail);
+  --color-panel: var(--panel);
+  --color-panel-2: var(--panel-2);
+  --color-border: var(--border);
+  --color-border-soft: var(--border-soft);
+  --color-text: var(--text);
+  --color-text-2: var(--text-2);
+  --color-text-3: var(--text-3);
+  /* A de-emphasised name (the explorer's gitignored rows). Halfway between
+     text-2 and text-3 as a *colour*, never an opacity: a fade toward the
+     background is not symmetric between light and dark — at 40% it put a
+     gitignored file name at 1.72:1 against the panel on the light themes and
+     2.07:1 on the dark ones. This mix measures 3.59–5.21:1 across all six.
+     See tests/unit/web/explorer-ignored-contrast.test.ts. */
+  --color-text-dim: color-mix(in srgb, var(--text-2) 50%, var(--text-3));
+  /*
+   * Amber and red as TEXT on their own pale tint (the set of decisions: a chosen tab, a badge,
+   * a button): the hue pulled toward the theme's text so it reads at 4.5:1 or better in every
+   * built-in theme, light or dark. Raw --warning on a light theme is about 2.5:1.
+   * tests/unit/web/decision-set-colour-contrast.test.ts measures both.
+   */
+  --color-warning-ink: color-mix(in srgb, var(--warning) 50%, var(--text));
+  --color-error-ink: color-mix(in srgb, var(--error) 60%, var(--text));
+  /* Row hover and meter tracks. `bg-surface-hover` was written against a token
+     that only ever existed in the webview panels, so Tailwind emitted NO rule
+     for it and every use was a silent no-op — 21 of them in the System Monitor
+     alone: no hover feedback on any Processes/Services/Apps row, and the memory
+     composition bar, the partition bars, the sidebar sparkline tracks and the
+     per-core strip all drew their track at rgba(0,0,0,0), i.e. invisible.
+     Derived from `--text` rather than from a panel colour, exactly as
+     packages/ext-git-graph/src/webview-shell.ts does it: some themes give
+     `--panel` and `--panel-2` the same value, and a hover mapped from either
+     would be invisible in precisely those themes. */
+  --color-surface-hover: color-mix(in srgb, var(--text) 8%, transparent);
+  --color-accent-2: var(--accent-2);
+  --color-accent-wash: var(--accent-wash);
+  --color-accent-wash-border: var(--accent-wash-border);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-error: var(--error);
+  --color-info: var(--info);
+
+  /* shadcn + legacy aliases (kept; Phase 1 migrates PPM callers off these) */
+  --color-background: var(--bg-solid);
+  --color-foreground: var(--text);
+  --color-surface: var(--panel);
+  --color-surface-elevated: var(--panel-2);
+  --color-card: var(--panel);
+  --color-card-foreground: var(--text);
+  --color-popover: var(--panel-2);
+  --color-popover-foreground: var(--text);
+  --color-primary: var(--accent);
+  --color-primary-foreground: var(--accent-fg);
+  --color-secondary: var(--panel-2);
+  --color-secondary-foreground: var(--text);
+  --color-muted: var(--panel);
+  --color-muted-foreground: var(--text-2);
+  --color-accent: var(--panel-2);
+  --color-accent-foreground: var(--text);
+  --color-destructive: var(--error);
+  --color-destructive-foreground: var(--accent-fg);
+  --color-input: var(--border);
+  --color-ring: var(--accent);
+  --color-diff-added: color-mix(in srgb, var(--success) 16%, transparent);
+  --color-diff-removed: color-mix(in srgb, var(--error) 16%, transparent);
+  /* Stronger shade for the exact chars that changed within a line (Monaco-style) */
+  --color-diff-added-word: color-mix(in srgb, var(--success) 40%, transparent);
+  --color-diff-removed-word: color-mix(in srgb, var(--error) 40%, transparent);
+  --color-text-primary: var(--text);
+  --color-text-secondary: var(--text-2);
+  --color-text-subtle: var(--text-3);
+
+  /* Geist and Monaspace are bundled (see main.tsx); everything after them is
+     for the case where a face fails to load. system-ui before the named
+     families because it asks the desktop what it uses, and a bare sans-serif
+     last because fontconfig can answer that with a *serif*. */
+  --font-sans: "Geist Variable", "Geist", system-ui, -apple-system,
+    BlinkMacSystemFont, "Segoe UI", "Inter", "Noto Sans", Cantarell,
+    "Helvetica Neue", Arial, sans-serif;
+  /* The same code font as the editor, so a fenced block in a chat message and
+     the file it came from are set in one typeface. */
+  --font-mono: "Monaspace Argon", "Monaspace Argon Var", ui-monospace,
+    "SF Mono", "Cascadia Code", "Noto Sans Mono", "DejaVu Sans Mono", Consolas,
+    monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+}
+
+/*
+ * Default token values (Aurora Dark). Present before JS runs so the first
+ * paint is correct; apply-theme overrides these on <html> at runtime.
+ * Surfaces stay opaque here for the same reason they are in the theme itself:
+ * a translucent panel lets content bleed through dropdowns and sheets.
+ */
+:root {
+  --bg: radial-gradient(120% 120% at 0% 0%, #0e1626 0%, #0a0e17 55%, #080b12 100%);
+  --bg-solid: #0a0e17;
+  --rail: #141820;
+  --panel: #141820;
+  --panel-2: #141c2e;
+  --border: rgba(255, 255, 255, 0.12);
+  --border-soft: rgba(255, 255, 255, 0.06);
+  --text: #eaeefb;
+  --text-2: #9aa6c2;
+  --text-3: #64708c;
+  --accent: #5b8cff;
+  --accent-fg: #ffffff;
+  --accent-2: #a06bff;
+  --accent-wash: rgba(91, 140, 255, 0.14);
+  --accent-wash-border: rgba(91, 140, 255, 0.30);
+  --success: #34d399;
+  --warning: #fbbf24;
+  --error: #f87171;
+  --info: #38bdf8;
+  --shadow-panel: 0 30px 70px -24px rgba(0, 0, 0, 0.65);
+  --shadow-float: 0 8px 24px -10px rgba(0, 0, 0, 0.5);
+  --rad: 18px;
+  --rad-sm: 12px;
+  --blur: 16px;
+}
+
+/*
+ * Ambient image stage (chat Read-tool image results). The panel floats a tile on a
+ * blurred copy of the image itself, so its surfaces are translucent veils rather than
+ * theme tokens. Declared per mode because the veil must stay contrast-safe over both a
+ * bright poster and a dark screenshot. Dark lives in :root, matching the default above.
+ */
+:root {
+  --img-veil: linear-gradient(100deg, rgba(10, 16, 32, 0.6), rgba(10, 16, 32, 0.84));
+  --img-backdrop: blur(40px) saturate(1.6);
+  --img-plate: rgba(255, 255, 255, 0.06);
+  --img-plate-border: rgba(148, 178, 255, 0.22);
+  --img-plate-shadow: 0 2px 4px rgba(0, 0, 0, 0.3), 0 16px 34px -20px rgba(0, 0, 0, 0.7);
+  --img-ghost: rgba(255, 255, 255, 0.08);
+  --img-ghost-border: rgba(255, 255, 255, 0.14);
+  --img-ghost-hover: rgba(255, 255, 255, 0.14);
+  --img-ghost-hover-border: rgba(148, 178, 255, 0.35);
+  --img-meta-label: #8b97b4;
+  --img-checker: rgba(255, 255, 255, 0.04);
+  /* Own values rather than a surface token: on flat light themes panel and panel-2 are
+     both #ffffff, which would make the skeleton invisible on the card. */
+  --img-skeleton: rgba(255, 255, 255, 0.09);
+  --img-skeleton-sweep: rgba(255, 255, 255, 0.14);
+}
+
+html.light {
+  --img-veil: linear-gradient(100deg, rgba(255, 255, 255, 0.62), rgba(255, 255, 255, 0.84));
+  --img-backdrop: blur(40px) saturate(1.6) brightness(0.95);
+  --img-plate: rgba(255, 255, 255, 0.5);
+  --img-plate-border: rgba(255, 255, 255, 0.7);
+  --img-plate-shadow: 0 2px 4px rgba(15, 23, 42, 0.14), 0 16px 34px -20px rgba(15, 23, 42, 0.55);
+  --img-ghost: rgba(255, 255, 255, 0.7);
+  --img-ghost-border: rgba(255, 255, 255, 0.85);
+  --img-ghost-hover: rgba(255, 255, 255, 0.95);
+  --img-ghost-hover-border: #cbd5e1;
+  --img-meta-label: #7c8899;
+  --img-checker: rgba(15, 23, 42, 0.03);
+  --img-skeleton: rgba(15, 23, 42, 0.07);
+  --img-skeleton-sweep: rgba(255, 255, 255, 0.75);
+}
+
+/* Backing for image tiles that letterbox: shows the transparent area without reading
+   as an empty box. Padding keeps the artwork off the tile edge. */
+.img-checkerboard {
+  background-image:
+    linear-gradient(45deg, var(--img-checker) 25%, transparent 25%, transparent 75%, var(--img-checker) 75%),
+    linear-gradient(45deg, var(--img-checker) 25%, transparent 25%, transparent 75%, var(--img-checker) 75%);
+  background-size: 14px 14px;
+  background-position: 0 0, 7px 7px;
+  padding: 6px;
+}
+
+/* Skeleton that occupies the loaded box exactly, so the row never grows after paint. */
+.img-skeleton {
+  position: relative;
+  overflow: hidden;
+  background: var(--img-skeleton);
+}
+.img-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 20%, var(--img-skeleton-sweep) 50%, transparent 80%);
+  animation: img-skeleton-sweep 1.25s linear infinite;
+}
+@keyframes img-skeleton-sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .img-skeleton::after { animation: none; }
+}
+
+/* Smooth theme transitions (~250ms) */
+html {
+  transition: background-color 0.25s ease-out, color 0.25s ease-out;
+}
+
+/*
+ * Opaque popover surface. The popover token (--panel-2) is translucent on glass
+ * themes (Aurora), so menus read as see-through. Compositing the panel-2 tint
+ * over a solid --bg-solid base makes them fully opaque while keeping the
+ * elevated look (already solid on flat themes). Applied to shadcn menus by slot
+ * and to custom popovers via `.popover-solid`.
+ */
+[data-slot="dropdown-menu-content"],
+[data-slot="dropdown-menu-sub-content"],
+[data-slot="context-menu-content"],
+[data-slot="context-menu-sub-content"],
+[data-slot="select-content"],
+.popover-solid {
+  background-color: var(--bg-solid);
+  background-image: linear-gradient(var(--panel-2), var(--panel-2));
+}
+
+/*
+ * App backdrop. `--bg` is a gradient on glass themes (Aurora) and a solid on
+ * flat themes (Slate/Precision, where --bg == --bg-solid). Panels render as
+ * translucent glass on top, so this gradient shows through. Used on the root
+ * app + login containers instead of the opaque `bg-background` utility.
+ */
+.app-backdrop {
+  background: var(--bg);
+  transition: background 0.25s ease-out;
+}
+
+/* Geist Mono ligatures join operators (===, --, =>) into bar glyphs that
+   read as strikethrough. Disable for all monospace/code contexts. */
+pre,
+code,
+kbd,
+samp,
+.font-mono {
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+}
+
+/* Jump-target flash, set imperatively by jump-to-edit.ts and cleared after 1400ms.
+   Attribute-driven rather than React state so highlighting one card in a long
+   transcript does not re-render the rest. */
+[data-flash="card"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent),
+    0 0 22px -6px color-mix(in srgb, var(--accent) 50%, transparent);
+  transition: border-color 200ms ease-out, box-shadow 200ms ease-out;
+}
+
+[data-flash="edit"] {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  transition: background 200ms ease-out;
+}
+
+/* The browser draws a control's own parts (the clock in a time input, a date
+   picker, a select's arrow) from color-scheme, not from the theme tokens.
+   Unset, a dark theme got them in light-page black: the time inputs in
+   Settings → PPM Assistant showed a clock that could not be seen. */
+html.dark { color-scheme: dark; }
+html.light { color-scheme: light; }
+
+/* Scrollbar styling — thin & unobtrusive */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #525c6a;
+}
+
+/* Firefox thin scrollbar */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border) transparent;
+}
+
+/* Hide scrollbar completely */
+.scrollbar-none::-webkit-scrollbar { display: none; }
+.scrollbar-none { scrollbar-width: none; }
+
+/* Disable global focus ring — components handle their own focus styles */
+:focus-visible {
+  outline: none;
+}
+
+/* Prevent iOS Safari auto-zoom on focus (requires font-size >= 16px) */
+@media screen and (max-width: 767px) {
+  input, textarea, select {
+    font-size: 16px !important;
+  }
+}
+
+/*
+ * A toast's close button is 20px: on a phone it takes taps around it, a 44px target. The inset
+ * counts from inside its 1px border, so 13px each way makes 18 + 26.
+ */
+@media screen and (max-width: 767px) {
+  [data-sonner-toast] [data-close-button]::after {
+    content: "";
+    position: absolute;
+    inset: -13px;
+  }
+}
+
+/* Prevent overscroll bounce on iOS */
+html,
+body {
+  overscroll-behavior: none;
+}
+
+/* Mobile viewport: prevent body from exceeding visual viewport */
+html, body {
+  height: 100%;
+  height: 100dvh;
+}
+
+/* Diff viewer: background highlight instead of underline for changed chars */
+[class*="cm-changedText"] {
+  text-decoration: none !important;
+  text-decoration-line: none !important;
+  border-bottom: none !important;
+  outline: none !important;
+  background-image: none !important;
+}
+
+/* Markdown content styling */
+.markdown-content p {
+  margin: 0.25rem 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.markdown-content p:first-child { margin-top: 0; }
+.markdown-content p:last-child { margin-bottom: 0; }
+
+.markdown-content h1 { font-size: 1rem; font-weight: 700; margin: 0.75rem 0 0.25rem; }
+.markdown-content h2 { font-size: 0.875rem; font-weight: 700; margin: 0.5rem 0 0.25rem; }
+.markdown-content h3 { font-size: 0.875rem; font-weight: 600; margin: 0.5rem 0 0.125rem; }
+
+.markdown-content pre {
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-radius: 6px;
+  background: var(--color-background);
+  padding: 0.5rem 0.5rem 0.75rem;
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+  border: 1px solid var(--color-border);
+  margin: 0.5rem 0;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+  scrollbar-color: var(--color-border) transparent;
+}
+
+.markdown-content pre::-webkit-scrollbar {
+  height: 4px;
+}
+.markdown-content pre::-webkit-scrollbar-track {
+  background: transparent;
+}
+.markdown-content pre::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 9999px;
+}
+
+.markdown-content code {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+/* Shiki-highlighted code block (background comes from Shiki's inline style) */
+.shiki-block pre.shiki {
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-radius: 6px;
+  padding: 0.5rem 0.5rem 0.75rem;
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+  border: 1px solid var(--color-border);
+  margin: 0.5rem 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border) transparent;
+}
+.shiki-block pre.shiki code {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  background: transparent;
+}
+
+/* Override highlight.js background so pre's background takes precedence */
+.markdown-content pre code.hljs {
+  background: transparent;
+  padding: 0;
+}
+
+.markdown-content :not(pre) > code {
+  background: var(--color-background);
+  padding: 0.125rem 0.25rem;
+  border-radius: 4px;
+  border: 1px solid var(--color-border);
+}
+
+.markdown-content a {
+  color: var(--color-primary);
+  text-decoration: none;
+}
+.markdown-content a:hover { text-decoration: underline; }
+
+.markdown-content ul { list-style-type: disc; padding-left: 1rem; margin: 0.25rem 0; }
+.markdown-content ol { list-style-type: decimal; padding-left: 1rem; margin: 0.25rem 0; }
+.markdown-content li { margin: 0.125rem 0; }
+
+.markdown-content blockquote {
+  border-left: 2px solid var(--color-border);
+  padding-left: 0.75rem;
+  margin: 0.25rem 0;
+  color: var(--color-text-secondary);
+  font-style: italic;
+}
+
+.markdown-content table {
+  width: 100%;
+  font-size: 0.75rem;
+  border-collapse: collapse;
+  margin: 0.5rem 0;
+}
+.markdown-content th, .markdown-content td {
+  border: 1px solid var(--color-border);
+  padding: 0.25rem 0.5rem;
+  text-align: left;
+}
+.markdown-content th {
+  background: var(--color-background);
+  font-weight: 500;
+}
+
+.markdown-content hr {
+  border: none;
+  border-top: 1px solid var(--color-border);
+  margin: 0.5rem 0;
+}
+
+.markdown-content strong { font-weight: 600; }
+.markdown-content em { font-style: italic; }
+/* A PPM Assistant card's text sits in the secondary colour; what its writer marked bold is read first. */
+.card-markdown .markdown-content strong { color: var(--color-text-primary); }
+
+/* A spec document in the Spec pane (designs/spec-mode): Kiro's `# Title`, `## Section`,
+   `### Requirement N`, `#### Acceptance Criteria`, with EARS keywords bolded by `emphasizeEars`. */
+.spec-doc { font-size: 13px; line-height: 1.6; color: var(--text); }
+.spec-doc h1 { font-size: 15px; font-weight: 600; margin: 0 0 6px; }
+.spec-doc h2 {
+  font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .07em; color: var(--text-3);
+  margin: 20px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--border-soft);
+}
+.spec-doc h3 { font-size: 13.5px; font-weight: 600; margin: 18px 0 6px; }
+.spec-doc h4 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .07em; color: var(--text-3); margin: 12px 0 4px; }
+.spec-doc h2 + h3 { margin-top: 10px; }
+.spec-doc p { color: var(--text-2); margin: 4px 0; }
+.spec-doc p strong { color: var(--text); }
+.spec-doc ul, .spec-doc ol { padding-left: 1.75rem; }
+.spec-doc li { padding: 3px 8px 3px 2px; border-radius: 8px; }
+.spec-doc ol > li::marker { font-family: var(--font-mono); font-size: 11px; color: var(--text-3); }
+.spec-doc li strong { font-size: 11.5px; font-weight: 600; letter-spacing: .03em; color: var(--accent-2); }
+@media (hover: hover) { .spec-doc ol > li:hover { background: var(--color-surface-hover); } }
+
+/* Code block action buttons (copy/run) */
+.markdown-content pre .code-actions {
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.markdown-content pre:hover .code-actions,
+.markdown-content pre:focus-within .code-actions {
+  opacity: 1;
+}
+/* Always visible on touch devices */
+@media (hover: none) {
+  .markdown-content pre .code-actions { opacity: 1; }
+}
+
+/* Streaming cursor blink animation */
+@keyframes blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+.animate-blink {
+  animation: blink 0.8s ease-in-out infinite;
+}
+
+/* Streaming text fade-in — last element slides in as tokens arrive */
+@keyframes streamFadeIn {
+  from { opacity: 0.6; transform: translateY(2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.markdown-content.is-streaming > *:last-child {
+  animation: streamFadeIn 0.25s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .markdown-content.is-streaming > *:last-child { animation: none; }
+}
+
+/* Remote Desktop on a phone: a ring where a right click landed (long press, two-finger tap,
+ * Right click button). It sits inside the zoomed stage, so `--ring-scale` (1 / zoom) keeps it
+ * the same size on screen at any zoom. The element is removed after 450 ms, which is also what
+ * ends it when motion is reduced. */
+@keyframes remoteDesktopClickRing {
+  from { opacity: 1; transform: translate(-50%, -50%) scale(calc(var(--ring-scale, 1) * 0.5)); }
+  to { opacity: 0; transform: translate(-50%, -50%) scale(calc(var(--ring-scale, 1) * 1.15)); }
+}
+
+.remote-desktop-click-ring {
+  transform: translate(-50%, -50%) scale(var(--ring-scale, 1));
+  animation: remoteDesktopClickRing 0.45s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-desktop-click-ring { animation: none; }
+}
+
+/*
+ * Hover labels that stand in for a tooltip wait the same beat as the real one.
+ *
+ * These labels are toggled with `display`, which no transition can reach, so the wait is an
+ * animation instead: `both` holds the zero-opacity first frame through the delay, and the
+ * element going from `display: none` to shown is what starts it over each time. The delay
+ * matches TOOLTIP_DELAY_MS in components/ui/tooltip.tsx.
+ */
+@keyframes hoverLabelIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.hover-label-delayed {
+  animation: hoverLabelIn 0.12s ease-out 0.5s both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .hover-label-delayed { animation-duration: 0.01s; }
+}
+
+/*
+ * The chat footer's popovers and chips. A popover rises in over 160ms and leaves in 100ms, a
+ * drill-in view slides from the side it is entered from, and a chip that appears (the
+ * connection chip, Queue) fades in instead of popping. All of it stops under reduced motion.
+ */
+@keyframes footerPopIn {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+}
+@keyframes footerPopOut {
+  to { opacity: 0; transform: translateY(4px) scale(0.98); }
+}
+@keyframes footerFromRight {
+  from { opacity: 0; transform: translateX(14px); }
+}
+@keyframes footerFromLeft {
+  from { opacity: 0; transform: translateX(-14px); }
+}
+@keyframes footerFadeIn {
+  from { opacity: 0; transform: scale(0.94); }
+}
+.footer-pop-in { animation: footerPopIn 0.16s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.footer-pop-out { animation: footerPopOut 0.1s ease-in both; pointer-events: none; }
+.footer-from-right { animation: footerFromRight 0.18s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.footer-from-left { animation: footerFromLeft 0.18s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.footer-fade-in { animation: footerFadeIn 0.16s ease-out both; }
+@media (prefers-reduced-motion: reduce) {
+  .footer-pop-in, .footer-pop-out, .footer-from-right, .footer-from-left, .footer-fade-in { animation: none; }
+}
+
+/*
+ * The chat footer's left chips scroll sideways when they do not fit, and the side that still hides
+ * chips fades out over 24px — `useScrollEdgeFades` sets `data-fade-start`/`data-fade-end`. A mask,
+ * not a gradient painted on top, for the same reason as `.chat-scroll-fade` below: what lies behind
+ * the row is the conversation fading out, which no painted colour can match.
+ *
+ * The catch is that a mask cuts everything inside the element, and a chip's popover is inside it
+ * (it escapes the scroll clip only because its containing block is the context row). So the mask
+ * goes while a popover is open; the overflow still clips the chips, just without the fade. A
+ * phone's bottom sheet is portalled to the body and never needs this.
+ */
+@property --footer-fade-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --footer-fade-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
+.footer-chips {
+  --footer-fade-start: 0px;
+  --footer-fade-end: 0px;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--footer-fade-start), #000 calc(100% - var(--footer-fade-end)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--footer-fade-start), #000 calc(100% - var(--footer-fade-end)), transparent);
+  transition: --footer-fade-start 0.15s ease-out, --footer-fade-end 0.15s ease-out;
+}
+.footer-chips[data-fade-start] { --footer-fade-start: 24px; }
+.footer-chips[data-fade-end] { --footer-fade-end: 24px; }
+.footer-chips:has([data-footer-popover]) {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .footer-chips { transition: none; }
+}
+
+/*
+ * The conversation fades out inside the chat footer's own top padding rather than in a band of its
+ * own above it: the footer is pulled up over the list by that padding, and the list's last 12px
+ * (which lie behind it) fade to nothing just where the chips begin. A mask rather than a gradient
+ * painted on top: a painted fade has to match the background behind it, which differs per theme
+ * and per pane, while a mask works over any. The list's trailing padding is as tall as the fade,
+ * so the last message at rest stays solid. Only when the footer follows the list directly — a
+ * banner between them (a stopped turn, an MCP sign-in) gets the footer's ordinary padding back.
+ */
+.chat-scroll-fade {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 12px), transparent);
+}
+[data-chat-list] + [data-chat-footer] {
+  position: relative;
+  z-index: 20; /* above the scroll buttons (z-10), which its pickers and popovers cover */
+  margin-top: -12px;
+}
+[data-chat-list] + [data-chat-footer] > [data-chat-context-row] {
+  padding-top: 12px;
+}
+/* The scroll buttons sit above the footer's top padding, not inside the fade. */
+[data-chat-list]:has(+ [data-chat-footer]) [data-chat-scroll-nav] {
+  bottom: 24px;
+}
+
+/* Tab streaming indicator — 3 dots bouncing inside chat bubble icon (Messenger typing style) */
+@keyframes tabTypingBounce {
+  0%, 60%, 100% { transform: translateY(0); }
+  30% { transform: translateY(-1.5px); }
+}
+.tab-typing-dot {
+  animation: tabTypingBounce 1s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tab-typing-dot { animation: none; }
+}
+
+/*
+ * Inline suggestions in Monaspace Krypton — a different face at the same
+ * metrics, which is what says "this is not your code yet" without moving a
+ * character. Monaco has no `inlineSuggest.fontFamily` option (that is a VS Code
+ * setting), so this is the only lever, and it needs `!important`: Monaco's own
+ * `.monaco-editor .ghost-text-decoration` rule is the same specificity and its
+ * stylesheet is appended by the AMD loader *after* this bundle, so it would
+ * otherwise win on source order. Safe only because Monaspace's five families
+ * share one set of metrics — Monaco places every character at column times
+ * character width, and a family with a different advance would slide out of the
+ * grid it measured with.
+ */
+.monaco-editor .ghost-text-decoration,
+.monaco-editor .ghost-text-decoration-preview,
+.monaco-editor .suggest-preview-text .ghost-text {
+  font-family: "Monaspace Krypton", var(--font-mono) !important;
+}
+
+/*
+ * The lightbulb's menu measures its widest row and sets that as its width, with
+ * its 4px padding meant to sit outside it. Tailwind's `* { box-sizing:
+ * border-box }` puts the padding inside instead, so every menu came out 8px too
+ * narrow and its longest action ended in an ellipsis.
+ */
+.monaco-editor .action-widget {
+  box-sizing: content-box;
+}
+
+/*
+ * The lightbulb Monaco draws in the glyph margin when its line has no room for
+ * it. reserveLightbulbGutter() holds that margin at two lanes, and this moves the
+ * bulb from the left one to the middle of both — half its own width is half a
+ * lane. Only where the lanes are held: anywhere else the same shift would put
+ * the bulb over the line numbers, where a click on it selects the line.
+ */
+.monaco-editor.ppm-lightbulb-gutter .glyph-margin-widgets .cgmr[class*="codicon-gutter-lightbulb"] {
+  transform: translateX(50%);
+}
+
+/*
+ * The Query tab's editor (`sql-query-editor.tsx`). The statement Ctrl+Enter runs, once the script
+ * holds several, has its line numbers bold as DBGate draws them, with a bar beside them; a line an
+ * error of the last run points at is tinted until the next edit. The colour of a line number needs
+ * `!important` for the same reason as above: Monaco's `.line-numbers.active-line-number` is as
+ * specific and comes later.
+ */
+.monaco-editor .line-numbers.ppm-sql-current-statement {
+  font-weight: 700;
+  color: var(--text) !important;
+}
+.monaco-editor .ppm-sql-current-statement-bar {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.monaco-editor .ppm-sql-error-line {
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+}
+.monaco-editor .ppm-sql-error-bar {
+  box-shadow: inset 3px 0 0 var(--error);
+}
