@@ -4,11 +4,23 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
 pub fn routes() -> Router<Server> {
     Router::new().route("/api/project/{name}/chat/sessions", get(list).post(create))
+        .route("/api/project/{name}/chat/sessions/{id}/design", get(design))
+}
+async fn design(State(server): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
+    api::db(server, move |db| {
+        api::project_path(db, &name)?;
+        let slug: Option<String> = db.query_row(
+            "SELECT design_slug FROM session_designs WHERE session_id=?",
+            [id], |row| row.get(0),
+        ).optional()?;
+        Ok(api::ok(json!({"designSlug": slug})))
+    }).await
 }
 async fn create(
     State(s): State<Server>,

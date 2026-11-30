@@ -367,11 +367,6 @@
     "deferred": true
   },
   {
-    "route": "/api/project/{name}/chat/sessions/{id}/design",
-    "phase": 5,
-    "deferred": true
-  },
-  {
     "route": "/api/project/{name}/chat/sessions/{id}/file-changes/count",
     "phase": 5,
     "deferred": true

@@ -50,4 +50,19 @@ mkdirSync(join(dir,".claude"));
 writeFileSync(join(dir,".claude/settings.json"),JSON.stringify({env:{CLAUDE_CODE_EFFORT_LEVEL:"med"},maxEffortLevel:"low",modelSettings:{"claude-haiku-4-5":{maxEffortLevel:"high"}}}));
 await compare(effort+"?model=claude-haiku-4-5-20251001");
 await compare(effort+"?model=unmatched");
+const design="/api/project/fixture/chat/sessions/session-one/design";
+await compare(design);
+for (const [port,home,file] of listeners) {
+  const db=new Database(join(home,file));
+  try {
+    const table=port===8291?"session_designs":"session_metadata";
+    db.query(`INSERT INTO ${table}(session_id,design_slug) VALUES (?,?)`).run("session-one","workbench");
+  } finally { db.close(); }
+}
+await compare(design);
+for (const client of clients) {
+  const [status,body]=await client(design,"GET",undefined,true);
+  assert.equal(status,200);
+  assert.equal(body.data.designSlug,"workbench");
+}
 assert.deepEqual(failures,[]);
