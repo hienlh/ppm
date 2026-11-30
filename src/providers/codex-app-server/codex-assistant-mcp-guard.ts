@@ -45,6 +45,17 @@ interface ConfigReader {
 const SAFE_NAME = /^[A-Za-z0-9_-]+$/;
 
 /**
+ * The names of the user's own codex MCP servers, read from the config the app-server loaded; an
+ * empty list when it cannot be read. For an ordinary session, whose servers are set to ask (Smart
+ * approvals); the Assistant's stricter reading is below.
+ */
+export async function readCodexMcpServerNames(client: ConfigReader, cwd: string): Promise<string[]> {
+  const result = await client.request<{ config?: unknown }>("config/read", { cwd, includeLayers: false }, CONTROL_REQUEST_TIMEOUT_MS);
+  const raw = result?.config && typeof result.config === "object" ? (result.config as { mcp_servers?: unknown }).mcp_servers : undefined;
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? Object.keys(raw).filter((n) => SAFE_NAME.test(n)) : [];
+}
+
+/**
  * The user's codex MCP servers to switch off for an Assistant session. `ownServer` says whether
  * PPM will define its own `ppm_assistant` server, `sessionTools` whether it defines `ppm_sessions`;
  * `privateNames` are the servers of Settings → PPM Assistant. Throws

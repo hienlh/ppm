@@ -3,7 +3,7 @@ import { permissionModeToCodex } from "../../../src/providers/codex-app-server/c
 
 describe("permissionModeToCodex", () => {
   it("maps bypassPermissions → Full access", () => {
-    expect(permissionModeToCodex("bypassPermissions")).toEqual({ sandbox: "danger-full-access", approvalPolicy: "never" });
+    expect(permissionModeToCodex("bypassPermissions")).toEqual({ sandbox: "danger-full-access", approvalPolicy: "untrusted" });
   });
   it("maps acceptEdits → workspace-write + on-request", () => {
     expect(permissionModeToCodex("acceptEdits")).toEqual({ sandbox: "workspace-write", approvalPolicy: "on-request" });
@@ -15,7 +15,7 @@ describe("permissionModeToCodex", () => {
     expect(permissionModeToCodex("plan")).toEqual({ sandbox: "read-only", approvalPolicy: "never" });
   });
   it("falls back to bypassPermissions for unknown / undefined", () => {
-    expect(permissionModeToCodex("nonsense")).toEqual({ sandbox: "danger-full-access", approvalPolicy: "never" });
-    expect(permissionModeToCodex(undefined)).toEqual({ sandbox: "danger-full-access", approvalPolicy: "never" });
+    expect(permissionModeToCodex("nonsense")).toEqual({ sandbox: "danger-full-access", approvalPolicy: "untrusted" });
+    expect(permissionModeToCodex(undefined)).toEqual({ sandbox: "danger-full-access", approvalPolicy: "untrusted" });
   });
 });

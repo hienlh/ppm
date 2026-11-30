@@ -20,7 +20,13 @@ export function claudeSmartCall(tool: string, input: unknown, cwd?: string): Sma
   const args = isObj(input) ? input : {};
   if (SHELL_TOOLS.has(tool)) {
     const command = typeof args.command === "string" ? args.command : "";
-    return { kind: "shell", tool, command, ...(cwd ? { cwd } : {}) };
+    // Codex's command approvals carry the folder the command runs in.
+    const dir = cwd ?? (typeof args.cwd === "string" && args.cwd ? args.cwd : undefined);
+    return { kind: "shell", tool, command, ...(dir ? { cwd: dir } : {}) };
+  }
+  // Codex's file-change approvals name their files (`files`), or none in its current protocol.
+  if (tool === "Edit" && Array.isArray(args.files)) {
+    return { kind: "edit", tool, paths: args.files.filter((f): f is string => typeof f === "string") };
   }
   if (EDIT_TOOLS.has(tool)) {
     const path = typeof args.file_path === "string" ? args.file_path : typeof args.notebook_path === "string" ? args.notebook_path : "";

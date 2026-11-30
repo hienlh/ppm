@@ -19,6 +19,7 @@ const log = createLogger("smart-approval");
 const ALWAYS_THE_USERS = new Set(["AskUserQuestion", "ExitPlanMode"]);
 
 export interface SmartChat {
+  providerId?: string;
   projectPath?: string;
   projectName?: string;
   /** The mode the chat's running subprocess started in, else the one it will next run in. */
@@ -32,9 +33,12 @@ export function smartDecisionFor(
   if (ALWAYS_THE_USERS.has(tool) || opts.boundByExtension) return null;
   if (!chat.projectPath || isAssistantProject(chat.projectName)) return null;
   try {
-    if (getSessionDesignSlug(sessionId)) return null;
+    const mode = chat.liveMode ?? chat.permissionMode;
+    // A Design chat keeps its own policy, except in Bypass, where only the hard limits ask.
+    if (getSessionDesignSlug(sessionId) && mode !== "bypassPermissions") return null;
     const facts = smartFacts(claudeSmartCall(tool, input), smartContextFor(chat.projectPath));
-    return decideSmart(facts, chat.liveMode ?? chat.permissionMode);
+    // Codex brings every untrusted command and MCP call to PPM in Bypass; Claude only hard limits.
+    return decideSmart(facts, mode, { bypassAsksForEverything: chat.providerId === "codex" });
   } catch (e) {
     // Any failure asks: the card flow below is the safe answer.
     log.warn(`session=${sessionId} Smart approvals could not judge ${tool.slice(0, 60)}: ${(e as Error).message}`);

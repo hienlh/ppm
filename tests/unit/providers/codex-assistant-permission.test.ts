@@ -35,7 +35,7 @@ describe("Codex Assistant permission profile", () => {
       expect(permissionModeToCodex(mode, { assistantSession: true, designSession: true })).toEqual(ASSISTANT_PERMISSION);
     }
     expect(permissionModeToCodex("bypassPermissions", { assistantSession: false }))
-      .toEqual({ sandbox: "danger-full-access", approvalPolicy: "never" });
+      .toEqual({ sandbox: "danger-full-access", approvalPolicy: "untrusted" });
   });
 });
 

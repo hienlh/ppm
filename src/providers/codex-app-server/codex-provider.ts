@@ -50,7 +50,7 @@ import {
   assistantMcpEnv, buildThreadParams, dbToolsMcpEnv, designMcpEnv, joinDeveloperInstructions, requestWithInstructionsFallback, RequiredInstructionsError,
   sessionCollabMcpEnv, tabToolsMcpEnv, type CodexAssistantSession, type CodexThreadParams,
 } from "./codex-thread-params.ts";
-import { planAssistantCodexMcp } from "./codex-assistant-mcp-guard.ts";
+import { planAssistantCodexMcp, readCodexMcpServerNames } from "./codex-assistant-mcp-guard.ts";
 import { planAssistantCodexSkills } from "./codex-assistant-skills.ts";
 import { assistantSpawnHome } from "./codex-assistant-home.ts";
 import { codexMcpApproval, codexMcpApprovalResponse, type CodexMcpApproval } from "./codex-mcp-approval.ts";
@@ -201,6 +201,8 @@ interface LiveSession {
   /** Set for a PPM Assistant session (web search off, its own tools and servers, none of the
    *  user's); kept for the same reason. */
   assistant?: CodexAssistantSession;
+  /** An ordinary session: the user's own MCP servers, set to ask so Smart approvals see each call. */
+  promptUserServers?: string[];
   /** Commands an Assistant session ran with no card because PPM showed they only read, by item
    *  id: their results carry the badge. */
   autoApprovedItems?: Set<string>;
@@ -949,6 +951,7 @@ export class CodexAppServerProvider implements AIProvider {
     await client.request("initialize", { clientInfo: CLIENT_INFO, capabilities: CAPABILITIES }, CHAT_INITIALIZE_TIMEOUT_MS);
     client.notify("initialized");
     if (live.assistant) await this.planAssistantMcp(live, client);
+    else await this.planSmartMcpPrompts(live, client);
 
     const resumeBase = buildThreadParams({
       cwd: live.cwd,
@@ -961,6 +964,7 @@ export class CodexAppServerProvider implements AIProvider {
       dbToolsMcp: live.dbToolsMcp,
       sessionCollabMcp: live.sessionCollabMcp,
       assistant: live.assistant,
+      promptUserServers: live.promptUserServers,
     });
     await requestWithInstructionsFallback(resumeBase,
       (params) => this.resumeThread(client, threadId, found, codexHome, params), undefined, live.requireInstructions);
@@ -1064,6 +1068,7 @@ export class CodexAppServerProvider implements AIProvider {
     await client.request("initialize", { clientInfo: CLIENT_INFO, capabilities: CAPABILITIES }, CHAT_INITIALIZE_TIMEOUT_MS);
     client.notify("initialized");
     if (live.assistant) await this.planAssistantMcp(live, client);
+    else await this.planSmartMcpPrompts(live, client);
 
     const resumeBase = buildThreadParams({
       cwd, permission, model,
@@ -1074,6 +1079,7 @@ export class CodexAppServerProvider implements AIProvider {
       dbToolsMcp: live.dbToolsMcp,
       sessionCollabMcp: live.sessionCollabMcp,
       assistant: live.assistant,
+      promptUserServers: live.promptUserServers,
     });
     // Only treat as a resume when a rollout for this id is attributable to THIS
     // project (fail-closed cwd guard) — never resume another project's thread.
@@ -1270,6 +1276,21 @@ export class CodexAppServerProvider implements AIProvider {
    * app-server, read from the config it loaded. Throws (and so refuses the session) on a name
    * clash or a config that cannot be read.
    */
+  /**
+   * An ordinary session's own codex MCP servers, read from the config this app-server loaded, each
+   * set to ask before every call so the call reaches PPM's approval pipeline (Smart approvals: a
+   * read-only tool runs, a hard limit asks, the rest per the chat's mode). A config that cannot be
+   * read leaves the servers as the user set them, with a warning: the session still starts.
+   */
+  private async planSmartMcpPrompts(live: LiveSession, client: CodexJsonRpcClient): Promise<void> {
+    try {
+      live.promptUserServers = await readCodexMcpServerNames(client, live.cwd);
+    } catch (e) {
+      live.promptUserServers = [];
+      log.warn(`could not read codex MCP servers to set them to ask: ${redactTruncate((e as Error).message, 200)}`);
+    }
+  }
+
   private async planAssistantMcp(live: LiveSession, client: CodexJsonRpcClient): Promise<void> {
     const assistant = live.assistant!;
     assistant.disableUserServers = await planAssistantCodexMcp(client, live.cwd, {
@@ -1293,7 +1314,9 @@ export class CodexAppServerProvider implements AIProvider {
     const method = req.method;
     // An Assistant session's MCP tools ask before every call: the question becomes an approval
     // card, answered allow or deny. Any other session declines MCP elicitations as before.
-    const mcpApproval = live.assistant ? codexMcpApproval(method, req.params) : null;
+    // Every session's MCP tools ask now: an ordinary session's user servers are set to prompt
+    // (`planSmartMcpPrompts`), and PPM's approval pipeline answers or shows each one.
+    const mcpApproval = codexMcpApproval(method, req.params);
     if (mcpApproval) {
       const ppmReqId = crypto.randomUUID();
       live.pendingApprovals.set(ppmReqId, { codexId: req.id, method, mcpApproval });

@@ -7,21 +7,23 @@ import type { SmartFacts } from "./smart-classifier.ts";
  *
  * - a hard limit asks in every mode, Bypass included (a remembered waiver may still allow it);
  * - a read-only call runs in every mode;
- * - Bypass runs everything else without ever asking here: its provider asks only for hard limits,
- *   so any other request that reaches the pipeline in Bypass is unexpected and gets a card;
+ * - Bypass runs everything else. Claude asks the pipeline in Bypass only about hard limits, so any
+ *   other Claude request here is unexpected and gets a card; Codex brings every untrusted command and
+ *   MCP call in Bypass (`untrusted`, servers set to ask), and those without a hard limit run at once;
  * - Smart (`acceptEdits`) runs edits inside the project and sends anything else to the judge;
  * - Ask (`default`) and Plan ask for anything else, as they always have.
  */
 
 export type SmartDecision =
-  | { action: "allow"; source: "read_only" | "project_edit"; reason: string }
+  | { action: "allow"; source: "read_only" | "project_edit" | "bypass"; reason: string }
   | { action: "judge"; reason: string }
   | { action: "ask"; hardLimits: HardLimitHit[]; reason: string };
 
-export function decideSmart(facts: SmartFacts, mode: string | undefined): SmartDecision {
+export function decideSmart(facts: SmartFacts, mode: string | undefined, opts: { bypassAsksForEverything?: boolean } = {}): SmartDecision {
   if (facts.hardLimits.length > 0) {
     return { action: "ask", hardLimits: facts.hardLimits, reason: facts.hardLimits.map((h) => h.reason).join("; ") };
   }
+  if (mode === "bypassPermissions" && opts.bypassAsksForEverything) return { action: "allow", source: "bypass", reason: "Bypass runs every tool but the hard limits" };
   if (facts.readOnly) return { action: "allow", source: "read_only", reason: facts.readOnly };
   if (mode === "acceptEdits" && facts.projectEdit) return { action: "allow", source: "project_edit", reason: facts.projectEdit };
   if (mode === "acceptEdits") return { action: "judge", reason: "neither read-only nor an edit inside the project" };

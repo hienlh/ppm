@@ -12,8 +12,11 @@ export interface CodexPermission {
 }
 
 const MAP: Record<string, CodexPermission> = {
-  // Full access — no prompts. Parity with Claude/cursor default.
-  bypassPermissions: { sandbox: "danger-full-access", approvalPolicy: "never" },
+  // Full access. `untrusted` rather than `never`, so codex brings every command outside its
+  // trusted read-only set to PPM, which answers at once unless the command hits a Smart hard limit
+  // (a message to people, production, a hard-to-recover delete, money, secrets): those ask in
+  // every mode, Bypass included, as they do for Claude.
+  bypassPermissions: { sandbox: "danger-full-access", approvalPolicy: "untrusted" },
   // Approve-for-me — workspace writes allowed, escalations prompt.
   acceptEdits: { sandbox: "workspace-write", approvalPolicy: "on-request" },
   // Ask-for-approval — read-only sandbox, prompt to escalate.
