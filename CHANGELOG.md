@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.26.50] - 2026-11-30
+
+### Added
+
+- **Smart mode** (formerly Edit automatically): reads and edits inside the project run at once, and other calls go to a small judge (Claude Haiku on your account) that allows them or shows the card.
+- **Some calls always ask, in every mode including Bypass**: messages to people, production, hard-to-recover deletes, money, secrets, and anything that changes what an AI may do. Each such card says which limit it hit.
+- **Opening a PR and commenting on a PR or issue run in Smart without asking**; every other message to people still asks.
+- **A call the judge allowed carries an AI-approved mark** under its tool card, with the reason. The mark survives a reload and shows on other devices.
+- **Per-project Permissions** (project menu): the mode new chats start in, Bypass approved once per project with a Revoke button, the judge's strictness (strict, balanced, relaxed), and the project's production words and hosts.
+- **A chat created by another chat takes the higher of its creator's mode and the project's mode.**
+- **`session_set_mode` and `ppm chat mode` change one chat's mode.** Lowering applies at once; raising waits on a card only you can answer.
+- **Codex chats follow the same rules**: your own Codex MCP servers ask through PPM, and a chat whose MCP config Codex cannot report is refused rather than run unasked.
+- **PPM asks once whether to move your Ask chats to Smart** and make Smart the default, with Allow & remember on. New installs start in Smart.
+
+### Fixed
+
+- **Edit automatically no longer asks before every Edit and Write** inside the project.
+- **Grep and Glob stay available in every chat**, the PPM Assistant and design chats included.
+
 ## [0.26.49] - 2026-11-30
 
 ### Added
