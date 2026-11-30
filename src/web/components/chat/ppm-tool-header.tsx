@@ -6,7 +6,7 @@
  */
 import { useRef, useState } from "react";
 import { toast } from "sonner";
-import { CalendarClock, History, ListTodo, Loader2, Palette, Search, Send, Sparkles, Users, Wrench } from "@/lib/icons";
+import { CalendarClock, History, ListTodo, Loader2, Palette, Search, Send, ShieldCheck, Sparkles, Users, Wrench } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { openLinkedSession } from "@/lib/session-collab-client";
@@ -27,6 +27,7 @@ const CHIPS: Record<PpmToolIcon, { Icon: React.ElementType; cls: string }> = {
   assistant: { Icon: Sparkles, cls: "bg-accent-2/15 text-accent-2" },
   design: { Icon: Palette, cls: "bg-accent-2/15 text-accent-2" },
   org: { Icon: Users, cls: "bg-accent-2/15 text-accent-2" },
+  mode: { Icon: ShieldCheck, cls: "bg-warning/15 text-warning" },
   tool: { Icon: Wrench, cls: "bg-panel-2 text-text-2" },
 };
 

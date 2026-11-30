@@ -143,7 +143,9 @@ export function __setPrepareTransportForTest(fn: PrepareTransport | null): void 
 
 /** The caches keyed by project or provider — true for any tab of that project. */
 function applyShared(project: ProjectCacheRef, result: PreparedChat): void {
-  writeChatPreparationSettings(result.settings);
+  // Every project reads this cache: one project's mode for new chats must not reach another's tabs.
+  const { project_permission_mode: _projectMode, ...accountWide } = result.settings;
+  writeChatPreparationSettings(accountWide);
   writeChatProviders(projectCacheId(project), result.providers);
   seedChatProviders(project.name, result.providers);
   if (result.tags) useSessionListStore.getState().seedTags(project, result.tags);

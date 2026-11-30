@@ -1319,6 +1319,56 @@ change tools that are on (`dbChangeHint`): with `db_execute` off it points at `o
 with both off it says changes are not possible. `ai-tab-tools-e2e.mjs` and `ai-db-tools-e2e.mjs`
 (which also drives the pane, desktop and phone) cover it.
 
+## Chat permission modes
+
+A chat runs in one of four modes, least to most permissive: `plan`, `default` ("Ask before
+edits"), `acceptEdits`, `bypassPermissions` (`permissionRank` in `src/shared/session-collab.ts`).
+The rules live in `src/shared/chat-permission-mode.ts`; the server side in `src/services/chat-mode/`.
+
+**The mode a chat with none of its own runs in**: the mode it was given, else its project's mode
+for new chats, else the provider's configured default, else bypass. The project's mode is the
+`defaultPermissionMode` key of the project's settings JSON (Project menu → New chat mode,
+`project-chat-mode-dialog.tsx`; `ppm projects settings set <p> defaultPermissionMode <mode|null>`,
+refused from an AI chat's shell; the `PATCH /api/projects/:name/settings` route takes only a mode or
+`null`). Unset keeps today's behaviour. It is read by `chat.service.ts` before a turn,
+`chatDefaultMode` in `chat-deliver-user-message.ts` (the socket's greeting and its idea of a chat's
+mode, with the source `project-default` on cards), `effectivePermissionMode` in `collab-context.ts`,
+and `/chat/prepare`, which sends it as `settings.project_permission_mode` beside the providers' own
+modes. The browser reads it through `newChatPermissionMode` and never writes it into its local cache,
+which every project shares.
+
+| Chat | Starts in |
+|---|---|
+| New chat opened by the user | The project's mode, else the provider's default |
+| Chat the PPM Assistant opens | The same (its create card says which) |
+| Chat another chat opens (`create_session`) | No project mode: the creator's. Project mode Bypass: Bypass. Any other: the stricter of the two (`childPermissionMode`) |
+
+Only a Bypass project can give a created chat more rights than its creator. That create card is
+then always shown, whatever Settings → Tools says about asking and even for an agent, answered once
+(`moreRightsThanCreator`), and never by a remembered rule.
+
+**Changing one chat's mode** is `changeChatMode` (`chat-mode-change.ts`), behind three doors:
+`session_set_mode` on `ppm-sessions` for the PPM Assistant (any registered project) and a project's
+manager chat (its own project, itself included; every other chat is refused), and
+`ppm chat mode <session-id> <mode>` (`POST /chat/sessions/:id/permission-mode`). Lowering is applied
+at once. Raising shows a `ppm:session_collab` card of kind `mode` with a server-built summary: in the
+asking chat for the tool, in the changed chat for the command (which waits up to the card's hour). It
+reaches Telegram the way that chat's cards do, is answered once, and neither Full mode nor a remembered
+rule answers it. A raise is refused when nobody can be asked (an unattended turn, no PPM running), and
+when the chat moved to another mode while the card was open. PPM Assistant chats and chats an extension
+bound with a tool policy are refused: their policy decides the mode. The tool is behind the
+`chat-mode-tool-2026-11` feature question (Settings → Tools → Chat modes); from an AI chat's shell,
+`ppm chat mode` refuses a raise before asking anything (advisory).
+
+**When it takes effect**: `applyChatPermissionMode` (`ws/chat.ts`) stores the mode at once and sends
+`permission_mode_changed` to the chat's tabs, which take it over even over a mode picked earlier in the
+tab — otherwise their next message would send the old mode back. A live subprocess keeps the mode it
+started with: Claude's SDK can switch a live query (`setPermissionMode`) and Codex takes a mode per turn,
+but PPM's own hooks (the permission hook, the bypass-mode file-write hook, the design and extension
+policies) are built when the subprocess starts. So the subprocess is restarted the way an extension
+binding change restarts it: at once when idle, else at its first idle moment. A turn already running
+finishes in its old mode; the next turn starts in the new one, on both providers.
+
 ## Remembered approvals
 
 An approval card can offer **Allow & remember** (in the chat, on the PPM Assistant's mirror and

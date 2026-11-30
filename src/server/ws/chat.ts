@@ -82,7 +82,7 @@ import { announceApprovalRequest } from "./chat-approval-notification.ts";
 import { assistantApprovalBroker, setAssistantApprovalDelivery } from "../../services/assistant-mcp/assistant-approval-broker.ts";
 import { APPROVAL_NO_LONGER_VALID_MESSAGE, type ApprovalStaleMessage } from "../../shared/assistant-approval.ts";
 import {
-  effectivePermissionMode, targetChatMode, providerDefaultMode, type ChatDeliveryState,
+  effectivePermissionMode, targetChatMode, chatDefaultMode, type ChatDeliveryState,
 } from "./chat-deliver-user-message.ts";
 import { isAssistantSession } from "../../services/assistant/assistant-session.ts";
 import { ASSISTANT_PROJECT_NAME, isAssistantProject } from "../../shared/assistant-project.ts";
@@ -2769,6 +2769,14 @@ function ensureServerEntry(
 }
 
 /**
+ * Makes sure a chat has a live entry for one of PPM's own cards to sit in (`ppm chat mode` asks in
+ * the chat it changes, which no tab may have open). False when its project is no longer registered.
+ */
+export function ensureCardEntry(sessionId: string, projectName: string, providerId: string): boolean {
+  return ensureServerEntry(resolveMigratedSession(sessionId), projectName, providerId).ok;
+}
+
+/**
  * Answers a session's approval card — from a browser, or from the server on a person's behalf
  * (a Telegram button). The one way a card is answered, so whichever answer arrives first wins and
  * the other finds nothing waiting. "stale": nothing waits on that id any more — answered
@@ -3094,8 +3102,8 @@ setChatControl({
  * metadata holds no mode at all — so the browser has to be told which mode the chat runs in.
  * `permissionMode` is only the stored mode, null when none is stored: the browser adopts it,
  * and adopting a provider default instead would pin that default on the next send.
- * `defaultPermissionMode` is what a message carrying no mode runs in when nothing is stored —
- * the browser shows it but never sends it.
+ * `defaultPermissionMode` is what a message carrying no mode runs in when nothing is stored (the
+ * project's default for new chats, else the provider's) — the browser shows it but never sends it.
  */
 function greetingPermission(sessionId: string, providerId: string): { permissionMode: string | null; defaultPermissionMode: string; boundPermissionMode: string | null } {
   let stored: string | null = null;
@@ -3103,7 +3111,7 @@ function greetingPermission(sessionId: string, providerId: string): { permission
     log.warn(`session=${sessionId} could not read the stored permission mode: ${(e as Error).message}`);
   }
   return {
-    permissionMode: stored, defaultPermissionMode: providerDefaultMode(providerId),
+    permissionMode: stored, defaultPermissionMode: chatDefaultMode(sessionId, providerId).mode,
     boundPermissionMode: boundPermissionModeFor(sessionId, stored ?? undefined),
   };
 }
@@ -3138,6 +3146,33 @@ export function applyBindingChange(sessionId: string): { pendingRestart: boolean
   entry.bindingRestartPending = true;
   restartForBindingIfIdle(id);
   return { pendingRestart: entry.bindingRestartPending === true };
+}
+
+/**
+ * Put a chat's new permission mode in force (`chat-mode/chat-mode-change.ts` decides whether it
+ * may change; this only carries it out). The mode is stored at once, so every later turn starts in
+ * it; the open tabs are told, so their next message repeats it rather than sending their old mode
+ * back. A live subprocess keeps the mode it started with — PPM's hooks and the provider's own
+ * permission handling are fixed when it starts — so it is restarted the way a binding change
+ * restarts it: at once when idle, else at its first idle moment. `restart` says which:
+ * `none` (no subprocess, or one already in that mode), `now`, or `after-turn`.
+ */
+export function applyChatPermissionMode(sessionId: string, mode: string): { sessionId: string; restart: "none" | "now" | "after-turn" } {
+  const id = resolveMigratedSession(sessionId);
+  setSessionPermissionMode(id, mode);
+  const entry = activeSessions.get(id);
+  if (!entry) return { sessionId: id, restart: "none" };
+  entry.permissionMode = mode;
+  broadcast(id, { type: "permission_mode_changed", sessionId: id, mode });
+  const provider = providerRegistry.get(entry.providerId);
+  if (!provider?.hasStreamingSession?.(id) || entry.liveMode === mode) return { sessionId: id, restart: "none" };
+  entry.bindingRestartPending = true;
+  entry.restartWhy = {
+    reason: "permission_mode",
+    note: `Subprocess restarted: the chat's permission mode changed to ${mode}, the next message starts in it`,
+  };
+  restartForBindingIfIdle(id);
+  return { sessionId: id, restart: entry.bindingRestartPending ? "after-turn" : "now" };
 }
 
 function restartForBindingIfIdle(sessionId: string): void {

@@ -28,6 +28,7 @@ import type { RenamedChat } from "../../shared/chat-list-events.ts";
 import { chatControl } from "../../services/chat-control/chat-control.ts";
 import { applyTurnStamps, loadTurnLookup, stampSessionTurns } from "../../services/session-turns/stamp-message-turns.ts";
 import { chatHeadlessRoutes } from "./chat-headless.ts";
+import { chatPermissionModeRoutes } from "./chat-permission-mode.ts";
 import { deleteSessionBaselines } from "../../services/session-file-baselines/session-file-baselines.service.ts";
 import { upsertSlashRecent, getSlashRecents, listTurnUsage, getSessionProvider, getSessionDesignSlugs, copySessionForkSettings } from "../../services/db.service.ts";
 import type { TurnUsage } from "../../shared/turn-usage.ts";
@@ -74,6 +75,7 @@ chatRoutes.route("/", chatSessionTurnsRoutes);
 chatRoutes.route("/", chatTurnWindowRoutes);
 chatRoutes.route("/", chatSessionCollabRoutes);
 chatRoutes.route("/", chatHeadlessRoutes);
+chatRoutes.route("/", chatPermissionModeRoutes);
 
 /** GET /chat/slash-items — list available slash commands and skills for the project */
 chatRoutes.get("/slash-items", async (c) => {

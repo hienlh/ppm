@@ -1,4 +1,5 @@
 import type { CodexPermission } from "./codex-permission-map.ts";
+import { CHAT_MODE_TOOLS } from "../../shared/chat-mode-tool.ts";
 import type { ThreadStartParams } from "./codex-protocol.ts";
 import {
   CODEX_DESIGN_MCP_SERVER, CODEX_DESIGN_MCP_TOKEN_ENV, DESIGN_CHECK_TOOL, DESIGN_CHECK_TOOL_TIMEOUT_MS,
@@ -243,7 +244,7 @@ export function sessionCollabMcpConfig(access: SessionCollabMcpAccess | undefine
       url: access.url,
       bearer_token_env_var: CODEX_SESSION_COLLAB_MCP_TOKEN_ENV,
       // The schedule tools too; the endpoint still lists only the ones switched on.
-      enabled_tools: [...SESSION_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS],
+      enabled_tools: [...SESSION_TOOLS, ...VAULT_TOOLS, ...PPM_TASK_TOOLS, ...ORG_SESSION_TOOLS, ...CHAT_MODE_TOOLS],
       default_tools_approval_mode: "approve",
       startup_timeout_sec: 10,
       tool_timeout_sec: Math.ceil(SESSION_COLLAB_TOOLS_TIMEOUT_MS / 1000),

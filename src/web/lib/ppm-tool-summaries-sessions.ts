@@ -2,8 +2,8 @@
  * The header line of the session-history tools (`search_sessions`, `list_session_turns`,
  * `read_session_turns`), `report_to_assistant` and the `session_schedule_*` tools, read from the
  * call's arguments and from what they answer (`session-history-tools.ts`, `turn-render.ts`,
- * `manager-report-env.ts`, `collab-schedules.ts`, `collab-schedule-proposals.ts`), and the
- * Assistant's `ui_open_file_browser`.
+ * `manager-report-env.ts`, `collab-schedules.ts`, `collab-schedule-proposals.ts`), the Assistant's
+ * `ui_open_file_browser`, and `session_set_mode` (`collab-set-mode.ts`).
  */
 import {
   isObj, joinParts, jsonAnswer, labelFor, oneLine, plural, posInt, str, type PpmToolContext, type PpmToolSummary,
@@ -188,6 +188,34 @@ function openFileBrowser(ctx: PpmToolContext): PpmToolSummary {
   return { label: labelFor(ctx, "Open file browser", "Opened file browser"), detail: shown && oneLine(shown, 80) };
 }
 
+const MODE_NAMES: Record<string, string> = { plan: "Plan", default: "Ask", acceptEdits: "Auto-edit", bypassPermissions: "Bypass" };
+const modeName = (mode: string | undefined): string | undefined => (mode ? MODE_NAMES[mode] ?? mode : undefined);
+
+/**
+ * `session_set_mode`: which chat, from which mode to which, from the answer; what was asked while it
+ * runs, or when it was refused or denied. The Open button opens the chat it changed.
+ */
+function setMode(ctx: PpmToolContext): PpmToolSummary {
+  const answer = jsonAnswer(ctx.text);
+  const sessionId = str(answer?.session_id) ?? str(ctx.args.session_id);
+  const providerId = str(answer?.provider);
+  const title = str(answer?.title);
+  const to = modeName(str(answer?.to) ?? str(ctx.args.mode));
+  const from = modeName(str(answer?.from));
+  const move = from && to && from !== to ? `${from} → ${to}` : to ? `→ ${to}` : undefined;
+  const session = sessionId ? { session: { sessionId, ...(providerId ? { providerId } : {}) } } : {};
+  if (ctx.ok && answer?.changed === false) {
+    return { label: "Chat mode unchanged", detail: joinParts(title && oneLine(title, 60), to && `already ${to}`), ...session };
+  }
+  const refused = !ctx.ok && (answer?.refused === "not_allowed" ? "not changed" : answer?.refused ? "refused" : undefined);
+  return {
+    label: labelFor(ctx, "Change chat mode", "Changed chat mode"),
+    detail: joinParts(title && oneLine(title, 60), move, ctx.ok && answer?.approved_by_user === true ? "you allowed it" : undefined, refused),
+    ...(ctx.ok && answer?.takes_effect === "next_turn" ? { badge: "next turn" } : {}),
+    ...session,
+  };
+}
+
 export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
   switch (ctx.tool) {
     case "ui_open_file_browser": return openFileBrowser(ctx);
@@ -196,6 +224,7 @@ export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
     case "read_session_turns": return readTurns(ctx);
     case "report_to_assistant": return report(ctx);
     case "report_withdraw": return withdraw(ctx);
+    case "session_set_mode": return setMode(ctx);
     default: return ctx.tool.startsWith("session_schedule_") ? schedule(ctx) : null;
   }
 }

@@ -77,9 +77,12 @@ function collabPattern(input: unknown): ApprovalPattern | null {
   if (!isObj(input)) return null;
   // The Assistant's own requests are answered one at a time, by design: never remembered.
   if (input.askedBy === "assistant") return null;
+  // A chat that would get more rights than the one asking for it is asked about every time.
+  if (input.kind === "create" && input.moreRightsThanCreator) return null;
   if (input.kind === "create") return { kind: "collab:create", pattern: "create", label: "Open a new chat in this project" };
   if (input.kind === "pair_limit") return { kind: "collab:pair_limit", pattern: "pair_limit", label: "Let two chats keep messaging each other" };
-  // An escalation (writing to a chat with more permissions), a message the Assistant sends, a schedule: never.
+  // An escalation (writing to a chat with more permissions), a message the Assistant sends, a schedule,
+  // a chat given a more permissive mode: never.
   return null;
 }
 

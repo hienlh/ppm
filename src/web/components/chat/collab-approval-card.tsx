@@ -55,6 +55,10 @@ function heading(input: SessionCollabApprovalInput): string {
   if (input.kind === "org") return input.action === "create_agent" ? "The AI wants to create an agent" : "The AI wants to change an agent";
   if (input.kind === "message") return `The Assistant wants to message a chat in ${input.projectName}`;
   if (input.kind === "browser") return "The AI wants to use PPM's web browser";
+  if (input.kind === "mode") {
+    const who = input.askedBy === "assistant" ? "The Assistant" : input.askedBy === "manager" ? "The manager chat" : "A ppm command";
+    return `${who} wants to give a chat more rights`;
+  }
   return "The AI wants to message a session with more rights";
 }
 
@@ -128,7 +132,7 @@ export function CollabApprovalCard({ requestId, input, remember }: {
 
 function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
   // The server's own summary of the schedule, as the Assistant's schedule cards show it.
-  if (input.kind === "schedule" || input.kind === "org") return <SummaryBody summary={input.summary} />;
+  if (input.kind === "schedule" || input.kind === "org" || input.kind === "mode") return <SummaryBody summary={input.summary} />;
   if (input.kind === "create") {
     return (
       <>
@@ -145,6 +149,12 @@ function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
           </p>
         )}
         {input.permissionMode && <RunsIn mode={input.permissionMode} />}
+        {input.moreRightsThanCreator && (
+          <p className="text-xs font-medium text-warning">
+            More rights than the chat asking for it, which runs in {modeLabel(input.moreRightsThanCreator.creatorMode)} mode:
+            this project starts its new chats in {modeLabel(input.permissionMode ?? "")} mode.
+          </p>
+        )}
         {input.manager && <p className="text-xs font-medium text-text-primary">{MANAGER_CREATE_CONSEQUENCE}</p>}
         {input.task && <WholeText label="The whole task" text={input.task} />}
       </>

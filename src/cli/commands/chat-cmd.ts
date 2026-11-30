@@ -2,6 +2,7 @@ import { Command } from "commander";
 import * as readline from "node:readline";
 import type { ChatEvent } from "../../types/chat.ts";
 import { registerChatManageCommands } from "./chat-cmd-manage.ts";
+import { registerChatModeCommand } from "./chat-cmd-mode.ts";
 import { registerChatReviewCommands } from "./chat-cmd-review.ts";
 import { registerChatTurnCommands } from "./chat-cmd-turns.ts";
 
@@ -231,6 +232,7 @@ export function registerChatCommands(program: Command): void {
     });
 
   registerChatManageCommands(chat);
+  registerChatModeCommand(chat);
   registerChatReviewCommands(chat);
   registerChatTurnCommands(chat);
 }

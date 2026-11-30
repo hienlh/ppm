@@ -17,6 +17,7 @@ import type { SessionCollabSettings } from "../../../shared/session-collab-setti
 import { VAULT_TOOLS } from "../../../shared/vault";
 import { PPM_TASK_TOOLS } from "../../../shared/ppm-task-tools";
 import { CARD_TOOLS } from "../../../shared/card-withdraw";
+import { CHAT_MODE_TOOLS } from "../../../shared/chat-mode-tool";
 import { SectionHeader, SwitchRow } from "./settings-rows";
 import { SessionCollabSettingsControls } from "./session-collab-settings-controls";
 
@@ -163,6 +164,10 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Withdraw stale cards",
     note: "A manager chat takes back its cards a newer card replaced or you handled elsewhere (the Assistant too, when you ask it), saying why. Restore brings one back.",
   },
+  session_set_mode: {
+    label: "Change a chat's mode",
+    note: "The PPM Assistant (any project) and a manager chat (its own project) switch one chat's permission mode. Stricter happens at once; more rights wait for your card, in PPM or on Telegram.",
+  },
 };
 
 const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }> = [
@@ -202,6 +207,11 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
     title: "Cards",
     intro: "The cards in “Waiting on you”. PPM never closes a card that waits on you by itself; with this on, the card's own manager may.",
     tools: CARD_TOOLS,
+  },
+  {
+    title: "Chat modes",
+    intro: "Ordinary chats never get this tool. Giving a chat more rights always waits for you; no AI can allow it.",
+    tools: CHAT_MODE_TOOLS,
   },
 ];
 

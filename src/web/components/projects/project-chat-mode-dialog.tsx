@@ -1,0 +1,173 @@
+/**
+ * Project menu → New chat mode: the permission mode every new chat of one project starts in
+ * (`defaultPermissionMode` in the project's settings). "Provider's default" keeps today's
+ * behaviour. Existing chats keep their own mode; a chat another chat creates follows the rule in
+ * `childPermissionMode` (`src/shared/chat-permission-mode.ts`).
+ *
+ * A centred dialog on desktop, a bottom sheet below `md` with its buttons at the bottom.
+ */
+import { useEffect, useState } from "react";
+import { toast } from "sonner";
+import { Check, Hand } from "@/lib/icons";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
+import { useIsMobile } from "@/hooks/use-is-mobile";
+import { api } from "@/lib/api-client";
+import { getAISettings } from "@/lib/api-settings";
+import { TEXT_BUTTON } from "@/lib/control-size";
+import { cn } from "@/lib/utils";
+import { getModeIcon } from "@/components/chat/mode-selector";
+import {
+  CHAT_MODE_LABELS, CHAT_PERMISSION_MODES, PROJECT_DEFAULT_MODE_KEY, isChatPermissionMode, projectDefaultModeOf,
+  type ChatPermissionMode,
+} from "../../../shared/chat-permission-mode";
+
+const DESCRIPTIONS: Record<ChatPermissionMode, string> = {
+  plan: "Plans first; makes no changes until you approve the plan.",
+  default: "Asks you before each edit and each command.",
+  acceptEdits: "Edits files without asking; asks before commands.",
+  bypassPermissions: "Runs every tool without asking you.",
+};
+
+const BYPASS_NOTE = "Every new chat here, and every chat they open, will run commands and edit files without asking you first.";
+
+/** One choice: null is "the provider's default". */
+type Choice = ChatPermissionMode | null;
+
+function ModeOption({ selected, onSelect, icon: Icon, title, description }: {
+  selected: boolean; onSelect: () => void; icon: React.ElementType; title: string; description: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={selected}
+      onClick={onSelect}
+      className={cn(
+        "flex w-full items-start gap-2.5 rounded-md border px-2.5 py-2 text-left transition-colors",
+        selected ? "border-primary bg-accent-wash" : "border-border can-hover:hover:bg-panel-2",
+      )}
+    >
+      <Icon className="mt-0.5 size-4 shrink-0 text-text-2" />
+      <span className="min-w-0 flex-1">
+        <span className="block text-[13px] font-medium text-text">{title}</span>
+        <span className="block text-xs text-text-2">{description}</span>
+      </span>
+      {selected && <Check className="mt-0.5 size-4 shrink-0 text-primary" />}
+    </button>
+  );
+}
+
+export function ProjectChatModeDialog({ projectName, open, onClose }: { projectName: string | null; open: boolean; onClose: () => void }) {
+  const isMobile = useIsMobile();
+  const [saved, setSaved] = useState<Choice>(null);
+  const [choice, setChoice] = useState<Choice>(null);
+  const [providerDefault, setProviderDefault] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || !projectName) return;
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    Promise.all([
+      api.get<Record<string, unknown>>(`/api/projects/${encodeURIComponent(projectName)}/settings`),
+      getAISettings().catch(() => null),
+    ]).then(([settings, ai]) => {
+      if (cancelled) return;
+      const current = projectDefaultModeOf(settings);
+      setSaved(current);
+      setChoice(current);
+      const mode = ai?.providers?.[ai.default_provider]?.permission_mode;
+      setProviderDefault(isChatPermissionMode(mode) ? mode : null);
+    }).catch((e: unknown) => {
+      if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+    }).finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [open, projectName]);
+
+  const save = async () => {
+    if (!projectName) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.patch(`/api/projects/${encodeURIComponent(projectName)}/settings`, { [PROJECT_DEFAULT_MODE_KEY]: choice });
+      toast.success(choice
+        ? `New chats in ${projectName} start in ${CHAT_MODE_LABELS[choice]}`
+        : `New chats in ${projectName} start in the provider's default mode`);
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const title = "New chat mode";
+  const description = projectName ? `The permission mode new chats in ${projectName} start in. Chats that already exist keep theirs.` : "";
+  const body = (
+    <div className="flex flex-col gap-1.5" role="radiogroup" aria-label={title} data-project-chat-mode="">
+      <ModeOption
+        selected={choice === null}
+        onSelect={() => setChoice(null)}
+        icon={Hand}
+        title="Provider's default"
+        description={`Whatever Settings → AI Provider says${providerDefault ? ` (now ${CHAT_MODE_LABELS[providerDefault as ChatPermissionMode]})` : ""}.`}
+      />
+      {CHAT_PERMISSION_MODES.map((mode) => (
+        <ModeOption
+          key={mode}
+          selected={choice === mode}
+          onSelect={() => setChoice(mode)}
+          icon={getModeIcon(mode)}
+          title={CHAT_MODE_LABELS[mode]}
+          description={DESCRIPTIONS[mode]}
+        />
+      ))}
+      {choice === "bypassPermissions" && <p className="pt-1 text-xs font-medium text-warning">{BYPASS_NOTE}</p>}
+      <p className="pt-1 text-xs text-text-subtle">
+        A chat another chat opens takes the stricter of its creator's mode and this one, or Bypass when this is Bypass.
+      </p>
+      {error && <p className="text-xs text-error">{error}</p>}
+    </div>
+  );
+  const buttons = (
+    <>
+      <Button variant="ghost" className={TEXT_BUTTON} onClick={onClose} disabled={saving}>Cancel</Button>
+      <Button className={TEXT_BUTTON} onClick={() => void save()} disabled={saving || loading || choice === saved}>
+        {saving ? "Saving…" : "Save"}
+      </Button>
+    </>
+  );
+
+  if (isMobile) {
+    return (
+      <BottomSheet open={open} onClose={onClose} className="max-h-[85vh] p-4">
+        <div className="flex flex-col gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-text">{title}</h2>
+            <p className="mt-1 text-sm text-text-2">{description}</p>
+          </div>
+          <div className="max-h-[55vh] overflow-y-auto">{body}</div>
+          {/* Save nearest the thumb. */}
+          <div className="flex flex-col-reverse gap-2 [&>button]:w-full">{buttons}</div>
+        </div>
+      </BottomSheet>
+    );
+  }
+  return (
+    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        <div className="max-h-[60vh] overflow-y-auto">{body}</div>
+        <div className="flex justify-end gap-2 pt-1">{buttons}</div>
+      </DialogContent>
+    </Dialog>
+  );
+}

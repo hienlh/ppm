@@ -35,6 +35,10 @@ export function fakeEnv(opts: {
   answers?: Array<SessionCollabAnswer | "timeout">;
   delivered?: SessionDelivery;
   providerDefaultMode?: string | null;
+  /** The mode the project at PROJECT_PATH starts its new chats in. */
+  projectDefaultMode?: string | null;
+  /** Manager chats, by session id (each manages the project its session is in). */
+  managers?: string[];
   running?: string[];
   /** PPM Assistant sessions, and those of them in an unattended turn. */
   assistants?: string[];
@@ -83,6 +87,12 @@ export function fakeEnv(opts: {
     },
     storedPermissionMode: (id) => sessions[id]?.mode ?? null,
     providerDefaultPermissionMode: () => opts.providerDefaultMode ?? null,
+    projectDefaultPermissionMode: (path) => (path === PROJECT_PATH ? opts.projectDefaultMode ?? null : null),
+    managers: () => (opts.managers ?? []).map((id) => ({
+      projectName: sessions[id]?.projectPath === PROJECT_PATH ? "app" : "other",
+      projectPath: sessions[id]?.projectPath ?? PROJECT_PATH,
+      sessionId: id,
+    })),
     storedModel: (id) => sessions[id]?.model ?? null,
     storedProjectPath: (id) => sessions[id]?.projectPath ?? null,
     storedProvider: (id) => sessions[id]?.providerId ?? null,

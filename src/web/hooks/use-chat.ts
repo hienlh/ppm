@@ -1164,6 +1164,19 @@ export function useChat(
       return;
     }
 
+    // The chat's mode was changed from outside this tab (PPM Assistant, a manager chat, `ppm chat
+    // mode`): the tab takes it over, so its next message repeats it instead of undoing the change.
+    if ((data as any).type === "permission_mode_changed") {
+      const mode = (data as unknown as { mode?: unknown }).mode;
+      if (typeof mode === "string") {
+        setSessionPermission((prev) => ({
+          ...sessionPermissionFromGreeting({ permissionMode: mode, defaultPermissionMode: prev?.fallback }, sessionIdRef.current),
+          changedElsewhere: true,
+        }));
+      }
+      return;
+    }
+
     // A message this browser sent (or another device of this session) opened or joined a turn.
     if ((data as any).type === "turn_started") {
       const { turnId, clientMessageId } = data as unknown as { turnId?: unknown; clientMessageId?: unknown };

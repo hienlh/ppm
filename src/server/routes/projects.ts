@@ -12,6 +12,7 @@ import { ok, err } from "../../types/api.ts";
 import type { ProjectConfig } from "../../types/config.ts";
 import type { ProjectSettings } from "../../types/project.ts";
 import { announceProjectChanges } from "./projects-broadcast.ts";
+import { CHAT_PERMISSION_MODES, isChatPermissionMode, PROJECT_DEFAULT_MODE_KEY } from "../../shared/chat-permission-mode.ts";
 
 export const projectRoutes = new Hono();
 
@@ -253,6 +254,15 @@ projectRoutes.patch("/:name/settings", async (c) => {
       }
       if (f.useIgnoreFiles !== undefined && typeof f.useIgnoreFiles !== "boolean") {
         return c.json(err("files.useIgnoreFiles must be a boolean"), 400);
+      }
+    }
+
+    // The mode new chats of the project start in: one of the four modes, or null to go back to the
+    // provider's default. Anything else would be read as "no default" and silently do nothing.
+    if (PROJECT_DEFAULT_MODE_KEY in body) {
+      const mode = body[PROJECT_DEFAULT_MODE_KEY];
+      if (mode !== null && !isChatPermissionMode(mode)) {
+        return c.json(err(`${PROJECT_DEFAULT_MODE_KEY} must be one of ${CHAT_PERMISSION_MODES.join(", ")}, or null`), 400);
       }
     }
 

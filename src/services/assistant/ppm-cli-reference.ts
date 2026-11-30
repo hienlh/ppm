@@ -336,7 +336,7 @@ ppm projects settings get <name>
   --json — Print the JSON alone, with no banner
 
 ppm projects settings set <name> <key> <value>
-  Set one setting by its dotted key (e.g. files.useIgnoreFiles false, files.filesExclude '["dist"]')
+  Set one setting by its dotted key (e.g. files.useIgnoreFiles false, files.filesExclude '["dist"]', defaultPermissionMode plan)
 \`\`\`
 ## ppm config — Get or set PPM configuration
 \`\`\`
@@ -625,6 +625,11 @@ ppm chat cleanup
   --older-than <days> — Age in days (at least 1) (required)
   -p, --project <name> — Project name or path (default: the current folder's project)
   --provider <id> — Only this provider's chats (default: claude)
+
+ppm chat mode <session-id> <mode>
+  Switch a chat's permission mode (plan, default, acceptEdits, bypassPermissions); more rights wait for the user's approval on a card
+  -p, --project <name> — The chat's project (default: the one PPM recorded for it)
+  --reason <text> — Why, shown on the card when the chat gets more rights
 
 ppm chat changes list <session-id>
   List the files a chat changed: lines, open blocks, reviewed

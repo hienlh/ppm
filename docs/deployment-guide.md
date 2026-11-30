@@ -150,6 +150,8 @@ ppm chat pin <session-id>
 ppm tags add work -p app
 ppm chat tag <session-id> work
 ppm chat stop <session-id>          # the same stop as the Stop button
+ppm chat mode <session-id> plan     # stricter at once; more rights wait for the user's card (PPM, Telegram)
+ppm projects settings set app defaultPermissionMode bypassPermissions   # new chats in app start in Bypass; null resets
 ppm chat delete <session-id>        # stops a running turn first; deletes nothing if it will not stop
 ppm chat cleanup --older-than 30 -p app   # keeps pinned, manager, branched and running chats
 

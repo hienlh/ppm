@@ -6,6 +6,9 @@ import type { NotificationPayload } from "./notification.service.ts";
 import { isAssistantProject } from "../shared/assistant-project.ts";
 import { MENTIONS_PASSWORD, PASSWORD_WITHHELD, dbExecuteApprovalInput } from "../shared/db-ai-tools.ts";
 import { sessionCollabApprovalInput, type SessionCollabApprovalInput } from "../shared/session-collab.ts";
+import { CHAT_MODE_LABELS } from "../shared/chat-permission-mode.ts";
+
+const MODE_NAMES: Record<string, string> = CHAT_MODE_LABELS;
 
 /** What a session-collaboration card asks, as a notification's title says it. */
 export function collabApprovalTitle(input: SessionCollabApprovalInput): string {
@@ -15,6 +18,7 @@ export function collabApprovalTitle(input: SessionCollabApprovalInput): string {
   if (input.kind === "pair_limit") return `Sessions reached their message limit (${input.sent}/${input.limit})`;
   if (input.kind === "message") return `Assistant wants to message a chat in ${input.projectName}: ${input.targetTitle}`;
   if (input.kind === "schedule" || input.kind === "org") return `AI asks: ${input.summary.headline}`;
+  if (input.kind === "mode") return input.summary.headline;
   if (input.kind === "browser") return "AI wants to use PPM's web browser";
   return `AI wants to message a session with more permissions: ${input.targetTitle}`;
 }
@@ -93,7 +97,8 @@ export function describeApprovalInput(tool: string, input: unknown): Pick<Notifi
       : collab.kind === "escalation" || collab.kind === "message" ? collab.message
         : collab.kind === "schedule" || collab.kind === "org" ? "Open the chat in PPM to read it and answer."
           : collab.kind === "browser" ? `Drive PPM's web browser${collab.url ? `, starting at ${collab.url}` : ""}`
-            : `To: ${collab.targetTitle}`;
+            : collab.kind === "mode" ? `${collab.targetTitle}: ${MODE_NAMES[collab.fromMode] ?? collab.fromMode} → ${MODE_NAMES[collab.toMode] ?? collab.toMode}`
+              : `To: ${collab.targetTitle}`;
     return { detail, detailStyle: "quote" };
   }
 

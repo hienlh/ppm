@@ -1,0 +1,133 @@
+import type { CollabApprovalOutcome } from "../session-collab/collab-approval-broker.ts";
+import type { SessionCollabModeApproval } from "../../shared/session-collab.ts";
+import { CHAT_MODE_LABELS, isChatPermissionMode, isModeRaise, type ChatPermissionMode } from "../../shared/chat-permission-mode.ts";
+import type { ApprovalSummary } from "../../shared/assistant-approval.ts";
+
+/**
+ * Changing one chat's permission mode, for the PPM Assistant, a manager chat (`session_set_mode`)
+ * and `ppm chat mode`. One decision for all three:
+ *
+ * - Lowering a mode (or keeping it) needs nobody's approval: it is applied at once.
+ * - Raising it shows the user a card first — in the asking chat for an AI, in the changed chat for
+ *   the command — answered once in PPM or on Telegram. Nothing here can answer it: the card goes
+ *   through the session tools' broker, which Full mode and remembered rules never answer for this
+ *   kind. Refused when nobody can be asked.
+ * - The PPM Assistant's own chats and chats an extension bound with a tool policy are refused:
+ *   their mode is decided by their policy, not by a stored mode.
+ *
+ * Where the new mode takes effect is up to the chat socket (`applyChatPermissionMode`): stored at
+ * once, and a live subprocess is restarted at its first idle moment, so a turn already running
+ * finishes in the mode it started in.
+ */
+
+export type ChatModeAskedBy = "assistant" | "manager" | "cli";
+
+export interface ChatModeTarget {
+  sessionId: string;
+  providerId: string;
+  title: string;
+  projectName: string;
+  /** A PPM Assistant chat: its mode is its policy's. */
+  assistant?: boolean;
+  /** An extension bound it with a tool policy: the mode is clamped by the policy. */
+  boundByExtension?: boolean;
+}
+
+export interface ChatModeChangeEnv {
+  /** The mode the chat runs in now (a running subprocess's, else stored, project, provider default). */
+  currentMode(sessionId: string, providerId: string): string;
+  /** Shows the card in `askIn`'s chat and waits for the user's answer. */
+  approve(askIn: string, input: SessionCollabModeApproval, signal?: AbortSignal): Promise<CollabApprovalOutcome>;
+  /** Stores the mode and puts it in force (`applyChatPermissionMode`). */
+  apply(sessionId: string, mode: ChatPermissionMode): { sessionId: string; restart: "none" | "now" | "after-turn" };
+}
+
+export interface ChatModeChangeRequest {
+  target: ChatModeTarget;
+  mode: ChatPermissionMode;
+  askedBy: ChatModeAskedBy;
+  /** The chat whose approval slot shows the card when the change is a raise. */
+  askIn: string;
+  /** Why, in the asker's words; shown on the card. */
+  reason?: string;
+  signal?: AbortSignal;
+}
+
+export type ChatModeChangeResult =
+  | { ok: true; changed: false; sessionId: string; mode: string }
+  | {
+    ok: true; changed: true; sessionId: string; from: string; to: ChatPermissionMode; raised: boolean;
+    restart: "none" | "now" | "after-turn";
+  }
+  | { ok: false; refusal: "assistant_session" | "bound" | "not_allowed"; message: string; from?: string; to?: string };
+
+const label = (mode: string): string => (isChatPermissionMode(mode) ? CHAT_MODE_LABELS[mode] : mode);
+const ASKER: Record<ChatModeAskedBy, string> = {
+  assistant: "PPM Assistant",
+  manager: "This project's manager chat",
+  cli: "The ppm command",
+};
+const BYPASS_WARNING = "Bypass runs every tool without asking: whatever this chat does next will not ask you first.";
+const REASON_MAX = 500;
+
+/** What the raise card shows, built from what the server checked. */
+export function modeChangeSummary(req: ChatModeChangeRequest, from: string): ApprovalSummary {
+  const { target, mode } = req;
+  const reason = req.reason?.trim().slice(0, REASON_MAX);
+  return {
+    headline: `Give "${target.title}" more rights: ${label(from)} → ${label(mode)}`,
+    facts: [
+      { label: "Chat", value: `${target.title} (${target.sessionId})` },
+      { label: "Project", value: target.projectName },
+      { label: "Now", value: label(from) },
+      { label: "After", value: label(mode) },
+      { label: "Asked by", value: ASKER[req.askedBy] },
+      { label: "Takes effect", value: "From the chat's next turn; a turn already running finishes in its current mode" },
+    ],
+    ...(reason ? { body: { label: "Why", text: reason, format: "text" as const } } : {}),
+    ...(mode === "bypassPermissions" ? { warning: BYPASS_WARNING } : {}),
+  };
+}
+
+export async function changeChatMode(env: ChatModeChangeEnv, req: ChatModeChangeRequest): Promise<ChatModeChangeResult> {
+  const { target, mode } = req;
+  if (target.assistant) {
+    return { ok: false, refusal: "assistant_session", message: "A PPM Assistant chat runs under its own permission setting (Settings → PPM Assistant), not a chat mode." };
+  }
+  if (target.boundByExtension) {
+    return { ok: false, refusal: "bound", message: "An extension manages this chat's permissions with a tool policy, so its mode cannot be changed here." };
+  }
+  const from = env.currentMode(target.sessionId, target.providerId);
+  if (from === mode) return { ok: true, changed: false, sessionId: target.sessionId, mode };
+  const raised = isModeRaise(from, mode);
+  if (raised) {
+    const input: SessionCollabModeApproval = {
+      kind: "mode", targetSessionId: target.sessionId, targetTitle: target.title, projectName: target.projectName,
+      providerId: target.providerId, fromMode: from, toMode: mode, askedBy: req.askedBy, summary: modeChangeSummary(req, from),
+    };
+    const answer = await env.approve(req.askIn, input, req.signal);
+    if (!answer.allowed) return { ok: false, refusal: "not_allowed", message: `The mode was not changed. ${answer.message}`, from, to: mode };
+  }
+  // Read again after the card: the chat may have been given another mode while the user read it.
+  const now = raised ? env.currentMode(target.sessionId, target.providerId) : from;
+  if (raised && now !== from) {
+    return {
+      ok: false, refusal: "not_allowed", from: now, to: mode,
+      message: `The mode was not changed: the chat moved from ${label(from)} to ${label(now)} while the card was open. Ask again if it is still needed.`,
+    };
+  }
+  const applied = env.apply(target.sessionId, mode);
+  return { ok: true, changed: true, sessionId: applied.sessionId, from, to: mode, raised, restart: applied.restart };
+}
+
+/** One line saying what happened, for the AI's tool result and the command's output. */
+export function describeModeChange(result: ChatModeChangeResult, title: string): string {
+  if (!result.ok) return result.message;
+  if (!result.changed) return `"${title}" already runs in ${label(result.mode)}; nothing changed.`;
+  const when = result.restart === "after-turn"
+    ? "Its running turn finishes in the old mode; the new one applies from its next turn."
+    : result.restart === "now"
+      ? "Its idle session was restarted, so its next message starts in the new mode."
+      : "Its next message starts in the new mode.";
+  return `"${title}" changed from ${label(result.from)} to ${label(result.to)}${result.raised ? " (the user allowed it)" : ""}. ${when}`;
+}

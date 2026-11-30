@@ -50,6 +50,11 @@ export interface CollabEnv extends AssistantCollabHooks {
   live(sessionId: string): LiveSessionState | null;
   storedPermissionMode(sessionId: string): string | null;
   providerDefaultPermissionMode(providerId: string): string | null;
+  /**
+   * The mode the project starts its new chats in (Project menu → New chat mode), by the project's
+   * folder; null when it sets none. Optional: an environment without it has no project defaults.
+   */
+  projectDefaultPermissionMode?(projectPath: string): string | null;
   storedModel(sessionId: string): string | null;
   storedProjectPath(sessionId: string): string | null;
   storedProvider(sessionId: string): string | null;
@@ -247,10 +252,20 @@ export function resolveTarget(env: CollabEnv, caller: CollabCaller, rawId: unkno
  */
 const PROVIDER_FALLBACK_MODE: Record<string, string> = { claude: "bypassPermissions", codex: "bypassPermissions" };
 
-/** The mode a session runs under: the one chosen for it, else its provider's configured default, else what the provider falls back to; null if none. */
+/**
+ * The mode a session runs under: the one chosen for it, else its project's default for new chats,
+ * else its provider's configured default, else what the provider falls back to; null if none.
+ */
 export function effectivePermissionMode(env: CollabEnv, sessionId: string, providerId: string): string | null {
-  return env.live(sessionId)?.permissionMode || env.storedPermissionMode(sessionId) || env.providerDefaultPermissionMode(providerId)
-    || PROVIDER_FALLBACK_MODE[providerId] || null;
+  return env.live(sessionId)?.permissionMode || env.storedPermissionMode(sessionId) || projectDefaultOf(env, sessionId)
+    || env.providerDefaultPermissionMode(providerId) || PROVIDER_FALLBACK_MODE[providerId] || null;
+}
+
+/** The project default of the session's project, from the live registry or the stored record. */
+function projectDefaultOf(env: CollabEnv, sessionId: string): string | null {
+  if (!env.projectDefaultPermissionMode) return null;
+  const path = env.live(sessionId)?.projectPath ?? env.storedProjectPath(sessionId);
+  return path ? env.projectDefaultPermissionMode(path) : null;
 }
 
 /** First line of text the user reads on a card: one line, at most `max` characters. */

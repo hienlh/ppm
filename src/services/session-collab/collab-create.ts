@@ -8,6 +8,7 @@ import { createManagerSessionTool } from "./collab-create-manager.ts";
 import { announceAgentCreated, becomeAgent, parseRole, roleStillFits, saveRoleRules, type BecameAgent, type RolePlan } from "./collab-create-role.ts";
 import { jsonResult, noteAiTextRead, statusOf } from "./collab-status.ts";
 import { collabTextTooLarge, MAX_COLLAB_TITLE_CHARS } from "./session-collab-tool.ts";
+import { childPermissionMode, isChatPermissionMode, isModeRaise } from "../../shared/chat-permission-mode.ts";
 
 /**
  * `create_session`: a new ordinary session, given a task by the caller.
@@ -19,19 +20,21 @@ import { collabTextTooLarge, MAX_COLLAB_TITLE_CHARS } from "./session-collab-too
  *
  * An ordinary session creates in its own project, at its own depth + 1, under its own permission
  * mode read from what it actually runs under; when PPM cannot tell what that is, nothing is created
- * — a child never falls back to the most permissive mode. Unless the user switched it off, they
- * are asked first, and shown the whole task.
+ * — a child never falls back to the most permissive mode. A project that sets a mode for its new
+ * chats changes that (`childPermissionMode`): the stricter of the two, or Bypass when the project's
+ * mode is Bypass — the one case where the child gets more rights than its creator, so the card is
+ * then always shown, answered once and never by a remembered rule. Otherwise, unless the user
+ * switched it off, they are asked first, and shown the whole task.
  *
  * The PPM Assistant names the project, and the chat it opens is set up as one the user opens
- * there: depth 0, not recorded as AI-created, the provider's default mode and model unless a model
- * is given. It always asks, and the card states the project and the mode. With `manager: true` it
+ * there: depth 0, not recorded as AI-created, the project's mode for new chats (else the
+ * provider's default) and model unless a model is given. It always asks, and the card states the project and the mode. With `manager: true` it
  * asks to create the project's manager chat instead (`collab-create-manager.ts`).
  *
  * With `design: "<slug>"` the chat is a Design chat for that existing design, set up as the Design
  * tab sets one up (the stored slug is what gives every later turn the design instructions, the
- * design tool policy, `design_check` and the turn snapshot). It still runs in the creator's mode,
- * never the provider default a Design tab would take, so it is never more permissive than its
- * creator. It cannot call the session tools itself; its answer is what a wait hands back.
+ * design tool policy, `design_check` and the turn snapshot). It runs in the mode an ordinary child
+ * would, never the provider default a Design tab would take. It cannot call the session tools itself; its answer is what a wait hands back.
  *
  * With `role: { title, icon?, department?, rules? }` the chat becomes an agent of the project's team
  * (`collab-create-role.ts`). That never asks, whatever Settings say, the PPM Assistant's create
@@ -56,6 +59,10 @@ interface CreatePlan {
   design: { slug: string; title: string } | null;
   /** The chat becomes an agent. */
   role: RolePlan | null;
+  /** Where the PPM Assistant's chat takes its mode from, as its card states it. */
+  assistantModeSource: "project-default" | "provider-default";
+  /** Set when the chat gets more rights than its creator (a Bypass project): the card is then always shown. */
+  moreRightsThanCreator: { creatorMode: string } | null;
 }
 
 /** The design a create names, checked to exist in the project; a message for the AI when it cannot be used. */
@@ -130,14 +137,20 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
   if (depth > settings.maxDepth) {
     return textResult(`Sessions created by sessions may go ${settings.maxDepth} levels deep, and yours is already at that depth. Do the work yourself, or report back to the session that created yours.`, true);
   }
-  // The Assistant's chat gets the mode a chat the user opens there gets; a session's, its own.
+  // The Assistant's chat gets the mode a chat the user opens there gets; a session's, its own as the
+  // project's mode for new chats allows (`childPermissionMode`).
+  const projectDefault = env.projectDefaultPermissionMode?.(project.path) ?? null;
   const configured = assistant ? env.providerDefaultPermissionMode(providerId) : null;
-  const permissionMode = assistant
-    ? (isMode(configured) ? configured : "bypassPermissions")
-    : effectivePermissionMode(env, caller.sessionId, caller.providerId);
-  if (!isMode(permissionMode)) {
+  const creatorMode = assistant ? null : effectivePermissionMode(env, caller.sessionId, caller.providerId);
+  if (!assistant && !isChatPermissionMode(creatorMode)) {
     return textResult("PPM cannot tell which permission mode your session runs under, so it will not create a session that might get more rights than yours. The user can pick a mode for this chat and ask again.", true);
   }
+  const permissionMode: string = assistant
+    ? (isChatPermissionMode(projectDefault) ? projectDefault : isMode(configured) ? configured : "bypassPermissions")
+    : childPermissionMode(creatorMode as Parameters<typeof childPermissionMode>[0], isChatPermissionMode(projectDefault) ? projectDefault : null);
+  const assistantModeSource = isChatPermissionMode(projectDefault) ? "project-default" as const : "provider-default" as const;
+  // Only a Bypass project can give the child more than its creator has: the user is always asked.
+  const moreRightsThanCreator = !assistant && creatorMode && isModeRaise(creatorMode, permissionMode) ? { creatorMode } : null;
   // Checked and reserved in one synchronous step: nothing may await between the two.
   const busy = runningLimitHit(env, project.name, 0);
   if (busy) return textResult(busy, true);
@@ -145,6 +158,7 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
   try {
     return await createReserved(env, caller, {
       title, task, providerId: providerId as "claude" | "codex", model, depth, permissionMode, wait: args.wait === true, project, design, role,
+      assistantModeSource, moreRightsThanCreator,
     }, release, signal);
   } finally {
     // Refused, failed or done: the slot goes back (a no-op once the created session took it over).
@@ -153,14 +167,17 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
 }
 
 async function createReserved(env: CollabEnv, caller: CollabCaller, plan: CreatePlan, releaseSlot: () => void, signal: AbortSignal): Promise<Json> {
-  const { title, task, providerId, model, depth, permissionMode, project, design, role } = plan;
+  const { title, task, providerId, model, depth, permissionMode, project, design, role, moreRightsThanCreator } = plan;
   const assistant = caller.kind === "assistant";
-  // An agent is made without asking (the user chose to be told after instead): no card, whatever Settings say.
-  if (!role && (assistant || (env.settings().askBeforeCreate && !env.pairs.canCreateWithoutAsking(caller.sessionId)))) {
+  // An agent is made without asking (the user chose to be told after instead): no card, whatever Settings
+  // say — unless the chat would get more rights than its creator, which the user always decides.
+  const asks = assistant || (env.settings().askBeforeCreate && !env.pairs.canCreateWithoutAsking(caller.sessionId));
+  if (moreRightsThanCreator || (!role && asks)) {
     const card: SessionCollabApprovalInput = {
       kind: "create", title, providerId, model, task, depth,
-      ...(assistant ? { askedBy: "assistant" as const, projectName: project.name, permissionMode, modeSource: "provider-default" as const } : {}),
+      ...(assistant ? { askedBy: "assistant" as const, projectName: project.name, permissionMode, modeSource: plan.assistantModeSource } : {}),
       ...(design ? { design: { slug: design.slug, title: design.title }, ...(assistant ? {} : { permissionMode }) } : {}),
+      ...(moreRightsThanCreator ? { permissionMode, modeSource: "project-default" as const, moreRightsThanCreator } : {}),
     };
     const answer = await env.approve(caller.sessionId, card, signal);
     if (!answer.allowed) return textResult(`The session was not created. ${answer.message}`, true);

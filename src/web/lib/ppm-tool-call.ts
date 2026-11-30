@@ -116,7 +116,7 @@ export function ppmToolSummary(toolName: string, input: unknown, state: PpmToolS
 }
 
 /** The icon family a PPM tool's chip shows. */
-export type PpmToolIcon = "task" | "search" | "turns" | "schedule" | "report" | "assistant" | "design" | "org" | "tool";
+export type PpmToolIcon = "task" | "search" | "turns" | "schedule" | "report" | "assistant" | "design" | "org" | "mode" | "tool";
 
 export function ppmToolIcon(toolName: string): PpmToolIcon | null {
   const name = ppmToolName(toolName);
@@ -128,6 +128,7 @@ export function ppmToolIcon(toolName: string): PpmToolIcon | null {
   if (t.startsWith("session_schedule_")) return "schedule";
   if (t === "report_to_assistant" || t === "report_withdraw") return "report";
   if (t.startsWith("org_")) return "org";
+  if (t === "session_set_mode") return "mode";
   if (name.server === "design" || t.startsWith("design_")) return "design";
   if (name.server === "assistant") return "assistant";
   return "tool";

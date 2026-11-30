@@ -17,6 +17,7 @@ import type { PpmTool, PpmToolSwitches } from "./ppm-tools.ts";
 import { SESSION_HISTORY_TOOLS } from "./session-history-tools.ts";
 import { SESSION_COLLAB_TOOLS } from "./session-collab.ts";
 import { SESSION_SCHEDULE_PROPOSE_SCRIPT_TOOL, SESSION_SCHEDULE_TOOLS } from "./session-schedule-tools.ts";
+import { CHAT_MODE_TOOLS } from "./chat-mode-tool.ts";
 
 export interface FeatureIntro {
   /** Stable for the life of the install: the answer is stored under it. */
@@ -161,6 +162,15 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
       + "always wait for your approval. It stays off until you choose.",
     tools: [],
     setting: "agent_org",
+    since: "2026-11",
+  },
+  {
+    id: "chat-mode-tool-2026-11",
+    title: "The Assistant and manager chats can change a chat's mode",
+    body: "PPM Assistant, and a project's manager chat for that project, can switch one chat to another permission "
+      + "mode. Making a chat stricter happens at once; giving it more rights, Bypass above all, always waits for "
+      + "you to allow a card in PPM or on Telegram. It stays off until you choose.",
+    tools: CHAT_MODE_TOOLS,
     since: "2026-11",
   },
 ];
