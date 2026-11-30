@@ -109,6 +109,55 @@ describe("a manager's held rules change", () => {
   });
 });
 
+describe("changes held only because every AI rule change waits for approval", () => {
+  it("a plain restriction in .ppm/manager.md waits as approval_required; a newer edit replaces it and the old card closes", async () => {
+    fx.rulesApproval(true);
+    try {
+      await approvalRequiredFlow();
+    } finally {
+      fx.rulesApproval(false);
+    }
+  });
+
+  async function approvalRequiredFlow() {
+    fx.state.check = async () => '{"verdicts":[{"line":1,"verdict":"restriction"}]}';
+    const first = await heldChange("- Run the full test suite before any merge.");
+    expect(assistantCards.get(first.card.id)?.payload.rulesReason).toBe("approval_required");
+    fx.events.length = 0;
+    fx.writeRules(first.project.path, `${T}- Run the full test suite before every merge and release.\n`);
+    await turnContext(first.sessionId);
+    const second = fx.events.find((e) => e.type === "rules_loosen_pending") as { hash: string; reason: string };
+    expect(second.reason).toBe("approval_required");
+    await until("the old card closed", () => statusOf(first.card.id) !== "open");
+    const newer = await until("the new card", () => openCard(second.hash));
+    const res = await fx.call("POST", `/api/assistant/managers/${first.project.name}/rules/decision`, { action: "approve", hash: second.hash });
+    expect(res.status).toBe(200);
+    await until("approved: card closed", () => statusOf(newer.id) === "answered");
+  }
+
+  it("a new agent's first rules (its own layer, held whole) close when a later save replaces them or they are approved", async () => {
+    const scope = { kind: "self", id: `agent-${crypto.randomUUID()}` };
+    const hold = (hash: string, text: string) => {
+      // The shape the agent tools give a new agent's starting rules while approval is required.
+      writeOrgRules({ scope: scope as never, change: "ai_proposed", actor: "manager", next: (c) => ({ ...c, proposed: text, pendingHash: hash }) });
+      managerRulesEvents.emit({
+        type: "rules_layer_pending", layer: "Own rules", by: "manager", projectName: null, projectKey: null, scope,
+        hash, reason: "approval_required", lines: [text], diff: [{ op: "add", line: text }], note: "The rules a new agent starts with.",
+      });
+    };
+    hold("b:first", "- Only touch the billing module.");
+    const first = await until("the first card", () => openCard("b:first"));
+    expect(first.payload.rulesScope).toEqual(scope);
+    hold("b:second", "- Only touch the billing and invoices modules.");
+    await until("the first card closed", () => statusOf(first.id) === "resolved");
+    const second = await until("the second card", () => openCard("b:second"));
+    // Approved on the Rules screen: the layer no longer holds it, and the next rules event closes the card.
+    writeOrgRules({ scope: scope as never, change: "approved", actor: "user", next: (c) => ({ ...c, approved: c.proposed, accepted: c.proposed, proposed: null, pendingHash: null }) });
+    managerRulesEvents.emit({ type: "rules_layer_decided", layer: "Own rules", action: "approve", hash: "b:second" });
+    await until("the second card closed", () => statusOf(second.id) !== "open");
+  });
+});
+
 describe("an org layer's held change", () => {
   it("its card stays while the layer holds the change and closes once it does not, whichever path dropped it", async () => {
     const scope = { kind: "dept" as const, id: `dept-${crypto.randomUUID()}` };

@@ -10,7 +10,6 @@
 import { Check, Layers, Loader2, MessageCircle, ScrollText, Settings, Undo2, Users } from "@/lib/icons";
 import { openManagerChat } from "../open-manager-chat";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { decideRulesChange } from "@/lib/assistant-cards-api";
 import { decideRulesLayer } from "@/components/org-rules/org-rules-api";
@@ -18,10 +17,10 @@ import type { OrgRuleScope } from "../../../../shared/org-rules";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import { CardButton, CardShell, cardTime } from "./card-shell";
 import { useCardAction } from "./use-card-action";
+import { ChangeLine, type Change } from "./rules-change-line";
 import { openRulesChangeScreen, RulesChangeFull, useRulesChangeReview, type LoadedRulesChange } from "./rules-change-review";
 
 type Props = { card: AssistantCard; onCard?: (card: AssistantCard) => void };
-type Change = { op: "add" | "remove"; line: string };
 
 /** The Rules screen of the agent org chart, for a note that points at it. Loaded on use like the settings above. */
 const openOrgRulesFor = (project: string) => {
@@ -29,21 +28,6 @@ const openOrgRulesFor = (project: string) => {
 };
 
 const DIFF_CLASS = "max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-panel-2 py-1 font-mono text-xs";
-
-/**
- * One line of a change, as a review shows it: a tinted row with the mark in its own coloured gutter
- * and the rule's text in the ordinary colour, so a rule that starts with "- " never reads as removed.
- */
-function ChangeLine({ change }: { change: Change }) {
-  const removed = change.op === "remove";
-  return (
-    <span className={cn("flex gap-2 px-3", removed ? "bg-error/10" : "bg-success/10")} data-diff-op={change.op}>
-      <span aria-hidden className={cn("w-3 shrink-0 select-none text-center font-semibold", removed ? "text-error" : "text-success")}>{removed ? "−" : "+"}</span>
-      <span className="sr-only">{removed ? "Removed: " : "Added: "}</span>
-      <span className={cn("min-w-0 text-text-primary", removed && "line-through decoration-error/60")}>{change.line}</span>
-    </span>
-  );
-}
 
 function Lines({ changes }: { changes: Change[] }) {
   if (!changes.length) return null;

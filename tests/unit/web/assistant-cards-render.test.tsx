@@ -203,7 +203,7 @@ describe("assistant cards", () => {
       await settle();
       expect(gets).toEqual(["/api/assistant/cards/11111111-1111-1111-1111-111111111111/rules-change"]);
       expect(view.container.querySelectorAll("[data-rules-change-full] [data-diff-op]").length).toBe(45);
-      expect(view.container.querySelector("[data-rules-change-full] [data-diff-op]")?.textContent).toBe("- Rule 0");
+      expect(view.container.querySelector("[data-rules-change-full] [data-diff-op]")?.textContent).toBe("−Removed: Rule 0");
       expect(view.container.querySelector("[data-rules-change-full] pre")?.className).toContain("overflow-auto");
       expect(buttons()).toEqual(["Approve change", "Revert", "Open in Settings"]);
       await click([...view.container.querySelectorAll("button")].find((b) => b.textContent === "Approve change")!);

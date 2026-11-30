@@ -11,6 +11,7 @@ import { fetchRulesChangeReview } from "@/lib/assistant-cards-api";
 import type { AssistantCard } from "../../../../shared/assistant-cards";
 import type { RulesChangeReview } from "../../../../shared/rules-change-review";
 import type { OrgRuleScope } from "../../../../shared/org-rules";
+import { ChangeLine } from "./rules-change-line";
 
 export interface LoadedRulesChange {
   card: AssistantCard;
@@ -46,7 +47,7 @@ export function useRulesChangeReview(cardId: string | null, initial: LoadedRules
   return { data: current, error: shownError, loading, reload };
 }
 
-const SCROLL_CLASS = "max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-panel-2 px-3 py-2 font-mono text-xs";
+const SCROLL_CLASS = "max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-panel-2 font-mono text-xs";
 
 /** Every line the change adds and removes, in file order; or the whole proposed text when it cannot be compared. */
 export function RulesChangeFull({ change }: { change: RulesChangeReview }) {
@@ -58,16 +59,14 @@ export function RulesChangeFull({ change }: { change: RulesChangeReview }) {
           <p className="text-xs text-text-secondary" data-rules-change-count="">
             The whole change: {count} line{count === 1 ? "" : "s"}, in file order.
           </p>
-          <pre className={SCROLL_CLASS} data-card-diff="">
-            {change.changes.map((c, i) => c.op === "remove"
-              ? <span key={i} className="block text-error" data-diff-op="remove">- {c.line}</span>
-              : <span key={i} className="block text-success" data-diff-op="add">+ {c.line}</span>)}
+          <pre className={`${SCROLL_CLASS} py-1`} data-card-diff="">
+            {change.changes.map((c, i) => <ChangeLine key={i} change={c} />)}
           </pre>
         </>
       ) : (
         <>
           <p className="text-xs text-text-secondary">Too large to compare line by line. Approve replaces the rules in force with this whole file:</p>
-          <pre className={SCROLL_CLASS} data-rules-proposed="">{change.proposed}</pre>
+          <pre className={`${SCROLL_CLASS} px-3 py-2`} data-rules-proposed="">{change.proposed}</pre>
         </>
       )}
       {change.hiddenCharacters && (
