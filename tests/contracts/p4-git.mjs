@@ -54,6 +54,14 @@ for (const [port, home, file, sql] of [
   assert.deepEqual(await action("tag",{name:"v1"}),[200,{ok:true,data:{tagged:"v1"}}]);
   assert.equal(git("rev-parse","v1"),git("rev-parse","HEAD"));
   console.log("PASS port",port,"branch creation, checkout, merge, delete and tagging");
+  const branches=(await action("branches"))[1].data;
+  assert.equal(branches.length,1);assert.equal(branches[0].name,"main");assert.equal(branches[0].current,true);
+  assert.equal(branches[0].commitHash,git("rev-parse","--short","HEAD").trim());
+  git("tag","-a","annotated","-m","tag annotation");
+  const refs=(await action("refs"))[1].data;
+  const tag=refs.find(r=>r.name==="annotated");
+  assert.equal(tag.subject,"base");assert.equal(tag.author,"Fixture");assert.equal(tag.hash,git("rev-parse","HEAD").trim());
+  console.log("PASS port",port,"branch picker and annotated tag resolve to the underlying commit");
   const before=git("status","--porcelain");
   const saved=(await action("stash",{message:"checkpoint",includeUntracked:true}))[1].data;
   assert(saved.stashed);

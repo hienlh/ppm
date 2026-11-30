@@ -1,6 +1,7 @@
 mod blob;
 mod branch;
 mod draft;
+mod refs;
 mod remote;
 mod stash;
 use crate::{
@@ -18,6 +19,8 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/branches", get(refs::branches))
+        .route("/api/project/{name}/git/refs", get(refs::refs))
         .route("/api/project/{name}/git/file-blob", get(blob::raw))
         .route("/api/project/{name}/git/file-full-diff", get(blob::full))
         .route(
