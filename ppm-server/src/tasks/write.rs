@@ -1,0 +1,252 @@
+use super::*;
+use axum::body::Bytes;
+use rusqlite::params;
+type R<T> = Result<T, api::Failure>;
+type Reply = R<(StatusCode, Json<Value>)>;
+type Values = Vec<(String, Value)>;
+
+fn decision(d: &Value) -> R<Option<Value>> {
+    if !d.is_object() {
+        return Ok(None);
+    }
+    let options = d["options"]
+        .as_array()
+        .filter(|a| (2..=10).contains(&a.len()))
+        .ok_or_else(|| api::bad("A decision needs 2 to 10 options"))?;
+    let mut labels = Vec::new();
+    for (i, v) in options.iter().enumerate() {
+        let label = v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 300)
+            .ok_or_else(|| api::bad(format!("Option {} must be 1 to 300 characters", i + 1)))?;
+        labels.push(json!({"id":char::from(b'a'+i as u8),"label":label}));
+    }
+    Ok(Some(
+        json!({"question":d["question"].as_str().map(str::trim).filter(|s|!s.is_empty()).map(|s|s.chars().take(300).collect::<String>()),"options":labels,"chosen":null}),
+    ))
+}
+
+fn apply(
+    db: &Connection,
+    key: &str,
+    id: &str,
+    values: &Values,
+    current: &Value,
+    now: i64,
+) -> R<Vec<Value>> {
+    let mut changes = Vec::new();
+    for (k, v) in values {
+        let before = if let Some(field) = k.strip_prefix("fields.") {
+            &current["fields"][field]
+        } else {
+            &current[k]
+        };
+        if v == before {
+            continue;
+        }
+        changes.push(json!({"field":k,"before":before,"after":v}));
+        let column = match k.as_str() {
+            "title" => "title",
+            "type" => "type",
+            "urgency" => "urgency",
+            "importance" => "importance",
+            "rank" => "rank",
+            "statusId" => "status_id",
+            "why" => "why",
+            "nextStep" => "next_step",
+            "notes" => "notes",
+            "dueDate" => "due_date",
+            "snoozedUntil" => "snoozed_until",
+            "snoozeUntilChange" => "snooze_until_change",
+            "resurfacedAt" => "resurfaced_at",
+            "tags" => "tags_json",
+            "assigneeMemberId" => "assignee_member_id",
+            "waitingOnMemberId" => "waiting_on_member_id",
+            "parentId" => "parent_id",
+            "workingSessionId" => "working_session_id",
+            "decision" => "decision_json",
+            "result" => {
+                db.execute(
+                    "UPDATE tasks SET result_text=?,result_at=?,result_by=? WHERE id=?",
+                    params![v["text"].as_str(), v["at"].as_i64(), v["by"].as_str(), id],
+                )?;
+                continue;
+            }
+            "links" => {
+                db.execute("DELETE FROM task_links WHERE task_id=?1 AND NOT EXISTS(SELECT 1 FROM json_each(?2) WHERE json_extract(value,'$.kind')=kind AND json_extract(value,'$.ref')=ref)",params![id,v.to_string()])?;
+                for (pos, l) in v.as_array().into_iter().flatten().enumerate() {
+                    db.execute("INSERT INTO task_links(id,task_id,kind,ref,label,position,added_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(task_id,kind,ref) DO UPDATE SET label=excluded.label,position=excluded.position",params![uuid::Uuid::new_v4().to_string(),id,l["kind"].as_str(),l["ref"].as_str(),l["label"].as_str(),pos as i64,now])?;
+                }
+                continue;
+            }
+            _ if k.starts_with("fields.") => {
+                let path = format!("$.\"{}\"", &k[7..]);
+                db.execute("UPDATE tasks SET fields_json=CASE WHEN ?2='null' THEN json_remove(coalesce(fields_json,'{}'),?1) ELSE json_set(coalesce(fields_json,'{}'),?1,json(?2)) END WHERE id=?3",params![path,v.to_string(),id])?;
+                continue;
+            }
+            _ => return Err(api::bad("Unknown change field")),
+        };
+        let value: rusqlite::types::Value = match v {
+            Value::Null => rusqlite::types::Value::Null,
+            Value::Bool(b) => (*b as i64).into(),
+            Value::String(s) => s.clone().into(),
+            Value::Number(n) => n
+                .as_i64()
+                .map(Into::into)
+                .unwrap_or_else(|| n.as_f64().unwrap().into()),
+            _ => v.to_string().into(),
+        };
+        db.execute(
+            &format!("UPDATE tasks SET {column}=? WHERE id=?"),
+            params![value, id],
+        )?;
+        match k.as_str() {
+            "waitingOnMemberId" => {
+                db.execute("UPDATE tasks SET waiting_since=CASE WHEN waiting_on_member_id IS NOT NULL THEN ? END WHERE id=?",params![now,id])?;
+            }
+            "workingSessionId" => {
+                db.execute("UPDATE tasks SET handed_off_at=CASE WHEN working_session_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=? AND session_id=working_session_id) THEN ? END WHERE id=?",params![key,now,id])?;
+            }
+            "statusId" => {
+                db.execute("UPDATE tasks SET closed_at=CASE WHEN EXISTS(SELECT 1 FROM task_statuses WHERE id=tasks.status_id AND base_group='closed') THEN coalesce(closed_at,?) END WHERE id=?",params![now,id])?;
+            }
+            _ => {}
+        }
+    }
+    if changes
+        .iter()
+        .any(|c| c["field"] == "snoozedUntil" || c["field"] == "snoozeUntilChange")
+    {
+        db.execute("UPDATE tasks SET snoozed_at=CASE WHEN snoozed_until IS NOT NULL OR snooze_until_change THEN ? END,
+          resurfaced_at=CASE WHEN snoozed_until IS NULL AND NOT snooze_until_change THEN resurfaced_at END WHERE id=?",params![now,id])?;
+    }
+    Ok(changes)
+}
+
+fn get<'a>(values: &'a Values, current: &'a Value, k: &str) -> &'a Value {
+    values
+        .iter()
+        .find(|(field, _)| field == k)
+        .map(|(_, v)| v)
+        .unwrap_or(&current[k])
+}
+fn snooze(values: &mut Values, current: &Value, closed: bool) -> R<()> {
+    let asked = values.iter().any(|(k, v)| {
+        (k == "snoozedUntil" && !v.is_null()) || (k == "snoozeUntilChange" && v == true)
+    });
+    if closed {
+        if asked {
+            return Err(api::bad(
+                "A closed task is already out of the daily lists: it needs no snooze",
+            ));
+        }
+        if !get(values, current, "snoozedUntil").is_null() {
+            values.push(("snoozedUntil".into(), Value::Null));
+        }
+        if get(values, current, "snoozeUntilChange") == true {
+            values.push(("snoozeUntilChange".into(), json!(false)));
+        }
+    } else if get(values, current, "snoozeUntilChange") == true
+        && !get(values, current, "links")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|l| matches!(l["kind"].as_str(), Some("jira" | "pr")))
+    {
+        if values
+            .iter()
+            .any(|(k, v)| k == "snoozeUntilChange" && v == true)
+        {
+            return Err(api::bad(
+                "Snoozing until a link changes needs a Jira or PR link on the task to watch",
+            ));
+        }
+        values.push(("snoozeUntilChange".into(), json!(false)));
+    }
+    Ok(())
+}
+fn rank(db: &Connection, key: &str, urgency: &str, importance: &str, id: &str) -> R<f64> {
+    let top:f64=db.query_row("SELECT coalesce(max(rank),0) FROM tasks WHERE project_key=? AND urgency=? AND importance=? AND id<>? AND deleted_at IS NULL",params![key,urgency,importance,id],|r|r.get(0))?;
+    Ok(top.floor() + 1.)
+}
+fn record(db: &Connection, id: &str, key: &str, kind: &str, changes: &[Value], now: i64) -> R<()> {
+    db.execute("INSERT INTO task_history(task_id,project_key,at,actor_kind,actor_label,via,kind,changes_json) VALUES(?,?,?,'user','You','ppm',?,?)",params![id,key,now,kind,json!(changes).to_string()])?;
+    Ok(())
+}
+fn create_row(db: &Connection, key: &str, b: &Value, now: i64) -> R<String> {
+    let mut values = super::input::normalize(db, key, b, &Value::Null, now)?;
+    let title = get(&values, &Value::Null, "title")
+        .as_str()
+        .ok_or_else(|| api::bad("title is required"))?;
+    let dec = decision(&b["decision"])?;
+    let kind = b["type"]
+        .as_str()
+        .unwrap_or(if dec.is_some() { "decision" } else { "task" });
+    let urgency = b["urgency"].as_str().unwrap_or("later");
+    let importance = b["importance"].as_str().unwrap_or("should");
+    config::seed(db, key)?;
+    let (status,closed)=db.query_row("SELECT id,base_group='closed' FROM task_statuses WHERE project_key=? AND CASE WHEN ?2 IS NULL THEN base_group='not_started' ELSE id=?2 END ORDER BY position,name LIMIT 1",params![key,b["statusId"].as_str()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?.ok_or_else(||api::bad("The project has no not-started status"))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let number:i64=db.query_row("UPDATE task_projects SET next_number=next_number+1 WHERE project_key=? RETURNING next_number-1",[key],|r|r.get(0))?;
+    db.execute("INSERT INTO tasks(id,project_key,number,title,type,status_id,urgency,importance,rank,created_at,updated_at,closed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![id,key,number,title,kind,status,urgency,importance,rank(db,key,urgency,importance,&id)?,now,now,closed.then_some(now)])?;
+    let mut snapshot = vec![
+        ("title".into(), json!(title)),
+        ("statusId".into(), json!(status)),
+        ("urgency".into(), json!(urgency)),
+        ("importance".into(), json!(importance)),
+    ];
+    values.retain(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "title" | "statusId" | "urgency" | "importance" | "type"
+        )
+    });
+    snooze(&mut values, &Value::Null, closed)?;
+    if let Some(dec) = dec {
+        values.push(("decision".into(), dec));
+    }
+    apply(db, key, &id, &values, &Value::Null, now)?;
+    snapshot.extend(values);
+    let changes = snapshot
+        .into_iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| json!({"field":k,"before":null,"after":v}))
+        .collect::<Vec<_>>();
+    record(db, &id, key, "created", &changes, now)?;
+    Ok(id)
+}
+
+pub(super) async fn create(State(s): State<Server>, bytes: Bytes) -> Reply {
+    let Ok(b) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(config::fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Send the task as a JSON object",
+        ));
+    };
+    if !b.is_object() {
+        return Ok(config::fail(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Send the task as a JSON object",
+        ));
+    }
+    let chats = s.chats.clone();
+    let events = s.events.clone();
+    api::db(s,move|db|{
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let name=b["project"].as_str().unwrap_or("");
+        let project=tx.query_row("SELECT p.path,coalesce(t.enabled,0) FROM projects p LEFT JOIN task_projects t ON t.project_key=p.path WHERE p.name=?",[name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?;
+        let Some((key,enabled))=project else{return Ok(config::fail(StatusCode::NOT_FOUND,"project_not_found",if name.is_empty(){"Name a project".into()}else{format!("No PPM project named {name}")}));};
+        if !enabled{return Ok(config::fail(StatusCode::NOT_FOUND,"tasks_off",format!("Tasks are switched off for {name}")));}
+        let id=match create_row(&tx,&key,&b,jiff::Timestamp::now().as_millisecond()){
+            Err(e) if e.0==StatusCode::BAD_REQUEST=>return Ok(config::fail(e.0,"invalid",e.1)),rest=>rest?
+        };
+        let task=list::one(&tx,&chats,&id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let manager:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[key],|r|r.get(0))?;
+        tx.commit()?;
+        let _=events.send(json!({"type":"tasks:changed","project":name,"taskIds":[id]}).to_string());
+        Ok((StatusCode::OK,api::ok(json!({"task":task,"managerPrompt":manager}))))
+    }).await
+}

@@ -86,6 +86,32 @@ for (const [port,home,file,query] of [
     assert.equal(again[1].data.task.revision,3);
     assert.deepEqual(db.query("SELECT kind FROM task_history WHERE task_id='facade' ORDER BY id").all().map(r=>r.kind),["closed","reopened"]);
     console.log("PASS concurrent close, stale revision, idempotent close, reopen and history",port);
+    const another="/scratch/task-create-"+port;
+    mkdirSync(another);
+    await call("projects",{name:"new-project",path:another});
+    assert.equal((await call("tasks",{project:"new-project",title:"off"}))[1].code,"tasks_off");
+    await call("tasks/projects/new-project/settings",{enabled:true},"PUT");
+    const createTask=body=>call("tasks",{project:"new-project",...body});
+    const invalidTask=await createTask({title:"invalid",parentId:"facade"});
+    assert.equal(invalidTask[1].code,"invalid");
+    const answer=await createTask({title:"  Choose  ",decision:{options:["A","B"]},links:[
+        {kind:"pr",ref:"https://github.com/owner/repo/pull/7"},
+        {kind:"jira",ref:"https://issues.invalid/browse/test-42"},
+    ],fields:{cost:20},tags:["one","one"],result:{text:"ready"}});
+    assert.equal(answer[0],200,JSON.stringify(answer));
+    const created=answer[1].data.task;
+    assert.equal(created.title,"Choose");
+    assert.equal(created.type,"decision");
+    assert.equal(created.number,1);
+    assert.equal(created.revision,1);
+    assert.deepEqual(created.decision.options,[{id:"a",label:"A"},{id:"b",label:"B"}]);
+    assert.deepEqual(created.tags,["one"]);
+    assert.deepEqual(created.fields,{cost:20});
+    assert.equal(created.result.by,"You");
+    assert.deepEqual(created.links.map(l=>l.ref),["owner/repo#7","TEST-42"]);
+    const siblings=await Promise.all([createTask({title:"one",parentId:created.id}),createTask({title:"two",parentId:created.id})]);
+    assert.deepEqual(siblings.map(r=>r[1].data.task.number).sort(),[2,3]);
+    console.log("PASS HTTP task creation, rollback, decision, canonical links and concurrent numbering",port);
     db.close();
     console.log("PASS project task settings and due, snoozed and resurfaced counts",port);
 }
