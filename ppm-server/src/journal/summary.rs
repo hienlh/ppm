@@ -109,16 +109,22 @@ pub(super) async fn run(server: Server, day: String) -> Result<Value, api::Failu
         let at=jiff::Timestamp::now().as_millisecond();
         db.execute("DELETE FROM journal_history WHERE at<?",[at-60*86_400_000])?;
         let mut stmt=db.prepare("SELECT p.path,p.name,coalesce(j.body,'') FROM projects p LEFT JOIN journal_pages j ON p.path=j.project AND j.day=? ORDER BY p.sort_order,p.rowid")?;
-        let rows=stmt.query_map([target],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        let rows=stmt.query_map([&target],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|(key,name,body)|{
+            let events=task_events(db,&key,&target)?;
+            Ok((key,name,body,events))
+        }).collect::<Result<Vec<_>,api::Failure>>()
     }).await?;
     let mut written = vec![];
     let mut summaries = vec![];
     let mut failed = vec![];
-    for (key, name, body) in projects {
+    for (key, name, body, task_events) in projects {
         let notes = safe(&sections::summary_section(&body, None));
         let commits = commits(&key, &day).await;
         let mut data = Vec::new();
+        if !task_events.is_empty() {
+            data.push(format!("### Task changes\n{}", task_events.join("\n")));
+        }
         if !commits.is_empty() {
             data.push(format!("### Commits\n{}", commits.join("\n")));
         }
@@ -260,4 +266,77 @@ async fn commits(root: &str, day: &str) -> Vec<String> {
         }
     }
     lines
+}
+
+fn task_events(
+    db: &rusqlite::Connection,
+    key: &str,
+    day: &str,
+) -> Result<Vec<String>, api::Failure> {
+    let date = day
+        .parse::<jiff::civil::Date>()
+        .map_err(|e| api::bad(e.to_string()))?;
+    let zone = jiff::tz::TimeZone::system();
+    let start = super::fire(date, "00:00", zone.clone())
+        .map_err(|e| api::bad(e.to_string()))?
+        .timestamp()
+        .as_millisecond();
+    let end = date
+        .tomorrow()
+        .and_then(|d| super::fire(d, "00:00", zone.clone()))
+        .map_err(|e| api::bad(e.to_string()))?
+        .timestamp()
+        .as_millisecond();
+    let mut stmt=db.prepare("SELECT h.task_id,h.at,h.kind,h.actor_label,h.reason,t.number,t.title
+      FROM task_history h JOIN tasks t ON t.id=h.task_id WHERE h.project_key=?1 AND h.at>=?2 AND h.at<?3
+      ORDER BY h.id LIMIT 80")?;
+    let mut links = db.prepare(
+        "SELECT ref FROM task_links WHERE task_id=? AND kind IN ('jira','pr') ORDER BY position",
+    )?;
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    let mut rows = stmt.query(params![key, start, end])?;
+    let clean = |s: &str, max: usize| {
+        let flat = safe(s).split_whitespace().collect::<Vec<_>>().join(" ");
+        if flat.chars().count() > max {
+            format!("{}…", flat.chars().take(max - 1).collect::<String>())
+        } else {
+            flat
+        }
+    };
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let time = jiff::Timestamp::from_millisecond(row.get(1)?)
+            .map_err(|e| api::bad(e.to_string()))?
+            .to_zoned(zone.clone());
+        let refs = if seen.insert(id.clone()) {
+            let refs = links
+                .query_map([id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if refs.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", refs.join(", "))
+            }
+        } else {
+            String::new()
+        };
+        let reason = row
+            .get::<_, Option<String>>(4)?
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" — {}", clean(&s, 160)))
+            .unwrap_or_default();
+        result.push(format!(
+            "- {:02}:{:02} #{} \"{}\"{}: {} by {}{}",
+            time.hour(),
+            time.minute(),
+            row.get::<_, i64>(5)?,
+            clean(&row.get::<_, String>(6)?, 120),
+            refs,
+            row.get::<_, String>(2)?,
+            clean(&row.get::<_, String>(3)?, 40),
+            reason
+        ));
+    }
+    Ok(result)
 }

@@ -68,8 +68,13 @@ for (const [port,home,file,query] of [
     mkdirSync(gitDir);execFileSync("git",["init","-q",gitDir]);
     execFileSync("git",["-C",gitDir,"-c","user.name=Fixture","-c","user.email=fixture@example.test","commit","--allow-empty","-qm","Fixture journal commit"]);
     assert.equal((await call("POST","projects",{name:"git-only",path:gitDir}))[0],201);
+    mkdirSync("/scratch/task-source-"+port);
+    await call("POST","projects",{name:"task-only",path:"/scratch/task-source-"+port});
+    await call("PUT","tasks/projects/task-only/settings",{enabled:true});
+    const task=await call("POST","tasks",{project:"task-only",title:"Journal synthetic task source",links:[{kind:"jira",ref:"TEST-11"}]});
+    assert.equal(task[0],200);
     const [statusRun,run]=await call("POST","journal/summary",{day});
-    assert.equal(statusRun,200);assert.deepEqual({...run.data,written:[...run.data.written].sort()},{day,written:["git-only","journal"],allProjects:true,failed:[]});
+    assert.equal(statusRun,200);assert.deepEqual({...run.data,written:[...run.data.written].sort()},{day,written:["git-only","journal","task-only"],allProjects:true,failed:[]});
     const saved=(await call("GET",projectDay))[1].data.page;
     assert.match(saved.body,/## Summary/);assert(saved.body.includes("summary fixture note"));
     assert.equal(saved.updatedBy.kind,"daily_job");
