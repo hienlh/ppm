@@ -1,0 +1,36 @@
+import assert from "node:assert/strict";
+import {Database} from "bun:sqlite";
+for (const [port,home,file,query] of [
+  [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
+  [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+]){
+  assert(home.startsWith("/scratch/"));
+  const db=new Database(home+"/"+file,{readonly:true});
+  const {token}=db.query(query).get();
+  db.close();
+  const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
+  const call=async(method,path,body)=>{
+    const response=await fetch("http://127.0.0.1:"+port+"/api/"+path,{method,headers,body:body&&JSON.stringify(body)});
+    return [response.status,await response.json()];
+  };
+  assert.equal((await call("POST","projects",{name:"journal",path:"/scratch"}))[0],201);
+  const path="journal/day/2026-11-30?project=journal";
+  assert.equal((await call("GET",path))[1].data.page.revision,0);
+  const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
+  try{
+    await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
+    const event=new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(Error("Second device missed journal edit")),4000);
+      ws.onmessage=({data})=>{const frame=JSON.parse(data);if(frame.type==="journal:changed"){clearTimeout(timer);resolve(frame);}};
+    });
+    const [status,edited]=await call("PUT",path,{body:"one\r\ntwo",revision:0});
+    assert.equal(status,200);assert.equal(edited.data.body,"one\ntwo");
+    assert.equal(edited.data.revision,1);
+    assert.deepEqual(edited.data.updatedBy,{kind:"user",label:"You"});
+    assert.equal((await event).project,"journal");
+    const [stale,e]=await call("PUT",path,{body:"stale",revision:0});
+    assert.equal(stale,409);assert.equal(e.code,"stale");assert.equal(e.revision,1);
+    assert.equal((await call("GET","journal/day/2026-11-30?project=all"))[1].data.pages[0].body,"one\ntwo");
+  }finally{ws.close();}
+  console.log("PASS journal edit, second-device event, stale revision and all-projects page",port);
+}

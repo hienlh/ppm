@@ -1,3 +1,4 @@
+mod journal;
 mod extensions;
 mod lsp;
 mod codex;
@@ -119,6 +120,7 @@ async fn main() -> storage::Result<()> {
     let state=(*root).clone();
     let protected = Router::new()
         .merge(bootstrap::routes())
+        .merge(journal::routes())
         .merge(lsp::catalog::routes())
         .merge(lsp::install::routes())
         .merge(extensions::catalog::routes())

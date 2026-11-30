@@ -79,6 +79,9 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE TABLE IF NOT EXISTS extension_toolsets(owner TEXT REFERENCES extension_catalog(id) ON DELETE CASCADE,id TEXT NOT NULL,definition TEXT NOT NULL,handle TEXT,generation TEXT,PRIMARY KEY(owner,id));
         CREATE TABLE IF NOT EXISTS extension_state(id TEXT NOT NULL REFERENCES extension_catalog(id) ON DELETE CASCADE, scope TEXT NOT NULL,key TEXT NOT NULL,value TEXT,PRIMARY KEY(id,scope,key));
         CREATE TABLE IF NOT EXISTS extension_catalog(id TEXT PRIMARY KEY,folder TEXT NOT NULL,manifest TEXT NOT NULL,enabled INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS journal_pages(project TEXT NOT NULL,day TEXT NOT NULL,body TEXT NOT NULL,revision INTEGER NOT NULL,updated INTEGER NOT NULL,actor TEXT NOT NULL,PRIMARY KEY(project,day));
+        CREATE TABLE IF NOT EXISTS journal_history(id INTEGER PRIMARY KEY,project TEXT NOT NULL,day TEXT NOT NULL,previous TEXT NOT NULL,revision INTEGER NOT NULL,at INTEGER NOT NULL,actor TEXT NOT NULL,kind TEXT NOT NULL,undo_of INTEGER,undone_by INTEGER);
+        CREATE INDEX IF NOT EXISTS journal_history_page ON journal_history(project,day,id);
         CREATE TABLE IF NOT EXISTS auth(token TEXT NOT NULL);
         INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth);")?;
     Ok(db)
