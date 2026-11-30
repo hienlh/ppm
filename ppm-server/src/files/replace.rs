@@ -64,6 +64,7 @@ fn edit_file(root: &Project, file: &str, edits: &[Edit]) -> Result<bool, String>
     }
     let bytes = root.bytes(file).map_err(|e| match e.0 {
         StatusCode::NOT_FOUND => "file not found".into(),
+        StatusCode::FORBIDDEN if e.1 == "outside the project" => e.1,
         StatusCode::FORBIDDEN => "access denied".into(),
         _ => e.1,
     })?;
@@ -113,6 +114,7 @@ pub(super) async fn run(
         })
         .collect::<Result<Vec<_>, Failure>>()?;
     in_project(s, project, String::new(), move |root, _| {
+        let root = root.confined();
         let mut replaced = 0;
         let mut files = 0;
         let mut skipped = Vec::new();

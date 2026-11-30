@@ -56,6 +56,7 @@ pub struct Project {
     private: PathBuf,
     protected: std::sync::Arc<crate::protected::Protected>,
     project_scope: bool,
+    confine_targets: bool,
 }
 impl Project {
     pub fn open(
@@ -90,6 +91,7 @@ impl Project {
             private: private.into(),
             protected,
             project_scope: true,
+            confine_targets: false,
         })
     }
     pub fn system(
@@ -137,6 +139,9 @@ impl Project {
         let handle = descriptor_path(&pinned);
         let real = std::fs::read_link(&handle).map_err(|e| io_error(e, name))?;
         let meta = pinned.metadata().map_err(|e| io_error(e, name))?;
+        if self.confine_targets && !real.starts_with(&self.path) {
+            return Err(Failure(StatusCode::FORBIDDEN, "outside the project".into()));
+        }
         if real.starts_with(&self.private)
             || real.components().any(|c| denied_part(c.as_os_str()))
             || self.protected.refuses(&meta).map_err(|_| forbidden(name))?
@@ -151,6 +156,10 @@ impl Project {
         )
         .map(File::from)
         .map_err(|e| io_error(e.into(), name))
+    }
+    pub fn confined(mut self) -> Self {
+        self.confine_targets = true;
+        self
     }
     pub fn file(&self, name: &str) -> Result<File> {
         let f = self.followed(&self.root, &self.relative(name)?, OFlags::RDONLY, name)?;

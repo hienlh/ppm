@@ -168,6 +168,10 @@ for (const [port,home,dbFile,sql] of [
     assert.equal(readFileSync(target, "utf8"), "edited");
     assert(lstatSync(join(root, alias)).isSymbolicLink());
   }
+  const externalReplace = {files:[{file:"outside-link.txt",matches:[{line:1,column:0,text:"edited",replacement:"replaced"}]}]};
+  assert.deepEqual(await api(f+"replace","POST",externalReplace),[200,{replaced:0,files:0,skipped:[],failed:[{file:"outside-link.txt",reason:"outside the project"}]}]);
+  assert.equal(readFileSync(join(external,"source.txt"),"utf8"),"edited");
+  console.log("PASS port",port,"bulk replace respects the reference project boundary");
   async function ticketDownload(prefix, path) {
     const [status, issued] = await api(prefix+"download/token","POST");
     assert.equal(status,200);
