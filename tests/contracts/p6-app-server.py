@@ -22,14 +22,18 @@ class Backend(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        prompt = json.dumps(body.get("input", []))
+        answer = text
+        if "structured retry fixture" in prompt:
+            answer = '{"marker":"ok"}' if "previous answer did not fit" in prompt else "missing JSON"
         message = {"id":"msg_one","type":"message","role":"assistant","status":"completed",
-                   "content":[{"type":"output_text","text":text,"annotations":[]}]}
+                   "content":[{"type":"output_text","text":answer,"annotations":[]}]}
         response = {"id":"resp_one","object":"response","status":"completed","output":[message],
                     "usage":{"input_tokens":5,"output_tokens":4,"total_tokens":9}}
         for event in [
             {"type":"response.created","response":dict(response,status="in_progress",output=[])},
             {"type":"response.output_item.added","output_index":0,"item":dict(message,content=[],status="in_progress")},
-            {"type":"response.output_text.delta","item_id":"msg_one","output_index":0,"content_index":0,"delta":text},
+            {"type":"response.output_text.delta","item_id":"msg_one","output_index":0,"content_index":0,"delta":answer},
             {"type":"response.output_item.done","output_index":0,"item":message},
             {"type":"response.completed","response":response},
         ]:

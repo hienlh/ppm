@@ -6,7 +6,7 @@ import {extensionToolDecision} from "../../src/providers/extension-tool-policy.t
 import {validateToolset} from "../../src/shared/extension-mcp.ts";
 import {validateBindingInput} from "../../src/shared/extension-session-binding.ts";
 
-import {validateAiCompleteRequest} from "../../src/services/extension-ai/extension-ai-request.ts";
+import {Completions} from "./completions.ts";
 
 const maxBytes = 64 * 1024 * 1024;
 const worker = new Worker(new URL("../../src/services/extension-host-worker.ts", import.meta.url).href);
@@ -50,19 +50,18 @@ function decode(bytes: Buffer): unknown {
   return message;
 }
 
+const completions = new Completions(frame=>stdout.write(encode(frame)),frame=>worker.postMessage(frame));
 worker.onmessage = ({data}) => {
   if (stdout.writableLength > maxBytes) process.exit(1);
   if(data?.type==="request"){
     try{
       if (data.method === "ai:complete") {
-        try {
-          data.params[0].request = validateAiCompleteRequest(data.params[0]?.request);
-        } catch (error) {
-          worker.postMessage({type:"response",id:data.id,result:{ok:false,error:{
-            code:"BAD_REQUEST",message:error instanceof Error ? error.message : String(error),
-          }}});
-          return;
-        }
+        void completions.complete(data);
+        return;
+      }
+      if (data.method === "ai:cancel") {
+        completions.cancel(data);
+        return;
       }
       if(data.method==="mcp:registerToolset") data.params[0].toolset=validateToolset(data.params[0].toolset);
       if(data.method==="chat:bind") data.params[0].binding=validateBindingInput(data.params[0].binding);
@@ -96,7 +95,7 @@ for await (const chunk of stdin) {
           const [tool,input,policy,cwd]=message.params;
           stdout.write(encode({type:"response",id:message.id,result:extensionToolDecision(tool,input,policy,cwd)}));
         }catch{stdout.write(encode({type:"response",id:message.id,error:"Extension tool policy failed"}));}
-      }else worker.postMessage(message);
+      }else if(!completions.receive(message)) worker.postMessage(message);
       body=null;
     }
   }
