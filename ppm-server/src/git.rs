@@ -1,6 +1,7 @@
 mod blob;
 mod branch;
 mod draft;
+mod hunks;
 mod refs;
 mod remote;
 mod stash;
@@ -19,6 +20,9 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/hunks", get(hunks::list))
+        .route("/api/project/{name}/git/stage-hunks", post(hunks::apply))
+        .route("/api/project/{name}/git/unstage-hunks", post(hunks::apply))
         .route("/api/project/{name}/git/index-base", get(blob::index_base))
         .route("/api/project/{name}/git/branches", get(refs::branches))
         .route("/api/project/{name}/git/refs", get(refs::refs))

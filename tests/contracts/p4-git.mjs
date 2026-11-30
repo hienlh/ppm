@@ -46,6 +46,14 @@ for (const [port, home, file, sql] of [
   assert.equal(git("show",":tracked"), "two\n");
   assert.deepEqual(await action("unstage",{files:["tracked"]}), [200,{ok:true,data:{unstaged:["tracked"]}}]);
   assert.equal(git("show",":tracked"), "one\n");
+  const hunkUrl=base+"hunks?path=tracked&repo="+encodeURIComponent(repo);
+  const hunk=(await request(hunkUrl))[1].data.hunks[0];
+  assert.equal(hunk.id, new Bun.CryptoHasher("sha256").update("1 1 \n-one\n+two").digest("hex").slice(0,32));
+  assert.equal((await action("stage-hunks",{path:"tracked",hunks:[{hunk:0,id:hunk.id}]}))[0],200);
+  assert.equal(git("show",":tracked"),"two\n");
+  assert.equal((await action("unstage-hunks",{path:"tracked",hunks:[{hunk:0,id:hunk.id}]}))[0],200);
+  assert.equal(git("show",":tracked"),"one\n");
+  console.log("PASS port",port,"fingerprinted hunk stage and unstage preserve index bytes");
   git("mv", "tracked", "renamed");
   writeFileSync(repo + "/.gitignore","ignored\n");
   writeFileSync(repo + "/ignored","ignore me");
