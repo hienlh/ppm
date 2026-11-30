@@ -196,31 +196,35 @@ describe("the editor", () => {
     expect(q("[data-testid=org-rules-editor]")).toBeNull();
   });
 
-  it("will not save past 4 KB, and says so", async () => {
+  it("lets the project layer hold 16 KB but not more, and says so", async () => {
     await open({ sessionId: "chat-1", layer: { kind: "project", id: "/work/ppm" } });
-    await type(q<HTMLTextAreaElement>("[data-testid=org-rules-textarea]")!, "- x\n".repeat(2000));
+    const area = q<HTMLTextAreaElement>("[data-testid=org-rules-textarea]")!;
+    await type(area, "- x\n".repeat(2000));
+    expect(q("[data-testid=org-rules-size]")?.textContent).toContain("of 16.0 KB");
+    expect(q<HTMLButtonElement>("[data-testid=org-rules-save]")!.disabled).toBe(false);
+    await type(area, "- x\n".repeat(5000));
     expect(q("[data-testid=org-rules-size]")?.textContent).toContain("too long");
     expect(q<HTMLButtonElement>("[data-testid=org-rules-save]")!.disabled).toBe(true);
   });
 
-  it("lets a layer that is already over 4 KB be shortened, but not grown", async () => {
-    const big = withText("project", "/work/ppm", "- x\n".repeat(2000));
+  it("lets a project layer that is already over 16 KB be shortened, but not grown", async () => {
+    const big = withText("project", "/work/ppm", "- x\n".repeat(5000));
     routes.unshift(on("GET", "/api/org/rules/layer", () => ok({ detail: detailOf(big) })));
     await open({ sessionId: "chat-1", layer: { kind: "project", id: "/work/ppm" } });
     const area = q<HTMLTextAreaElement>("[data-testid=org-rules-textarea]")!;
-    await type(area, "- x\n".repeat(1500));
+    await type(area, "- x\n".repeat(4500));
     expect(q<HTMLButtonElement>("[data-testid=org-rules-save]")!.disabled).toBe(false);
-    await type(area, "- x\n".repeat(2500));
+    await type(area, "- x\n".repeat(5500));
     expect(q<HTMLButtonElement>("[data-testid=org-rules-save]")!.disabled).toBe(true);
   });
 
   it("keeps the editor open with the server's reason when the save is refused", async () => {
-    routes.unshift(on("PUT", "/api/org/rules/layer", () => fails(400, "QL Review would be sent 16.4 KB of rules, over the 16.0 KB one chat receives.")));
+    routes.unshift(on("PUT", "/api/org/rules/layer", () => fails(400, "QL Review would be sent 32.4 KB of rules, over the 32.0 KB one chat receives.")));
     await open({ sessionId: "chat-1", layer: { kind: "project", id: "/work/ppm" } });
     await type(q<HTMLTextAreaElement>("[data-testid=org-rules-textarea]")!, "- changed");
     await click(q("[data-testid=org-rules-save]"));
     await settle();
-    expect(q("[data-testid=org-rules-error]")?.textContent).toContain("over the 16.0 KB one chat receives");
+    expect(q("[data-testid=org-rules-error]")?.textContent).toContain("over the 32.0 KB one chat receives");
     expect(q("[data-testid=org-rules-editor]")).not.toBeNull();
   });
 });
