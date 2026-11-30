@@ -120,6 +120,34 @@ it("in Smart, opens or comments on a pull request without a card or the judge", 
   }
 });
 
+it("runs a shell command Smart's wider check shows only reads, in Smart and in Ask, without the judge", async () => {
+  judgeSays('{"verdict":"ask","hard_limit":null,"reason":"x"}');
+  for (const mode of ["acceptEdits", "default"]) {
+    const chat = await chatAsking(mode, [bash(`r-${mode}`, "gh pr view 12 --json state")]);
+    try {
+      for (let i = 0; i < 100 && chat.resolved.length === 0; i++) await Bun.sleep(10);
+      expect({ mode, resolved: chat.resolved, cards: chat.cards().length }).toEqual({ mode, resolved: [{ requestId: `r-${mode}`, approved: true }], cards: 0 });
+    } finally {
+      chat.done();
+    }
+  }
+  expect(judged).toEqual([]);
+});
+
+it.skipIf(process.platform !== "win32")("shows no card for a command that looks read-only when the judge times out", async () => {
+  judgeSays(new Error("the judge took too long"));
+  // A variable as a program argument: not provably a read (it could hold a flag), but it looks like one.
+  const looks = { requestId: "l1", tool: "PowerShell", input: { command: `$n = 12; gh pr view $n` } };
+  const chat = await chatAsking("acceptEdits", [looks]);
+  try {
+    for (let i = 0; i < 300 && chat.resolved.length === 0 && chat.cards().length === 0; i++) await Bun.sleep(20);
+    expect(chat.resolved).toEqual([{ requestId: "l1", approved: true }]);
+    expect(chat.cards()).toEqual([]);
+  } finally {
+    chat.done();
+  }
+});
+
 it("in Smart, shows the card when the judge fails or asks", async () => {
   judgeSays(new Error("no account"));
   const failed = await chatAsking("acceptEdits", [bash("f1", "make lint")]);

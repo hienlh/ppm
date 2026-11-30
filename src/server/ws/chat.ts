@@ -452,6 +452,11 @@ export interface SessionEntry extends BackgroundTaskState {
    * PPM): the request Smart's judge weighs a call against. Another AI's words never stand in for it.
    */
   lastPersonRequest?: string;
+  /**
+   * The latest message that reached the chat from anywhere, with who sent it: what Smart's judge
+   * reads when no person wrote in this chat (its work came from another chat or a schedule).
+   */
+  lastRequest?: { text: string; from: string };
   nextTurnByPerson?: boolean;
   /**
    * Messages other than a watch report that are on their way in and have not yet started or
@@ -1195,27 +1200,41 @@ function offerProviderCard(
  */
 async function judgeThenAnswer(
   sessionId: string, entry: SessionEntry, ev: Record<string, any>, providerEvent: Record<string, unknown>,
-  rawQuestions: unknown, rememberReq: RememberRequest | null,
+  rawQuestions: unknown, rememberReq: RememberRequest | null, looksReadOnly = false,
 ): Promise<void> {
   const tool = String(ev.tool);
+  let judgeStarted = Date.now();
   let judgement: Awaited<ReturnType<typeof import("../../services/smart-approval/smart-judge.service.ts").judgeChatCall>>;
   try {
     const { judgeChatCall } = await import("../../services/smart-approval/smart-judge.service.ts");
+    // A person's words when there are any; else the message that started the turn, labelled.
+    const request = entry.lastPersonRequest ? { text: entry.lastPersonRequest, from: "the user" } : entry.lastRequest;
+    judgeStarted = Date.now();
     judgement = await judgeChatCall({
       call: claudeSmartCall(tool, ev.input), projectPath: entry.projectPath ?? "", projectName: entry.projectName ?? "",
-      userRequest: entry.lastPersonRequest ?? null,
+      userRequest: request?.text ?? null, ...(request ? { requestFrom: request.from } : {}),
     });
   } catch (e) {
     judgement = { allow: false, reason: `The judge could not decide (${(e as Error).message}), so you are asked.`, hardLimit: null, failed: true, cached: false };
   }
   if (activeSessions.get(sessionId) !== entry || !entry.isStreamingActive) return;
+  // How long the judge took, kept with the verdict: the number that decides whether it helps.
+  const judgeMs = Date.now() - judgeStarted;
+  log.info(`session=${sessionId} judge answered in ${judgeMs} ms${judgement.cached ? " (cached)" : ""}`);
   traceServerEvent(sessionId, entry.providerId, "smart_judgement", {
-    requestId: ev.requestId, tool, allow: judgement.allow, reason: judgement.reason, cached: judgement.cached,
+    requestId: ev.requestId, tool, allow: judgement.allow, reason: judgement.reason, cached: judgement.cached, ms: judgeMs,
     ...(judgement.allow ? {} : { failed: judgement.failed, hardLimit: judgement.hardLimit }),
   });
   if (judgement.allow) {
     chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: "smart:judge" });
     noteSmartApproved(sessionId, ev.requestId, tool, "judge", judgement.reason);
+    return;
+  }
+  // A judge that timed out or could not be reached is no reason for a card on a command that only
+  // looks like a read (its computed arguments taken as operands): no side effect was ever seen.
+  if (judgement.failed && looksReadOnly) {
+    chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: "smart:read_only" });
+    noteSmartApproved(sessionId, ev.requestId, tool, "read_only", `it looks read-only and the judge did not answer (${judgement.reason})`);
     return;
   }
   const hardLimits = judgement.hardLimit ? [{ category: judgement.hardLimit, reason: judgement.reason }] : undefined;
@@ -1228,6 +1247,39 @@ async function judgeThenAnswer(
   }
   log.info(`session=${sessionId} ${tool.slice(0, 60)} judged ask${judgement.failed ? " (judge failed)" : ""}: ${judgement.reason.slice(0, 200)}`);
   offerProviderCard(sessionId, entry, ev, providerEvent, rawQuestions, req, hardLimits);
+}
+
+const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
+const isShellTool = (tool: string): boolean => SHELL_TOOLS.has(tool);
+
+/** Who sent a message, in the words Smart's judge reads. */
+function requestSender(origin: string | undefined, byPerson: boolean): string {
+  if (byPerson) return "the user";
+  if (origin === "session") return "another chat that handed this one its work";
+  if (origin === "schedule" || origin === "scheduler") return "a schedule";
+  if (origin === "assistant") return "the PPM Assistant";
+  return origin ? `PPM (${origin})` : "PPM";
+}
+
+/**
+ * The async half of Smart approvals: a shell command the wider read-only check shows only reads
+ * runs (in every mode); else Smart's in-between call goes to the judge and Ask's gets its card.
+ */
+async function shellCheckThenAnswer(
+  sessionId: string, entry: SessionEntry, ev: Record<string, any>, providerEvent: Record<string, unknown>,
+  rawQuestions: unknown, rememberReq: RememberRequest | null, judge: boolean,
+): Promise<void> {
+  const tool = String(ev.tool);
+  const { smartShellVerdict } = await import("../../services/smart-approval/smart-shell-readonly.ts");
+  const verdict = await smartShellVerdict(claudeSmartCall(tool, ev.input), entry.projectPath);
+  if (activeSessions.get(sessionId) !== entry || !entry.isStreamingActive) return;
+  if (verdict.readOnly) {
+    chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: "smart:read_only" });
+    noteSmartApproved(sessionId, ev.requestId, tool, "read_only", verdict.readOnly);
+    return;
+  }
+  if (judge) return judgeThenAnswer(sessionId, entry, ev, providerEvent, rawQuestions, rememberReq, verdict.looksReadOnly);
+  offerProviderCard(sessionId, entry, ev, providerEvent, rawQuestions, rememberReq, undefined);
 }
 
 /**
@@ -2357,10 +2409,12 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
           noteAutoApproved(sessionId, ev.requestId, String(ev.tool), rule);
           continue;
         }
-        // Smart's in-between call: the judge decides, after this loop has moved on (it is a model
-        // call); until it answers the provider simply waits, as it would for a card.
-        if (smart?.action === "judge") {
-          void judgeThenAnswer(sessionId, entry, ev, providerEvent, rawQuestions, rememberReq);
+        // A shell command Smart's wider read-only check can prove only reads runs in every mode;
+        // that check parses (PowerShell's own parser), so it runs after this loop has moved on.
+        // Then Smart's in-between call goes to the judge; until either answers, the provider
+        // simply waits, as it would for a card.
+        if (smart?.action === "judge" || (smart?.action === "ask" && smart.hardLimits.length === 0 && isShellTool(String(ev.tool)))) {
+          void shellCheckThenAnswer(sessionId, entry, ev, providerEvent, rawQuestions, rememberReq, smart.action === "judge");
           continue;
         }
         const hardLimits = smart?.action === "ask" && smart.hardLimits.length > 0 ? smart.hardLimits : undefined;
@@ -2625,7 +2679,9 @@ async function deliverUserMessage(sessionId: string, entry: SessionEntry, text: 
 async function deliverMessage(sessionId: string, entry: SessionEntry, text: string, opts: DeliverOpts): Promise<MessageDelivery> {
   // A script reaching this handler through a loopback socket carries its own origin on the socket.
   const scriptSocket = !!(opts.sender as { data?: { origin?: unknown } } | undefined)?.data?.origin;
-  if ((opts.origin === "ws" && !scriptSocket) || opts.origin === "telegram") entry.lastPersonRequest = text.slice(0, 4000);
+  const byPerson = (opts.origin === "ws" && !scriptSocket) || opts.origin === "telegram";
+  if (byPerson) entry.lastPersonRequest = text.slice(0, 4000);
+  entry.lastRequest = { text: text.slice(0, 4000), from: requestSender(opts.origin, byPerson) };
   const providerId = entry.providerId;
   const parsed = { content: text };
   // Only the user's own messages (typed in PPM or on Telegram) may push a waiting card aside.

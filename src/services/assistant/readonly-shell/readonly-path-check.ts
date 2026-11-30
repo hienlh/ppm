@@ -32,6 +32,27 @@ export interface ReadPathContext {
 /** What a shell command is judged against: the path rule's context plus the shell's working directory. */
 export interface ReadonlyShellContext extends ReadPathContext {
   /**
+   * Whose rule the command is judged by. The PPM Assistant's (the default) keeps it away from
+   * anything private. Smart approvals' (`"smart"`) judges side effects only, for a chat that may
+   * read its project anyway: it also accepts a leading `Set-Location` into the project, the
+   * reflection members (`PSObject`…), `Select-String` after a pipe, program arguments built from
+   * a string with a literal start, `git fetch` and gh's read commands. Path containment, the
+   * credential-bearing members and every write stay exactly as strict.
+   */
+  policy?: "assistant" | "smart";
+  /**
+   * Smart only, and never to let a call run: take every program argument PPM cannot spell out as
+   * a plain operand, to tell a command that only *looks* read-only (`git log $t`) from one that
+   * writes. See `smart-shell-readonly.ts`.
+   */
+  placeholderArguments?: boolean;
+  /**
+   * Smart only: whether the reflection members (`PSObject`…) are allowed. Off for a script that
+   * fetches live system objects (processes, services, CIM/WMI instances), where reflection is a
+   * way to a process's command line; on otherwise (parsed JSON, file listings).
+   */
+  smartReflection?: boolean;
+  /**
    * The folder the command starts in, when the caller knows it for certain. Commands that act
    * on their working directory by default (`git status`, `ls`, `rg pat`) judge this folder;
    * without it they ask.

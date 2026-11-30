@@ -34,6 +34,14 @@ describe("the judge's prompt", () => {
     expect(prompt).toContain('"(none)"');
   });
 
+  it("names who sent the request, and never counts a missing one against the call", () => {
+    const fromChat = judgePrompt(input({ userRequest: "look into ROS", requestFrom: "another chat that handed this one its work" }));
+    expect(fromChat.prompt).toContain('The latest request, from another chat that handed this one its work (JSON string): "look into ROS"');
+    const none = judgePrompt(input({ userRequest: null }));
+    expect(none.prompt).toContain('"(none in this turn)"');
+    expect(none.systemPrompt).toContain("A missing request is never by itself a reason to answer ask");
+  });
+
   it("asks when the model fails, times out or answers nonsense", async () => {
     expect(await judgeCall(input(), async () => { throw new Error("no account"); })).toMatchObject({ ok: false });
     expect(await judgeCall(input(), () => new Promise(() => {}), 20)).toMatchObject({ ok: false, error: "the judge took too long" });

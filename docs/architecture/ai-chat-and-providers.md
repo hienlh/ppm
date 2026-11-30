@@ -1349,6 +1349,22 @@ as **Smart** and is the default for new installs.
    `kubectl apply -f staging.yaml` never covers production. Nothing waives a message to people, whose
    card shows the exact draft, or a permission change.
 2. **Read-only** (`read-only-tools.ts`, plus the Assistant's `classifyBashCommand`): runs in every mode.
+   Shell commands also get Smart's own, wider read-only check (`smart-shell-readonly.ts`, run after
+   the synchronous step because PowerShell is parsed by its own parser): the PPM Assistant's
+   PowerShell and bash judges under `policy: "smart"`, which judge side effects only. On top of the
+   Assistant's rule it accepts a leading `Set-Location` into the project (the new working folder),
+   the reflection members (`$j.PSObject.Properties.Name`, but not in a script that fetches
+   processes, services or CIM/WMI objects, where reflection reaches a command line), `Select-String`
+   after a pipe, a wildcard read whose folder is inside the project, program arguments built from a
+   string with a literal start (`"origin/develop:$f"`) or an array of literal words, `$LASTEXITCODE`,
+   `git fetch` (no `:` refspec, no `ext::`, a short flag list), `git grep` (not `-O`), `merge-base`,
+   `rev-list`, `ls-tree`, `describe`, `show-ref`, `for-each-ref`, `cat-file`, `name-rev`, `tag
+   --list`, and gh's `pr view|list|diff|checks|status`, `issue view|list|status`, `run view|list`,
+   `repo view`. Path containment, the credential members, every write, `&`, `cmd` and every other
+   program stay as strict as the Assistant's. A command that only looks read-only (a variable as a
+   program argument, which could hold a flag) is not run on that alone, but a judge that timed out
+   or could not be reached is then no reason for a card. Corpus: `tests/unit/services/readonly-shell/
+   smart-powershell-corpus.ts`, the real Nxsys commands of 30/11/2026.
    Tools that act only through calls of their own, each checked (`Agent`, `Skill`, `SendMessage` to
    one of the chat's own agents), count as read-only here. In the message heuristic, a script's
    command-line words still count (`python slack_api.py send …`), but inline code (`python -c`,
@@ -1371,7 +1387,13 @@ typed in the chat, browser or Telegram, never another AI's) and the project's ag
 changes only its instructions. Verdicts are cached in memory for 30 minutes per project, strictness,
 hash of the project's rules and **exact call** (`judge-cache.ts`: the whole command and its folder,
 the edited files, a tool's every argument); anything coarser let one verdict approve a riskier
-variant (`--env staging` vs `--env production`). Any error, timeout (45 s: each judgement starts a Claude CLI, 12-14 s on a busy machine, and 4 of the first 8 judgements under 0.26.50 hit the old 20 s) or malformed answer shows the card
+variant (`--env staging` vs `--env production`). The judge runs with thinking off on a warm one-shot (`completeOnceWarm`, `claude-one-shot-spare.ts`):
+a CLI started ahead, waiting for its one prompt, replaced as it is taken and stopped after 2 minutes
+idle. Its latency is traced on every `smart_judgement` (`ms`) and logged. The request it reads is a
+person's latest words, else the message that started the turn labelled by who sent it (another chat,
+a schedule); a missing request is never by itself a reason to ask. Any error, timeout (45 s: each
+judgement used to start a Claude CLI, 12-14 s on a busy machine, and 4 of the first 8 judgements
+under 0.26.50 hit the old 20 s) or malformed answer shows the card
 and is not cached. A hard limit the judge names asks,
 and may be waived like a rule-found one. An allow answers the provider and puts an "AI-approved" mark
 under the tool card (`auto_approved` with `source: "judge"`, `ai-approved-mark.tsx`), traced as

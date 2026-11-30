@@ -79,7 +79,7 @@ export function buildClaudeOneShotOptions(
 }
 
 /** The named account when one is asked for (rotation untouched), else the router's next. */
-async function resolveAccount(accountId: string | undefined): Promise<AccountWithTokens | null> {
+export async function resolveAccount(accountId: string | undefined): Promise<AccountWithTokens | null> {
   if (accountId) {
     const account = await accountService.ensureFreshToken(accountId);
     if (!account) throw new OneShotError("NO_ACCOUNT", "The Claude account's sign-in has expired");
@@ -112,7 +112,7 @@ function usageOf(u: ResponseUsage): OneShotUsage {
 }
 
 /** Tokens per API response; the SDK repeats a response's usage on each of its content blocks. */
-class UsageTally {
+export class UsageTally {
   private byMessage = new Map<string, OneShotUsage>();
   add(message: { id?: string; usage?: ResponseUsage } | undefined): void {
     if (!message?.usage) return;
@@ -138,6 +138,40 @@ function failure(
   return new OneShotError("PROVIDER_ERROR", text, { usage });
 }
 
+/**
+ * Reads one run to its answer: the result, or the error a failed result means (recorded against
+ * the account first). Shared by the cold path below and the warm spare (`claude-one-shot-spare.ts`).
+ */
+export async function readOneShotRun(run: AsyncIterable<any>, account: AccountWithTokens | null, tally = new UsageTally()): Promise<OneShotResult> {
+  let problem: ClaudeAccountProblem | null = null;
+  for await (const message of run) {
+    if (message.type === "assistant") {
+      tally.add(message.message);
+      problem ??= claudeAssistantProblem(message);
+      continue;
+    }
+    if (message.type !== "result") continue;
+    if (message.subtype !== "success" || message.is_error) {
+      const detail = String(message.subtype === "success" ? message.result : message.subtype);
+      const usage = tally.total();
+      if (message.subtype === "error_max_structured_output_retries") {
+        throw new OneShotError("BAD_JSON", "Claude gave no answer that fits the schema", { usage, raw: "" });
+      }
+      throw failure(account, problem ?? claudeResultProblem(message, detail), detail, usage);
+    }
+    if (account) accountSelector.onSuccess(account.id);
+    const structured = (message as { structured_output?: unknown }).structured_output;
+    return {
+      text: message.result,
+      ...(structured !== undefined && { structured }),
+      ...usageOf(message.usage as ResponseUsage),
+      costUsd: message.total_cost_usd,
+      ...(account && { accountId: account.id }),
+    };
+  }
+  throw new OneShotError("PROVIDER_ERROR", "Claude ended without an answer", { usage: tally.total() });
+}
+
 export async function claudeCompleteOnce(input: OneShotInput, ctx: ClaudeOneShotContext): Promise<OneShotResult> {
   if (input.signal?.aborted) throw new OneShotError("ABORTED", "The call was cancelled");
   const account = await resolveAccount(input.accountId);
@@ -151,36 +185,10 @@ export async function claudeCompleteOnce(input: OneShotInput, ctx: ClaudeOneShot
   const onAbort = () => abortController.abort();
   input.signal?.addEventListener("abort", onAbort, { once: true });
   const tally = new UsageTally();
-  let problem: ClaudeAccountProblem | null = null;
   try {
     const options = buildClaudeOneShotOptions(input, ctx, { cwd, env: ctx.buildEnv(account), abortController });
     const run = (ctx.runQuery ?? query)({ prompt: input.prompt, options });
-    for await (const message of run) {
-      if (message.type === "assistant") {
-        tally.add(message.message);
-        problem ??= claudeAssistantProblem(message);
-        continue;
-      }
-      if (message.type !== "result") continue;
-      if (message.subtype !== "success" || message.is_error) {
-        const detail = String(message.subtype === "success" ? message.result : message.subtype);
-        const usage = tally.total();
-        if (message.subtype === "error_max_structured_output_retries") {
-          throw new OneShotError("BAD_JSON", "Claude gave no answer that fits the schema", { usage, raw: "" });
-        }
-        throw failure(account, problem ?? claudeResultProblem(message, detail), detail, usage);
-      }
-      if (account) accountSelector.onSuccess(account.id);
-      const structured = (message as { structured_output?: unknown }).structured_output;
-      return {
-        text: message.result,
-        ...(structured !== undefined && { structured }),
-        ...usageOf(message.usage as ResponseUsage),
-        costUsd: message.total_cost_usd,
-        ...(account && { accountId: account.id }),
-      };
-    }
-    throw new OneShotError("PROVIDER_ERROR", "Claude ended without an answer", { usage: tally.total() });
+    return await readOneShotRun(run, account, tally);
   } catch (e) {
     if (input.signal?.aborted) throw new OneShotError("ABORTED", "The call was cancelled", { usage: tally.total() });
     if (timedOut) throw new OneShotError("TIMEOUT", "Claude took too long to answer", { usage: tally.total() });

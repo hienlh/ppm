@@ -1,5 +1,5 @@
 import { child, isConstant, isEmpty, isNode, list, str, typeName, variablePath, type PsNode, type PsValue } from "./powershell-ast-types.ts";
-import { READABLE_AUTOMATIC, READABLE_ENV, firstRefusal, memberRefusal, type PsScope, type Refusal } from "./powershell-judge-scope.ts";
+import { READABLE_AUTOMATIC, READABLE_ENV, firstRefusal, isSmart, memberRefusal, smartReflection, type PsScope, type Refusal } from "./powershell-judge-scope.ts";
 import { judgeStatement, judgeStatementBlock } from "./powershell-readonly-judge.ts";
 
 /**
@@ -70,6 +70,8 @@ function judgeVariableRead(n: PsNode, s: PsScope): Refusal {
   if (!path.IsUnqualified) return `$${path.UserPath} reaches outside the script's own variables`;
   const name = path.UserPath.toLowerCase();
   if (READABLE_AUTOMATIC.has(name) || s.locals.has(name)) return null;
+  // Smart: the last program's exit code, which the commands it writes print after a git check.
+  if (isSmart(s) && name === "lastexitcode") return null;
   return `$${path.UserPath} is not a variable the script set`;
 }
 
@@ -77,7 +79,7 @@ function judgeMember(n: PsNode, s: PsScope, invoked: boolean): Refusal {
   const member = child(n, "Member", "StringConstantExpressionAst");
   const name = member && str(member, "Value");
   if (!name) return "a member named by an expression PPM cannot read";
-  const denied = memberRefusal(name);
+  const denied = memberRefusal(name, smartReflection(s));
   if (denied) return denied;
   if (!isEmpty(n.GenericTypeArguments)) return "a generic method call";
   const target = child(n, "Expression");

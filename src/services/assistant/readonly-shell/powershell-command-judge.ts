@@ -1,7 +1,8 @@
 import { child, isNode, list, literalTexts, str, type PsNode, type PsValue } from "./powershell-ast-types.ts";
 import { judgeCmdletRules } from "./powershell-cmdlet-rules.ts";
 import { COMMON_ALIASES, COMMON_PARAMS, isBuiltInAlias, resolveCmdlet, type CmdletSpec, type ParamKind } from "./powershell-cmdlet-specs.ts";
-import { isAssignableLocal, memberRefusal, type PsScope, type Refusal } from "./powershell-judge-scope.ts";
+import { isAssignableLocal, isSmart, memberRefusal, smartReflection, type PsScope, type Refusal } from "./powershell-judge-scope.ts";
+import { judgeLocation, LOCATION_COMMANDS } from "./powershell-location.ts";
 import { judgePathArgument } from "./powershell-path-arguments.ts";
 import { judgeExpression } from "./powershell-readonly-expressions.ts";
 import { judgeProperties, judgeScriptBlockArgument } from "./powershell-property-arguments.ts";
@@ -19,7 +20,7 @@ export type BoundArgs = Map<string, (PsNode | boolean)[]>;
 
 /** Programs a script may call by name. Names PowerShell treats as aliases (`ls`, `cat`, `sort`) and
  *  names Windows gives another program (`find`, `date`, `echo`) are not here. */
-const NATIVE_PROGRAMS = new Set(["git", "rg", "sqlite3", "docker", "whoami", "hostname", "du", "df", "head", "tail", "wc", "grep", "cut", "tr", "uniq", "stat", "file", "which", "uname", "nproc", "free"]);
+const NATIVE_PROGRAMS = new Set(["git", "gh", "rg", "sqlite3", "docker", "whoami", "hostname", "du", "df", "head", "tail", "wc", "grep", "cut", "tr", "uniq", "stat", "file", "which", "uname", "nproc", "free"]);
 const ACTIONS = new Set(["silentlycontinue", "stop", "continue", "ignore"]);
 
 export interface CommandOutcome { refusal: Refusal; label: string }
@@ -39,6 +40,9 @@ export function judgeCommand(n: PsNode, previous: readonly string[], s: PsScope)
   if (redirect) return fail(redirect);
   const spec = resolveCmdlet(name, s.platform);
   if (spec) return { refusal: judgeCmdlet(spec, elements.slice(1), previous, s), label: spec.name.toLowerCase() };
+  if (isSmart(s) && LOCATION_COMMANDS.has(name.toLowerCase())) {
+    return { refusal: previous.length > 0 ? "Set-Location after |" : judgeLocation(elements.slice(1), s), label: "set-location" };
+  }
   const program = name.toLowerCase().replace(/\.exe$/, "");
   if (NATIVE_PROGRAMS.has(program) && !isBuiltInAlias(program)) {
     return { refusal: judgeNative(program, elements.slice(1), previous.length > 0, s), label: `native:${program}` };
@@ -124,7 +128,7 @@ function judgeCmdlet(spec: CmdletSpec, args: readonly PsValue[], previous: reado
     const verdict = judgeWorkingDirectory(s.ctx, { recursive });
     if (verdict.verdict === "ask") return verdict.reason;
   }
-  return judgeCmdletRules(spec, bound, previous);
+  return judgeCmdletRules(spec, bound, previous, isSmart(s));
 }
 
 function judgeValue(kind: ParamKind, value: PsNode, s: PsScope, recursive: boolean): Refusal {
@@ -143,7 +147,7 @@ function judgeValue(kind: ParamKind, value: PsNode, s: PsScope, recursive: boole
     case "member": {
       const name = value.t === "StringConstantExpressionAst" ? str(value, "Value") : undefined;
       if (!name || /[*?[\]]/.test(name)) return "a member name that is not a literal";
-      return memberRefusal(name);
+      return memberRefusal(name, smartReflection(s));
     }
     case "block":
       return judgeScriptBlockArgument(value, s);
@@ -171,10 +175,26 @@ function judgeValue(kind: ParamKind, value: PsNode, s: PsScope, recursive: boole
 function nativeArgument(n: PsNode, s: PsScope): string | { refusal: string } {
   if (n.t === "CommandParameterAst") {
     const name = str(n, "ParameterName");
+    // Smart: `--` before paths (`git diff A B -- src/`). A PowerShell that drops it hands git the
+    // paths as plain positionals, which a read-only subcommand only reads the same way.
+    if (name === "-" && !child(n, "Argument") && isSmart(s)) return "--";
     if (!name || name === "-" || child(n, "Argument")) return { refusal: "a program argument PowerShell may pass on differently from how it is written" };
     return `-${name}`;
   }
   const type = str(n, "StringConstantType");
+  // Smart: a string that starts with literal text (`"origin/develop:$f"`) is an operand, never a
+  // flag; it is judged as written, its variables standing for whatever they hold.
+  // Smart: `state,mergedAt` is an array of literal words, which the program receives joined.
+  if (isSmart(s) && n.t === "ArrayLiteralAst") {
+    const words = (list(n, "Elements") ?? []).map((e) => (isNode(e) && e.t === "StringConstantExpressionAst" ? str(e, "Value") : undefined));
+    if (words.length > 0 && words.every((w): w is string => !!w && !w.startsWith("-") && !/[`"]/.test(w))) return words.join(",");
+  }
+  // Only to tell whether a command looks read-only, never to run it: every computed argument is an operand.
+  if (isSmart(s) && s.ctx.placeholderArguments && n.t !== "StringConstantExpressionAst" && n.t !== "ConstantExpressionAst") return "x";
+  if (isSmart(s) && n.t === "ExpandableStringExpressionAst" && str(n, "StringConstantType") === "DoubleQuoted") {
+    const template = str(n, "Value") ?? "";
+    if (/^[^-$`"@(]/.test(template) && !/[`"]/.test(template)) return template;
+  }
   const value = n.t === "ConstantExpressionAst" ? str(n, "Value") : n.t === "StringConstantExpressionAst" && type !== "SingleQuotedHereString" && type !== "DoubleQuotedHereString" ? str(n, "Value") : undefined;
   if (value === undefined) return { refusal: "a program argument computed by an expression" };
   if (n.t === "ConstantExpressionAst" && !/^\d+$/.test(value)) return { refusal: "a numeric program argument PowerShell may rewrite" };

@@ -69,6 +69,21 @@ const DENIED_MEMBERS = new Set([
   "psobject", "psbase", "psadapted", "psextended", "ciminstanceproperties",
 ]);
 
-export function memberRefusal(name: string): Refusal {
-  return DENIED_MEMBERS.has(name.toLowerCase()) ? `the member ${name} can reveal secrets` : null;
+/**
+ * The reflection doors, which Smart approvals allow: a Smart chat may read its project's objects
+ * whole (`$j.PSObject.Properties.Name` over parsed JSON), and the members that hold a secret
+ * outright (a command line, the environment, a password) stay denied by name.
+ */
+const REFLECTION_MEMBERS = new Set(["psobject", "psbase", "psadapted", "psextended", "ciminstanceproperties"]);
+
+export function memberRefusal(name: string, smart = false): Refusal {
+  const lower = name.toLowerCase();
+  if (smart && REFLECTION_MEMBERS.has(lower)) return null;
+  return DENIED_MEMBERS.has(lower) ? `the member ${name} can reveal secrets` : null;
 }
+
+/** Whether the script is judged by Smart approvals' wider rule (see `ReadonlyShellContext.policy`). */
+export const isSmart = (s: PsScope): boolean => s.ctx.policy === "smart";
+
+/** Whether Smart's reflection allowance applies to this script (see `smartReflection`). */
+export const smartReflection = (s: PsScope): boolean => isSmart(s) && s.ctx.smartReflection !== false;

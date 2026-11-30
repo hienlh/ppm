@@ -14,6 +14,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { POWERSHELL_CORPUS } from "../tests/unit/services/readonly-shell/adversarial-powershell-corpus.ts";
+import { SMART_POWERSHELL_CORPUS } from "../tests/unit/services/readonly-shell/smart-powershell-corpus.ts";
 import { PowerShellAstHelper, findPowerShellExecutable } from "../src/services/assistant/readonly-shell/powershell-ast-helper.ts";
 import type { PsParseReply } from "../src/services/assistant/readonly-shell/powershell-ast-types.ts";
 
@@ -27,7 +28,7 @@ async function main(): Promise<void> {
   const replies: [string, PsParseReply][] = [];
   let psVersion = "";
   try {
-    for (const script of new Set(POWERSHELL_CORPUS.map((c) => c.script))) {
+    for (const script of new Set([...POWERSHELL_CORPUS, ...SMART_POWERSHELL_CORPUS].map((c) => c.script))) {
       const reply = await helper.parse(script);
       // A parse error is a result worth recording; anything else is the helper failing.
       if (!reply.ok && !reply.error.startsWith("parse error:")) throw new Error(`the helper failed on ${JSON.stringify(script)}: ${reply.error}`);

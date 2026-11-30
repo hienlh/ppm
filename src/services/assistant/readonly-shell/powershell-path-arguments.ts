@@ -1,5 +1,5 @@
 import { isNode, list, str, variablePath, type PsNode } from "./powershell-ast-types.ts";
-import { READABLE_ENV, type PsScope, type Refusal } from "./powershell-judge-scope.ts";
+import { READABLE_ENV, isSmart, type PsScope, type Refusal } from "./powershell-judge-scope.ts";
 import { judgeReadPath } from "./readonly-path-check.ts";
 
 /**
@@ -89,7 +89,16 @@ function providerTextRefusal(text: string, wildcards: boolean): Refusal {
 export function judgePathArgument(n: PsNode, s: PsScope, opts: { literal: boolean; recursive: boolean }): Refusal {
   const result = pathTexts(n, s);
   if ("refusal" in result) return result.refusal;
-  for (const text of result.texts) {
+  for (let text of result.texts) {
+    // Smart: a wildcard reads whatever it matches under the folder before it, so that folder is
+    // what is judged (`..\worktrees\NX-*\scripts` reads inside `..\worktrees`).
+    if (isSmart(s) && !opts.literal && /[*?[\]]/.test(text)) {
+      const head = text.slice(0, text.search(/[*?[\]]/));
+      const cut = Math.max(head.lastIndexOf("\\"), head.lastIndexOf("/"));
+      if (cut < 0) return `${text}: a wildcard with no folder before it`;
+      text = head.slice(0, cut) || head.slice(0, cut + 1);
+      opts = { ...opts, recursive: true };
+    }
     const refusal = providerTextRefusal(text, !opts.literal);
     if (refusal) return refusal;
     // The file system provider takes either slash on every platform; the path rule expects the host's.

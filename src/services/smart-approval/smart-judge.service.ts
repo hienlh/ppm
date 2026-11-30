@@ -47,7 +47,7 @@ export function setSmartJudgeAsk(ask: JudgeAsk | null): void {
 }
 
 export async function judgeChatCall(
-  input: { call: SmartCall; projectPath: string; projectName: string; userRequest: string | null },
+  input: { call: SmartCall; projectPath: string; projectName: string; userRequest: string | null; requestFrom?: string },
   ask: JudgeAsk = defaultAsk,
 ): Promise<ChatJudgement> {
   const { strictness } = projectApprovalSettings(input.projectPath);
@@ -63,6 +63,7 @@ export async function judgeChatCall(
   }
   const verdict: JudgeVerdict = await judgeCall({
     call: input.call, projectName: input.projectName, userRequest: input.userRequest,
+    ...(input.requestFrom ? { requestFrom: input.requestFrom } : {}),
     projectRules: rules, strictness,
   }, ask);
   if (!verdict.ok) return { allow: false, reason: `The judge could not decide (${verdict.error}), so you are asked.`, hardLimit: null, failed: true, cached: false };
