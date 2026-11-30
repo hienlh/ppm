@@ -85,5 +85,8 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE INDEX IF NOT EXISTS journal_history_page ON journal_history(project,day,id);
         CREATE TABLE IF NOT EXISTS auth(token TEXT NOT NULL);
         INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth);")?;
+    if known.is_none() {
+        db.execute_batch(include_str!("tasks/schema.sql"))?;
+    }
     Ok(db)
 }
