@@ -1,3 +1,4 @@
+mod filters;
 mod index;
 mod project;
 mod resolve;
@@ -27,7 +28,7 @@ use std::{
 type Params = HashMap<String, String>;
 
 pub fn routes() -> Router<Server> {
-    Router::new()
+    Router::new().merge(filters::routes())
         .route(
             "/api/project/{name}/files/upload",
             post(upload::receive).layer(axum::extract::DefaultBodyLimit::max(

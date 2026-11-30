@@ -79,6 +79,16 @@ for (const [port,home,dbFile,sql] of [
   assert.equal(tree.data.find(e=>e.name==="nested").children.find(e=>e.name==="blob.bin").ignored,true);
   if(port===8293)referenceTree=treeBytes;else assert.equal(treeBytes,referenceTree);
   console.log("PASS port",port,"recursive file tree ordering, sizes, UTC timestamps and ignored fields");
+  const settings='/api/settings/files';
+  const projectSettings='/api/projects/demo/settings';
+  const globals={filesExclude:[],searchExclude:[],useIgnoreFiles:true};
+  assert.deepEqual(await api(settings),[200,{ok:true,data:globals}]);
+  assert.deepEqual(await api(settings,'PATCH',{searchExclude:['**/drop',32]}),[200,{ok:true,data:{...globals,searchExclude:['**/drop']}}]);
+  assert.deepEqual(await api(projectSettings,'PATCH',{files:{filesExclude:['**/nested']}}),[200,{ok:true,data:{files:{filesExclude:['**/nested']}}}]);
+  const filtered=(await api(f+"index"))[1].data;
+  assert(!filtered.some(e=>['drop','nested'].includes(e.name)));
+  assert.deepEqual(await api(projectSettings,'PATCH',{files:{useIgnoreFiles:false}}),[200,{ok:true,data:{files:{filesExclude:['**/nested'],useIgnoreFiles:false}}}]);
+  console.log("PASS port",port,"global and project filters persist, merge, and affect the index");
   const clients=await Promise.all([1,2].map(()=>new Promise((resolve,reject)=>{
     const socket=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
     const timeout=setTimeout(()=>reject(new Error("watch handshake timed out")),5000);
