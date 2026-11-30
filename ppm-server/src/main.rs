@@ -57,8 +57,14 @@ pub struct Server {
     token: std::sync::Arc<String>,
     events: tokio::sync::broadcast::Sender<String>,
 }
+fn main() -> storage::Result<()> {
+    if std::env::args().nth(1).as_deref()==Some("__memory_status__") {
+        return memory::status::worker();
+    }
+    run()
+}
 #[tokio::main]
-async fn main() -> storage::Result<()> {
+async fn run() -> storage::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("check-claude") {
         let cli = std::env::args_os().nth(2).ok_or("expected Claude CLI path")?;
         claude::check(std::path::Path::new(&cli), &std::env::current_dir()?).await?;
