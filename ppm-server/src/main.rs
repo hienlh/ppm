@@ -21,6 +21,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    lsp_install:std::sync::Arc<tokio::sync::Mutex<()>>,
     languages:lsp::catalog::Running,
     extension_changes:std::sync::Arc<tokio::sync::Mutex<()>>,
     ext_tokens:extensions::mcp::Tokens,
@@ -86,6 +87,7 @@ async fn main() -> storage::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let state = Server {
+        lsp_install:Default::default(),
         languages:Default::default(),
         extension_changes:Default::default(),
         ext_tokens:Default::default(),
@@ -111,6 +113,7 @@ async fn main() -> storage::Result<()> {
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(lsp::catalog::routes())
+        .merge(lsp::install::routes())
         .merge(extensions::catalog::routes())
         .route("/api/extensions/contributions", get(extensions::http_contributions))
         .merge(accounts::routes())

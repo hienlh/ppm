@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
 import {mkdirSync,writeFileSync,symlinkSync} from "node:fs";
+import {LANGUAGE_SERVERS} from "/oracle/src/services/lsp/server-registry.ts";
+const catalog=await Bun.file("/registry.json").json();
+for(const ref of LANGUAGE_SERVERS){
+  assert.equal(JSON.stringify(catalog.find(d=>d.id===ref.id).install),JSON.stringify(ref.install),ref.id+" pinned install plan");
+}
 const text='const foo = {alpha: 1, beta: 2};\nfoo.\nconst broken: string = 1;\n';
 for(const [port,home,file,sql] of [
   [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
@@ -14,6 +19,16 @@ for(const [port,home,file,sql] of [
   const base="http://127.0.0.1:"+port;
   const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
   assert.equal((await fetch(base+"/api/projects",{method:"POST",headers,body:JSON.stringify({name:"lsptest",path:root})})).status,201);
+  const mutate=async(path,serverId)=>{
+    const response=await fetch(base+path,{method:"POST",headers,body:JSON.stringify({serverId})});
+    return [response.status,await response.json()];
+  };
+  assert.deepEqual(await mutate("/api/lsp/install","unknown"),[400,{ok:false,error:"No such language server"}]);
+  assert.equal((await mutate("/api/project/lsptest/lsp/install","gopls"))[0],200);
+  const rows=(await (await fetch(base+"/api/lsp/servers",{headers})).json()).data.servers;
+  assert(rows.some(s=>s.id==="gopls" && s.removable && s.origin==="ppm"));
+  assert.equal((await mutate("/api/lsp/uninstall","gopls"))[0],200);
+  assert.equal((await mutate("/api/lsp/uninstall","gopls"))[0],400);
   const ws=new WebSocket(base.replace("http:","ws:")+"/ws/project/lsptest/lsp?token="+encodeURIComponent(token));
   const frames=[];ws.onmessage=e=>frames.push(JSON.parse(e.data));
   async function take(test){

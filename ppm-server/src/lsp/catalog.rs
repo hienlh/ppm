@@ -5,7 +5,7 @@ use std::{
 };
 use tokio::process::Command;
 
-fn on_path(program: &str) -> Option<PathBuf> {
+pub(super) fn on_path(program: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|dir| dir.join(program))
         .find(|p| {
@@ -14,7 +14,7 @@ fn on_path(program: &str) -> Option<PathBuf> {
         })
 }
 
-fn asset(d: &Value) -> &Value {
+pub(super) fn asset(d: &Value) -> &Value {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -30,7 +30,7 @@ fn asset(d: &Value) -> &Value {
 pub(super) fn installable(d: &Value) -> bool {
     let tool = match d["installWith"].as_str() {
         Some("download") => match asset(d)["archive"].as_str() {
-            Some("zip") => "unzip",
+            Some("zip") => return on_path("unzip").is_some() || on_path("bsdtar").is_some(),
             Some(_) => "tar",
             None => return false,
         },
@@ -40,7 +40,15 @@ pub(super) fn installable(d: &Value) -> bool {
     on_path(tool).is_some()
 }
 
-fn package_command(dir: &Path, package: &str, bin: &str) -> Option<Command> {
+pub(super) fn package_name(spec: &str) -> &str {
+    let end = spec
+        .char_indices()
+        .skip(1)
+        .find(|(_, c)| *c == '@')
+        .map_or(spec.len(), |(i, _)| i);
+    &spec[..end]
+}
+pub(super) fn package_command(dir: &Path, package: &str, bin: &str) -> Option<Command> {
     let dir = dir.join("node_modules").join(package);
     let meta: Value =
         serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
@@ -107,12 +115,7 @@ pub(super) async fn resolve(
             return Some((cmd, "ppm"));
         }
         if let Some(spec) = d["install"]["packages"][0].as_str() {
-            let end = spec
-                .char_indices()
-                .skip(1)
-                .find(|(_, c)| *c == '@')
-                .map_or(spec.len(), |(i, _)| i);
-            if let Some(cmd) = package_command(&root, &spec[..end], bin) {
+            if let Some(cmd) = package_command(&root, package_name(spec), bin) {
                 return Some((cmd, "ppm"));
             }
         }

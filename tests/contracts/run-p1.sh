@@ -39,6 +39,9 @@ fi
 if [ "$suite" = p7-extensions ] || [ "$suite" = p7-http ]; then
     set -- "$@" --ro-bind "$repo/dist/web" /app/dist/web --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages --ro-bind "$repo/scripts" /app/scripts --ro-bind "$repo/node_modules" /app/node_modules
 fi
+if [ "$suite" = p7-lsp ]; then
+    set -- "$@" --ro-bind "$repo/ppm-server/src/lsp/servers.json" /registry.json
+fi
   bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
   --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp \
@@ -70,6 +73,12 @@ fi
       chmod +x /scratch/bin/bun
       export PATH=/scratch/bin:$PATH
     fi
+    if [ "$PPM_CONTRACT" = p7-lsp ]; then
+      mkdir -p /scratch/bin
+      cp /contracts/local-language-go.sh /scratch/bin/go
+      chmod +x /scratch/bin/go
+      export PATH=/scratch/bin:$PATH
+    fi
     bun src/server/index.ts __serve__ 8305 127.0.0.1 >/scratch/reference.log 2>&1 &
     old=$!
     if [ "$PPM_CONTRACT" = p7-http ]; then cd /app; fi
@@ -96,7 +105,13 @@ fi
       kill "$old" "$new"
       wait "$old" || true
       wait "$new" || true
-      bun src/server/index.ts __serve__ 8305 127.0.0.1 >>/scratch/reference.log 2>&1 &
+      if [ "$PPM_CONTRACT" = p7-lsp ]; then
+      mkdir -p /scratch/bin
+      cp /contracts/local-language-go.sh /scratch/bin/go
+      chmod +x /scratch/bin/go
+      export PATH=/scratch/bin:$PATH
+    fi
+    bun src/server/index.ts __serve__ 8305 127.0.0.1 >>/scratch/reference.log 2>&1 &
       old=$!
       ppm-server >>/scratch/rust.log 2>&1 &
       new=$!
