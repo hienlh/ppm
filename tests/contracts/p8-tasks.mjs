@@ -17,6 +17,19 @@ for (const [port,home,file,query] of [
         });
         return [result.status,await result.json()];
     }
+    if(process.env.RESTARTED){
+        const result=await call("tasks?project=new-project");
+        assert.equal(result[0],200);
+        const task=result[1].data.tasks.find(row=>row.number===1);
+        assert.equal(task.revision,5);
+        assert.equal(task.workingSession.session.sessionId,task.workingSessionId);
+        assert.equal(task.workingSession.session.title,"Choose");
+        const history=db.query("SELECT count(*) n FROM task_history WHERE task_id=? AND changes_json LIKE '%workingSessionId%'").get(task.id);
+        assert.equal(history.n,1);
+        db.close();
+        console.log("PASS task revision, handoff and single history event survived restart",port);
+        continue;
+    }
     const key="/scratch/task-project-"+port;
     mkdirSync(key);
     assert.equal((await call("projects",{name:"task-project",path:key}))[0],201);
@@ -125,6 +138,20 @@ for (const [port,home,file,query] of [
     assert.deepEqual(updated[1].data.task.links,[]);
     assert.equal((await edit({revision:4,importance:"must"}))[1].data.task.revision,4);
     console.log("PASS HTTP task patch, optimistic concurrency, cycle rejection and decision rollback",port);
+    const handoff="tasks/"+created.id+"/start-chat";
+    const started=await call(handoff,{revision:4,title:"untrusted title"});
+    assert.equal(started[0],200,JSON.stringify(started));
+    const assigned=started[1].data;
+    assert(assigned.sessionId);
+    assert.equal(assigned.task.workingSessionId,assigned.sessionId);
+    assert.equal(assigned.task.workingSession.kind,"session");
+    assert.equal(assigned.task.workingSession.session.title,"Choose");
+    assert.equal(assigned.task.revision,5);
+    assert(assigned.task.handedOffAt>0);
+    assert.equal((await call(handoff,{revision:4}))[0],409);
+    const foreign=await call("tasks/facade",{revision:3,workingSessionId:assigned.sessionId},"PATCH");
+    assert.equal(foreign[1].error,"The working session must be a chat of the task's own project");
+    console.log("PASS task handoff, stored chat title, stale retry and cross-project rejection",port);
     db.close();
     console.log("PASS project task settings and due, snoozed and resurfaced counts",port);
 }

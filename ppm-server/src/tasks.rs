@@ -25,6 +25,10 @@ pub fn routes() -> Router<Server> {
             "/api/tasks/{id}/reopen",
             axum::routing::post(lifecycle::reopen),
         )
+        .route(
+            "/api/tasks/{id}/start-chat",
+            axum::routing::post(write::start_chat),
+        )
         .route("/api/tasks/projects", get(projects))
         .route(
             "/api/tasks/projects/{name}/settings",

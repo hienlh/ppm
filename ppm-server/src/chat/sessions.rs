@@ -64,11 +64,8 @@ async fn create(
     let title = body["title"].as_str().unwrap_or("New Chat").to_owned();
     api::db(s,move|db|{
         let path=api::project_path(db,&name)?;
-        let id=uuid::Uuid::new_v4().to_string();
-        let created:String=db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|r.get(0))?;
         let tx=db.transaction()?;
-        tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,?,?)",rusqlite::params![id,name,title,created])?;
-        if codex {tx.execute("INSERT INTO codex_sessions(id) VALUES (?)",[&id])?;}
+        let (id, created)=insert_session(&tx,&name,&title,codex)?;
         tx.commit()?;
         let provider=if codex{"codex"}else{"claude"};
         Ok((axum::http::StatusCode::CREATED,api::ok(json!({"id":id,"providerId":provider,"title":title,"projectName":name,"projectPath":path,"createdAt":created}))))
@@ -88,4 +85,12 @@ async fn list(
         let more=rows.len()>limit as usize; rows.truncate(limit as usize);
         Ok(api::ok(json!({"sessions":rows,"hasMore":more})))
     }).await
+}
+
+pub(crate) fn insert_session(db:&rusqlite::Connection,name:&str,title:&str,codex:bool)->rusqlite::Result<(String,String)> {
+    let id=uuid::Uuid::new_v4().to_string();
+    let created:String=db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|r.get(0))?;
+    db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,?,?)",rusqlite::params![id,name,title,created])?;
+    if codex {db.execute("INSERT INTO codex_sessions(id) VALUES (?)",[&id])?;}
+    Ok((id,created))
 }

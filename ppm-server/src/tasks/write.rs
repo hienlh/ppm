@@ -337,8 +337,18 @@ fn patch_row(
 }
 
 pub(super) async fn patch(State(s): State<Server>, Path(id): Path<String>, bytes: Bytes) -> Reply {
+    edit(s, id, bytes, false).await
+}
+pub(super) async fn start_chat(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Reply {
+    edit(s, id, bytes, true).await
+}
+async fn edit(s: Server, id: String, bytes: Bytes, start_chat: bool) -> Reply {
     let b = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
-    if !b.is_object() {
+    if !start_chat && !b.is_object() {
         return Ok(config::fail(
             StatusCode::BAD_REQUEST,
             "invalid",
@@ -362,13 +372,20 @@ pub(super) async fn patch(State(s): State<Server>, Path(id): Path<String>, bytes
         };
         if task["revision"]!=expected{
             let revision=&task["revision"];
-            return Ok((StatusCode::CONFLICT,Json(json!({"ok":false,"code":"stale","revision":revision,"error":format!("The task changed since it was read: it is now at revision {revision}. Read it again and retry.")}))));
+            return Ok((StatusCode::CONFLICT,Json(json!({"ok":false,"code":"stale","revision":revision,"error":if start_chat {"The task changed since it was read".into()}else{format!("The task changed since it was read: it is now at revision {revision}. Read it again and retry.")}}))));
         }
+        let session=if start_chat {
+            let title=task["title"].as_str().unwrap_or("").chars().take(120).collect::<String>();
+            Some(crate::chat::sessions::insert_session(&tx,task["project"].as_str().unwrap(),&title,false)?.0)
+        }else{None};
+        let b=if let Some(session)=&session {json!({"workingSessionId":session})}else{b};
         let changed=match patch_row(&tx,&chats,&id,&b,&task){Err(e) if e.0==StatusCode::BAD_REQUEST=>return Ok(config::fail(e.0,"invalid",e.1)),rest=>rest?};
         let task=if changed{list::one(&tx,&chats,&id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?}else{task};
         let manager:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[task["projectKey"].as_str()],|r|r.get(0))?;
         tx.commit()?;
         if changed{let _=events.send(json!({"type":"tasks:changed","project":task["project"],"taskIds":[id]}).to_string());}
-        Ok((StatusCode::OK,api::ok(json!({"task":task,"managerPrompt":manager}))))
+        let mut answer=json!({"task":task,"managerPrompt":manager});
+        if let Some(session)=session{answer["sessionId"]=json!(session);}
+        Ok((StatusCode::OK,api::ok(answer)))
     }).await
 }
