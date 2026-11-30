@@ -191,6 +191,7 @@ for (const [port,home,dbFile,sql] of [
   const zipPath=join(tmpdir(),"linked-folder-"+port+".zip");
   writeFileSync(zipPath,Buffer.from(await folderZip.arrayBuffer()));
   assert.equal(Bun.spawnSync(["unzip","-p",zipPath,"source.txt"]).stdout.toString(),"edited");
+  assert.equal((await fetch(base+f+"download/zip?path=external-folder&dl_token="+encodeURIComponent(folderTicket))).status,200);
   const linkedDownload = await ticketDownload(f, "outside-link.txt");
   assert.equal(linkedDownload.status, 200);
   assert.equal(await linkedDownload.text(), "edited");
@@ -243,7 +244,7 @@ for (const [port,home,dbFile,sql] of [
   assert.equal(media[1].data.video.codec,"mpeg4");
   if(port===8293)referenceMedia=media;else assert.deepEqual(media,referenceMedia);
   assert.deepEqual(await api("/api/fs/probe?path="+encodeURIComponent(clip)),media);
-  const video=await fetch(base+f+"transcode?path=sample.avi&sid=scratch-player",{headers});
+  const video=await fetch(base+f+"transcode?path=sample.avi&sid=scratch-player&token="+encodeURIComponent(token));
   assert.equal(video.status,200);
   assert.equal(video.headers.get("x-ppm-encoder"),media[1].data.encoder);
   assert.equal(Buffer.from(await video.arrayBuffer()).subarray(4,8).toString(),"ftyp");

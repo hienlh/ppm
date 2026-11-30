@@ -12,7 +12,7 @@ for port in 8291 8293; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p1|p2-files) ;; *) exit 2;; esac
+case "$suite" in p1|p2-files|p3-terminal) ;; *) exit 2;; esac
 test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
@@ -26,7 +26,7 @@ git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src package
   --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$repo/dist/web" /oracle/dist/web \
   --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
   --ro-bind "$repo/scripts/converters" /oracle/scripts/converters --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
-  --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
+  --setenv SHELL /bin/bash --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
   --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
   /bin/sh -ec '
     bun src/server/index.ts __serve__ 8293 127.0.0.1 >/scratch/reference.log 2>&1 &

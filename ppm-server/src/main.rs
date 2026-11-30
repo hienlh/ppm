@@ -1,4 +1,5 @@
 mod bootstrap;
+mod terminal;
 mod api;
 mod files;
 mod metrics;
@@ -15,6 +16,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 pub struct Server {
     protected: std::sync::Arc<protected::Protected>,
     db_id: (u64,u64),
+    terminals:terminal::Sessions,
     players:files::media::Players,
     previews:files::preview::Sessions,
     downloads:files::system::Downloads,
@@ -63,6 +65,7 @@ async fn main() -> storage::Result<()> {
     let state = Server {
         protected,
         db_id:(m.dev(),m.ino()),
+        terminals:Default::default(),
         players:Default::default(),
         previews:Default::default(),
         downloads:Default::default(),
@@ -77,6 +80,7 @@ async fn main() -> storage::Result<()> {
         .merge(bootstrap::routes())
         .merge(files::routes())
         .merge(metrics::routes())
+        .route("/api/project/{name}/shell/run",axum::routing::post(terminal::run::run))
         .route("/api/auth/check", get(|| async { api::ok(json!(true)) }))
         .route("/api/projects", get(api::list).post(api::add))
         .route(
@@ -103,6 +107,7 @@ async fn main() -> storage::Result<()> {
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
         .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
+        .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
         .route("/ws/global",get(api::socket))
         .route("/api/{*path}",axum::routing::any(||async{(axum::http::StatusCode::NOT_IMPLEMENTED,Json(json!({"ok":false,"error":"Feature unavailable in this build"})))}))
         .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(|uri:axum::http::Uri,headers:axum::http::HeaderMap|async move{
