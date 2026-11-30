@@ -4,6 +4,7 @@ use std::{io, path::Path, process::Stdio, time::Duration};
 use tokio::{io::BufReader, process::Command, sync::mpsc};
 
 pub struct Session {
+    pub lease: Option<super::catalog::Lease>,
     pub input: mpsc::Sender<Value>,
     pub capabilities: Value,
 }
@@ -80,6 +81,7 @@ pub async fn start(
         .map_err(|_| io::Error::other("Language server initialize timed out"))?
         .map_err(|_| io::Error::other("Language server stopped during initialization"))?;
     Ok(Session {
+        lease:None,
         input: tx,
         capabilities,
     })

@@ -26,6 +26,13 @@ for(const [port,home,file,sql] of [
     const path="test.ts",clientUri="inmemory://model/1";
     send({t:"open",path,text,clientUri,version:1});
     assert((await take(f=>f.t==="ready")).capabilities.completionProvider);
+    const status=await (await fetch(base+"/api/project/lsptest/lsp/status?path=test.ts",{headers})).json();
+    assert.equal(status.data.language,"typescript");
+    assert(status.data.servers.some(s=>s.id==="typescript" && s.installed && s.origin==="project" && !s.removable));
+    assert(status.data.running.some(s=>s.serverId==="typescript" && s.state==="ready" && s.subscribers===1 && s.rootPath===root));
+    const catalog=await (await fetch(base+"/api/lsp/servers",{headers})).json();
+    assert.equal(catalog.data.installDir,home+"/lsp-servers");
+    assert(catalog.data.servers.length>10 && catalog.data.running.length>0);
     send({t:"change",path,version:3,changes:[{text:"dropped change"}]});
     await take(f=>f.t==="resync"&&f.path===path);
     send({t:"change",path,text,version:4});

@@ -18,11 +18,11 @@ use std::{
     path::{Path as FsPath, PathBuf},
     sync::LazyLock,
 };
-use tokio::{process::Command, sync::mpsc};
+use tokio::sync::mpsc;
 
-static REGISTRY: LazyLock<Vec<Value>> =
+pub(super) static REGISTRY: LazyLock<Vec<Value>> =
     LazyLock::new(|| serde_json::from_str(include_str!("servers.json")).unwrap());
-fn language(path: &FsPath) -> Option<&'static str> {
+pub(super) fn language(path: &FsPath) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     Some(match name.as_str() {
         "dockerfile" => "dockerfile",
@@ -90,41 +90,6 @@ fn document_path(root: &FsPath, path: &str) -> io::Result<PathBuf> {
     }
     Ok(result)
 }
-fn command(d: &Value, dirs: &[&FsPath], home: &FsPath) -> Option<Command> {
-    use std::os::unix::fs::PermissionsExt;
-    let bin = d["command"].as_str()?;
-    let path = dirs
-        .iter()
-        .map(|p| p.join("node_modules/.bin"))
-        .chain(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ))
-        .chain([
-            home.join("lsp-servers/node_modules/.bin"),
-            home.join("lsp-servers/bin"),
-        ])
-        .map(|p| p.join(bin))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        });
-    let mut cmd = if let Some(path) = path {
-        Command::new(path)
-    } else {
-        let pkg = d["bundledPackage"].as_str()?;
-        let pkg = std::env::current_dir().ok()?.join("node_modules").join(pkg);
-        let manifest: Value =
-            serde_json::from_slice(&std::fs::read(pkg.join("package.json")).ok()?).ok()?;
-        let entry = manifest["bin"]
-            .as_str()
-            .or_else(|| manifest["bin"][bin].as_str())?;
-        let mut cmd = Command::new("bun");
-        cmd.arg(pkg.join(entry));
-        cmd
-    };
-    cmd.args(d["args"].as_array()?.iter().filter_map(Value::as_str));
-    Some(cmd)
-}
 pub async fn upgrade(
     State(s): State<Server>,
     Path(name): Path<String>,
@@ -137,11 +102,12 @@ pub async fn upgrade(
     ws.on_upgrade(move |ws| async move {
         let root = api::db(s.clone(), move |db| api::project_path(db, &name)).await;
         if let Ok(root) = root {
-            let _ = serve(ws, PathBuf::from(root), s.home.as_path()).await;
+            let _ = serve(ws, PathBuf::from(root), s.home.as_path(),s.languages.clone()).await;
         }
     })
 }
 struct Client {
+    running:super::catalog::Running,
     docs: HashMap<String, (String, Document)>,
     sessions: HashMap<String, process::Session>,
     pending: HashMap<i64, String>,
@@ -178,8 +144,8 @@ impl Client {
                 .is_some_and(|v| v.iter().any(|l| l.as_str() == lang))
         }) {
             let id = d["id"].as_str().unwrap();
-            missing = json!({"id":id,"displayName":d["displayName"],"installHint":d["installHint"],"installWith":d["installWith"],"installable":false});
-            let Some(cmd) = command(d, &dirs, home) else {
+            missing = json!({"id":id,"displayName":d["displayName"],"installHint":d["installHint"],"installWith":d["installWith"],"installable":super::catalog::installable(d)});
+            let Some((cmd, _)) = super::catalog::resolve(d, &dirs, home).await else {
                 continue;
             };
             let root = dirs
@@ -206,7 +172,8 @@ impl Client {
                 )
                 .await
                 {
-                    Ok(s) => {
+                    Ok(mut s) => {
+                        s.lease=Some(self.running.acquire(id,root));
                         self.sessions.insert(key.clone(), s);
                     }
                     Err(e) => {
@@ -320,9 +287,10 @@ impl Client {
         Ok(None)
     }
 }
-async fn serve(mut ws: WebSocket, root: PathBuf, home: &FsPath) -> io::Result<()> {
+async fn serve(mut ws: WebSocket, root: PathBuf, home: &FsPath,running:super::catalog::Running) -> io::Result<()> {
     let (output, mut events) = mpsc::channel(64);
     let mut c = Client {
+        running,
         docs: HashMap::new(),
         sessions: HashMap::new(),
         pending: HashMap::new(),

@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod document;
 mod process;
 pub mod protocol;
