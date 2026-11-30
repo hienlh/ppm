@@ -32,6 +32,29 @@ for (const [port, home, file, query] of [
         assert.equal(db.query("SELECT json_extract(value,'$.memory.embedding.api_key') = ? AS preserved FROM settings WHERE key='ai'").get(marker).preserved,1);
     }
     assert.deepEqual(await settings({}),expected);
+    const probe = fields => request("memory/embedding/test","POST",fields);
+    assert.deepEqual(await probe({}),[400,{ok:false,error:"Choose Local model or API to test"}]);
+    assert.deepEqual(await probe({source:"local"}),[200,{ok:true,data:{ok:false,error:"The local model is not installed"}}]);
+    let received;
+    const typed = "fixture-typed-"+port;
+    const endpoint = Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
+        received = {path:new URL(req.url).pathname,body:await req.json(),usedStored:req.headers.get("authorization")==="Bearer "+marker};
+        if(received.path==="/invalid/embeddings"){
+            return Response.json({error:{message:`rejected ${typed} and ${marker}`}}, {status:400});
+        }
+        return Response.json({data:[{index:0,embedding:[0.1,0.2,0.3]}]});
+    }});
+    try {
+        const base = endpoint.url.origin;
+        const success = await probe({source:"api",api_model:"fixture-e5-small",api_url:base+"/v1/"});
+        assert.equal(success[1].data.ok,true,JSON.stringify(success));
+        assert.equal(success[1].data.dims,3);
+        assert.deepEqual(received,{path:"/v1/embeddings",usedStored:true,body:{model:"fixture-e5-small",input:["query: PPM keeps memories that every provider can read."]}});
+        const failure = await probe({source:"api",api_url:base+"/invalid",api_key:typed});
+        assert.deepEqual(failure,[200,{ok:true,data:{ok:false,error:"Embedding API HTTP 400: rejected [REDACTED] and [REDACTED]"}}]);
+        assert.deepEqual(await settings({}),expected);
+    } finally {endpoint.stop(true);}
+    console.log("PASS embedding API dimensions, E5 input and masked errors",port);
     db.close();
     console.log("PASS memory settings validation, secret preservation and public shape",port);
 }
