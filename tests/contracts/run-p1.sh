@@ -12,7 +12,7 @@ for port in 8291 8293; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat) ;; *) exit 2;; esac
+case "$suite" in p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
 test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
@@ -25,10 +25,12 @@ if [ "$suite" = p5-recovery ]; then
     sdk="$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude"
     set -- --ro-bind "$sdk" /tools/real-claude --ro-bind "$tracked" /tools/claude --ro-bind "$tracked" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
 fi
-if [ "$suite" = p6-chat ]; then
+if [ "$suite" = p6-chat ] || [ "$suite" = p6-controls ]; then
     mkdir -p "$scratch/bin" "$scratch/codex" "$scratch/project"
     ln -s /tools/codex "$scratch/bin/codex"
-    set -- --ro-bind "$(readlink -f "$(command -v codex)")" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
+    codex_binary=$(readlink -f "$(command -v codex)")
+    if [ "$suite" = p6-controls ]; then codex_binary="$repo/tests/e2e/fixtures/replay-codex.py"; fi
+    set -- --ro-bind "$codex_binary" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
 fi
   bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \

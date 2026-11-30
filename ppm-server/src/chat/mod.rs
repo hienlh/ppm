@@ -1,3 +1,4 @@
+mod codex_events;
 mod rollout;
 pub mod codex_catalog;
 mod recovery;

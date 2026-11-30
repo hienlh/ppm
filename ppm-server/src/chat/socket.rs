@@ -384,7 +384,13 @@ impl Turn {
             tokio::select!{
                 command=rx.recv()=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
                     Some("cancel")=>{rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
-                    Some("message")=>{rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&cmd)})).await?;}
+                    Some("message")=>{
+                        if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), design, self.project=="__assistant__") {
+                            self.emit(json!({"type":"error","message":error.1}));
+                            continue;
+                        }
+                        if !self.accept(&cmd).await? { continue; }
+                        rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&cmd)})).await?;}
                     Some("approval_response")=>if let Some((key,method))=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
                         let approved=cmd["approved"]==true;
                         let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
@@ -393,6 +399,7 @@ impl Turn {
                     },_=>{}
                 }},
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
+                    if let Some(foreign)=p["threadId"].as_str(){if foreign!=canonical{if method=="item/agentMessage/delta"{self.emit(json!({"type":"text","content":p["delta"],"parentToolUseId":format!("subagent-{foreign}")}));}if f.get("id").is_some(){rpc.send(&json!({"id":f["id"],"error":{"code":-32602,"message":"Unknown thread"}})).await?;}continue;}}
                     if f.get("id").is_some() && !method.is_empty(){
                         match method{
                             "execCommandApproval"|"applyPatchApproval"|"item/commandExecution/requestApproval"|"item/fileChange/requestApproval"=>{
@@ -403,12 +410,13 @@ impl Turn {
                         }
                         continue;
                     }
-                    if let Some(foreign)=p["threadId"].as_str(){if foreign!=canonical{continue;}}
+
                     match method{
+                        "item/started"|"item/completed"=>if let Some(ev)=super::codex_events::item_event(method,&p["item"]){self.emit(ev);},
                         "item/agentMessage/delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
                         "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.emit(json!({"type":"error","message":err}));}
-                            self.emit(json!({"type":"done","sessionId":canonical}));break;}
-                        "error" if p["willRetry"]==true=>self.emit(json!({"type":"status_update","message":p["error"]["message"]})),
+                            self.emit(json!({"type":"done","sessionId":canonical,"resultSubtype":"success"}));break;}
+                        "error" if p["willRetry"]==true=>self.emit(json!({"type":"status_update","phase":"retrying","message":p["error"]["message"]})),
                         "" if f.get("error").is_some()=>self.emit(json!({"type":"error","message":f["error"]["message"]})),_=>{}
                     }
                 }

@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import {Database} from "bun:sqlite";
+import {mkdtempSync,readFileSync,existsSync} from "node:fs";
+for(const [port,home,file,sql] of [
+  [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+  [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"]]){
+  assert(home.startsWith("/scratch/"));
+  const db=new Database(home+"/"+file,{readonly:true});
+  const {token}=db.query(sql).get();db.close();
+  const root=mkdtempSync("/tmp/paired-controls-");
+  async function post(path,body){const r=await fetch("http://127.0.0.1:"+port+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});assert(r.ok);return (await r.json()).data;}
+  await post("/api/projects",{name:"controls",path:root});
+  for(const scenario of ["decline","allow","routing","steer","cancel"]){
+    const {id}=await post("/api/project/controls/chat/sessions",{providerId:"codex",title:scenario});
+    const addr="ws://127.0.0.1:"+port+"/ws/project/controls/chat/"+id+"?providerId=codex&token="+encodeURIComponent(token);
+    const sockets=[new WebSocket(addr),new WebSocket(addr)];
+    const seen=[[],[]];const approvals=[];
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{reject(Error(port+" "+scenario+" timeout "+JSON.stringify(seen.map(s=>s.map(f=>f.type)))));},18000);
+      let ready=0,acted=false;
+      for(const [i,ws] of sockets.entries()){
+        ws.onmessage=e=>{
+          const f=JSON.parse(e.data);seen[i].push(f);
+          const send=(type,values)=>ws.send(JSON.stringify({type,...values}));
+          if(f.type==="session_state" && ++ready===2)sockets[0].send(JSON.stringify({type:"message",content:scenario==="allow"||scenario==="decline"?"approval fixture":scenario+" fixture",permissionMode:"default",clientMessageId:crypto.randomUUID()}));
+          if(f.type==="approval_request"){
+            approvals.push(f.requestId);
+            if(approvals.length===2)send("approval_response",{requestId:f.requestId,approved:scenario==="allow"});
+          }
+          if(!i && !acted && f.type==="text" && f.content==="open turn"){
+            acted=true;
+            if(scenario==="steer")send("message",{content:"follow up",queued:true,sendNow:true,permissionMode:"default",clientMessageId:crypto.randomUUID()});
+            if(scenario==="cancel")send("cancel",{});
+          }
+          if(f.type==="done" || (scenario==="cancel" && acted && f.type==="phase_changed" && f.phase==="idle")){
+            clearTimeout(timer);resolve();
+          }
+        };
+      }
+    }).finally(()=>sockets.forEach(s=>s.close()));
+    if(["decline","allow"].includes(scenario)){
+      assert.equal(approvals.length,2);assert.equal(approvals[0],approvals[1]);
+      assert.equal(existsSync(root+"/fixture-marker"),scenario==="allow");
+      if(scenario==="allow")assert.equal(readFileSync(root+"/fixture-marker","utf8"),"x");
+    }
+    if(scenario==="routing"){
+      const frames=seen.flat();assert(!frames.some(f=>f.content==="foreign-thread"&&!f.parentToolUseId));
+      assert(frames.some(f=>f.type==="status_update" && f.phase==="retrying"));
+      assert(frames.some(f=>f.type==="tool_use" && f.tool==="Agent"));
+      assert(frames.some(f=>f.type==="tool_result" && f.toolUseId?.startsWith("subagent-")));
+    }
+    if(scenario==="steer")assert(seen.flat().some(f=>f.type==="text"&&f.content.includes("steered")));
+    console.log("PASS port",port,scenario);
+  }
+}

@@ -1,4 +1,4 @@
-mod message;
+pub(crate) mod message;
 mod blame;
 mod blob;
 mod branch;

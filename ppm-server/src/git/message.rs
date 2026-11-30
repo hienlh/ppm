@@ -3,7 +3,7 @@ use regex::Regex;
 use rusqlite::OptionalExtension;
 use std::sync::LazyLock;
 
-fn redact(raw: &str) -> String {
+pub(crate) fn redact(raw: &str) -> String {
     static RULES: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         [
         (r"(?i)\b[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com\b","<tunnel>.trycloudflare.com"),
