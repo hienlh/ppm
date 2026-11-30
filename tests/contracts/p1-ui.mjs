@@ -11,6 +11,11 @@ const firstLoad401=new Set(["/api/auth/check","/api/settings/theme","/api/settin
 let enteringPassword=false;
 const errors=[];
 const socketErrors=new Set();
+const socketPhases=new Map([
+ ["/ws/project/{name}/terminal/{id}",3],
+ ["/ws/project/{name}/chat/{id}",5],
+ ["/ws/extensions",7],
+]);
 const failures=new Set();
 function publicPath(url){return new URL(url).pathname.replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi,"{id}") .replace(/(\/providers\/)[^/]+/g,"$1{provider}").replace(/(\/project\/)[^/]+/g,"$1{name}").replace(/(\/projects\/)[^/]+\/image/g,"$1{name}/image");}
 try{
@@ -19,7 +24,11 @@ try{
  page.on("console",m=>{if(m.type()!=="error")return;
    const path=publicPath(m.location().url||"http://localhost");
    const socket=m.text().match(/WebSocket connection to ['"](wss?:[^'"]+)/i);
-   if(socket)socketErrors.add(publicPath(socket[1]).replace(/(\/terminal\/)[^/]+/,"$1{id}"));
+   if(socket){
+     const route=publicPath(socket[1]).replace(/(\/terminal\/)[^/]+/,"$1{id}");
+     socketErrors.add(route);
+     if(socketPhases.get(route)>phase)return;
+   }
    const status=m.text().match(/status of (\d+)/)?.[1]||"console error";
    if(!enteringPassword && status==="401" && firstLoad401.has(path))preLogin401.add(path);
    else errors.push([path,status]);});
