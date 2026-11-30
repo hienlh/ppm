@@ -299,7 +299,10 @@ function renderCard(card: CardForTelegram, detail: CardDetail, offerWhole: boole
     else for (const item of (card.payload.items ?? []).slice(0, 12)) lines.push(`• ${clean(oneLine(item), counter)}`);
   } else if (card.kind === "rules_note" && full) {
     const added = card.payload.added ?? [];
-    if (added.length) lines.push(`<blockquote>${clean(added.join("\n"), counter)}</blockquote>`);
+    const removed = card.payload.removed ?? [];
+    // Only additions read as a quote; a note that also removed lines shows both, as a diff does.
+    if (removed.length) lines.push(`<pre>${clean([...removed.map((l) => `- ${l}`), ...added.map((l) => `+ ${l}`)].join("\n"), counter)}</pre>`);
+    else if (added.length) lines.push(`<blockquote>${clean(added.join("\n"), counter)}</blockquote>`);
   } else if (card.kind === "rules_change") {
     // In file order, removals as removals: the same change Settings shows.
     const diff = (card.payload.changes ?? []).map((c) => `${c.op === "remove" ? "-" : "+"} ${c.line}`).join("\n");

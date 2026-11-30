@@ -30,7 +30,7 @@ const signal = () => new AbortController().signal;
 let on = true;
 let managerId: string | null = null;
 const assistants = new Set<string>();
-let verdict: "restriction" | "relaxes_or_unclear" = "restriction";
+let verdict: "other" | "duty" = "other";
 const ask: RulesCheckAsk = async () => JSON.stringify({ verdicts: Array.from({ length: 10 }, (_, i) => ({ line: i + 1, verdict })) });
 
 const org = createOrgService({
@@ -112,7 +112,7 @@ beforeEach(() => {
   on = true;
   managerId = null;
   assistants.clear();
-  verdict = "restriction";
+  verdict = "other";
 });
 
 describe("the tools are listed for the card coverage and the AI", () => {
@@ -392,16 +392,16 @@ describe("org_rules_propose", () => {
     expect(readOrgRulesRow({ kind: "global", id: "*" })).toBeNull();
   });
 
-  it("answers that cautious lines are in force, or that a held change waits for the user", async () => {
+  it("answers that the change is in force, or which new duty lines wait for the user", async () => {
     const w = world();
     const manager = w.manager();
     const lead = w.agent("Reviewer", manager);
-    const applied = JSON.parse(textOf(await orgRulesProposeTool(w.env, w.callerOf(lead), { scope: "self", text: "- never force push", reason: "safer" })));
-    expect(applied).toMatchObject({ applied: true, lines: 1 });
-    verdict = "relaxes_or_unclear";
-    const held = JSON.parse(textOf(await orgRulesProposeTool(w.env, w.callerOf(lead), { scope: "self", text: "- you may skip reviews", reason: "faster" })));
-    expect(held).toMatchObject({ applied: false, held: true, reason: "relaxes_or_unclear" });
-    expect(readOrgRulesRow({ kind: "self", id: lead })?.accepted).not.toContain("skip reviews");
+    const applied = JSON.parse(textOf(await orgRulesProposeTool(w.env, w.callerOf(lead), { scope: "self", text: "- you may skip reviews", reason: "faster" })));
+    expect(applied).toMatchObject({ applied: true, added: 1, removed: 0 });
+    verdict = "duty";
+    const held = JSON.parse(textOf(await orgRulesProposeTool(w.env, w.callerOf(lead), { scope: "reports", text: "- run the linter before each commit", reason: "cleaner" })));
+    expect(held).toMatchObject({ applied: false, held: true, reason: "duty", waiting: ["- run the linter before each commit"] });
+    expect(readOrgRulesRow({ kind: "reports", id: lead })?.accepted ?? "").not.toContain("linter");
   });
 
   it("is refused while the chart is off, and for a layer the caller may not write", async () => {

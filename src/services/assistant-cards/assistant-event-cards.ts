@@ -61,9 +61,17 @@ const withNote = (body: string, note: string | undefined): string => (note ? `${
 
 const byWords = (by: string): string => (by === "manager" ? "A manager" : "An agent");
 
-type LayerEvent = Extract<ManagerRulesEvent, { type: "rules_layer_tightened" | "rules_layer_pending" | "rules_layer_decided" | "rules_change_withdrawn" }>;
+const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-/** The events about a layer other than a managed project's (that one has a manager and events of its own). */
+/** Said on the note for an AI's change that is already in force. */
+const RESTORE_TEXT = "In force now. To undo it, restore an earlier version from the layer's History on the Rules screen.";
+
+type LayerEvent = Extract<ManagerRulesEvent, { type: "rules_layer_changed" | "rules_layer_pending" | "rules_layer_decided" | "rules_change_withdrawn" }>;
+
+/**
+ * The events about a layer an AI wrote through `org_rules_propose` (a managed project's layer too)
+ * and the held changes of layers other than a managed project's (that one has events of its own).
+ */
 function layerEventCard(deps: EventCardsDeps, e: LayerEvent): void {
   if (e.type === "rules_change_withdrawn") {
     const note = e.why === "replaced" ? "Replaced by a newer proposal" : "The rules were edited, so there is nothing left to decide";
@@ -79,11 +87,16 @@ function layerEventCard(deps: EventCardsDeps, e: LayerEvent): void {
     return;
   }
   const base = { projectName: e.projectName, projectPath: null, projectKey: e.projectKey, sessionId: null } as const;
-  if (e.type === "rules_layer_tightened") {
+  if (e.type === "rules_layer_changed") {
+    const counts = [
+      e.added.length ? `added ${plural(e.added.length, "line")}` : "",
+      e.removed.length ? `removed ${plural(e.removed.length, "line")}` : "",
+    ].filter(Boolean).join(" and ");
     deps.cards.create({
       ...base, kind: "rules_note",
-      title: `${byWords(e.by)} added ${e.lines.length} rule line${e.lines.length === 1 ? "" : "s"} to its rules (${cleanCardBody(e.layer, 80)})`,
-      payload: { added: lines(e.lines) },
+      title: `${cleanCardBody(e.byChat, 80)} ${counts} in ${cleanCardBody(e.layer, 80)}`,
+      body: withNote(RESTORE_TEXT, e.note),
+      payload: { added: lines(e.added), removed: lines(e.removed), ...(e.projectName ? { openRules: { project: e.projectName } } : {}) },
     });
     return;
   }
@@ -100,7 +113,7 @@ function layerEventCard(deps: EventCardsDeps, e: LayerEvent): void {
 }
 
 export function rulesEventCard(deps: EventCardsDeps, e: ManagerRulesEvent): void {
-  if (e.type === "rules_layer_tightened" || e.type === "rules_layer_pending" || e.type === "rules_layer_decided" || e.type === "rules_change_withdrawn") {
+  if (e.type === "rules_layer_changed" || e.type === "rules_layer_pending" || e.type === "rules_layer_decided" || e.type === "rules_change_withdrawn") {
     layerEventCard(deps, e);
     return;
   }
@@ -146,7 +159,6 @@ export function rulesEventCard(deps: EventCardsDeps, e: ManagerRulesEvent): void
       return;
     }
     case "rules_apply_to_team": {
-      const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
       create({
         ...base, kind: "rules_note",
         title: `Project rules of ${e.projectName} (${plural(e.lines, "line")}) now apply to ${plural(e.agents, "agent")} and ${plural(e.childChats, "child chat")}`,

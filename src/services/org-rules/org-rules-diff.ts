@@ -152,3 +152,20 @@ export function linesAddedSince(base: string, next: string): string[] {
 export function linesRemovedSince(base: string, next: string): string[] {
   return (diffRuleLines(base, next) ?? []).filter((o) => o.op === "remove").map((o) => o.line);
 }
+
+/**
+ * `approved` with only the lines `next` still holds, so lines an AI deleted or rewrote leave what the
+ * user approved too: what is left of it stays approved, and the rest of `next` reads as lines added
+ * on top (`linesAddedSince`). Blank lines are kept so the text keeps its shape.
+ */
+export function approvedLinesKept(approved: string, next: string): string {
+  const kept = new Set(ruleLines(next).map(normalizeRulesLine));
+  return approved.split(/\r?\n/).filter((line) => normalizeRulesLine(line) === "" || kept.has(normalizeRulesLine(line))).join("\n");
+}
+
+/** `next` without the lines named in `drop` that `base` does not already hold (the added ones). */
+export function withoutAddedLines(base: string, next: string, drop: readonly string[]): string {
+  const held = new Set(ruleLines(base).map(normalizeRulesLine));
+  const gone = new Set(drop.map(normalizeRulesLine).filter((line) => !held.has(line)));
+  return next.split(/\r?\n/).filter((line) => !gone.has(normalizeRulesLine(line))).join("\n");
+}

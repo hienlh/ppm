@@ -2,8 +2,9 @@
  * `org_rules_propose` and `org_member_update`, for the chat the token names (or the PPM Assistant,
  * for the second). Both are inert while the agent org chart is off.
  *
- * - `org_rules_propose` never waits on the user: cautious lines are in force at once, anything else
- *   is held and the user is told on a card (`org-rules-propose.ts`), and the call answers which.
+ * - `org_rules_propose` never waits on the user: the change is in force at once and the user is told
+ *   on a card; only new lines that order an action, in a layer other chats read, are held for the
+ *   user (`org-rules-propose.ts`), and the call answers which.
  * - `org_member_update` always waits on a card in the asking chat, whatever Settings say, then
  *   applies exactly what the card showed — unless the agent changed while the card waited.
  */
@@ -29,13 +30,16 @@ function proposeAnswer(o: ProposeOutcome): Json {
   switch (o.status) {
     case "applied":
       return json({
-        applied: true, layer: o.layer, lines: o.lines.length,
-        note: "PPM checked these lines and they only add caution, so they are in force from your next turn. They are listed apart from the rules the user approved, and the user was told.",
+        applied: true, layer: o.layer, added: o.added.length, removed: o.removed.length,
+        note: "The change is in force from your next turn. The user was told on a card and can restore an earlier version from the layer's history.",
       });
     case "held":
       return json({
-        applied: false, held: true, layer: o.layer, reason: o.reason,
-        note: "This change is not in force: PPM could not call every line a restriction, so the user got a card and decides. Carry on under the rules you have; do not propose it again while the card waits.",
+        applied: o.added.length > 0 || o.removed.length > 0, held: true, layer: o.layer, reason: o.reason,
+        waiting: o.lines, added: o.added.length, removed: o.removed.length,
+        note: o.reason === "duty"
+          ? "The lines in `waiting` order an action, and other chats read this layer as PPM's own rules, so they wait for the user, who got a card. The rest of the change is in force. Do not propose those lines again while the card waits."
+          : "PPM could not check whether the new lines order an action, so they wait for the user, who got a card (lines it removed are in force). Do not propose them again while the card waits.",
       });
     case "already_held":
       return json({ applied: false, held: true, layer: o.layer, note: "This very change already waits for the user's decision. Nothing new was sent." });

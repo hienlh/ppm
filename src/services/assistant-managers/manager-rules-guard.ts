@@ -106,6 +106,10 @@ export function createManagerRulesGuard(overrides: Partial<RulesGuardEnv> = {}) 
   async function hold(t: RulesTarget, rules: ManagerRules, text: string, hash: string, reason: RulesHeldReason, lines: string[], detail?: string) {
     holdManagerRules(t.projectKey, text, hash);
     await write(t, rules.accepted ?? "");
+    // This change takes the place of the one that waited: that card's buttons would decide nothing, so it goes.
+    if (rules.pendingHash && rules.pendingHash !== hash) {
+      env.emit({ type: "rules_change_withdrawn", layer: `Project ${t.projectName}`, hash: rules.pendingHash, why: "replaced" });
+    }
     // The card shows the whole change, the way Settings does, never only the lines that held it.
     const diff = reason === "too_large" ? null : heldChangeLines(rules.accepted ?? rules.approved ?? "", text);
     env.emit({ ...base(t), type: "rules_loosen_pending", hash, reason, lines, diff, ...(detail ? { detail } : {}) });

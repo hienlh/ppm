@@ -1110,13 +1110,21 @@ the card in PPM too.
   `scope` is `project` (the project's manager layer), `dept` (its head's department), `reports` or
   `self` (the caller's own layers). `global` is refused by name, and so is any proposal from the
   Assistant or a child chat. `mode` is `append` (default: `text` is added after the layer's rules)
-  or `replace` (`text` is the whole new layer; any line it drops or changes waits for the user). The
-  proposal is read and judged under the project's lock, and its base is checked again when it is
-  written. A cautious line (a restriction) applies at once, recorded as an AI-added line. Anything
-  else (a removal, a loosening, or a duty when the layer reaches other chats) is held and raises a
+  or `replace` (`text` is the whole new layer). The proposal is read and judged under the project's
+  lock, and its base is checked again when it is written. The change is in force at once, whatever
+  it does: added lines, a rewrite, deleted lines, a loosening. Lines it deletes also leave the
+  approved text (`approvedLinesKept`); new lines sit apart as AI-added. The user gets a
+  `rules_note` card naming the chat, the layer, the lines and the reason (`rules_layer_changed`),
+  and restores an earlier version from the layer's History on the Rules screen. One part still
+  waits: in a layer other chats read (`project`, `dept`, `reports`), a new line that orders an
+  action is held, with reason `duty`. The rest of the same change applies; only those lines go to a
   `rules_change` card with `payload.rulesScope`, decided through `POST /api/org/rules/layer/decision`.
-  The judgement is the same one the manager guard uses (`org-rules-judge.ts`: a Haiku check through
-  `completeOnce`), and it fails closed: an error, a timeout or an unreadable answer holds the change.
+  The duty check is one Haiku question through `completeOnce` (`org-rules-duty-check.ts`). It fails
+  closed: an error, a timeout or an unreadable answer holds every new line, with reason
+  `check_failed`. The own `self` layer is never checked. A proposal that arrives while another
+  waits on the same layer withdraws the older card ("Replaced by a newer proposal"). A manager's own
+  edit of `.ppm/manager.md` still goes through the guard's judgement (`org-rules-judge.ts`), and a
+  newer held edit there withdraws the older card the same way.
 
 **Card kinds.** `org` for the two change tools and `rules_change` for a held proposal, with its
 scope. The tool cards read through `src/web/lib/ppm-tool-summaries-org.ts` (chip `org`), so a

@@ -54,10 +54,15 @@ export type ManagerRulesEvent =
    */
   | { type: "rules_layer_foreign"; layer: string; action: "edit" | "approve" | "keep"; fetchSite: string | null; added: string[]; removed: string[] }
   /**
-   * An agent added cautious lines to a layer of its rules other than a managed project's (that one
-   * is `rules_tightened`), through `org_rules_propose`: in force already, said so the user sees it.
+   * An AI changed a layer of rules through `org_rules_propose` (a managed project's layer too):
+   * lines added, rewritten or deleted are in force already, said so the user sees it and can restore
+   * an earlier version from the layer's history. `byChat` names the chat that wrote it; `note` is
+   * its reason.
    */
-  | { type: "rules_layer_tightened"; layer: string; by: string; projectName: string | null; projectKey: string | null; lines: string[] }
+  | {
+    type: "rules_layer_changed"; layer: string; by: string; byChat: string; projectName: string | null; projectKey: string | null;
+    added: string[]; removed: string[]; note?: string;
+  }
   /**
    * A change to a layer other than a managed project's, held for the user (the project layer is
    * `rules_loosen_pending`). `scope` is what the card's buttons decide; `diff` and `reason` are as

@@ -1,10 +1,12 @@
 /**
- * `org_rules_propose`: an agent writes lines for one layer of its own rules. The AI may add caution
- * on its own and nothing else, so a proposal goes through the same judgement a manager's rules file
- * does (`judgeRulesChange`: plain inserted lines, then the one-shot check that fails closed):
- * cautious lines are in force at once; anything else — a removed line, a changed structure, a word
- * that loosens, a check that said no or could not run — is held for the user, who decides on a
- * card in PPM or on Telegram. Nothing here waits for that answer.
+ * `org_rules_propose`: an AI writes lines for one layer of rules it may touch. What it writes is in
+ * force at once — added lines, a rewritten layer, deleted lines — and the user is told on a card
+ * after, from which the layer's history can restore any earlier version. The one exception: in a
+ * layer other chats read as PPM's own rules (a project's, a department's, a `reports` layer), a new
+ * line that orders an action ("before each commit run X") waits for the user, because it would hand
+ * every other chat an instruction nobody approved (`checkForDuties`, which fails closed). The rest
+ * of such a change still goes in at once; only those lines wait, on a card in PPM or on Telegram.
+ * Nothing here waits for that answer.
  *
  * Which layers a caller may touch is decided before any text is read: a project's manager its
  * project's layer, a department's head that department's, an agent its own `reports` and `self`
@@ -20,16 +22,18 @@ import { findOrgDepartmentByName, getOrgDepartmentRow } from "../org/org-db.ts";
 import { ORG_PROPOSE_REASON_MAX, ORG_PROPOSE_SCOPES, ORG_PROPOSE_TEXT_MAX_BYTES } from "../../shared/org-tools.ts";
 import { RULES_CHECK_TIMEOUT_MS } from "../../shared/assistant-limits.ts";
 import type { OrgRuleScope } from "../../shared/org-rules.ts";
-import type { ManagerRulesEvent, RulesChangeLine, RulesHeldReason } from "../assistant-managers/manager-rules-events.ts";
-import { heldChangeLines, normalizeRulesLine } from "./org-rules-diff.ts";
+import type { ManagerRulesEvent, RulesChangeLine } from "../assistant-managers/manager-rules-events.ts";
+import {
+  addedLinesWithHeading, approvedLinesKept, heldChangeLines, linesAddedSince, linesRemovedSince, normalizeRulesLine, withoutAddedLines,
+} from "./org-rules-diff.ts";
 import type { RulesCheckAsk } from "./org-rules-check.ts";
-import { judgeRulesChange } from "./org-rules-judge.ts";
-import { layerLabel, layerInput, projectNameOfKey } from "./org-rules-compose.ts";
+import { checkForDuties } from "./org-rules-duty-check.ts";
+import { chatLabel, layerLabel, layerInput, projectNameOfKey } from "./org-rules-compose.ts";
 import { subjectOf, type OrgRulesEnv } from "./org-rules-layers.ts";
 import { checkOrgRulesLimits, OrgRulesLimitError } from "./org-rules-limits.ts";
 import { readOrgRulesRow, readProjectRules, scopeKey, writeOrgRules, type OrgRulesValues } from "./org-rules-store.ts";
 import { EMPTY_RULES } from "./org-rules-manager-columns.ts";
-import { baseOf, proposalHash } from "./org-rules-proposal-hash.ts";
+import { proposalHash } from "./org-rules-proposal-hash.ts";
 import { createOrgRulesService } from "./org-rules.service.ts";
 
 /** A proposal refused before anything was stored: the message is for the AI, in words it can act on. */
@@ -51,10 +55,13 @@ export interface ProposeArgs {
 }
 
 export type ProposeOutcome =
-  /** Cautious lines, in force now. */
-  | { status: "applied"; layer: string; lines: string[] }
-  /** Waiting for the user, who got a card. */
-  | { status: "held"; layer: string; reason: RulesHeldReason; hash: string }
+  /** In force now: the lines added and removed against the rules in force before. */
+  | { status: "applied"; layer: string; added: string[]; removed: string[] }
+  /**
+   * New lines that order an action wait for the user, who got a card (`lines`); whatever else the
+   * change did (`added`, `removed`) is in force already.
+   */
+  | { status: "held"; layer: string; reason: "duty" | "check_failed"; hash: string; lines: string[]; added: string[]; removed: string[] }
   /** The very same change already waits for the user. */
   | { status: "already_held"; layer: string }
   | { status: "unchanged"; layer: string };
@@ -156,7 +163,8 @@ export function createRulesProposer(deps: ProposeDeps) {
       }
       const { text, reason, mode } = parseText(args);
       const managed = scope.kind === "project" ? deps.managed(scope.id) : null;
-      const work = () => decide({ scope, projectKey, actor, label: layerLabel(env, scope).label, text, reason, mode, managed });
+      const byChat = chatLabel(env, env.resolve(caller.sessionId));
+      const work = () => decide({ scope, projectKey, actor, byChat, label: layerLabel(env, scope).label, text, reason, mode, managed });
       return managed ? managed.lock(work) : work();
     },
   };
@@ -164,11 +172,11 @@ export function createRulesProposer(deps: ProposeDeps) {
   /**
    * Everything that reads the layer happens here, inside the project's lock when it has one: the text
    * the change is built on, the check, and the write. Built outside, a user's edit landing while the
-   * proposer waited for the lock would be undone by it — a removed permission put back with no card.
+   * proposer waited for the lock would be undone by it — a removed line put back with no card.
    * The writes still compare the layer with what was read, for a layer with no lock to wait for.
    */
   async function decide(c: {
-    scope: OrgRuleScope; projectKey: string | null; actor: string; label: string; text: string; reason: string;
+    scope: OrgRuleScope; projectKey: string | null; actor: string; byChat: string; label: string; text: string; reason: string;
     mode: "append" | "replace"; managed: ManagedProject | null;
   }): Promise<ProposeOutcome> {
     const { scope, managed } = c;
@@ -183,69 +191,75 @@ export function createRulesProposer(deps: ProposeDeps) {
       if (e instanceof OrgRulesLimitError) throw new ProposeRefusal(`${e.message} Nothing was changed.`);
       throw e;
     }
-    // Lines that reach other chats are held when they order an action, not only when they loosen (`judgeRulesChange`).
-    const judged = await judgeRulesChange({
-      approved: input.approved, accepted: input.accepted, next, ask: deps.ask, timeoutMs: deps.checkTimeoutMs ?? RULES_CHECK_TIMEOUT_MS,
-      reachesOthers: env.enabled() && scope.kind !== "self",
-    });
-    if (judged.kind === "same") return { status: "unchanged", layer: c.label };
-    const projectName = c.projectKey ? projectNameOfKey(env, c.projectKey) : null;
-    const changedMeanwhile = () => new ProposeRefusal("The layer was changed while your lines were being checked. Read your rules again and propose again.");
+    if (heldChangeLines(input.accepted, next)?.length === 0) return { status: "unchanged", layer: c.label };
 
-    if (judged.kind === "accept") {
-      // Checked before the file is touched: a file written for rules that then turn out to have moved
-      // would be read as an edit of the manager's own at its next turn.
-      if (!unchangedStored(storedOf(scope) ?? EMPTY_RULES, before)) throw changedMeanwhile();
-      if (managed) {
-        try { await managed.writeFile(next); } catch (e) { throw new ProposeRefusal(`The rules could not be saved: ${(e as Error).message}`); }
-      }
-      const stored = writeOrgRules({
-        scope, change: "ai_added", actor: c.actor,
-        next: (cur) => (unchangedStored(cur, before) ? { ...cur, accepted: next } : null),
-      });
-      if (!stored) {
-        if (managed) await managed.writeFile(input.accepted).catch(() => {});
-        throw changedMeanwhile();
-      }
-      if (managed) {
-        deps.emit({ type: "rules_tightened", projectKey: c.projectKey!, projectName: managed.projectName, sessionId: managed.sessionId, lines: judged.lines });
-      } else {
-        deps.emit({ type: "rules_layer_tightened", layer: c.label, by: c.actor, projectName, projectKey: c.projectKey, lines: judged.lines });
-      }
-      return { status: "applied", layer: c.label, lines: judged.lines };
+    // A new line that orders an action, in a layer other chats read as PPM's own rules, waits for the
+    // user; everything else is in force at once. The writer's own layer is never asked about.
+    let held: { reason: "duty" | "check_failed"; lines: string[]; detail?: string } | null = null;
+    if (scope.kind !== "self") {
+      const added = addedLinesWithHeading(input.accepted, next);
+      const verdict = await checkForDuties(input.approved, added, deps.ask, deps.checkTimeoutMs ?? RULES_CHECK_TIMEOUT_MS);
+      if (!verdict.ok) held = { reason: verdict.reason, lines: verdict.lines, ...(verdict.reason === "check_failed" ? { detail: verdict.detail } : {}) };
     }
+    const applied = held ? withoutAddedLines(input.accepted, next, held.lines) : next;
+    const added = linesAddedSince(input.accepted, applied);
+    const removed = linesRemovedSince(input.accepted, applied);
+    const changesNow = added.length > 0 || removed.length > 0;
+    // What is in force once this is written: the base a held part is drawn against.
+    const inForce = changesNow ? applied : input.accepted;
+    const hash = held ? proposalHash(scopeKey(scope), inForce, next) : null;
+    if (held && before?.pendingHash === hash && !changesNow) return { status: "already_held", layer: c.label };
 
-    const hash = proposalHash(scopeKey(scope), baseOf(before), next);
-    let moved = false;
+    // Checked before the file is touched: a file written for rules that then turn out to have moved
+    // would be read as an edit of the manager's own at its next turn.
+    const changedMeanwhile = () => new ProposeRefusal("The layer was changed while your lines were being checked. Read your rules again and propose again.");
+    if (!unchangedStored(storedOf(scope) ?? EMPTY_RULES, before)) throw changedMeanwhile();
+    if (managed && changesNow) {
+      try { await managed.writeFile(applied); } catch (e) { throw new ProposeRefusal(`The rules could not be saved: ${(e as Error).message}`); }
+    }
     let replaced: string | null = null;
-    const held = writeOrgRules({
-      scope, change: "ai_proposed", actor: c.actor,
+    const stored = writeOrgRules({
+      scope, change: held && !changesNow ? "ai_proposed" : "ai_added", actor: c.actor,
       next: (cur) => {
-        if (!unchangedStored(cur, before)) { moved = true; return null; }
-        if (cur.pendingHash === hash) return null;
-        replaced = cur.pendingHash;
-        return { ...cur, proposed: next, pendingHash: hash };
+        if (!unchangedStored(cur, before)) return null;
+        replaced = cur.pendingHash && cur.pendingHash !== hash ? cur.pendingHash : null;
+        // Lines the AI deleted or rewrote leave what the user approved as well; what is left of it stays approved.
+        return {
+          ...cur,
+          ...(changesNow ? { approved: cur.approved === null ? null : approvedLinesKept(cur.approved, applied), accepted: applied } : {}),
+          proposed: held ? next : null,
+          pendingHash: hash,
+        };
       },
     });
-    if (!held) {
-      if (moved) throw changedMeanwhile();
-      return { status: "already_held", layer: c.label };
+    if (!stored) {
+      if (managed && changesNow) await managed.writeFile(input.accepted).catch(() => {});
+      throw changedMeanwhile();
     }
-    // A newer proposal replaces the one waiting: the older card's buttons would decide nothing.
+    // Whatever waited before was drawn against the old rules: its card has nothing left to decide.
     if (replaced) deps.emit({ type: "rules_change_withdrawn", layer: c.label, hash: replaced, why: "replaced" });
-    const diff: RulesChangeLine[] | null = heldChangeLines(input.accepted, next);
+    const projectName = c.projectKey ? projectNameOfKey(env, c.projectKey) : null;
+    if (changesNow) {
+      deps.emit({
+        type: "rules_layer_changed", layer: c.label, by: c.actor, byChat: c.byChat, projectName, projectKey: c.projectKey,
+        added, removed, note: c.reason,
+      });
+    }
+    if (!held || !hash) return { status: "applied", layer: c.label, added, removed };
+
+    const diff: RulesChangeLine[] | null = heldChangeLines(inForce, next);
     if (managed) {
       deps.emit({
         type: "rules_loosen_pending", projectKey: c.projectKey!, projectName: managed.projectName, sessionId: managed.sessionId,
-        hash, reason: judged.reason, lines: judged.lines, diff, note: c.reason, ...(judged.detail ? { detail: judged.detail } : {}),
+        hash, reason: held.reason, lines: held.lines, diff, note: c.reason, ...(held.detail ? { detail: held.detail } : {}),
       });
     } else {
       deps.emit({
         type: "rules_layer_pending", layer: c.label, by: c.actor, projectName, projectKey: c.projectKey, scope: { kind: scope.kind, id: scope.id },
-        hash, reason: judged.reason, lines: judged.lines, diff, note: c.reason, ...(judged.detail ? { detail: judged.detail } : {}),
+        hash, reason: held.reason, lines: held.lines, diff, note: c.reason, ...(held.detail ? { detail: held.detail } : {}),
       });
     }
-    return { status: "held", layer: c.label, reason: judged.reason, hash };
+    return { status: "held", layer: c.label, reason: held.reason, hash, lines: held.lines, added, removed };
   }
 }
 

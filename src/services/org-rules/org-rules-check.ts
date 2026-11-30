@@ -74,7 +74,7 @@ export const askClaudeForRulesCheck: RulesCheckAsk = async ({ systemPrompt, prom
   return (await provider.completeOnce({ prompt, systemPrompt, model: LOGS_AI_MODEL, timeoutMs })).text;
 };
 
-function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+export function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`The check took longer than ${Math.round(ms / 1000)} s`)), ms);

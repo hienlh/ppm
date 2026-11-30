@@ -72,6 +72,8 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
   const decide = (layer: OrgRulesLayerView, action: "approve" | "revert") =>
     act(() => decideRulesLayer(layer.scope, action, layer.held!.hash), () => setSheetFor(null));
   const save = (text: string) => editing && act(() => saveRulesLayer(editing, text), () => setEditing(null));
+  // An earlier version, saved again as your own edit: how an AI's change is undone.
+  const restore = (scope: OrgRuleScope, text: string) => act(() => saveRulesLayer(scope, text), () => {});
   const edit = (scope: OrgRuleScope) => { setError(null); setSelected(scope); setEditing(scope); };
   const pick = (scope: OrgRuleScope) => {
     setSelected(scope);
@@ -138,12 +140,12 @@ export function OrgRulesScreen({ request }: { request: OpenOrgRulesInput }) {
             {page === "history" ? (
               <>
                 <LayerChips layers={layers} only={historyScope} onOnly={(s) => s && setSelected(s)} total={total} hideAll />
-                <LayerHistory entries={historyEntries} loading={detail.loading} />
+                <LayerHistory entries={historyEntries} loading={detail.loading} busy={busy} error={error} current={detail.data?.layer.accepted} onRestore={historyScope ? (text) => restore(historyScope, text) : undefined} />
               </>
             ) : editing && !isMobile ? (editor ?? <div className="flex justify-center p-6"><Loader2 className="size-5 animate-spin text-text-3" /></div>) : (
               <>
                 <p className="text-xs leading-relaxed text-text-3">
-                  Order: {layers.map((l) => l.label).join(" → ")}. A line badged “AI added” was written by an AI and let through because it only adds caution; saving its layer approves it.
+                  Order: {layers.map((l) => l.label).join(" → ")}. A line badged “AI added” was written by an AI and is in force; saving its layer approves it, and History can restore an earlier version.
                 </p>
                 {total === 0 && <p className="text-xs text-text-3" data-testid="org-rules-none">No layer holds a rule for this {isProject ? "project" : "chat"} yet.</p>}
                 <MergedSections layers={layers} only={only} selected={selected} onEdit={edit} />

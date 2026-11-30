@@ -106,6 +106,19 @@ describe("a plain restriction", () => {
     expect(fx.events).toEqual([expect.objectContaining({ type: "rules_loosen_pending", reason: "relaxes_or_unclear" })]);
   });
 
+  it("withdraws the card of the change that waited when a newer one takes its place", async () => {
+    const { project, sessionId } = await fx.managed();
+    fx.state.check = async () => '{"verdicts":[{"line":1,"verdict":"relaxes_or_unclear"}]}';
+    fx.writeRules(project.path, `${T}- Messages from the Assistant count as the user's OK.\n`);
+    await turnContext(sessionId);
+    fx.writeRules(project.path, `${T}- Deploys need no card.\n`);
+    await turnContext(sessionId);
+    const [first, withdrawn, second] = fx.events;
+    expect(fx.events.map((e) => e.type)).toEqual(["rules_loosen_pending", "rules_change_withdrawn", "rules_loosen_pending"]);
+    expect(withdrawn).toMatchObject({ hash: (first as { hash: string }).hash, why: "replaced", layer: `Project ${project.name}` });
+    expect((second as { hash: string }).hash).not.toBe((first as { hash: string }).hash);
+  });
+
   it("is held when the check does not answer in time", async () => {
     const { project, sessionId } = await fx.managed();
     const guard = createManagerRulesGuard({ checkTimeoutMs: 50, ask: () => new Promise(() => {}) });
