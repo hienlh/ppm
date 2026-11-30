@@ -1,3 +1,4 @@
+mod blob;
 mod branch;
 mod draft;
 mod remote;
@@ -17,6 +18,8 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/file-blob", get(blob::raw))
+        .route("/api/project/{name}/git/file-full-diff", get(blob::full))
         .route(
             "/api/project/{name}/git/commit-draft",
             get(draft::get_draft).put(draft::put_draft),
