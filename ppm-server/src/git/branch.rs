@@ -6,7 +6,7 @@ fn required<'a>(body: &'a Value, key: &str) -> Result<&'a str, Failure> {
         .filter(|v| !v.is_empty())
         .ok_or_else(|| bad(format!("Missing: {key}")))
 }
-fn reference<'a>(v: &'a str, key: &str, status: StatusCode) -> Result<&'a str, Failure> {
+pub(super) fn reference<'a>(v: &'a str, key: &str, status: StatusCode) -> Result<&'a str, Failure> {
     let v = v.trim();
     if v.is_empty()
         || v.starts_with(['-', '+'])

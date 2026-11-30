@@ -78,6 +78,12 @@ for (const [port, home, file, sql] of [
   assert.equal(trees[0].isMain,true);
   assert.equal(trees[1].path,root + "/linked");
   assert.equal(trees[1].isDetached,true);
+  const reviewPath=root + "/review-worktree";
+  assert.deepEqual(await action("worktree/add",{path:reviewPath,newBranch:"review-tree"}),[200,{ok:true,data:{added:reviewPath}}]);
+  assert.deepEqual(await action("worktree/remove",{path:reviewPath}),[200,{ok:true,data:{removed:reviewPath}}]);
+  assert.equal((await action("worktree/remove",{path:repo}))[0],400);
+  assert.deepEqual(await action("worktree/prune",{}),[200,{ok:true,data:{pruned:true}}]);
+  console.log("PASS port",port,"add, remove and prune linked worktrees; preserve the main worktree");
   console.log("PASS port",port,"ignored and renamed status plus detached worktree");
   console.log("PASS port", port, "nested repo diff, diff-stat, stage and unstage with index readback");
 }

@@ -16,6 +16,18 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route(
+            "/api/project/{name}/git/worktree/add",
+            post(worktree_action),
+        )
+        .route(
+            "/api/project/{name}/git/worktree/remove",
+            post(worktree_action),
+        )
+        .route(
+            "/api/project/{name}/git/worktree/prune",
+            post(worktree_action),
+        )
         .route("/api/project/{name}/git/stashes", get(stash::get_list))
         .route("/api/project/{name}/git/stash", post(stash::change))
         .route("/api/project/{name}/git/stash/pop", post(stash::change))
@@ -168,7 +180,10 @@ async fn worktrees(
     Query(q): Query<Params>,
 ) -> Reply {
     let repo = repo(s, name, &q).await?;
-    let raw = git(&repo, &["worktree", "list", "--porcelain"]).await?;
+    Ok(api::ok(json!(tree_list(&repo).await?)))
+}
+async fn tree_list(repo: &std::path::Path) -> Result<Vec<Value>, Failure> {
+    let raw = git(repo, &["worktree", "list", "--porcelain"]).await?;
     let mut rows = Vec::new();
     for (index, block) in raw.trim_end().split("\n\n").enumerate() {
         let mut row = json!({"path":"","branch":"","head":"","isMain":index==0,"isBare":false,"isDetached":false,"locked":false,"prunable":false});
@@ -194,7 +209,7 @@ async fn worktrees(
             rows.push(row)
         }
     }
-    Ok(api::ok(json!(rows)))
+    Ok(rows)
 }
 
 fn changed_paths(raw: &str) -> Vec<Value> {
@@ -245,4 +260,84 @@ async fn status(
     Ok(api::ok(
         json!({ "current":current,"tracking":tracking,"ahead":ahead,"behind":behind,"staged":staged,"unstaged":unstaged,"untracked":untracked }),
     ))
+}
+
+async fn worktree_action(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    Query(q): Query<Params>,
+    OriginalUri(uri): OriginalUri,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Reply {
+    let path = repo(s.clone(), name.clone(), &q).await?;
+    let body = body.map(|x| x.0).unwrap_or_default();
+    let result = async {
+        let action = uri.path().rsplit('/').next().unwrap();
+        if action == "prune" {
+            git(&path, &["worktree", "prune"]).await?;
+            return Ok(json!({"pruned":true}));
+        }
+        let target = body["path"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| bad("Missing: path"))?;
+        let absolute = std::path::absolute(target).map_err(|e| bad(e.to_string()))?;
+        if action == "remove" {
+            let trees = tree_list(&path).await?;
+            let listed = trees.iter().find(|t| {
+                t["isMain"] == false
+                    && t["path"]
+                        .as_str()
+                        .is_some_and(|v| std::path::Path::new(v) == absolute)
+            });
+            let listed = listed.and_then(|t| t["path"].as_str()).ok_or_else(|| {
+                bad(format!(
+                    "Invalid path: \"{target}\" is not a linked worktree of this repository"
+                ))
+            })?;
+            let mut args = vec!["worktree", "remove"];
+            if body["force"] == true {
+                args.push("-f")
+            }
+            args.push(listed);
+            git(&path, &args).await?;
+            return Ok(json!({"removed":target}));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| bad("Missing repository parent"))?;
+        if !absolute.starts_with(parent) {
+            return Err(Failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Worktree path must be within: {}", parent.display()),
+            ));
+        }
+        let raw = absolute
+            .to_str()
+            .ok_or_else(|| bad("Invalid worktree path"))?;
+        if raw.contains("..") {
+            return Err(Failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Worktree path must not contain '..'".into(),
+            ));
+        }
+        let mut args = vec!["worktree", "add"];
+        if let Some(new) = body["newBranch"].as_str().filter(|v| !v.is_empty()) {
+            args.extend([
+                "-b",
+                branch::reference(new, "newBranch", StatusCode::BAD_REQUEST)?,
+            ])
+        }
+        args.push(raw);
+        if let Some(base) = body["branch"].as_str().filter(|v| !v.is_empty()) {
+            args.push(branch::reference(base, "branch", StatusCode::BAD_REQUEST)?)
+        }
+        git(&path, &args).await?;
+        Ok(json!({"added":target}))
+    }
+    .await;
+    let _ = s
+        .events
+        .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
+    result.map(api::ok)
 }
