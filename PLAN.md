@@ -58,3 +58,10 @@ Spawn one account-scoped app-server over stdio with explicit CODEX_HOME. Match t
 3. Pin the installed provider CLI/SDK pair initially. Which additional CLI versions and desktop operating systems require release-blocking compatibility?
 
 Approval of this plan starts P1. The first implementation commit should import the existing ppm-walk crate and its gate fixtures before creating the HTTP server.
+
+## JS islands
+
+| Component | Runtime and boundary | Reason |
+|---|---|---|
+| VS Code-compatible extension host | Bun child process with framed requests, responses and events over stdio | Extensions load JavaScript and expect the existing VS Code API shim. |
+| DOCX preview | On-demand Bun child reads bounded DOCX bytes from stdin and emits Mammoth HTML and messages as JSON. The child inherits the server's resource scope. | The unchanged UI consumes Mammoth's markup and warnings and sanitizes the markup before rendering. |

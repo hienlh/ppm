@@ -1,11 +1,11 @@
 // Each scratch server gets its own writable tree. All fixture paths and tokens stay in the namespace.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, writeFileSync, renameSync, utimesSync, symlinkSync, lstatSync, linkSync, readFileSync, mkdirSync, unlinkSync } from "node:fs";
+import { mkdtempSync, writeFileSync, renameSync, truncateSync, appendFileSync, utimesSync, symlinkSync, lstatSync, linkSync, readFileSync, mkdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-let referenceIndex, referenceTree, referencePreview, referenceSheet, referenceMedia;
+let referenceIndex, referenceTree, referencePreview, referenceSheet, referenceMedia, referenceDocx;
 const searchOracle=new Map();
 for (const [port,home,dbFile,sql] of [
   [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
@@ -235,6 +235,21 @@ for (const [port,home,dbFile,sql] of [
   assert.equal(Buffer.from(await video.arrayBuffer()).subarray(4,8).toString(),"ftyp");
   assert.deepEqual(await api(f+"transcode?sid=absent","DELETE"),[200,{ok:true,data:{stopped:false}}]);
   console.log("PASS port",port,"FFprobe reports codec and dimensions, FFmpeg streams a fragmented MP4");
+  const docx = join(root,"sample.docx");
+  const documentBytes = readFileSync(join(import.meta.dir,"sample.docx"));
+  writeFileSync(docx,documentBytes);
+  const converted = await api(f+"docx-html?path=sample.docx");
+  assert.equal(converted[0],200);
+  assert(converted[1].data.html.includes("<strong>Xin chào &amp; hello</strong>"));
+  assert(converted[1].data.warnings.length>0);
+  if(port===8293)referenceDocx=converted;else assert.deepEqual(converted,referenceDocx);
+  assert.deepEqual(await api("/api/fs/docx-html?path="+encodeURIComponent(docx)),converted);
+  truncateSync(docx,50*1024*1024);
+  appendFileSync(docx,documentBytes);
+  const limitReply=port===8293 ? converted : [413,{ok:false,error:"File too large to preview."}];
+  assert.deepEqual(await api(f+"docx-html?path=sample.docx"),limitReply);
+  assert.deepEqual(await api("/api/fs/docx-html?path="+encodeURIComponent(docx)),limitReply);
+  console.log("PASS port",port,"Mammoth HTML, warnings and documented 50 MiB limit on both routes");
   const workbook = join(root, "sample.xlsx");
   writeFileSync(workbook,readFileSync(join(import.meta.dir,"libreoffice.xlsx")));
   const sheet = await api(f+"xlsx-sheet?path=sample.xlsx");

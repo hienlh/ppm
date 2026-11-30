@@ -17,7 +17,7 @@ test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
-mkdir -p "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/reference"
+mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/reference"
 git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages package.json | tar -x -C "$scratch/source"
   bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
@@ -25,7 +25,7 @@ git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src package
   --bind "$scratch" /scratch --ro-bind "$scratch/source" /oracle \
   --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$repo/dist/web" /oracle/dist/web \
   --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
-  --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
+  --ro-bind "$repo/scripts/converters" /oracle/scripts/converters --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
   --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
   --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
   /bin/sh -ec '

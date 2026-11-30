@@ -1,4 +1,5 @@
 mod download;
+mod docx;
 mod filters;
 pub(crate) mod index;
 mod project;
@@ -38,6 +39,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/html-preview", post(preview::issue))
         .merge(filters::routes())
         .merge(workbook::routes())
+        .merge(docx::routes())
         .merge(media::routes())
         .merge(download::routes())
         .merge(system::routes())
