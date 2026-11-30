@@ -21,6 +21,8 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/graph", get(refs::graph))
+        .route("/api/project/{name}/git/pr-url", get(refs::pr_url))
         .route("/api/project/{name}/git/blame", get(blame::blame))
         .route("/api/project/{name}/git/commit-line", get(blame::detail))
         .route("/api/project/{name}/git/hunks", get(hunks::list))

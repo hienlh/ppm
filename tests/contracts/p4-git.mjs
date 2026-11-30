@@ -82,6 +82,13 @@ for (const [port, home, file, sql] of [
   const tag=refs.find(r=>r.name==="annotated");
   assert.equal(tag.subject,"base");assert.equal(tag.author,"Fixture");assert.equal(tag.hash,git("rev-parse","HEAD").trim());
   console.log("PASS port",port,"branch picker and annotated tag resolve to the underlying commit");
+  const graph=(await action("graph"))[1].data;
+  assert.equal(graph.head,baseHash);
+  assert.equal(graph.commits[0].hash,baseHash);assert.equal(graph.commits[0].authorName,"Fixture");
+  assert.deepEqual(graph.commits[0].parents,[]);
+  assert.equal(graph.branches[0].commitHash,baseHash);
+  assert.deepEqual(await request(base+"pr-url?branch=main&repo="+encodeURIComponent(repo)),[200,{ok:true,data:{url:null}}]);
+  console.log("PASS port",port,"Git history and pull request link without an origin");
   const before=git("status","--porcelain");
   const saved=(await action("stash",{message:"checkpoint",includeUntracked:true}))[1].data;
   assert(saved.stashed);

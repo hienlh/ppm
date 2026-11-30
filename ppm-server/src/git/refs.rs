@@ -80,6 +80,9 @@ pub(super) async fn branches(
     Query(q): Query<Params>,
 ) -> Reply {
     let path = repo(s, name, &q).await?;
+    Ok(api::ok(json!(branch_rows(&path).await?)))
+}
+async fn branch_rows(path: &std::path::Path) -> Result<Vec<Value>, Failure> {
     let raw = git(
         &path,
         &[
@@ -101,5 +104,99 @@ pub(super) async fn branches(
             .unwrap_or(f[1]);
         rows.push(json!({"name":branch,"current":f[0]=="*","remote":branch.starts_with("remotes/"),"commitHash":f[2],"ahead":0,"behind":0,"remotes":[]}));
     }
-    Ok(api::ok(json!(rows)))
+    Ok(rows)
+}
+pub(super) async fn graph(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    Query(q): Query<Params>,
+) -> Reply {
+    let path = repo(s, name, &q).await?;
+    let max = q
+        .get("max")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(200);
+    let skip = q
+        .get("skip")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let raw = git(
+        &path,
+        &[
+            "log",
+            "--all",
+            &format!("--max-count={max}"),
+            &format!("--skip={skip}"),
+            "-z",
+            "--format=%H%x00%aI%x00%s%x00%D%x00%b%x00%aN%x00%aE%x00%P",
+        ],
+    )
+    .await?;
+    let mut commits = Vec::new();
+    let mut fields = raw.split_terminator('\0');
+    while let Some(hash) = fields.next() {
+        let f = fields.by_ref().take(7).collect::<Vec<_>>();
+        if f.len() != 7 {
+            break;
+        }
+        commits.push(json!({"hash":hash,"abbreviatedHash":hash.get(..7).unwrap_or(hash),"subject":f[1],"body":f[3],"authorName":f[4],"authorEmail":f[5],"authorDate":f[0],"parents":f[6].split_whitespace().collect::<Vec<_>>(),"refs":f[2].split(", ").filter(|s|!s.is_empty()).collect::<Vec<_>>()}));
+    }
+    let mut branches = branch_rows(&path).await?;
+    let names = branches
+        .iter()
+        .filter_map(|b| {
+            b["name"]
+                .as_str()?
+                .strip_prefix("remotes/")?
+                .split_once('/')
+        })
+        .map(|(r, b)| (r.to_owned(), b.to_owned()))
+        .collect::<Vec<_>>();
+    for branch in &mut branches {
+        if let Some(short) = branch["commitHash"].as_str() {
+            if let Some(full) = commits
+                .iter()
+                .filter_map(|c| c["hash"].as_str())
+                .find(|h| h.starts_with(short))
+            {
+                branch["commitHash"] = json!(full)
+            }
+        }
+        if branch["remote"] == false {
+            branch["remotes"] = json!(names
+                .iter()
+                .filter(|(_, b)| branch["name"] == b.as_str())
+                .map(|(r, _)| r)
+                .collect::<Vec<_>>())
+        }
+    }
+    let head = git(&path, &["rev-parse", "HEAD"]).await.unwrap_or_default();
+    Ok(api::ok(
+        json!({"commits":commits,"branches":branches,"head":head.trim()}),
+    ))
+}
+pub(super) async fn pr_url(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    Query(q): Query<Params>,
+) -> Reply {
+    let path = repo(s, name, &q).await?;
+    let branch = q
+        .get("branch")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("Missing query: branch"))?;
+    let raw = git(&path, &["remote", "get-url", "--push", "origin"])
+        .await
+        .unwrap_or_default();
+    let parser = regex::Regex::new(
+        r"^(?:git@([^:]+):|https?://(?:[^/@]+@)?([^/]+)/)([^/]+)/(.+?)(?:\.git)?$",
+    )
+    .unwrap();
+    let url=parser.captures(raw.trim()).and_then(|m|{
+        let host=m.get(1).or_else(||m.get(2))?.as_str();let owner=&m[3];let repo=&m[4];
+        let encoded=branch.bytes().map(|b|if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b){(b as char).to_string()}else{format!("%{b:02X}")}).collect::<String>();
+        if host.contains("github"){Some(format!("https://{host}/{owner}/{repo}/compare/{encoded}?expand=1"))}
+        else if host.contains("gitlab"){Some(format!("https://{host}/{owner}/{repo}/-/merge_requests/new?merge_request[source_branch]={encoded}"))}else{None}
+    });
+    Ok(api::ok(json!({"url":url})))
 }
