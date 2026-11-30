@@ -19,6 +19,13 @@ use tokio::sync::{broadcast, mpsc};
 #[derive(Clone, Default)]
 pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>);
 impl Chats {
+    pub(crate) fn cancel(&self, project:&str, id:&str)->crate::storage::Result<()> {
+        let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
+        if let Some(handle)=handle {
+            handle.commands.try_send(json!({"type":"cancel"}))?;
+        }
+        Ok(())
+    }
     pub(crate) fn phase(&self, project:&str, id:&str)->Value{
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
         let state=handle.map(|h|h.state.lock().unwrap().clone()).unwrap_or(Value::Null);
@@ -44,9 +51,14 @@ pub async fn upgrade(
     if q.get("token") != Some(s.token.as_ref()) {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
-    let session = id.clone();
-    let project_name=project.clone();
     let requested_codex=q.get("providerId").is_some_and(|v|v=="codex");
+    match open(s,project,id,requested_codex).await {
+        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle)),
+        Err(error)=>error.into_response(),
+    }
+}
+async fn open(s:Server,project:String,session:String,requested_codex:bool)->Result<Handle,api::Failure>{
+    let project_name=project.clone();
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
         let path = api::project_path(db, &project)?;
@@ -72,17 +84,14 @@ pub async fn upgrade(
         let stored:Option<String>=db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?",[&session],|r|r.get(0)).optional()?;
         Ok((path,title,resume,stop,session,codex,stored))
     })
-    .await;
-    let (path,title,started,stop,id,codex,stored) = match info {
-        Ok(x) => x,
-        Err(e) => return e.into_response(),
-    };
+    .await?;
+    let (path,title,started,stop,id,codex,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
         let h=Handle{commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
         tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone())); h
     }).clone();
-    ws.on_upgrade(move |socket| attach(socket, handle))
+    Ok(handle)
 }
 async fn attach(mut ws: WebSocket, h: Handle) {
     let mut rx = h.events.subscribe();

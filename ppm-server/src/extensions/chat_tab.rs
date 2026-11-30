@@ -107,6 +107,10 @@ pub(super) fn request(
     if session.owner.as_deref() != Some(owner) {
         return Err("Session was not created by this extension".into());
     }
+    if method == "chat:cancel" {
+        server.chats.cancel(&session.project,&session.id)?;
+        return Ok(json!({"cancelled":true}));
+    }
     if method == "chat:state" {
         return Ok(server.chats.phase(&session.project, &session.id));
     }

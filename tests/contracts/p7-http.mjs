@@ -56,6 +56,7 @@ for (const [port, home, file, query] of [
         await api.ppm.chat.bind(session.sessionId,{toolsets:["sample"],toolPolicy:{readRoots:[],writeRoots:[]},instructions:"Echo the fixture marker."});
         return await api.ppm.chat.getBinding(session.sessionId);
       }
+      if(op?.cancel){await api.ppm.chat.cancel(op.cancel);return true;}
       if(op?.state)return await api.ppm.chat.state(op.state);
       if(op?.answer)return await api.ppm.chat.lastAssistantText(op.answer);
       if(op==="set"){await context.globalState.update("count",17);return true;}
@@ -112,7 +113,7 @@ for (const [port, home, file, query] of [
   assert.equal(createForeign.status,201);
   const foreign=(await createForeign.json()).data.id;
   assert.deepEqual(await inspect({open:foreign}),{opened:false});
-  for(const op of [{state:foreign},{answer:foreign}]){
+  for(const op of [{state:foreign},{answer:foreign},{cancel:foreign}]){
     const [status,response]=await call("POST","/commands/execute",{command:"tree.inspect",args:[op]});
     assert.equal(status,500);assert.match(response.error,/not created by this extension/);
     assert.equal(response.data,undefined);
@@ -154,6 +155,21 @@ for (const [port, home, file, query] of [
   assert(!frames.some(f=>f.type==="approval_request"),"bound policy decides the extension tool");
   assert(frames.some(f=>f.type==="tool_result" && JSON.stringify(f.output).includes("echo "+binding.sessionId+" fixture-only")),JSON.stringify(frames.filter(f=>["error","tool_result","done"].includes(f.type))));
   assert.equal(typeof await inspect({answer:binding.sessionId}),"string");
+  const cancelWs=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/tree/chat/"+binding.sessionId+"?providerId=claude&token="+encodeURIComponent(token));
+  let cancelRequested=false;
+  try {
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(Error("extension cancel timed out on "+port)),30000);
+      cancelWs.onmessage=async e=>{
+        const f=JSON.parse(e.data);
+        if(f.type==="session_state")cancelWs.send(JSON.stringify({type:"message",content:"wait for extension cancel fixture",clientMessageId:crypto.randomUUID()}));
+        if(f.type==="text"){clearTimeout(timer);reject(Error("cancelled turn returned text"));}
+        if(f.type==="phase_changed" && f.phase==="thinking" && !cancelRequested){cancelRequested=true;try{assert.equal(await inspect({cancel:binding.sessionId}),true);}catch(err){clearTimeout(timer);reject(err);}}
+        if(cancelRequested && f.type==="phase_changed" && f.phase==="idle"){clearTimeout(timer);resolve();}
+      };
+    });
+  } finally {cancelWs.close();}
+  assert.equal((await inspect({state:binding.sessionId})).running,false);
   console.log("PASS session-bound extension MCP tool returns the bound chat ID",port);
   assert((await call("GET",""))[1].data.some(e=>e.id===name && !e.bundled));
   assert.equal((await call("PATCH","/"+name,{enabled:false}))[1].data.enabled,false);

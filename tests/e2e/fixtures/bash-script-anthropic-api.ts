@@ -111,6 +111,10 @@ export function startBashScriptApi(): BashScriptApi {
           .map((b: any) => ({ toolUseId: String(b.tool_use_id ?? ""), isError: b.is_error === true, text: resultText(b.content) })),
       };
       requests.push(record);
+      if (textOf(messages.at(-1)?.content).includes("wait for extension cancel fixture")) {
+        await Bun.sleep(8000);
+        return reply({type:"text",text:"fixture completed without cancellation"});
+      }
       let scriptAt = -1;
       let calls: ToolCall[] = [];
       messages.forEach((m, i) => {
