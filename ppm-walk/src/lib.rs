@@ -11,10 +11,10 @@ const REMOTE_FILE_SEARCH_FROM_ENTRIES: usize = 50_000;
 const INDEX_SAMPLE_ENTRIES: usize = 20_000;
 
 pub struct Entry {
-    path: String,
-    name: String,
-    dir: bool,
-    ignored: bool,
+    pub path: String,
+    pub name: String,
+    pub dir: bool,
+    pub ignored: bool,
 }
 
 /// `globPatternToRegex` from `src/services/file-glob.ts`, character for character.

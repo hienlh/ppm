@@ -33,6 +33,7 @@ pub fn routes() -> Router<Server> {
             )),
         )
         .route("/api/project/{name}/files/index", get(index::list))
+        .route("/api/project/{name}/files/index/search", get(index::search))
         .route("/api/project/{name}/files/raw", get(raw))
         .route("/api/project/{name}/files/resolve", get(resolve::by_name))
         .route("/api/project/{name}/files/read", get(read))

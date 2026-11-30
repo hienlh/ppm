@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 let referenceIndex;
+const searchOracle=new Map();
 for (const [port,home,dbFile,sql] of [
   [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
   [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
@@ -62,6 +63,13 @@ for (const [port,home,dbFile,sql] of [
   else assert.equal(indexBytes,referenceIndex);
   await expect('index?max=1','GET',undefined,200,{tooLarge:true,count:entries.length});
   console.log('PASS port',port,'file index, Unicode, ignored flag and remote threshold');
+  for(const params of ["q=résumé","q=ntxt","q=nested%20ren","kind=all&q=./nested","limit=1","q=absent"]) {
+    const [status,body]=await api(f+"index/search?"+params);
+    assert.equal(status,200);
+    if(port===8293)searchOracle.set(params,body);
+    else assert.deepEqual(body,searchOracle.get(params));
+  }
+  console.log("PASS port",port,"ranked file search: Unicode, fuzzy, words, directories, limit and no match");
   renameSync(root,root+'-moved');
   assert.deepEqual(await api(f+'read?path=missing'),[404,{ok:false,error:'File not found: missing'}]);
   assert.deepEqual(await api('/api/project/demo/git/repos'),[200,{ok:true,data:{root,rootIsRepo:false,repos:[]}}]);
