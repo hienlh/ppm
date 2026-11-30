@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
 import {mkdtempSync} from "node:fs";
 const root=mkdtempSync("/tmp/codex-paired-");
+const catalogs=new Map();
 for(const [port,home,file,sql] of [
   [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
   [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"]]){
@@ -51,4 +52,15 @@ for(const [port,home,file,sql] of [
     assert.equal(answer,"loopback Codex fixture");assert.notEqual(session,id);
     console.log("PASS port",port,i?"follow-up via canonical thread id":"Codex streamed turn and announced canonical thread id");
   }
+  for(const suffix of ["/chat/providers/codex/models","/chat/slash-items?providerId=codex&sessionId="+session,"/chat/sessions/"+session+"/messages?providerId=codex","/chat/usage?providerId=codex"]){
+    const response=await fetch("http://127.0.0.1:"+port+"/api/project/codex-fixture"+suffix,{headers:{Authorization:"Bearer "+token}});
+    const body=await response.json();
+    if(suffix.includes("/messages"))continue;
+    assert.equal(response.status,200);
+    const key=suffix.replace(session,"SESSION");
+    if(port===8291)catalogs.set(key,body.data);
+    else {assert.deepEqual(body.data,catalogs.get(key),key);console.log("PASS paired",key);}
+
+  }
+
 }

@@ -1,3 +1,4 @@
+pub mod codex_catalog;
 mod recovery;
 mod definitions;
 pub mod slash;

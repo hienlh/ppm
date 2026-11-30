@@ -49,7 +49,7 @@ async fn list(
     .await?;
     let mut items: Vec<Value> = serde_json::from_str(include_str!("builtin-commands.json"))?;
     let disk = if q.get("providerId").is_some_and(|v| v == "codex") {
-        vec![]
+        super::codex_catalog::skills(path.as_ref(),&s).await
     } else {
         let project = path.clone();
         tokio::task::spawn_blocking(move || {
@@ -83,7 +83,7 @@ async fn list(
             items.push(item);
         }
     }
-    items.extend(disk);
+    if q.get("providerId").is_some_and(|v|v=="codex"){let mut skills=disk;skills.append(&mut items);items=skills;}else{items.extend(disk);}
     if let Some(query) = q.get("q").filter(|q| !q.is_empty()) {
         let mut search = Vec::new();
         let q = query
