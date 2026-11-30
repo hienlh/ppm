@@ -147,6 +147,11 @@ impl Turn {
         }
         let _ = self.events.send(event);
     }
+    fn claude_done(&self,event:Value) {
+        self.emit(event);
+        // emit(done) already updates the reconnect snapshot. Live clients also need the transition.
+        let _=self.events.send(json!({"type":"phase_changed","phase":"idle"}));
+    }
     async fn accept(&self, msg:&Value) -> io::Result<bool> {
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if client.is_empty(){return Ok(true);}
@@ -169,22 +174,28 @@ impl Turn {
         if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-        let mode = match msg["permissionMode"].as_str() {
-            Some("plan") => "plan",
-            _ => "default",
-        };
         let id=self.id.clone();
         let project=self.project.clone();
-        let (provider,recovery_on)=api::db(self.server.clone(),move|db|{
+        let (provider,recovery_on,design)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT project FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
             if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()))}
-            db.execute("DELETE FROM chat_turn_stops WHERE id=?",[id])?;
+            db.execute("DELETE FROM chat_turn_stops WHERE id=?",[&id])?;
             let raw:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
-            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false))
+            let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
+            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design))
         }).await.map_err(|e|io::Error::other(e.1))?;
+        let mode = match msg.get("permissionMode") {
+            None => provider["permission_mode"].as_str().unwrap_or("bypassPermissions"),
+            Some(value) => value.as_str().unwrap_or(""),
+        };
+        if !matches!(mode, "default" | "acceptEdits" | "plan" | "bypassPermissions") {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid permission mode"));
+        }
+        let restricted = self.project == "__assistant__";
+        let mode = if restricted { "plan" } else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
         self.state.lock().unwrap()["turnStop"]=Value::Null;
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
         let mut user_content=msg["content"].clone();
@@ -210,7 +221,7 @@ impl Turn {
                 self.state.lock().unwrap()["turnStop"]=stop.clone();
                 self.emit(json!({"type":"error","message":message}));
                 self.emit(json!({"type":"turn_stop","stop":stop}));
-                self.emit(json!({"type":"done","sessionId":self.id,"resultSubtype":"error_session_missing"}));return Ok(());
+                self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":"error_session_missing"}));return Ok(());
             }
         }
         let mut args = vec![
@@ -228,10 +239,10 @@ impl Turn {
         ];
         if limit!="0"{args.extend(["--max-turns",&limit]);}
         let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &CliLogin::default(), &args)?;
-        if mode == "plan" {
+        if mode == "bypassPermissions" {
             conn.initialize().await?;
         } else {
-            conn.initialize_with(json!({"subtype":"initialize","hooks":{"PreToolUse":[{"matcher":"Bash|Write|Edit|MultiEdit|NotebookEdit","hookCallbackIds":["approve-write"]}]}})).await?;
+            conn.initialize_with(json!({"subtype":"initialize","hooks":{"PreToolUse":[{"hookCallbackIds":["approve-write"]}]}})).await?;
         }
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
@@ -241,9 +252,19 @@ impl Turn {
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
         let mut pending = HashMap::new();
+        let mut background_request = None::<String>;
+        let mut grace = None::<tokio::time::Instant>;
+        let mut interrupted_for_queue = false;
+        let mut live_tasks = std::collections::HashSet::<String>::new();
+        let mut ended = false;
 
         loop {
             tokio::select! {
+                _=async {match grace {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>{
+                    grace=None; background_request=None;
+                    interrupted_for_queue=true;
+                    conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;
+                }
                 input=rx.recv()=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
                     Some("cancel")=>{self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
                         self.state.lock().unwrap()["pendingApproval"]=Value::Null;
@@ -258,21 +279,58 @@ impl Turn {
                         if v["type"]=="message" {
                             if !self.accept(&v).await? {continue;}
                             let now=v["queued"]==true && v["sendNow"]==true;
+                            let requested=v.get("permissionMode").map(|v|v.as_str().unwrap_or(""))
+                                .unwrap_or_else(||provider["permission_mode"].as_str().unwrap_or("bypassPermissions"));
+                            if !matches!(requested,"default"|"acceptEdits"|"plan"|"bypassPermissions"){
+                                self.emit(json!({"type":"error","message":"Invalid permission mode"}));
+                                continue;
+                            }
                             self.enqueue(v);
-                            if !now {continue;}
+                            if !now && !ended {continue;}
                         }
-                        let interrupt = !self.queue.is_empty();
-                        while let Some(next)=self.take_queued(){
-                            let steer_id=uuid::Uuid::new_v4().to_string();
+                        let expedite = !self.queue.is_empty() && !ended;
+                        while let Some(steer_id)=self.queue.front().and_then(|(_,entry)|entry["id"].as_str()).map(str::to_owned){
+                            // A native push inherits this CLI's permission mode. Start a fresh
+                            // turn for a mode change instead of running it with the old grant.
+                            let requested=self.queue.front().and_then(|(v,_)|v["permissionMode"].as_str())
+                                .or(provider["permission_mode"].as_str()).unwrap_or("bypassPermissions");
+                            if !restricted && requested!=mode {break;}
+                            let next=self.take_queued().expect("queue front exists");
                             steered.push_back((steer_id.clone(),next.clone()));
-                            conn.send(&json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":next["content"]}})).await?;
+                            conn.send(&json!({"type":"user","uuid":steer_id,"priority":"next","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":next["content"]}})).await?;
                         }
-                        if interrupt {
-                            conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;
+                        if expedite && !steered.is_empty() && background_request.is_none() {
+                            let id=uuid::Uuid::new_v4().to_string();
+                            conn.send(&json!({"type":"control_request","request_id":id,"request":{"subtype":"background_tasks"}})).await?;
+                            background_request=Some(id);
+                            grace=Some(tokio::time::Instant::now()+std::time::Duration::from_millis(1500));
                         }
                     },_=>{}
                 }},
-                frame=conn.receive()=>{let f=frame?;match f["type"].as_str(){
+                frame=conn.receive()=>{let mut f=frame?;match f["type"].as_str(){
+                    Some("control_response") if background_request.is_some() && f["response"]["request_id"].as_str()==background_request.as_deref()=>{
+                        if f["response"]["subtype"]!="success" || f["response"]["response"]["backgrounded"]==false {grace=Some(tokio::time::Instant::now());}
+                    }
+                    Some("command_lifecycle") if f["state"]=="started"=>{
+                        if steered.front().is_some_and(|(id,_)|f["command_uuid"]==*id){
+                            grace=None;background_request=None;
+                            if !interrupted_for_queue || ended {
+                                let (id,msg)=steered.pop_front().unwrap();
+                                turn=id; active_content=msg["content"].as_str().unwrap_or("").to_owned();ended=false;
+                                self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":msg["clientMessageId"]}));
+                            }
+                        }
+                    }
+                    Some("system") if matches!(f["subtype"].as_str(),Some("task_started"|"task_notification"))=>{
+                        if let Some(id)=f["task_id"].as_str() {
+                            if f["subtype"]=="task_started"{live_tasks.insert(id.to_owned());}
+                            else{
+                                live_tasks.remove(id);
+                                if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":f["status"]}));}
+                                if ended && live_tasks.is_empty() && steered.is_empty(){conn.finish().await?;return Ok(());}
+                            }
+                        }
+                    }
                     Some("system") if f["subtype"]=="init"=>{
                         let needs_auth:Vec<_>=f["mcp_servers"].as_array().into_iter().flatten()
                             .filter(|entry|entry["status"]=="needs-auth")
@@ -292,10 +350,22 @@ impl Turn {
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
                         if f["request"]["subtype"]=="can_use_tool"{
+                            if !restricted && f["request"]["tool_name"]!="AskUserQuestion" {
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
+                                continue;
+                            }
                             pending.insert(id.to_owned(),(false,f["request"]["input"].clone()));
                             self.emit(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}));
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
+                            if matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) {
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                                continue;
+                            }
+                            if restricted {
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Read-only Assistant"}}}})).await?;
+                                continue;
+                            }
                             pending.insert(id.to_owned(),(true,tool["tool_input"].clone()));
                             self.emit(json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"}));
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
@@ -305,6 +375,9 @@ impl Turn {
                         Some("tool_result")=>self.emit(json!({"type":"tool_result","output":block["content"],"toolUseId":block["tool_use_id"]})),_=>{}
                     }},
                     Some("result")=>{
+                        grace=None;background_request=None;
+                        if std::mem::take(&mut interrupted_for_queue) && f["subtype"]=="error_during_execution"{f["subtype"]=json!("success");}
+
                         let id=self.id.clone();let user=std::mem::take(&mut active_content);
                         let recorded_turn=turn.clone();let answer=std::mem::take(&mut answer);let tools=std::mem::take(&mut tools);
                         api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&recorded_turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
@@ -326,12 +399,14 @@ impl Turn {
                             self.emit(json!({"type":"error","message":message}));
                             self.emit(json!({"type":"turn_stop","stop":stop}));
                         }
-                        self.emit(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));
+                        self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));
                         if let Some((next_id,next))=steered.pop_front(){
                             turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
                             self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
                             continue;
                         }
+                        ended=true;
+                        if !live_tasks.is_empty(){continue;}
                         let _=conn.finish().await;return Ok(())},
                     _=>{}
                 }}
@@ -383,7 +458,8 @@ async fn run(
                     }
                 }
                 turn.emit(json!({"type":"error","message":e.to_string()}));
-                turn.emit(json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"}));
+                let done=json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"});
+                if codex {turn.emit(done);} else {turn.claude_done(done);}
             }
         }
     }

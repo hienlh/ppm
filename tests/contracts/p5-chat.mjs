@@ -43,6 +43,7 @@ for (const [port, home, file, sql] of [
         if(f.type==="done" && frames.filter(x=>x.type==="done").length===2){
           try{
             assert(frames.some(x=>x.type==="queue_state" && x.queue.some(y=>y.content==="queued followup")));
+            assert(!frames.some(f=>f.type==="error"||f.type==="turn_stop"));
             const first=frames.slice(0,frames.findIndex(x=>x.type==="done")).filter(x=>x.type==="text").map(x=>x.content).join("");
             assert.equal(first.includes("eight, done."),!now,"Send now must interrupt the slow answer, plain send must finish it");
             const after=frames.slice(frames.findIndex(x=>x.type==="done")+1);
@@ -52,6 +53,16 @@ for (const [port, home, file, sql] of [
         }
       };
     }).finally(()=>ws.close());
+    if(now){
+      const reopen=new WebSocket(ws.url);
+      try{
+        const state=await new Promise((resolve,reject)=>{
+          const timeout=setTimeout(()=>reject(Error("No session state after Send now")),5000);
+          reopen.onmessage=e=>{const f=JSON.parse(e.data);if(f.type==="session_state"){clearTimeout(timeout);resolve(f);}};
+        });
+        assert.equal(state.turnStop,null);
+      }finally{reopen.close();}
+    }
     console.log("PASS port",port,now?"Claude explicit Send now delivers the follow-up":"Claude plain send runs after the active turn");
   }
   const url="ws://127.0.0.1:"+port+"/ws/project/review/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token);
@@ -68,7 +79,7 @@ for (const [port, home, file, sql] of [
         const frame=JSON.parse(event.data);frames.push(frame);
         if(frame.type==="session_state") ws.send(JSON.stringify({type:"message",content,permissionMode:"default",clientMessageId}));
         if(frame.type==="text" && cancel && !interrupted){interrupted=true;ws.send(JSON.stringify({type:"cancel"}))}
-        if(frame.type==="done" || (interrupted && frame.type==="phase_changed" && frame.phase==="idle")){clearTimeout(timer);ws.close();resolve()}
+        if(frame.type==="phase_changed" && frame.phase==="idle" && (interrupted || frames.some(f=>f.type==="done"))){clearTimeout(timer);ws.close();resolve()}
       };
     });
     assert(frames.some(f=>f.type==="message_accepted"&&f.clientMessageId===clientMessageId));

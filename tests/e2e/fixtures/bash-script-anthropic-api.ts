@@ -126,7 +126,8 @@ export function startBashScriptApi(): BashScriptApi {
         record.answeredWith = calls[done]!;
         return reply({ type: "tool_use", call: calls[done]! });
       }
-      return reply({ type: "text", text: "DONE" });
+      const followup = JSON.stringify(messages).includes("fixture background follow-up");
+      return reply({ type: "text", text: followup ? "FOLLOW-UP RECEIVED" : "DONE" });
     },
   });
   return { url: server.url.href.replace(/\/$/, ""), stop: () => server.stop(true), requests };

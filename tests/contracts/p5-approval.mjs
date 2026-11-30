@@ -21,13 +21,14 @@ for (const [port, home, file, sql] of [
     return [res.status, await res.json()];
   };
   assert.equal((await request("/api/projects", {name:"review",path:root}))[0], 201);
-  for(const approved of [false,true]){
+  for(const [mode,approved] of [["default",false],["default",true],["acceptEdits",true],["plan",true],["bypassPermissions",true],[undefined,true],["configured",true]]){
+    if(mode==="configured")assert.equal((await request("/api/settings/ai",{providers:{claude:{permission_mode:"default"}}},"PUT"))[0],200);
     const [status,body]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Approval fixture"});
     assert.equal(status,201);
     const url="ws://127.0.0.1:"+port+"/ws/project/review/chat/"+body.data.id+"?providerId=claude&token="+encodeURIComponent(token);
     const ws=new WebSocket(url);
     const observer=new WebSocket(url);
-    const marker="approval-"+approved;
+    const marker="approval-"+mode+approved;
     const cards=new Set();
     let requestId;
     const frames=[];
@@ -40,7 +41,7 @@ for (const [port, home, file, sql] of [
           const f=JSON.parse(event.data);frames.push(index+":"+f.type);
           if(f.type==="session_state"){
             ready.add(index);
-            if(ready.size===2)ws.send(JSON.stringify({type:"message",content:"RUN: printf x >> "+marker,permissionMode:"default",clientMessageId}));
+            if(ready.size===2)ws.send(JSON.stringify({type:"message",content:"RUN: printf x >> "+marker,permissionMode:mode==="configured"?undefined:mode,clientMessageId}));
           }
           if(f.type==="approval_request"){
             cards.add(index);
@@ -54,10 +55,36 @@ for (const [port, home, file, sql] of [
         socket.onerror=()=>{clearTimeout(timer);reject(new Error("socket failed"))};
       }
     }).finally(()=>{ws.close();observer.close()});
-    assert.equal(cards.size,2,frames.join(","));
+    assert.equal(cards.size,mode===undefined||mode==="bypassPermissions"?0:2,frames.join(","));
     const file=Bun.file(root+"/"+marker);
-    if(approved)assert.equal(await file.text(),"x");
+    if(approved && mode!=="plan")assert.equal(await file.text(),"x");
     else assert.equal(await file.exists(),false);
-    console.log("PASS port",port,"both tabs observe approval; decision",approved,"matches filesystem");
+    console.log("PASS port",port,"Bash approvals",mode,cards.size,"decision",approved,"matches filesystem");
   }
+  const [,background]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Backgrounded Bash"});
+  const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/review/chat/"+background.data.id+"?providerId=claude&token="+encodeURIComponent(token));
+  const frames=[];
+  ws.onmessage=e=>frames.push(JSON.parse(e.data));
+  async function waitFor(test){
+    for(let n=0;n<250;n++){const value=frames.find(test);if(value)return value;await Bun.sleep(80);}
+    throw Error("Background fixture timeout "+port+" "+frames.map(f=>f.type+(f.resultSubtype?":"+f.resultSubtype:"")).join(","));
+  }
+  function send(content,now=false){ws.send(JSON.stringify({type:"message",content,queued:now,sendNow:now,permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));}
+  try{
+    await waitFor(f=>f.type==="session_state");
+    send("RUN: sleep 8 && printf completed > sleep.finished");
+    await waitFor(f=>f.type==="tool_use" && f.tool==="Bash");
+    await Bun.sleep(4000);
+    send("fixture background follow-up",true);
+    await waitFor(f=>f.type==="tool_result" && JSON.stringify(f).includes("manually backgrounded"));
+    const done=await waitFor(f=>f.type==="done");
+    assert.equal(done.resultSubtype,"success");
+    assert(frames.slice(0,frames.indexOf(done)).filter(f=>f.type==="text").map(f=>f.content).join("").includes("FOLLOW-UP RECEIVED"),"the model must read the queued message before the first done");
+    const notification=await waitFor(f=>f.type==="subagent_status" && f.status==="completed");
+    assert(frames.indexOf(notification)>frames.indexOf(done));
+    assert.equal(await Bun.file(root+"/sleep.finished").text(),"completed");
+    assert(!frames.some(f=>f.type==="error"||f.type==="turn_stop"));
+    console.log("PASS port",port,"Send now backgrounds live Bash, succeeds, and receives its completion");
+  }finally{ws.close();}
+
 }
