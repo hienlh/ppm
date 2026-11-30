@@ -40,3 +40,8 @@ CREATE TABLE IF NOT EXISTS chat_group_messages (
   created_at       INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS idx_gm_group_time ON chat_group_messages(group_id, seq);
+
+CREATE TABLE IF NOT EXISTS chat_group_turn_counters (
+  group_id TEXT PRIMARY KEY REFERENCES chat_groups(id) ON DELETE CASCADE,
+  next_index INTEGER NOT NULL
+);

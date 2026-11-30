@@ -114,14 +114,14 @@ for (const [port,home,file,query] of [
         for (;;) {
             const frame=await receive();
             assert.notEqual(frame.type,"error",JSON.stringify(frame));
-            if(frame.type==="group_message" && frame.message.fromMember!=="user") replies.push(frame.message.fromMember);
+            if(frame.type==="group_message" && frame.message.fromMember!=="user") replies.push(frame.message);
             if(frame.type==="group_done"){
                 assert.equal(frame.reason,"cap_reached");
                 assert.equal(frame.turns,2);
                 break;
             }
         }
-        assert.deepEqual(replies.sort(),["Lead","Reader"]);
+        assert.deepEqual(replies.sort((a,b)=>a.turnIndex-b.turnIndex).map(m=>m.fromMember),["Reader","Lead"]);
         await call(path,"PATCH",{maxTurns:3});
         ws.send(JSON.stringify({type:"message",content:"Please choose a speaker"}));
         const routed=[];

@@ -52,12 +52,26 @@ impl Runs {
     }
 }
 
+// Allocate before launching a parallel batch. Other user messages can arrive
+// while providers run, so the reservation must survive separate transactions.
+fn reserve(db: &rusqlite::Connection, group: &str, count: usize) -> rusqlite::Result<i64> {
+    db.query_row(
+        "INSERT INTO chat_group_turn_counters(group_id,next_index)
+        SELECT ?1,coalesce(max(turn_index)+1,0)+?2 FROM chat_group_messages WHERE group_id=?1
+        ON CONFLICT(group_id) DO UPDATE SET next_index=max(next_index+?2,excluded.next_index)
+        RETURNING next_index-?2",
+        params![group, count as i64],
+        |r| r.get(0),
+    )
+}
+
 fn append(
     db: &rusqlite::Connection,
     id: &str,
     from: &str,
     text: &str,
     session: Option<&str>,
+    index: i64,
 ) -> Result<Value, api::Failure> {
     let summary = if session.is_some() {
         let para = text.split("\n\n").next().unwrap_or("").trim();
@@ -70,8 +84,8 @@ fn append(
         text.into()
     };
     let key = uuid::Uuid::new_v4().to_string();
-    db.execute("INSERT INTO chat_group_messages(id,group_id,from_member,kind,summary,full_session_ref,data,turn_index) SELECT ?1,?2,?3,'chat',?4,?5,?6,COALESCE(MAX(turn_index),-1)+1 FROM chat_group_messages WHERE group_id=?2",
-        params![key,id,from,summary,session,session.map(|_|json!({"full":text}).to_string())])?;
+    db.execute("INSERT INTO chat_group_messages(id,group_id,from_member,kind,summary,full_session_ref,data,turn_index) VALUES (?1,?2,?3,'chat',?4,?5,?6,?7)",
+        params![key,id,from,summary,session,session.map(|_|json!({"full":text}).to_string()),index])?;
     Ok(rows(db, &format!("{MESSAGE} WHERE id=?"), [key])?.remove(0))
 }
 
@@ -97,7 +111,7 @@ async fn launch(s: Server, id: String, input: Option<String>) -> Result<(), api:
         }
         let (content, message) = match input {
             Some(text) => {
-                let message = append(&tx, &key, "user", &text, None)?;
+                let message = append(&tx, &key, "user", &text, None, reserve(&tx, &key, 1)?)?;
                 (text, Some(message))
             }
             None => {
@@ -244,30 +258,33 @@ async fn turn(
     }
     let mut turns = 0;
     let mut cost = 0.;
-    let reason = loop {
-        if turns >= cap {
-            break "cap_reached";
-        }
-        if speakers.is_empty() {
-            let selected = route(s, id, cwd, roster, turns == 0).await?;
-            speakers.extend(selected.into_iter().map(|i| &roster[i]));
-            if speakers.is_empty() {
-                if turns > 0 {
-                    break "no_more_mentions";
-                }
-                speakers.push(leader);
+    let reason =
+        loop {
+            if turns >= cap {
+                break "cap_reached";
             }
-        }
-        speakers.truncate(cap - turns);
-        turns += speakers.len();
-        let costs = futures_util::future::try_join_all(
-            speakers
-                .drain(..)
-                .map(|speaker| member_reply(s, id, cwd, speaker)),
-        )
-        .await?;
-        cost += costs.iter().sum::<f64>();
-    };
+            if speakers.is_empty() {
+                let selected = route(s, id, cwd, roster, turns == 0).await?;
+                speakers.extend(selected.into_iter().map(|i| &roster[i]));
+                if speakers.is_empty() {
+                    if turns > 0 {
+                        break "no_more_mentions";
+                    }
+                    speakers.push(leader);
+                }
+            }
+            speakers.truncate(cap - turns);
+            let count = speakers.len();
+            let key = id.to_owned();
+            let start = api::db(s.clone(), move |db| Ok(reserve(db, &key, count)?)).await?;
+            turns += count;
+            let costs =
+                futures_util::future::try_join_all(speakers.drain(..).enumerate().map(
+                    |(offset, speaker)| member_reply(s, id, cwd, speaker, start + offset as i64),
+                ))
+                .await?;
+            cost += costs.iter().sum::<f64>();
+        };
     Ok(json!({"type":"group_done","reason":reason,"turns":turns,"costUsd":cost}))
 }
 
@@ -375,6 +392,7 @@ async fn member_reply(
     id: &str,
     cwd: &Path,
     speaker: &Value,
+    index: i64,
 ) -> Result<f64, api::Failure> {
     let member = speaker["id"].as_str().unwrap_or_default().to_owned();
     let key = id.to_owned();
@@ -413,7 +431,7 @@ async fn member_reply(
     let key = id.to_owned();
     let speaker = name.to_owned();
     let frame = api::db(s.clone(), move |db| {
-        append(db, &key, &speaker, &answer, Some(&session))
+        append(db, &key, &speaker, &answer, Some(&session), index)
     })
     .await?;
     s.group_runs
