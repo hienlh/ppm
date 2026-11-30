@@ -53,6 +53,9 @@ for (const [port, home, file, sql] of [
     else assert.equal(text,"Reply to: "+content);
     console.log("PASS port",port,cancel?"cancel a streaming turn":content);
   }
+  const [usageStatus,usage]=await request("/api/project/review/chat/usage?providerId=claude&session="+id);
+  assert.equal(usageStatus,200);
+  assert(usage.data.totalCostUsd>0);
   const historyUrl="/api/project/review/chat/sessions/"+id+"/messages?providerId=claude";
   const [code,history]=await request(historyUrl);
   assert.equal(code,200);

@@ -23,6 +23,7 @@ pub struct Server {
     db_id: (u64,u64),
     terminals:terminal::Sessions,
     chats:chat::socket::Chats,
+    usage:chat::usage::Usage,
     players:files::media::Players,
     previews:files::preview::Sessions,
     downloads:files::system::Downloads,
@@ -80,6 +81,7 @@ async fn main() -> storage::Result<()> {
         db_id:(m.dev(),m.ino()),
         terminals:Default::default(),
         chats:Default::default(),
+        usage:Default::default(),
         players:Default::default(),
         previews:Default::default(),
         downloads:Default::default(),
@@ -96,6 +98,7 @@ async fn main() -> storage::Result<()> {
         .merge(chat::bookmarks::routes())
         .merge(chat::sessions::routes())
         .merge(chat::history::routes())
+        .merge(chat::usage::routes())
         .merge(chat::effort::routes())
         .merge(files::routes())
         .merge(git::routes())

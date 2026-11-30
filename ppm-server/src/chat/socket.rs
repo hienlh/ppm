@@ -223,6 +223,7 @@ impl Turn {
                         Some("tool_result")=>self.emit(json!({"type":"tool_result","output":block["content"],"toolUseId":block["tool_use_id"]})),_=>{}
                     }},
                     Some("result")=>{
+                        self.server.usage.add_cost(f["total_cost_usd"].as_f64());
                         if f["subtype"]!="success"{
                             let subtype=f["subtype"].as_str().unwrap_or("error_during_execution");
                             let mut message=match subtype{
