@@ -21,7 +21,7 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn spawn(root: &Path) -> io::Result<Self> {
+    pub fn spawn(root: &Path, server: super::notify::Context) -> io::Result<Self> {
         let mut child = Command::new("bun")
             .arg(root.join("scripts/extension-host/main.ts"))
             .current_dir(root)
@@ -61,10 +61,13 @@ impl Host {
                             }
                             Some("event")=>{}
                             Some("request")=>{
-                                let reply=match super::browser_event(&frame){
+                                let reply=if frame["method"]=="notify:send" {
+                                    let manifest: Value = serde_json::from_str(include_str!("../../../packages/ext-git-graph/package.json")).expect("bundled manifest");
+                                    json!({"type":"response","id":frame["id"],"result":super::notify::send(&server,&frame["params"][0],&manifest)})
+                                } else {match super::browser_event(&frame){
                                     Some(event)=>{let _=emit.send(event);json!({"type":"response","id":frame["id"],"result":{"ok":true}})}
                                     None=>json!({"type":"response","id":frame["id"],"error":format!("Unsupported extension host request: {}",frame["method"])}),
-                                };
+                                }};
                                 if write_frame(&mut stdin,&reply).await.is_err(){break;}
                             }
                             _=>{}

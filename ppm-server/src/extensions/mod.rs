@@ -1,4 +1,5 @@
 pub mod host;
+pub mod notify;
 use crate::{api, Server};
 use axum::{
     extract::{
@@ -78,7 +79,7 @@ async fn ready(s: &Server) -> io::Result<host::Host> {
         return Ok(host.clone());
     }
     let root = std::env::current_dir()?;
-    let host = host::Host::spawn(&root)?;
+    let host = host::Host::spawn(&root, s.into())?;
     let folder = root.join("packages/ext-git-graph");
     let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8291".into());
     let result = host
