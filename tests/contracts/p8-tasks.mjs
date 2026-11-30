@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
+let referenceRows;
 for (const [port,home,file,query] of [
     [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
     [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
@@ -35,6 +36,15 @@ for (const [port,home,file,query] of [
     const data=(await call(settings))[1].data;
     assert.deepEqual(data.project,{...base,enabled:true,enabledBy:"user",checkIntervalMin:30,open:2,now:1,snoozed:1});
     assert.deepEqual(data.statuses,[{id:"s",projectKey:key,name:"To do",baseGroup:"not_started",closedAs:null,position:0}]);
+    const listed=(await call("tasks?project=task-project&snoozed=1"))[1].data;
+    assert.deepEqual(listed.tasks.map(t=>t.id),["due","snoozed","awake"]);
+    assert.deepEqual((await call("tasks?type=task&group=not_started&q=fixture"))[1].data.tasks.map(t=>t.id),["due","awake"]);
+    assert.deepEqual((await call("tasks?group=invalid"))[0],400);
+    assert.deepEqual((await call("tasks?person=nobody"))[1].data.tasks,[]);
+    const normalized=listed.tasks.map(t=>({...t,projectKey:"fixture"}));
+    if(port===8305) referenceRows=normalized;
+    else assert.deepEqual(normalized,referenceRows);
+    console.log("PASS populated task list, complete DTOs, filters and priority order",port);
     const put=body=>call(settings,body,"PUT");
     assert.equal((await put({checkIntervalMin:9,statuses:{update:[{id:"foreign"}]}}))[0],404);
     assert.equal((await call(settings))[1].data.project.checkIntervalMin,30);

@@ -1,4 +1,5 @@
 mod config;
+mod list;
 use crate::{api, Server};
 use axum::{
     extract::{Path, State},
@@ -11,6 +12,7 @@ use serde_json::{json, Value};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/tasks", get(list::list))
         .route("/api/tasks/projects", get(projects))
         .route(
             "/api/tasks/projects/{name}/settings",

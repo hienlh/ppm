@@ -86,7 +86,7 @@ fn change(db: &Connection, key: &str, body: &Value, enabled: bool) -> Result<()>
     configure_definitions(db, key, body)
 }
 
-fn fail(status: StatusCode, code: &str, message: impl Into<String>) -> Answer {
+pub(super) fn fail(status: StatusCode, code: &str, message: impl Into<String>) -> Answer {
     (
         status,
         Json(json!({"ok":false,"code":code,"error":message.into()})),
