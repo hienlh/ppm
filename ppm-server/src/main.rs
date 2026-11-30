@@ -22,6 +22,7 @@ pub struct Server {
     discards:std::sync::Arc<tokio::sync::Mutex<()>>,
     db_id: (u64,u64),
     terminals:terminal::Sessions,
+    chats:chat::socket::Chats,
     players:files::media::Players,
     previews:files::preview::Sessions,
     downloads:files::system::Downloads,
@@ -78,6 +79,7 @@ async fn main() -> storage::Result<()> {
         discards:Default::default(),
         db_id:(m.dev(),m.ino()),
         terminals:Default::default(),
+        chats:Default::default(),
         players:Default::default(),
         previews:Default::default(),
         downloads:Default::default(),
@@ -92,6 +94,7 @@ async fn main() -> storage::Result<()> {
         .merge(bootstrap::routes())
         .merge(accounts::routes())
         .merge(chat::bookmarks::routes())
+        .merge(chat::sessions::routes())
         .merge(files::routes())
         .merge(git::routes())
         .merge(metrics::routes())
@@ -123,6 +126,7 @@ async fn main() -> storage::Result<()> {
         .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
+        .route("/ws/project/{project}/chat/{id}",get(chat::socket::upgrade))
         .route("/ws/global",get(api::socket))
         .route("/api/{*path}",axum::routing::any(||async{(axum::http::StatusCode::NOT_IMPLEMENTED,Json(json!({"ok":false,"error":"Feature unavailable in this build"})))}))
         .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(|uri:axum::http::Uri,headers:axum::http::HeaderMap|async move{

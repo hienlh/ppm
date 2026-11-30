@@ -1,13 +1,5 @@
 [
   {
-    "route": "/api/project/{name}/chat/sessions",
-    "phase": 5,
-    "data": {
-      "sessions": [],
-      "hasMore": false
-    }
-  },
-  {
     "route": "/api/project/{name}/chat/sessions/unread",
     "phase": 5,
     "data": []

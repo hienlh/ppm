@@ -12,7 +12,7 @@ for port in 8291 8293; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks) ;; *) exit 2;; esac
+case "$suite" in p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat) ;; *) exit 2;; esac
 test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
@@ -29,7 +29,7 @@ git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src package
   --setenv SHELL /bin/bash --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
   --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
   /bin/sh -ec '
-    if [ "$PPM_CONTRACT" = p5-message ]; then
+    if [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ]; then
       bun /fixtures/start-chat-fixture.ts &
       fake=$!
       trap "kill $fake 2>/dev/null || true" EXIT

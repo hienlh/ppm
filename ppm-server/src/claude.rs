@@ -11,6 +11,7 @@ pub struct Connection {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    partial_frame: Vec<u8>,
 }
 
 impl Connection {
@@ -43,6 +44,7 @@ impl Connection {
             child,
             input,
             output,
+            partial_frame: Vec::new(),
         })
     }
 
@@ -54,7 +56,7 @@ impl Connection {
     }
 
     pub async fn receive(&mut self) -> io::Result<Value> {
-        let mut bytes = Vec::new();
+        let bytes = &mut self.partial_frame;
         loop {
             let chunk = self.output.fill_buf().await?;
             if chunk.is_empty() {
@@ -74,7 +76,9 @@ impl Connection {
             bytes.extend_from_slice(&chunk[..count]);
             self.output.consume(count + usize::from(newline.is_some()));
             if newline.is_some() {
-                return Ok(serde_json::from_slice(&bytes)?);
+                let result = serde_json::from_slice(bytes);
+                bytes.clear();
+                return Ok(result?);
             }
         }
     }

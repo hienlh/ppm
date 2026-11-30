@@ -1,0 +1,50 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+
+for (const [port, home, file, sql] of [
+  [8293, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8291, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+]) {
+  assert(home.startsWith("/scratch/"));
+  const db = new Database(home + "/" + file, { readonly: true });
+  const { token } = db.query(sql).get();
+  db.close();
+  const root = mkdtempSync("/tmp/git-contract-");
+  const request = async (path, body, method) => {
+    const res = await fetch("http://127.0.0.1:" + port + path, {
+      method: method ?? (body ? "POST" : "GET"),
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: body && JSON.stringify(body),
+    });
+    return [res.status, await res.json()];
+  };
+  assert.equal((await request("/api/projects", {name:"review",path:root}))[0], 201);
+  const [status,body]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Fixture"});
+  assert.equal(status,201);
+  const id=body.data.id;
+  const url="ws://127.0.0.1:"+port+"/ws/project/review/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token);
+  for(const [content,cancel] of [["fixture hello",false],["slow fixture answer",true],["fixture followup",false]]) {
+    const frames=[];
+    const clientMessageId=crypto.randomUUID();
+    const ws=new WebSocket(url);
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{ws.close();reject(new Error("chat timed out: "+frames.map(f=>f.type)))},20000);
+      ws.onerror=()=>{clearTimeout(timer);reject(new Error("websocket failed"))};
+      let interrupted=false;
+      ws.onmessage=event=>{
+        const frame=JSON.parse(event.data);frames.push(frame);
+        if(frame.type==="session_state") ws.send(JSON.stringify({type:"message",content,permissionMode:"default",clientMessageId}));
+        if(frame.type==="text" && cancel && !interrupted){interrupted=true;ws.send(JSON.stringify({type:"cancel"}))}
+        if(frame.type==="done" || (interrupted && frame.type==="phase_changed" && frame.phase==="idle")){clearTimeout(timer);ws.close();resolve()}
+      };
+    });
+    assert(frames.some(f=>f.type==="message_accepted"&&f.clientMessageId===clientMessageId));
+    assert(frames.some(f=>f.type==="turn_started"&&f.clientMessageId===clientMessageId));
+    const text=frames.filter(f=>f.type==="text").map(f=>f.content).join("");
+    if(cancel)assert(!text.includes("eight, done."),"turn kept streaming after cancellation");
+    else assert.equal(text,"Reply to: "+content);
+    console.log("PASS port",port,cancel?"cancel a streaming turn":content);
+  }
+}
