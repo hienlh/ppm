@@ -100,7 +100,7 @@ struct Turn {
     cwd: PathBuf,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
-    seen: std::collections::HashSet<String>,
+
     started: bool,
 }
 impl Turn {
@@ -128,14 +128,26 @@ impl Turn {
         }
         let _ = self.events.send(event);
     }
+    async fn accept(&self, msg:&Value) -> io::Result<bool> {
+        let client=msg["clientMessageId"].as_str().unwrap_or("");
+        if client.is_empty(){return Ok(true);}
+        let project=self.project.clone();
+        let session=self.id.clone();
+        let key=client.to_owned();
+        let content=msg["content"].as_str().unwrap_or("").to_owned();
+        let (fresh,accepted)=api::db(self.server.clone(),move|db|{
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let fresh=tx.execute("INSERT OR IGNORE INTO chat_receipts VALUES(?,?,?,?)",rusqlite::params![project,session,key,content])?==1;
+            let accepted:String=tx.query_row("SELECT content FROM chat_receipts WHERE project=? AND session=? AND client_id=?",rusqlite::params![project,session,key],|r|r.get(0))?;
+            tx.commit()?;
+            Ok((fresh,accepted))
+        }).await.map_err(|e|io::Error::other(e.1))?;
+        self.emit(json!({"type":"message_accepted","clientMessageId":client,"content":accepted}));
+        Ok(fresh)
+    }
     async fn execute(&mut self, msg: Value, rx: &mut mpsc::Receiver<Value>) -> io::Result<()> {
         let client = msg["clientMessageId"].as_str().unwrap_or("");
-        if !client.is_empty() && !self.seen.insert(client.into()) {
-            return Ok(());
-        }
-        self.emit(
-            json!({"type":"message_accepted","clientMessageId":client,"content":msg["content"]}),
-        );
+        if !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let mode = match msg["permissionMode"].as_str() {
@@ -272,7 +284,7 @@ async fn run(
         server,
         project,
         started,
-        seen: Default::default(),
+
     };
     while let Some(msg) = rx.recv().await {
         if msg["type"] == "message" {
@@ -312,8 +324,7 @@ impl Turn {
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
         let client=msg["clientMessageId"].as_str().unwrap_or("");
-        if !client.is_empty() && !self.seen.insert(client.into()){return Ok(());}
-        self.emit(json!({"type":"message_accepted","clientMessageId":client,"content":msg["content"]}));
+        if !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let mut rpc=crate::codex::Client::open(&self.cwd).await?;
         params["cwd"]=json!(self.cwd);

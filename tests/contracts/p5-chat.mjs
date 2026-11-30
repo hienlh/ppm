@@ -33,6 +33,7 @@ for (const [port, home, file, sql] of [
   for(const [content,cancel] of restarting?[["fixture after restart",false]]:[["fixture hello",false],["slow fixture answer",true],["fixture followup",false]]) {
     const frames=[];
     const clientMessageId=crypto.randomUUID();
+    if(content==="fixture hello")writeFileSync(record+"-client",clientMessageId);
     const ws=new WebSocket(url);
     await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{ws.close();reject(new Error("chat timed out: "+frames.map(f=>f.type)))},20000);
@@ -53,6 +54,24 @@ for (const [port, home, file, sql] of [
     else assert.equal(text,"Reply to: "+content);
     console.log("PASS port",port,cancel?"cancel a streaming turn":content);
   }
+  if(restarting){
+    const clientMessageId=readFileSync(record+"-client","utf8");
+    const ws=new WebSocket(url);
+    const frames=[];
+    await new Promise((resolve,reject)=>{
+      const timeout=setTimeout(()=>{ws.close();reject(Error("duplicate-send fixture timed out on "+port))},20000);
+      ws.onmessage=e=>{
+        const f=JSON.parse(e.data);frames.push(f);
+        if(f.type==="session_state")ws.send(JSON.stringify({type:"message",content:"fixture hello",clientMessageId,permissionMode:"default"}));
+        if(f.type==="done" || (port===8291 && f.type==="message_accepted")){
+          clearTimeout(timeout);setTimeout(()=>{ws.close();resolve()},250);
+        }
+      };
+    });
+    assert(frames.some(f=>f.type==="message_accepted"));
+    assert.equal(frames.some(f=>f.type==="turn_started"),port===8293,"repeat start on "+port);
+    console.log("PASS port",port,"duplicate send after restart follows expected receipt behavior");
+  }
   const [usageStatus,usage]=await request("/api/project/review/chat/usage?providerId=claude&session="+id);
   assert.equal(usageStatus,200);
   assert(usage.data.totalCostUsd>0);
@@ -60,7 +79,7 @@ for (const [port, home, file, sql] of [
   const [code,history]=await request(historyUrl);
   assert.equal(code,200);
   const users=history.data.messages.filter(m=>m.role==="user");
-  assert.deepEqual(users.map(m=>m.content),restarting?["fixture hello","slow fixture answer","fixture followup","fixture after restart"]:["fixture hello","slow fixture answer","fixture followup"]);
+  assert.deepEqual(users.map(m=>m.content),restarting?["fixture hello","slow fixture answer","fixture followup","fixture after restart",...(port===8293?["fixture hello"]:[])]:["fixture hello","slow fixture answer","fixture followup"]);
   assert.deepEqual(users.map(m=>m.turnN),users.map((_,i)=>i+1));
   const [,page]=await request(historyUrl+"&limit=1");
   assert.equal(page.data.messages[0].id,users.at(-1).id);
