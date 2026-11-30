@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, renameSync, utimesSync, symlinkSync, lstatS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-let referenceIndex, referenceTree, referencePreview;
+let referenceIndex, referenceTree, referencePreview, referenceSheet;
 const searchOracle=new Map();
 for (const [port,home,dbFile,sql] of [
   [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
@@ -214,6 +214,14 @@ for (const [port,home,dbFile,sql] of [
     unlinkSync(alias);
     console.log("PASS port",port,"scratch database inode denied and synthetic secret denied before and after rotation");
   }
+  const workbook = join(root, "sample.xlsx");
+  writeFileSync(workbook,readFileSync(join(import.meta.dir,"libreoffice.xlsx")));
+  const sheet = await api(f+"xlsx-sheet?path=sample.xlsx");
+  assert.equal(sheet[0],200);
+  if(port===8293)referenceSheet=sheet;else assert.deepEqual(sheet,referenceSheet);
+  assert.deepEqual(await api("/api/fs/xlsx-sheet?path="+encodeURIComponent(workbook)),sheet);
+  assert.deepEqual(await api(f+"xlsx-sheet?path=sample.xlsx&sheet=8"),[404,{ok:false,error:"Sheet not found."}]);
+  console.log("PASS port",port,"project and disk preview LibreOffice cells, Unicode, number and date formats");
   mkdirSync(join(root, "preview"));
   writeFileSync(join(root, "preview/page.html"), "<!DOCTYPE html><html><head><title>Demo</title></head><body>Demo</body></html>");
   writeFileSync(join(root, "preview/theme.css"), "body{color:red}");

@@ -100,7 +100,7 @@ pub(super) fn resolve(input: &str) -> Result<PathBuf, Failure> {
     }
     Ok(out)
 }
-async fn with_path<T: Send + 'static>(
+pub(super) async fn with_path<T: Send + 'static>(
     s: Server,
     input: String,
     run: impl FnOnce(&Project, &FsPath) -> Result<T, Failure> + Send + 'static,

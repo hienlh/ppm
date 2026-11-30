@@ -8,6 +8,7 @@ mod resolve;
 pub(crate) mod system;
 mod tree;
 mod upload;
+mod workbook;
 pub(crate) mod watch;
 use crate::{
     api::{self, bad, Failure, Reply},
@@ -35,6 +36,7 @@ pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/html-preview", post(preview::issue))
         .merge(filters::routes())
+        .merge(workbook::routes())
         .merge(download::routes())
         .merge(system::routes())
         .route(

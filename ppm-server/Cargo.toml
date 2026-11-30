@@ -23,3 +23,4 @@ zip = { version = "9.6", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 percent-encoding = "2"
 regex = "1"
+calamine = { version = "0.39.0", features = ["dates"] }
