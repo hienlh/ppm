@@ -11,6 +11,8 @@ for (const [port, home, file, sql] of [
   const db = new Database(home + "/" + file, { readonly: true });
   const { token } = db.query(sql).get();
   db.close();
+  const restarting=process.env.RESTARTED==="1";
+  const record="/scratch/resume-"+port;
   const root = mkdtempSync("/tmp/git-contract-");
   const request = async (path, body, method) => {
     const res = await fetch("http://127.0.0.1:" + port + path, {
@@ -20,12 +22,15 @@ for (const [port, home, file, sql] of [
     });
     return [res.status, await res.json()];
   };
+  let id;
+  if(restarting){id=readFileSync(record,"utf8")}else{
   assert.equal((await request("/api/projects", {name:"review",path:root}))[0], 201);
   const [status,body]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Fixture"});
   assert.equal(status,201);
-  const id=body.data.id;
+  id=body.data.id; writeFileSync(record,id);
+  }
   const url="ws://127.0.0.1:"+port+"/ws/project/review/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token);
-  for(const [content,cancel] of [["fixture hello",false],["slow fixture answer",true],["fixture followup",false]]) {
+  for(const [content,cancel] of restarting?[["fixture after restart",false]]:[["fixture hello",false],["slow fixture answer",true],["fixture followup",false]]) {
     const frames=[];
     const clientMessageId=crypto.randomUUID();
     const ws=new WebSocket(url);

@@ -47,4 +47,19 @@ git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src package
       sleep 0.1
     done
     bun "/contracts/$PPM_CONTRACT.mjs"
+    if [ "$PPM_CONTRACT" = p5-chat ]; then
+      kill "$old" "$new"
+      wait "$old" || true
+      wait "$new" || true
+      bun src/server/index.ts __serve__ 8293 127.0.0.1 >>/scratch/reference.log 2>&1 &
+      old=$!
+      ppm-server >>/scratch/rust.log 2>&1 &
+      new=$!
+      trap "kill $old $new $fake 2>/dev/null || true" EXIT
+      for i in $(seq 1 100); do
+        if curl -fs http://127.0.0.1:8293/api/health >/dev/null && curl -fs http://127.0.0.1:8291/api/health >/dev/null; then break; fi
+        sleep .1
+      done
+      RESTARTED=1 bun /contracts/p5-chat.mjs
+    fi
   '

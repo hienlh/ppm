@@ -49,17 +49,18 @@ pub async fn upgrade(
                 StatusCode::NOT_FOUND,
                 "Session not found".into(),
             ))?;
-        Ok((path, title))
+        let started = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",[session],|r| r.get::<_,bool>(0))?;
+        Ok((path, title, started))
     })
     .await;
-    let (path, title) = match info {
+    let (path, title, started) = match info {
         Ok(x) => x,
         Err(e) => return e.into_response(),
     };
     let handle=s.chats.0.lock().unwrap().entry(id.clone()).or_insert_with(||{
         let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
         let h=Handle{commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":null,"permissionMode":null,"boundPermissionMode":null})))};
-        tokio::spawn(run(id,PathBuf::from(path),rx,h.events.clone(),h.state.clone())); h
+        tokio::spawn(run(s.clone(),started,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone())); h
     }).clone();
     ws.on_upgrade(move |socket| attach(socket, handle))
 }
@@ -84,6 +85,7 @@ async fn attach(mut ws: WebSocket, h: Handle) {
     }
 }
 struct Turn {
+    server: Server,
     id: String,
     cwd: PathBuf,
     events: broadcast::Sender<Value>,
@@ -162,7 +164,14 @@ impl Turn {
                     Some("message")=>self.emit(json!({"type":"error","message":"Another turn is running"})),_=>{}
                 }},
                 frame=conn.receive()=>{let f=frame?;match f["type"].as_str(){
-                    Some("system") if f["subtype"]=="init"=>self.started=true,
+                    Some("system") if f["subtype"]=="init" && !self.started=>{
+                        let id=self.id.clone();
+                        api::db(self.server.clone(),move|db|{
+                            db.execute("INSERT OR IGNORE INTO claude_started_sessions(id) VALUES (?)",[id])?;
+                            Ok(())
+                        }).await.map_err(|e|io::Error::other(e.1))?;
+                        self.started=true;
+                    }
                     Some("stream_event") if f["event"]["delta"]["type"]=="text_delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":f["event"]["delta"]["text"]}));}
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
@@ -183,6 +192,8 @@ impl Turn {
     }
 }
 async fn run(
+    server:Server,
+    started:bool,
     id: String,
     cwd: PathBuf,
     mut rx: mpsc::Receiver<Value>,
@@ -194,7 +205,8 @@ async fn run(
         cwd,
         events,
         state,
-        started: false,
+        server,
+        started,
         seen: Default::default(),
     };
     while let Some(msg) = rx.recv().await {
