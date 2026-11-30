@@ -5,6 +5,7 @@ pub(crate) mod index;
 mod project;
 pub(crate) mod preview;
 mod replace;
+pub(crate) mod search;
 mod resolve;
 pub(crate) mod system;
 mod tree;
@@ -41,6 +42,7 @@ pub fn routes() -> Router<Server> {
         .merge(workbook::routes())
         .merge(docx::routes())
         .merge(media::routes())
+        .route("/api/project/{name}/files/search",get(search::search))
         .merge(download::routes())
         .merge(system::routes())
         .route(
@@ -55,7 +57,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/project/{name}/files/resolve", get(resolve::by_name))
         .route(
             "/api/project/{name}/files/replace",
-            post(replace::run).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(search::replace).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/api/project/{name}/files/read", get(read))
         .route("/api/project/{name}/files/compare", get(compare))

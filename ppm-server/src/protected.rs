@@ -8,8 +8,8 @@ use std::{
     time::SystemTime,
 };
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-struct Identity {
+#[derive(Clone, Copy, Hash, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Identity {
     device: u64,
     inode: u64,
     birth: Option<SystemTime>,
@@ -90,6 +90,21 @@ impl Protected {
             .map_err(|_| io::Error::other("credential registry unavailable"))?;
         known.current = ids.iter().map(|id| (id.device, id.inode)).collect();
         known.previous.extend(ids);
+        Ok(())
+    }
+    pub(crate) fn snapshot(&self) -> io::Result<Vec<Identity>> {
+        let known = self
+            .known
+            .read()
+            .map_err(|_| io::Error::other("credential registry unavailable"))?;
+        Ok(known.previous.iter().copied().collect())
+    }
+    pub(crate) fn remember(&self, ids: Vec<Identity>) -> io::Result<()> {
+        self.known
+            .write()
+            .map_err(|_| io::Error::other("credential registry unavailable"))?
+            .previous
+            .extend(ids);
         Ok(())
     }
     pub fn refuses(&self, m: &fs::Metadata) -> io::Result<bool> {

@@ -76,11 +76,7 @@ fn edit_file(root: &Project, file: &str, edits: &[Edit]) -> Result<bool, String>
     Ok(true)
 }
 
-pub(super) async fn run(
-    State(s): State<Server>,
-    Path(project): Path<String>,
-    Json(body): Json<Value>,
-) -> Reply {
+pub(super) fn execute(root: Project, body: Value) -> Result<Value, Failure> {
     let files = body["files"]
         .as_array()
         .ok_or_else(|| bad("Replace request has no files"))?;
@@ -113,28 +109,23 @@ pub(super) async fn run(
             Ok((file, edits))
         })
         .collect::<Result<Vec<_>, Failure>>()?;
-    in_project(s, project, String::new(), move |root, _| {
-        let root = root.confined();
-        let mut replaced = 0;
-        let mut files = 0;
-        let mut skipped = Vec::new();
-        let mut failed = Vec::new();
-        for (file, edits) in input {
-            if edits.is_empty() {
-                continue;
-            }
-            match edit_file(&root, &file, &edits) {
-                Ok(true) => {
-                    replaced += edits.len();
-                    files += 1;
-                }
-                Ok(false) => skipped.push(json!({"file":file,"reason":"changed"})),
-                Err(reason) => failed.push(json!({"file":file,"reason":reason})),
-            }
+
+    let mut replaced = 0;
+    let mut files = 0;
+    let mut skipped = Vec::new();
+    let mut failed = Vec::new();
+    for (file, edits) in input {
+        if edits.is_empty() {
+            continue;
         }
-        Ok(Json(
-            json!({"replaced":replaced,"files":files,"skipped":skipped,"failed":failed}),
-        ))
-    })
-    .await
+        match edit_file(&root, &file, &edits) {
+            Ok(true) => {
+                replaced += edits.len();
+                files += 1;
+            }
+            Ok(false) => skipped.push(json!({"file":file,"reason":"changed"})),
+            Err(reason) => failed.push(json!({"file":file,"reason":reason})),
+        }
+    }
+    Ok(json!({"replaced":replaced,"files":files,"skipped":skipped,"failed":failed}))
 }

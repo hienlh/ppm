@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 let referenceIndex, referenceTree, referencePreview, referenceSheet, referenceMedia, referenceDocx;
 const searchOracle=new Map();
+const contentOracle=new Map();
 for (const [port,home,dbFile,sql] of [
   [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
   [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
@@ -100,6 +101,12 @@ for (const [port,home,dbFile,sql] of [
   if(port===8293)referenceTree=treeBytes;else assert.equal(treeBytes,referenceTree);
   console.log("PASS port",port,"recursive file tree ordering, sizes, UTC timestamps and ignored fields");
   writeFileSync(join(root,'replace.txt'),'\ufeff🌱ab\r\nsecond');
+  for (const query of ["q=ab&include=replace.txt", "q=ab&include=replace.txt&replace=OK", "q=(a)(b)&regex=true&include=replace.txt&replace=$2$1","q=NEVERmatches","q=ab&wholeWord=true&include=replace.txt"]) {
+    const result=await api(f+"search?"+query);
+    assert.equal(result[0],200);
+    if(port===8293)contentOracle.set(query,result);else assert.deepEqual(result,contentOracle.get(query));
+  }
+  console.log("PASS port",port,"content search Unicode columns, literal and regex replacements, include glob and whole words");
   const edits={files:[{file:'replace.txt',matches:[{line:1,column:2,text:'ab',replacement:'done'}]}]};
   assert.deepEqual(await api(f+"replace","POST",edits),[200,{replaced:1,files:1,skipped:[],failed:[]}]);
   await expect('read?path=replace.txt','GET',undefined,200,{content:'\ufeff🌱done\r\nsecond',encoding:'utf-8'});
@@ -250,6 +257,16 @@ for (const [port,home,dbFile,sql] of [
   assert.deepEqual(await api(f+"docx-html?path=sample.docx"),limitReply);
   assert.deepEqual(await api("/api/fs/docx-html?path="+encodeURIComponent(docx)),limitReply);
   console.log("PASS port",port,"Mammoth HTML, warnings and documented 50 MiB limit on both routes");
+  if(port===8291){
+    const large = join(root,"large.txt");
+    writeFileSync(large,"");
+    truncateSync(large,5*1024*1024+1);
+    assert.equal((await api(f+"read?path=large.txt"))[0],413);
+    assert.equal((await api(f+"compare?file1=large.txt&file2=replace.txt"))[0],413);
+    const result=await api(f+"replace","POST",{files:[{file:"large.txt",matches:[{line:1,column:0,text:"x",replacement:"y"}]}]});
+    assert.equal(result[1].failed[0].reason,"File too large (>5MB)");
+    unlinkSync(large);
+  }
   const workbook = join(root, "sample.xlsx");
   writeFileSync(workbook,readFileSync(join(import.meta.dir,"libreoffice.xlsx")));
   const sheet = await api(f+"xlsx-sheet?path=sample.xlsx");

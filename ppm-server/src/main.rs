@@ -27,6 +27,7 @@ pub struct Server {
 }
 #[tokio::main]
 async fn main() -> storage::Result<()> {
+    if std::env::args().nth(1).as_deref()==Some("__search__"){return files::search::host::main().await;}
     let home = storage::data_home()?;
     if std::env::args().nth(1).as_deref() == Some("import-snapshot") {
         let backups = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?)

@@ -1003,6 +1003,7 @@ dependencies = [
  "axum",
  "base64",
  "calamine",
+ "flate2",
  "futures-util",
  "icu_collator",
  "ignore",

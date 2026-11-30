@@ -14,7 +14,7 @@ tempfile = "3"
 base64 = "0.22"
 ignore = "0.4"
 ppm-walk = { path = "../ppm-walk" }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mime_guess = "2"
 icu_collator = "2"
@@ -24,3 +24,4 @@ sha2 = "0.10"
 percent-encoding = "2"
 regex = "1"
 calamine = { version = "0.39.0", features = ["dates"] }
+flate2 = "1"
