@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
-import {mkdirSync,readFileSync} from "node:fs";
+import {mkdirSync,readFileSync,writeFileSync,symlinkSync} from "node:fs";
 
 assert.equal(process.env.PPM_RS_HOME,"/scratch/rust");
 const token=execFileSync("ppm-server",["token"],{encoding:"utf8"}).trim();
 mkdirSync("/scratch/graph");
+writeFileSync("/scratch/graph/test.ts","const point = {alpha: 1};\nconst broken: string = 1;\npoint.\n");
+writeFileSync("/scratch/graph/tsconfig.json",'{"compilerOptions":{"strict":true}}');
+symlinkSync("/app/node_modules","/scratch/graph/node_modules");
 const base="http://127.0.0.1:8291";
 const created=await fetch(base+"/api/projects",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({name:"graph",path:"/scratch/graph"})});
 assert.equal(created.status,201);
@@ -61,4 +64,26 @@ try {
   await page.getByText("Git Graph: View Repository",{exact:true}).last().click({timeout:5000});
   await page.locator('iframe[title*="Git Graph"]').first().waitFor({timeout:10000});
   console.log("PASS browser command palette opens the Git Graph iframe");
+  await page.evaluate(()=>localStorage.setItem("ppm-settings",JSON.stringify({...JSON.parse(localStorage.getItem("ppm-settings")||"{}"),lspEnabled:true})));
+  const lspFrames = [];
+  page.on("websocket", ws => {
+    if (new URL(ws.url()).pathname !== "/ws/project/graph/lsp") return;
+    ws.on("framereceived", ({payload}) => lspFrames.push(JSON.parse(String(payload))));
+  });
+  await page.goto(base+"/project/graph/editor/test.ts");
+  const editor=page.locator(".monaco-editor:visible").first();
+  await editor.locator(".squiggly-error").first().waitFor({timeout:20000});
+  const closeTunnel = page.locator("div.fixed").filter({has:page.locator(":scope > .pr-8")}).getByRole("button",{name:"Close",exact:true});
+  if (await closeTunnel.isVisible()) await closeTunnel.click();
+  await editor.locator(".view-lines").click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Control+Space");
+  await editor.locator(".suggest-widget.visible").getByText("alpha",{exact:true}).first().waitFor({timeout:12000});
+  assert(lspFrames.some(f => f.method === "textDocument/publishDiagnostics" &&
+    f.params.diagnostics.some(d => d.code === 2322)), "TypeScript diagnostic from the project LSP socket");
+  assert(lspFrames.some(f => f.t === "response" &&
+    (f.result?.items ?? f.result)?.some?.(item => item.label === "alpha")), "member completion from the project LSP socket");
+  console.log("PASS Monaco displays a diagnostic and a TypeScript member completion");
 } finally {await browser.close();}

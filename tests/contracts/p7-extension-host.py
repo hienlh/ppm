@@ -1,5 +1,6 @@
 """Exercise the real worker over a fragmented stdio connection in the scratch namespace."""
 import json
+from pathlib import Path
 import struct
 import subprocess
 
@@ -29,6 +30,27 @@ with subprocess.Popen(["/tools/bun", "/app/scripts/extension-host/main.ts"],
         folder = "/app/packages/ext-git-graph"
         assert request(3, "ext:activate", [extension, folder + "/src/extension.ts", folder]) == {"ok": True}
         assert request(4, "ext:list-active", []) == [extension]
+        fixture = Path("/tmp/tree-extension")
+        fixture.mkdir()
+        entry = fixture / "extension.ts"
+        entry.write_text("""
+export function activate(context, vscode) {
+  const parent = {id: "root", label: "Projects", collapsibleState: 1};
+  const child = {id: "child", label: "Demo project"};
+  context.subscriptions.push(vscode.window.createTreeView("fixture.projects", {
+    treeDataProvider: {
+      getChildren: node => node === undefined ? [parent] : node === parent ? [child] : [],
+      getTreeItem: node => node,
+    },
+  }));
+}
+""")
+        assert request(5, "ext:activate", ["tree-fixture", str(entry), str(fixture)]) == {"ok": True}
+        roots = request(6, "ext:tree:expand", ["fixture.projects", None])["items"]
+        assert [item["id"] for item in roots] == ["root"]
+        children = request(7, "ext:tree:expand", ["fixture.projects", roots[0]["id"]])["items"]
+        assert [(item["id"], item["label"]) for item in children] == [("child", "Demo project")]
+        print("PASS extension tree expands a cached parent into its child")
         print("PASS bundled Git Graph activates in the extension worker")
         print("PASS real extension worker handles fragmented RPC and lists active extensions")
     finally:

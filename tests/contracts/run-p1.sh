@@ -20,7 +20,7 @@ trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXI
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/reference"
 git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages package.json | tar -x -C "$scratch/source"
 set --
-if [ "$suite" = p7-lsp ]; then set -- --ro-bind "$(command -v node)" /tools/node; fi
+if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- --ro-bind "$(command -v node)" /tools/node; fi
 if [ "$suite" = p5-recovery ]; then
     tracked="$repo/tests/e2e/fixtures/tracked-claude.sh"
     sdk="$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude"
