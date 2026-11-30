@@ -1,7 +1,7 @@
 // Each scratch server gets its own writable tree. All fixture paths and tokens stay in the namespace.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, writeFileSync, renameSync, utimesSync } from "node:fs";
+import { mkdtempSync, writeFileSync, renameSync, utimesSync, linkSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -136,6 +136,11 @@ for (const [port,home,dbFile,sql] of [
     try{await Promise.all(received);}finally{clearInterval(change);}
     console.log("PASS port",port,"two global WebSocket clients observe external nested file edits");
   } finally {for(const client of clients)client.close();}
+  writeFileSync(join(root,'shared-a.txt'),'before');
+  linkSync(join(root,'shared-a.txt'),join(root,'shared-b.txt'));
+  const hardRead=await api(f+'read?path=shared-a.txt');
+  const hardSave=await api(f+'write','PUT',{path:'shared-a.txt',content:'after'});
+  console.log('Editor hard links',port,'read',hardRead[0],'save',hardSave[0],'sibling contents',readFileSync(join(root,'shared-b.txt'),'utf8'));
   renameSync(root,root+'-moved');
   assert.deepEqual(await api(f+'read?path=missing'),[404,{ok:false,error:'File not found: missing'}]);
   assert.deepEqual(await api('/api/project/demo/git/repos'),[200,{ok:true,data:{root,rootIsRepo:false,repos:[]}}]);
