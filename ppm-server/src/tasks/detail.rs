@@ -30,7 +30,7 @@ pub(super) async fn read(State(s): State<Server>, Path(id): Path<String>) -> Rep
         let Some(task) = list::one(&tx, &chats, &id)? else {
             return missing(&tx, &id);
         };
-        let children = list::related(&tx, &chats, None, Some(&id))?;
+        let children = list::related(&tx, &chats, None, Some(&id), false)?;
         let states = link_states(&tx, &chats, &task)?;
         let pasted = tx
             .query_row(

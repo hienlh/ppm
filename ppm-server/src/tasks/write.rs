@@ -27,7 +27,7 @@ fn decision(d: &Value) -> R<Option<Value>> {
     ))
 }
 
-fn apply(
+pub(super) fn apply(
     db: &Connection,
     key: &str,
     id: &str,
@@ -47,6 +47,7 @@ fn apply(
         }
         changes.push(json!({"field":k,"before":before,"after":v}));
         let column = match k.as_str() {
+            "deletedAt" => "deleted_at",
             "title" => "title",
             "type" => "type",
             "urgency" => "urgency",

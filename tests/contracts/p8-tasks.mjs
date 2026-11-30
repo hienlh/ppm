@@ -162,6 +162,23 @@ for (const [port,home,file,query] of [
     const foreign=await call("tasks/facade",{revision:3,workingSessionId:assigned.sessionId},"PATCH");
     assert.equal(foreign[1].error,"The working session must be a chat of the task's own project");
     console.log("PASS task handoff, stored chat title, stale retry and cross-project rejection",port);
+    const child=siblings[0][1].data.task;
+    const childPath="tasks/"+child.id;
+    const recorded=(await call(childPath+"/history"))[1].data;
+    assert.equal(recorded.length,1);
+    assert.equal(recorded[0].undoable,false);
+    assert.equal((await call("tasks/history/"+recorded[0].id+"/undo",{}))[0],403);
+    assert.deepEqual((await call(childPath+"/history?filter=ai"))[1].data,[]);
+    db.query("UPDATE task_history SET actor_kind='chat',actor_session_id=?,actor_label='fixture' WHERE id=?").run(assigned.sessionId,recorded[0].id);
+    const ai=(await call(childPath+"/history?filter=ai"))[1].data[0];
+    assert.equal(ai.undoable,true);
+    assert.equal(ai.actor.sessionId,assigned.sessionId);
+    const undone=await call("tasks/history/"+ai.id+"/undo",{});
+    assert.equal(undone[0],200,JSON.stringify(undone));
+    assert(undone[1].data.task.deletedAt>0);
+    assert.equal((await call(childPath))[0],404);
+    assert.equal((await call("tasks/history/"+ai.id+"/undo",{}))[0],403);
+    console.log("PASS filtered history and single-use undo of a synthetic AI task creation",port);
     db.close();
     console.log("PASS project task settings and due, snoozed and resurfaced counts",port);
 }

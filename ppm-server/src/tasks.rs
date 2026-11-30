@@ -1,5 +1,6 @@
 mod config;
 mod detail;
+mod history;
 mod input;
 mod lifecycle;
 mod list;
@@ -31,6 +32,11 @@ pub fn routes() -> Router<Server> {
             axum::routing::post(write::start_chat),
         )
         .route("/api/tasks/link-states", get(detail::links))
+        .route("/api/tasks/{id}/history", get(history::read))
+        .route(
+            "/api/tasks/history/{id}/undo",
+            axum::routing::post(history::undo),
+        )
         .route("/api/tasks/projects", get(projects))
         .route(
             "/api/tasks/projects/{name}/settings",

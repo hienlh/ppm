@@ -13,7 +13,7 @@ WITH matched AS (
     JOIN task_projects tp ON tp.project_key=t.project_key AND tp.enabled=1
     LEFT JOIN task_statuses st ON t.status_id=st.id
     LEFT JOIN task_members m ON m.id=t.waiting_on_member_id AND m.project_key=t.project_key AND m.id<>'me'
-    WHERE (:parent IS NULL OR t.parent_id=:parent) AND (:id IS NULL OR t.id=:id) AND t.deleted_at IS NULL AND (:project='all' OR p.name=:project)
+    WHERE (:parent IS NULL OR t.parent_id=:parent) AND (:id IS NULL OR t.id=:id) AND (:deleted OR t.deleted_at IS NULL) AND (:project='all' OR p.name=:project)
       AND (:closed OR coalesce(st.base_group,'')<>'closed')
       AND (:groups='[]' OR st.base_group IN (SELECT value FROM json_each(:groups)))
       AND (:types='[]' OR t.type IN (SELECT value FROM json_each(:types)))

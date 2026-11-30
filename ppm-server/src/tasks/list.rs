@@ -26,7 +26,7 @@ pub(super) async fn list(
         let closed=param("closed")=="1" || groups.iter().any(|g|g=="closed");
         let mut stmt=db.prepare(include_str!("list.sql"))?;
         let rows=stmt.query_map(named_params!{
-            ":today":jiff::Zoned::now().date().to_string(),":parent":Option::<String>::None,":id":Option::<String>::None,":project":scope,":closed":closed,
+            ":today":jiff::Zoned::now().date().to_string(),":deleted":false,":parent":Option::<String>::None,":id":Option::<String>::None,":project":scope,":closed":closed,
             ":groups":json!(groups).to_string(),":types":json!(csv("type")).to_string(),
             ":person":param("person"),":tag":param("tag"),":session":param("session").trim().chars().take(200).collect::<String>(),
             ":text":param("q").chars().take(200).collect::<String>().trim().to_lowercase(),":snoozed":param("snoozed")=="1"
@@ -103,7 +103,7 @@ pub(super) fn one(
     chats: &crate::chat::socket::Chats,
     id: &str,
 ) -> Result<Option<Value>, api::Failure> {
-    Ok(related(db, chats, Some(id), None)?.pop())
+    Ok(related(db, chats, Some(id), None, false)?.pop())
 }
 
 pub(super) fn related(
@@ -111,10 +111,11 @@ pub(super) fn related(
     chats: &crate::chat::socket::Chats,
     id: Option<&str>,
     parent: Option<&str>,
+    deleted: bool,
 ) -> Result<Vec<Value>, api::Failure> {
     let mut stmt = db.prepare(include_str!("list.sql"))?;
     let rows=stmt.query_map(named_params!{
-        ":today":jiff::Zoned::now().date().to_string(),":project":"all",":id":id,":parent":parent,":closed":true,
+        ":today":jiff::Zoned::now().date().to_string(),":project":"all",":id":id,":deleted":deleted,":parent":parent,":closed":true,
         ":groups":"[]",":types":"[]",":person":"",":tag":"",":session":"",":text":"",":snoozed":true
     },|r|r.get::<_,String>(0))?;
     let mut tasks = Vec::new();
