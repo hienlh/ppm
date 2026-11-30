@@ -4,6 +4,7 @@ mod api;
 mod files;
 mod metrics;
 mod git_repos;
+mod git;
 mod import;
 mod storage;
 mod protected;
@@ -79,6 +80,7 @@ async fn main() -> storage::Result<()> {
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(files::routes())
+        .merge(git::routes())
         .merge(metrics::routes())
         .route("/api/project/{name}/shell/run",axum::routing::post(terminal::run::run))
         .route("/api/auth/check", get(|| async { api::ok(json!(true)) }))
