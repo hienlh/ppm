@@ -47,6 +47,7 @@ for (const [port, home, file, sql] of [
     });
     assert(frames.some(f=>f.type==="message_accepted"&&f.clientMessageId===clientMessageId));
     assert(frames.some(f=>f.type==="turn_started"&&f.clientMessageId===clientMessageId));
+    assert(frames.some(f=>f.type==="mcp_status" && Array.isArray(f.needsAuth)));
     const text=frames.filter(f=>f.type==="text").map(f=>f.content).join("");
     if(cancel)assert(!text.includes("eight, done."),"turn kept streaming after cancellation");
     else assert.equal(text,"Reply to: "+content);

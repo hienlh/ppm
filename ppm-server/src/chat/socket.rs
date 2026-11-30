@@ -168,7 +168,13 @@ impl Turn {
                     Some("message")=>self.emit(json!({"type":"error","message":"Another turn is running"})),_=>{}
                 }},
                 frame=conn.receive()=>{let f=frame?;match f["type"].as_str(){
-                    Some("system") if f["subtype"]=="init" && !self.started=>{
+                    Some("system") if f["subtype"]=="init"=>{
+                        let needs_auth:Vec<_>=f["mcp_servers"].as_array().into_iter().flatten()
+                            .filter(|entry|entry["status"]=="needs-auth")
+                            .filter_map(|entry|entry["name"].as_str()).collect();
+                        self.emit(json!({"type":"mcp_status","needsAuth":needs_auth}));
+                        if self.started {continue;}
+
                         let id=self.id.clone();
                         api::db(self.server.clone(),move|db|{
                             db.execute("INSERT OR IGNORE INTO claude_started_sessions(id) VALUES (?)",[id])?;
