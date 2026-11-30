@@ -1,3 +1,4 @@
+mod teams;
 mod journal;
 mod extensions;
 mod lsp;
@@ -125,6 +126,7 @@ async fn main() -> storage::Result<()> {
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(journal::routes())
+        .merge(teams::routes())
         .merge(lsp::catalog::routes())
         .merge(lsp::install::routes())
         .merge(extensions::catalog::routes())

@@ -2,7 +2,7 @@ mod download;
 mod docx;
 mod filters;
 pub(crate) mod index;
-mod project;
+pub(crate) mod project;
 pub(crate) mod preview;
 mod replace;
 pub(crate) mod search;
