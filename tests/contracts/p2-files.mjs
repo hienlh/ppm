@@ -1,7 +1,7 @@
 // Each scratch server gets its own writable tree. All fixture paths and tokens stay in the namespace.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -32,6 +32,14 @@ for (const [port,home,dbFile,sql] of [
   writeFileSync(join(root,'nested/blob.bin'),Buffer.from([0,1,2]));
   await expect('list?path=nested','GET',undefined,200,[{name:'blob.bin',type:'file',isIgnored:true},{name:'renamed.txt',type:'file',isIgnored:false}]);
   await expect('read?path=nested/blob.bin','GET',undefined,200,{content:'AAEC',encoding:'base64'});
+  const form=new FormData();
+  form.append('files',new Blob(['upload contents']), 'résumé.txt');
+  form.append('targetDir','drop');
+  const upload=await fetch(base+f+'upload',{method:'POST',headers:{Authorization:'Bearer '+token},body:form});
+  assert.equal(upload.status,201);
+  assert.deepEqual((await upload.json()).data.uploaded,[{name:'résumé.txt',path:'drop/résumé.txt',size:15}]);
+  await expect('read?path=drop/résumé.txt','GET',undefined,200,{content:'upload contents',encoding:'utf-8'});
+  console.log('PASS port',port,'multipart Unicode filename and targetDir after file');
   const partial=await fetch(base+f+'raw?path='+renamed,{headers:{...headers,Range:'bytes=0-2'}});
   assert.equal(partial.status,206);
   assert.equal(await partial.text(),'Xin');
@@ -39,6 +47,10 @@ for (const [port,home,dbFile,sql] of [
   assert.deepEqual([missing,err],[404,{ok:false,error:'File not found: missing'}]);
   assert.equal((await api(f+'read?path=.git/config'))[0],403);
   console.log('PASS port',port,'nested create, Unicode edit, rename, ignored listing, binary read, byte range, missing and denied paths');
+  renameSync(root,root+'-moved');
+  assert.deepEqual(await api(f+'read?path=missing'),[404,{ok:false,error:'File not found: missing'}]);
+  assert.deepEqual(await api('/api/project/demo/git/repos'),[200,{ok:true,data:{root,rootIsRepo:false,repos:[]}}]);
+  console.log('PASS port',port,'registered directory absent: files/read 404, git/repos 200 with empty repos');
   const abort=new AbortController();
   const stream=await fetch(base+'/api/system/resources/stream?token='+token,{signal:abort.signal});
   assert.equal(stream.status,200);

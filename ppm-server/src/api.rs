@@ -229,9 +229,11 @@ pub(crate) fn project_path(c: &rusqlite::Connection, name: &str) -> std::result:
 pub async fn repos(State(s): State<Server>, Path(name): Path<String>) -> Reply {
     db(s, move |c| {
         let path = project_path(c, &name)?;
-        let root = std::path::Path::new(&path)
-            .canonicalize()
-            .map_err(|e| bad(e.to_string()))?;
+        let root = match std::fs::canonicalize(&path) {
+            Ok(root) => root,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok(ok(json!({"root":path,"rootIsRepo":false,"repos":[]}))),
+            Err(e)=>return Err(bad(e.to_string())),
+        };
         if root.components().any(|p| p.as_os_str() == ".ppm") {
             return Err(Failure(StatusCode::FORBIDDEN, "Private directory".into()));
         }

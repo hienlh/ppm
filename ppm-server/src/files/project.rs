@@ -4,7 +4,7 @@ use rustix::fs::{self, Mode, OFlags, ResolveFlags};
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::fd::AsRawFd,
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
@@ -170,7 +170,7 @@ impl Project {
             other => other.map_err(|e| io_error(e.into(), name)),
         }
     }
-    pub fn write(&self, name: &str, content: &[u8]) -> Result<()> {
+    pub fn write(&self, name: &str, mut content: impl Read) -> Result<()> {
         let (parent, leaf) = self.parent(name, true)?;
         let existing = match opened(&parent, Path::new(&leaf), OFlags::WRONLY, name) {
             Ok(f) => {
@@ -185,7 +185,7 @@ impl Project {
         };
         let dir = descriptor_path(&parent);
         let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| io_error(e, name))?;
-        tmp.write_all(content).map_err(|e| io_error(e, name))?;
+        io::copy(&mut content, &mut tmp).map_err(|e| io_error(e, name))?;
         if let Some(mode) = existing {
             tmp.as_file()
                 .set_permissions(mode)

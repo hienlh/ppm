@@ -1,4 +1,5 @@
 mod project;
+mod upload;
 use crate::{
     api::{self, bad, Failure, Reply},
     Server,
@@ -23,6 +24,12 @@ type Params = HashMap<String, String>;
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route(
+            "/api/project/{name}/files/upload",
+            post(upload::receive).layer(axum::extract::DefaultBodyLimit::max(
+                20 * 50 * 1024 * 1024 + 1024 * 1024,
+            )),
+        )
         .route("/api/project/{name}/files/raw", get(raw))
         .route("/api/project/{name}/files/read", get(read))
         .route("/api/project/{name}/files/write", put(write))
