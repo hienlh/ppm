@@ -1,0 +1,10 @@
+[package]
+name = "ppm-walk"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ignore = "0.4"
+regex = "1"
+flate2 = "1"
+serde_json = "1"
