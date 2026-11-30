@@ -28,7 +28,7 @@ export function orgSessionToolDefinitions() {
           department: { type: "string", description: "For `dept`: the department's name." },
           text: {
             type: "string",
-            description: "The lines to add, one rule per line (with `mode: \"replace\"`, the whole new text of the layer). At most 8 KB; a layer holds 4 KB.",
+            description: "The lines to add, one rule per line (with `mode: \"replace\"`, the whole new text of the layer). At most 16 KB; the project layer holds 16 KB, every other layer 4 KB.",
           },
           reason: { type: "string", description: `One sentence on why the rule is needed (at most ${ORG_PROPOSE_REASON_MAX} characters). Shown to the user.` },
           mode: {

@@ -82,7 +82,7 @@ const KINDS: readonly string[] = ORG_PROPOSE_SCOPES;
 function parseText(args: ProposeArgs): { text: string; reason: string; mode: "append" | "replace" } {
   if (typeof args.text !== "string" || !args.text.trim()) throw new ProposeRefusal("`text` is required: the lines to add, one rule per line.");
   if (Buffer.byteLength(args.text) > ORG_PROPOSE_TEXT_MAX_BYTES) {
-    throw new ProposeRefusal(`\`text\` is over ${ORG_PROPOSE_TEXT_MAX_BYTES / 1024} KB; a layer of rules holds at most 4 KB, so send fewer, shorter lines.`);
+    throw new ProposeRefusal(`\`text\` is over ${ORG_PROPOSE_TEXT_MAX_BYTES / 1024} KB; a layer of rules holds at most 4 KB (the project layer 16 KB), so send fewer, shorter lines.`);
   }
   const reason = typeof args.reason === "string" ? args.reason.replace(/\s+/g, " ").trim() : "";
   if (!reason) throw new ProposeRefusal("`reason` is required: one sentence on why the rule is needed. The user reads it.");

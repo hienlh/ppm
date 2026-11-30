@@ -1,13 +1,13 @@
 /**
- * The size limits of the layered rules: a layer holds at most 4 KB and what one chat receives,
- * merged, at most 16 KB. A save that would break either is refused with the reason, before
+ * The size limits of the layered rules: a layer holds at most 4 KB (the project layer 16 KB) and
+ * what one chat receives, merged, at most 32 KB. A save that would break either is refused with the reason, before
  * anything is written.
  *
  * Text already past a limit (rules imported from the old manager files, which allowed 16 KB) is
  * never refused for being there: a save is refused only when it makes a layer or a chat's total
  * larger than the limit. Shrinking an oversize layer step by step is always allowed.
  */
-import { ORG_RULES_LAYER_MAX_BYTES, ORG_RULES_MERGED_MAX_BYTES, type OrgRuleScope } from "../../shared/org-rules.ts";
+import { ORG_RULES_MERGED_MAX_BYTES, orgRulesLayerMaxBytes, type OrgRuleScope } from "../../shared/org-rules.ts";
 import { chatLabel, composeFor, storedRulesLookup, type RulesLookup } from "./org-rules-compose.ts";
 import { childOf, layerScopes, listOrgChats, subjectOf, type OrgRulesEnv } from "./org-rules-layers.ts";
 import { scopeKey } from "./org-rules-store.ts";
@@ -21,9 +21,10 @@ export function checkOrgRulesLimits(env: OrgRulesEnv, scope: OrgRuleScope, text:
   const bytes = Buffer.byteLength(text);
   const before = current(scope);
   const beforeBytes = Buffer.byteLength(before?.accepted ?? before?.approved ?? "");
-  if (bytes > ORG_RULES_LAYER_MAX_BYTES && bytes > beforeBytes) {
+  const max = orgRulesLayerMaxBytes(scope.kind);
+  if (bytes > max && bytes > beforeBytes) {
     throw new OrgRulesLimitError(
-      `A layer of rules holds at most ${kb(ORG_RULES_LAYER_MAX_BYTES)}; this one is ${kb(bytes)}. Shorten it.`,
+      `${scope.kind === "project" ? "The project layer of rules" : "A layer of rules"} holds at most ${kb(max)}; this one is ${kb(bytes)}. Shorten it.`,
     );
   }
   const key = scopeKey(scope);

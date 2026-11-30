@@ -28,7 +28,7 @@ export type OrgProposeScope = (typeof ORG_PROPOSE_SCOPES)[number];
 
 /** The longest reason an AI gives with a rules proposal; it is shown on the user's card. */
 export const ORG_PROPOSE_REASON_MAX = 400;
-/** The longest rules text one proposal carries, in UTF-8 bytes: a layer holds at most 4 KB. */
-export const ORG_PROPOSE_TEXT_MAX_BYTES = 8 * 1024;
+/** The longest rules text one proposal carries, in UTF-8 bytes: the project layer holds at most 16 KB, any other 4 KB. */
+export const ORG_PROPOSE_TEXT_MAX_BYTES = 16 * 1024;
 /** The longest first rules text a new agent may be created with. */
 export const ORG_ROLE_RULES_MAX_BYTES = 4 * 1024;

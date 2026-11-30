@@ -377,9 +377,10 @@ copy that does not match throws; the transaction takes it back and the database 
 `project/*` row that already exists is kept with a warning, not overwritten. The old columns are
 never written by the migration and are not removed.
 
-**Limits.** A layer holds 4 KB; what one chat receives, merged, holds 16 KB, counting the child chat
-an agent would have. Text already over a limit (manager files allowed 16 KB) is refused only when a
-save makes it bigger. An AI addition past the merged limit is held with reason `over_org_limit`
+**Limits.** A layer holds 4 KB, except the project layer, which holds 16 KB like the manager file it
+also is (`orgRulesLayerMaxBytes`). What one chat receives, merged, holds 32 KB: a full project layer
+plus four full 4 KB layers. The check counts the child chat an agent would have too. Text already
+over a limit is refused only when a save makes it bigger. An AI addition past the merged limit is held with reason `over_org_limit`
 and keeps its diff.
 
 **Shared context.** The merged text reaches a chat as the `org` part of `<ppm-shared-context>`
