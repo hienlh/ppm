@@ -12,7 +12,7 @@ for port in 8303 8305; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p8-memory|p8-group|p8-tasks|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
+case "$suite" in p8-card-files|p8-memory|p8-group|p8-tasks|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
 test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)

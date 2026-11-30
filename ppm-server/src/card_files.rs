@@ -1,0 +1,192 @@
+use crate::Server;
+use axum::{
+    extract::{Path, Query, Request, State},
+    http::{HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::Read,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::PathBuf,
+};
+
+pub fn routes() -> Router<Server> {
+    Router::new().route("/api/card-files/{id}", get(bytes))
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    id: String,
+    name: String,
+    mime: String,
+    kind: String,
+}
+
+fn regular(path: PathBuf) -> Option<File> {
+    let f = File::options()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .ok()?;
+    f.metadata().ok()?.is_file().then_some(f)
+}
+
+fn disposition(name: &str, attachment: bool) -> String {
+    let ascii: String = name
+        .encode_utf16()
+        .map(|c| match c {
+            32..=126 if c != 34 && c != 92 => c as u8 as char,
+            _ => '_',
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!(
+        "{}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}",
+        if attachment { "attachment" } else { "inline" }
+    )
+}
+
+async fn bytes(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    mut req: Request,
+) -> Response {
+    let missing = || (StatusCode::NOT_FOUND, "Not found").into_response();
+    if !valid_id(&id) {
+        return missing();
+    }
+    let dir = s.home.join("card-files");
+    let smooth = q.get("variant").is_some_and(|v| v == "smooth");
+    let data = tokio::task::spawn_blocking(move || {
+        let meta: Metadata =
+            serde_json::from_reader(regular(dir.join(format!("{id}.json")))?.take(1024 * 1024))
+                .ok()?;
+        if meta.id != id {
+            return None;
+        }
+        let original = regular(dir.join(format!("{id}.bin")))?;
+        let file = if smooth {
+            if meta.kind != "video" {
+                return None;
+            }
+            regular(dir.join(format!("{id}.smooth.mp4")))?
+        } else {
+            original
+        };
+        Some((meta, file))
+    })
+    .await;
+    let Ok(Some((meta, file))) = data else {
+        return missing();
+    };
+    let allowed = matches!(
+        meta.mime.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "video/mp4"
+            | "video/webm"
+            | "video/quicktime"
+            | "application/pdf"
+    );
+    let mime = if smooth {
+        "video/mp4"
+    } else if allowed {
+        &meta.mime
+    } else {
+        "application/octet-stream"
+    };
+    let name = if smooth {
+        format!(
+            "{} (smooth).mp4",
+            meta.name
+                .rsplit_once('.')
+                .filter(|(_, ext)| !ext.is_empty())
+                .map_or(meta.name.as_str(), |(base, _)| base)
+        )
+    } else {
+        meta.name
+    };
+    let cd = disposition(
+        &name,
+        !smooth && (!allowed || q.get("download").is_some_and(|v| v == "1")),
+    );
+    let mut service = tower_http::services::ServeFile::new_with_mime(
+        format!("/proc/self/fd/{}", file.as_raw_fd()),
+        &mime.parse().unwrap(),
+    );
+    if let Some(range) = req.headers().get("range") {
+        let spec = range
+            .to_str()
+            .ok()
+            .and_then(|v| v.trim().strip_prefix("bytes="))
+            .and_then(|v| v.split_once('-'));
+        match spec {
+            Some((a, b))
+                if (!a.is_empty() || !b.is_empty())
+                    && a.bytes().chain(b.bytes()).all(|v| v.is_ascii_digit()) =>
+            {
+                let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let number = |s: &str| s.parse::<u64>().unwrap_or(u64::MAX);
+                let start = if a.is_empty() {
+                    size.saturating_sub(number(b))
+                } else {
+                    number(a)
+                };
+                let end = if a.is_empty() || b.is_empty() {
+                    size.saturating_sub(1)
+                } else {
+                    number(b).min(size.saturating_sub(1))
+                };
+                let value = if start >= size || start > end {
+                    format!("bytes={size}-")
+                } else {
+                    format!("bytes={start}-{end}")
+                };
+                req.headers_mut().insert("range", value.parse().unwrap());
+            }
+            _ => {
+                req.headers_mut().remove("range");
+            }
+        }
+    }
+    let Ok(response) = service.try_call(req).await else {
+        return missing();
+    };
+    let mut response = response.into_response();
+    for (key, value) in [
+        ("content-disposition", cd.as_str()),
+        ("cache-control", "private, max-age=3600"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("content-security-policy", "default-src 'none'; sandbox"),
+    ] {
+        response
+            .headers_mut()
+            .insert(key, HeaderValue::from_str(value).unwrap());
+    }
+    response
+}

@@ -9,6 +9,7 @@ mod codex;
 mod chat;
 mod claude;
 mod accounts;
+mod card_files;
 mod bootstrap;
 mod terminal;
 mod api;
@@ -150,6 +151,7 @@ async fn run() -> storage::Result<()> {
         .merge(extensions::catalog::routes())
         .route("/api/extensions/contributions", get(extensions::http_contributions))
         .merge(accounts::routes())
+        .merge(card_files::routes())
         .merge(chat::prepare::routes())
         .merge(chat::bookmarks::routes())
         .merge(chat::sessions::routes())
