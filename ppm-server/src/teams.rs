@@ -1,3 +1,5 @@
+mod transcripts;
+pub(crate) use transcripts::OutboundCache;
 use crate::{
     api,
     files::project::{descriptor_path, Project},
@@ -15,6 +17,8 @@ use std::{fs, path::PathBuf};
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/teams", get(list))
+        .route("/api/teams/{name}/members/{member}/transcript",get(transcripts::read))
+        .route("/api/teams/{name}/activity",get(transcripts::activity))
         .route("/api/teams/{name}", get(detail).delete(remove))
 }
 fn valid(name: &str) -> bool {

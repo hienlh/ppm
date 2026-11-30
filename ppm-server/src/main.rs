@@ -23,6 +23,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    team_outbound:teams::OutboundCache,
     journal_schedule:tokio::sync::watch::Sender<()>,
     journal_runs: std::sync::Arc<tokio::sync::Mutex<()>>,
     headless:chat::headless::Reservations,
@@ -94,6 +95,7 @@ async fn main() -> storage::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
+        team_outbound:Default::default(),
         weak:weak.clone(),
         journal_schedule:tokio::sync::watch::channel(()).0,
         journal_runs:Default::default(),
