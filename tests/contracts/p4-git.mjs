@@ -166,12 +166,12 @@ for (const [port, home, file, sql] of [
   assert.equal((await action("worktree/remove",{path:repo}))[0],400);
   assert.deepEqual(await action("worktree/prune",{}),[200,{ok:true,data:{pruned:true}}]);
   console.log("PASS port",port,"add, remove and prune linked worktrees; preserve the main worktree");
-  writeFileSync(repo+"/fixture.bin",Buffer.alloc(5*1024*1024+1));
+  writeFileSync(repo+"/fixture.bin",Buffer.alloc(50*1024*1024+1));
   git("add","fixture.bin");git("commit","-qm","large blob");
   const large=await fetch("http://127.0.0.1:"+port+base+"file-blob?file=fixture.bin&repo="+encodeURIComponent(repo),{headers:{Authorization:"Bearer "+token}});
   assert.equal(large.status,port===8293?200:413);
-  if(port===8293)assert.equal((await large.arrayBuffer()).byteLength,5*1024*1024+1);
-  else assert.deepEqual(await large.json(),{ok:false,error:"File too large (>5MB)"});
+  if(port===8293)assert.equal((await large.arrayBuffer()).byteLength,50*1024*1024+1);
+  else assert.deepEqual(await large.json(),{ok:false,error:"File too large (>50MB)"});
   assert.equal((await request(base+"file-full-diff?file=fixture.bin&repo="+encodeURIComponent(repo)))[0],port===8293?200:413);
   console.log("PASS port",port,"full working-tree diff and documented Git blob size limit");
   console.log("PASS port",port,"ignored and renamed status plus detached worktree");

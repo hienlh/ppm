@@ -265,14 +265,18 @@ for (const [port,home,dbFile,sql] of [
   assert.deepEqual(await api(f+"docx-html?path=sample.docx"),limitReply);
   assert.deepEqual(await api("/api/fs/docx-html?path="+encodeURIComponent(docx)),limitReply);
   console.log("PASS port",port,"Mammoth HTML, warnings and documented 50 MiB limit on both routes");
+  const logFile=join(root,"review-large.log");
+  writeFileSync(logFile,"x".repeat(6*1024*1024));
+  assert.equal((await api(f+"read?path=review-large.log"))[0],200);
+  unlinkSync(logFile);
   if(port===8291){
     const large = join(root,"large.txt");
     writeFileSync(large,"");
-    truncateSync(large,5*1024*1024+1);
+    truncateSync(large,50*1024*1024+1);
     assert.equal((await api(f+"read?path=large.txt"))[0],413);
     assert.equal((await api(f+"compare?file1=large.txt&file2=replace.txt"))[0],413);
     const result=await api(f+"replace","POST",{files:[{file:"large.txt",matches:[{line:1,column:0,text:"x",replacement:"y"}]}]});
-    assert.equal(result[1].failed[0].reason,"File too large (>5MB)");
+    assert.equal(result[1].failed[0].reason,"File too large (>50MB)");
     unlinkSync(large);
   }
   const workbook = join(root, "sample.xlsx");

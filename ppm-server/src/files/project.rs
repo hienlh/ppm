@@ -174,7 +174,7 @@ impl Project {
     }
     pub fn bytes(&self, name: &str) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
-        const LIMIT: u64 = 5 * 1024 * 1024;
+        const LIMIT: u64 = 50 * 1024 * 1024;
         self.file(name)?
             .take(LIMIT + 1)
             .read_to_end(&mut buf)
@@ -182,7 +182,7 @@ impl Project {
         if buf.len() as u64 > LIMIT {
             return Err(Failure(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "File too large (>5MB)".into(),
+                "File too large (>50MB)".into(),
             ));
         }
         Ok(buf)

@@ -141,12 +141,12 @@ async fn compare(
             if path.is_absolute() {
                 let system = Project::system(&private, protected.clone())?;
                 let file = system.file(side)?;
-                let mut bytes = std::io::Read::take(file, 5 * 1024 * 1024 + 1);
+                let mut bytes = std::io::Read::take(file, 50 * 1024 * 1024 + 1);
                 let mut data = Vec::new();
                 std::io::Read::read_to_end(&mut bytes, &mut data)
                     .map_err(|e| bad(e.to_string()))?;
-                if data.len() > 5 * 1024 * 1024 {
-                    return Err(bad("File too large (>5MB)"));
+                if data.len() > 50 * 1024 * 1024 {
+                    return Err(Failure(StatusCode::PAYLOAD_TOO_LARGE, "File too large (>50MB)".into()));
                 }
                 Ok(json!(String::from_utf8_lossy(&data)))
             } else {

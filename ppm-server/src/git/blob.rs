@@ -2,7 +2,7 @@ use super::*;
 use axum::response::{IntoResponse, Response};
 use std::{path::Path as Directory, process::Stdio};
 use tokio::io::AsyncReadExt;
-const MAX: usize = 5 * 1024 * 1024;
+const MAX: usize = 50 * 1024 * 1024;
 
 pub(super) fn safe_rev(rev: &str) -> Result<&str, Failure> {
     if rev.starts_with('-')
@@ -18,7 +18,7 @@ pub(super) fn safe_rev(rev: &str) -> Result<&str, Failure> {
 fn cap() -> Failure {
     Failure(
         StatusCode::PAYLOAD_TOO_LARGE,
-        "File too large (>5MB)".into(),
+        "File too large (>50MB)".into(),
     )
 }
 fn internal(e: std::io::Error) -> Failure {
