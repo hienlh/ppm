@@ -106,6 +106,16 @@ impl Connection {
         Ok(response["response"].clone())
     }
 
+    pub async fn cancel(mut self) -> io::Result<()> {
+        if let Some(pid)=self.child.id().and_then(|n|rustix::process::Pid::from_raw(n as i32)) {
+            rustix::process::kill_process(pid,rustix::process::Signal::TERM)?;
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(3),self.child.wait()).await.is_err(){
+            self.child.kill().await?;
+        }
+        Ok(())
+    }
+
     pub async fn finish(mut self) -> io::Result<()> {
         drop(self.input);
         if self.child.wait().await?.success() {

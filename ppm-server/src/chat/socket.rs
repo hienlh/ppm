@@ -169,11 +169,14 @@ impl Turn {
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut pending = HashMap::new();
-        let mut cancelled=false;
+
         loop {
             tokio::select! {
                 input=rx.recv()=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
-                    Some("cancel")=>{cancelled=true;conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;}
+                    Some("cancel")=>{conn.cancel().await?;
+                        self.state.lock().unwrap()["pendingApproval"]=Value::Null;
+                        self.emit(json!({"type":"phase_changed","phase":"idle"}));
+                        return Ok(());}
                     Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if let Some((hook,input))=pending.remove(id){
                         let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
@@ -213,7 +216,7 @@ impl Turn {
                         Some("tool_result")=>self.emit(json!({"type":"tool_result","output":block["content"],"toolUseId":block["tool_use_id"]})),_=>{}
                     }},
                     Some("result")=>{
-                        if !cancelled && f["subtype"]!="success"{
+                        if f["subtype"]!="success"{
                             let subtype=f["subtype"].as_str().unwrap_or("error_during_execution");
                             let mut message=match subtype{
                                 "error_max_turns"=>"Agent reached maximum turn limit.".into(),

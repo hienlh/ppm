@@ -387,11 +387,6 @@
     "deferred": true
   },
   {
-    "route": "/api/project/{name}/chat/sessions/{id}/messages",
-    "phase": 5,
-    "deferred": true
-  },
-  {
     "route": "/api/project/{name}/chat/usage",
     "phase": 5,
     "deferred": true

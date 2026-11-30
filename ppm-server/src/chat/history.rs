@@ -1,0 +1,135 @@
+use crate::{api, Server};
+use axum::{
+    extract::{Path, Query, State},
+    routing::get,
+    Router,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+};
+
+pub fn routes() -> Router<Server> {
+    Router::new().route("/api/project/{name}/chat/sessions/{id}/messages", get(read))
+}
+fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Ok(Vec::new());
+    }
+    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".claude")))
+        .ok_or_else(|| api::bad("Claude config directory unavailable"))?;
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let slug: String = canonical
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let path = base.join("projects").join(slug).join(format!("{id}.jsonl"));
+    let file = match File::options()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(api::bad(e.to_string())),
+    };
+    let meta = file.metadata().map_err(|e| api::bad(e.to_string()))?;
+    if !meta.is_file()
+        || s.protected
+            .refuses(&meta)
+            .map_err(|e| api::bad(e.to_string()))?
+    {
+        return Err(api::Failure(
+            axum::http::StatusCode::FORBIDDEN,
+            "Protected file".into(),
+        ));
+    }
+    let limit = 50 * 1024 * 1024;
+    if meta.len() > limit {
+        return Err(api::Failure(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "Transcript exceeds 50 MiB".into(),
+        ));
+    }
+    let mut history = Vec::<Value>::new();
+    let mut turn = Value::Null;
+    let mut ordinal = 0;
+    for line in BufReader::new(file.take(meta.len())).lines() {
+        let line = line.map_err(|e| api::bad(e.to_string()))?;
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if record["sessionId"] != id || record["isSidechain"] == true || record["isMeta"] == true {
+            continue;
+        }
+        let role = record["type"].as_str().unwrap_or("");
+        if !matches!(role, "user" | "assistant") {
+            continue;
+        }
+        let Some(uuid) = record["uuid"].as_str() else {
+            continue;
+        };
+        let blocks = &record["message"]["content"];
+        let mut content = String::new();
+        let mut events = vec![];
+        if let Some(text) = blocks.as_str() {
+            content.push_str(text);
+        }
+        for block in blocks.as_array().into_iter().flatten() {
+            match block["type"].as_str(){
+                Some("text")=>{if let Some(t)=block["text"].as_str(){content.push_str(t);events.push(json!({"type":"text","content":t}));}},
+                Some("tool_use")=>events.push(json!({"type":"tool_use","tool":block["name"],"toolUseId":block["id"],"input":block["input"]})),
+                Some("tool_result")=>if let Some(last)=history.last_mut().filter(|v|v["role"]=="assistant"){
+                    if let Some(list)=last["events"].as_array_mut(){list.push(json!({"type":"tool_result","toolUseId":block["tool_use_id"],"output":block["content"]}))}
+                },
+                _=>{}
+            }
+        }
+        if content.trim().is_empty() && events.is_empty() {
+            continue;
+        }
+        if role == "user" {
+            ordinal += 1;
+            turn = record
+                .get("promptId")
+                .filter(|v| v.is_string())
+                .cloned()
+                .unwrap_or_else(|| json!(format!("u:{uuid}")));
+        }
+        let mut m = json!({"id":uuid,"sdkUuid":uuid,"role":role,"content":content,"timestamp":record["timestamp"]});
+        if ordinal > 0 {
+            m["turnN"] = json!(ordinal);
+            m["turnId"] = turn.clone();
+        }
+        if role == "assistant" {
+            m["events"] = json!(events);
+        }
+        history.push(m)
+    }
+    Ok(history)
+}
+async fn read(
+    State(s): State<Server>,
+    Path((project, id)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> api::Reply {
+    api::db(s.clone(),move|db|{
+        let path=api::project_path(db,&project)?;
+        let all=transcript(&s,&path,&id)?;let total=all.len();
+        let index=|name:&str|q.get(name)?.parse::<f64>().ok().filter(|n|n.is_finite()).map(|n|n.max(0.0) as usize);
+        let (mut start,mut end)=(0,total);
+        if let Some(from)=index("from").filter(|n|*n<total||total==0){start=from.min(total);}
+        else if let Some(limit)=index("limit").filter(|n|*n>0){
+            end=index("before").unwrap_or(total).min(total);start=end.saturating_sub(limit);
+            if start>0{start=(start.saturating_sub(limit)..=start).rev().find(|n|all[*n]["role"]=="user").unwrap_or(start);}
+        }
+        Ok(api::ok(json!({"messages":all[start..end],"start":start,"total":total,"predecessorId":start.checked_sub(1).map(|n|&all[n]["id"]),"userOrdinalOffset":all[..start].iter().filter(|m|m["role"]=="user").count(),"versionMap":{}})))
+    }).await
+}

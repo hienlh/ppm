@@ -53,4 +53,15 @@ for (const [port, home, file, sql] of [
     else assert.equal(text,"Reply to: "+content);
     console.log("PASS port",port,cancel?"cancel a streaming turn":content);
   }
+  const historyUrl="/api/project/review/chat/sessions/"+id+"/messages?providerId=claude";
+  const [code,history]=await request(historyUrl);
+  assert.equal(code,200);
+  const users=history.data.messages.filter(m=>m.role==="user");
+  assert.deepEqual(users.map(m=>m.content),restarting?["fixture hello","slow fixture answer","fixture followup","fixture after restart"]:["fixture hello","slow fixture answer","fixture followup"]);
+  assert.deepEqual(users.map(m=>m.turnN),users.map((_,i)=>i+1));
+  const [,page]=await request(historyUrl+"&limit=1");
+  assert.equal(page.data.messages[0].id,users.at(-1).id);
+  assert.equal(page.data.messages.at(-1).content,"Reply to: "+users.at(-1).content);
+  assert.equal(page.data.total,history.data.messages.length);
+  console.log("PASS port",port,"transcript history retains user turns and paginates whole turns");
 }
