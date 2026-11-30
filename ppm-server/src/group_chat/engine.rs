@@ -80,9 +80,11 @@ pub(super) async fn start(s: Server, id: String, content: String) -> Result<(), 
     let _guard = runs.0.writes.lock().await;
     let key = id.clone();
     let text = content.clone();
-    let (cwd, roster, message) = api::db(s.clone(), move |db| {
+    let (cwd, roster, cap, message) = api::db(s.clone(), move |db| {
         let tx = db.transaction()?;
-        let cwd = launch_directory(&group(&tx, &key)?)?;
+        let record = group(&tx, &key)?;
+        let cwd = launch_directory(&record)?;
+        let cap = record["maxTurns"].as_u64().unwrap_or(0) as usize;
         let roster = members(&tx, &key)?;
         if roster.is_empty() {
             return Err(api::bad("group has no members"));
@@ -90,7 +92,7 @@ pub(super) async fn start(s: Server, id: String, content: String) -> Result<(), 
         let message = append(&tx, &key, "user", &text, None)?;
         tx.execute("UPDATE chat_groups SET status='active' WHERE id=?", [key])?;
         tx.commit()?;
-        Ok((cwd, roster, message))
+        Ok((cwd, roster, cap, message))
     })
     .await?;
     let (stop, rx) = watch::channel(false);
@@ -117,7 +119,7 @@ pub(super) async fn start(s: Server, id: String, content: String) -> Result<(), 
             let mut text = content;
             let mut stop = rx;
             loop {
-                let reply = turn(&s, &id, &cwd, &roster, &text);
+                let reply = turn(&s, &id, &cwd, &roster, &text, cap);
                 let result = tokio::select! {
                     result=reply=>result,
                     _=stop.changed()=>Ok(json!({"type":"group_done","reason":"stopped","turns":0,"costUsd":0})),
@@ -183,16 +185,49 @@ async fn turn(
     cwd: &Path,
     roster: &[Value],
     text: &str,
+    cap: usize,
 ) -> Result<Value, api::Failure> {
     let leader = roster
         .iter()
         .find(|m| m["role"] == "leader")
         .ok_or_else(|| api::bad("group has no leader"))?;
-    let speaker = text
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '@'))
-        .filter_map(|word| word.strip_prefix('@'))
-        .find_map(|name| roster.iter().find(|m| m["name"] == name))
-        .unwrap_or(leader);
+    static MENTION: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"@([\p{L}\p{N}_]+)").unwrap());
+    let mut speakers = Vec::new();
+    for capture in MENTION.captures_iter(text) {
+        if let Some(member) = roster.iter().find(|m| m["name"] == capture[1]) {
+            if !speakers.contains(&member) {
+                speakers.push(member);
+            }
+        }
+    }
+    if speakers.is_empty() {
+        speakers.push(leader);
+    }
+    speakers.truncate(cap);
+    let turns = speakers.len();
+    let costs = futures_util::future::try_join_all(
+        speakers
+            .into_iter()
+            .map(|speaker| member_reply(s, id, cwd, speaker)),
+    )
+    .await?;
+    let reason = if turns == cap {
+        "cap_reached"
+    } else {
+        "no_more_mentions"
+    };
+    Ok(
+        json!({"type":"group_done","reason":reason,"turns":turns,"costUsd":costs.iter().sum::<f64>()}),
+    )
+}
+
+async fn member_reply(
+    s: &Server,
+    id: &str,
+    cwd: &Path,
+    speaker: &Value,
+) -> Result<f64, api::Failure> {
     let member = speaker["id"].as_str().unwrap_or_default().to_owned();
     let key = id.to_owned();
     let (session,resume,context)=api::db(s.clone(),move|db|{
@@ -235,7 +270,7 @@ async fn turn(
     .await?;
     s.group_runs
         .emit(id, json!({"type":"group_message","message":frame}));
-    Ok(json!({"type":"group_done","reason":"no_more_mentions","turns":1,"costUsd":cost}))
+    Ok(cost)
 }
 
 async fn provider(

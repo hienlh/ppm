@@ -107,6 +107,21 @@ for (const [port,home,file,query] of [
         assert.deepEqual(posts.map(p=>p.fromMember),["user","Lead"]);
         assert.ok(posts[1].data.full);
         assert.equal(events.at(-1).turns,1);
+        assert.equal(events.at(-1).reason,"cap_reached");
+        await call(path,"PATCH",{maxTurns:2});
+        ws.send(JSON.stringify({type:"message",content:"@Reader @Lead @Reader both reply"}));
+        const replies=[];
+        for (;;) {
+            const frame=await receive();
+            assert.notEqual(frame.type,"error",JSON.stringify(frame));
+            if(frame.type==="group_message" && frame.message.fromMember!=="user") replies.push(frame.message.fromMember);
+            if(frame.type==="group_done"){
+                assert.equal(frame.reason,"cap_reached");
+                assert.equal(frame.turns,2);
+                break;
+            }
+        }
+        assert.deepEqual(replies.sort(),["Lead","Reader"]);
         db.query("UPDATE chat_groups SET project_path=? WHERE id=?").run(projectPath,group.id);
     } finally {
         ws.close();
