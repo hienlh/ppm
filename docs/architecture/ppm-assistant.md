@@ -1766,9 +1766,12 @@ Telegram.
 | `create_session` with `role` | Makes a new chat an agent of the project, reporting to the Assistant (or the project's manager), with its first rules. Refused together with `manager` or `design`. | No: made at once, then a "Team changed" note showing the whole role |
 | `/team [project]` on Telegram | A read-only deck of the team: a list in chart order with paging and project chips, each member's name linking to its chat in PPM (over a public https address), and a card for each member with **Open in PPM**. | No |
 
-**Privacy.** `org_overview` follows the project's Telegram detail in every Assistant turn, not only
-in turns that came from Telegram, because the model's answer is what Telegram relays. A project
-whose detail is "title" shows names and states only. The `/team` deck uses the same setting: chat
+**Privacy.** `org_overview` follows the project's Telegram detail only when the turn's answer goes
+to Telegram (`liveAnswersOnTelegram`). Then a project whose detail is "title" shows names and states
+only. A turn whose answer stays in PPM sees every task and schedule. The answer goes to Telegram when
+the Assistant session is bound to a connected Telegram chat, because the bridge mirrors every answer
+of a bound session, a turn typed in PPM included. It also goes there when the turn came from
+Telegram (`turnOrigin`). When this cannot be read, the details stay hidden. The `/team` deck uses the same setting: chat
 titles, the current task and schedules stay hidden, while the role, state, superior, department and
 the number of rule lines show. Archived agents are left out of `/team`. Child chats appear as
 "+N chats" on their creator's row.

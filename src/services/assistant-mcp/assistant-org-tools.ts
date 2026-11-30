@@ -5,6 +5,10 @@ import { buildOrgView, liveOrgViewEnv } from "../org/org-view.ts";
 import { countMergedRuleLines } from "../org-rules/org-rules-entry.ts";
 import { teamRows, type TeamRow } from "../assistant-telegram/assistant-telegram-team-list.ts";
 import { teamDetail } from "../assistant-telegram/assistant-telegram-team-facts.ts";
+import { canSendTo } from "../assistant-telegram/assistant-telegram-access.ts";
+import { telegramChatsBoundTo } from "../assistant-hub/assistant-hub-db.ts";
+import { chatControl } from "../chat-control/chat-control.ts";
+import { createLogger } from "../logger.ts";
 import type { RouteRule } from "./assistant-route-rules.ts";
 import type { AssistantToolDefinition, FamilyHandlers } from "./assistant-tool-family.ts";
 import { clip, errorResult } from "./assistant-tool-output.ts";
@@ -14,11 +18,15 @@ import { clip, errorResult } from "./assistant-tool-output.ts";
  * state it is in, whom it reports to and its department. It reads PPM's own tables and calls no
  * route, so `ORG_ROUTES` is empty, and it only reads, so it never asks.
  *
- * What it says about a project follows that project's Telegram detail setting, because the
- * Assistant relays what it reads to the user's phone: a project set to "title" shows only an agent's
- * name, state and place in the chart — never a chat title, a task or a schedule — exactly as `/team`
- * does. The setting is applied in every turn, not only the ones that came from Telegram, since the
- * model's answer is what travels.
+ * What it says about a project follows that project's Telegram detail setting only when the
+ * answer is going to Telegram (`answersOnTelegram`): then a project set to "title" shows only an
+ * agent's name, state and place in the chart — never a chat title, a task or a schedule — exactly as
+ * `/team` does. A turn whose answer stays in PPM sees everything.
+ *
+ * Where the answer goes is not where the turn came from: the Telegram bridge mirrors every answer of
+ * the Assistant session it is bound to, a turn typed in PPM included. So the answer goes to Telegram
+ * when the session is bound to a connected Telegram chat, or when the turn itself came from Telegram.
+ * When that cannot be read, the details stay hidden.
  */
 export const ORG_ROUTES: readonly RouteRule[] = [];
 
@@ -33,12 +41,32 @@ export interface OrgOverviewDeps {
   /** "title" or "full": how much of a project's detail may reach a phone. */
   detail(projectPath: string): "title" | "full";
   ruleLines(sessionId: string): number;
+  /** Whether this Assistant session's answer reaches Telegram; true when that cannot be told. */
+  answersOnTelegram(sessionId: string | null): boolean;
+}
+
+const log = createLogger("assistant-org");
+
+/**
+ * Whether the answer of `sessionId`'s turn reaches a Telegram chat: the session is bound to one that
+ * is connected (the bridge mirrors every answer of a bound session), or the turn came from Telegram.
+ */
+export function liveAnswersOnTelegram(sessionId: string | null): boolean {
+  if (!sessionId) return true;
+  try {
+    if (telegramChatsBoundTo(sessionId).some(canSendTo)) return true;
+    return chatControl()?.liveState(sessionId)?.turnOrigin === "telegram";
+  } catch (e) {
+    log.warn(`org_overview: could not tell whether ${sessionId} answers on Telegram, so title projects stay hidden: ${(e as Error).message}`);
+    return true;
+  }
 }
 
 export const liveOrgOverviewDeps: OrgOverviewDeps = {
   view: async (project) => buildOrgView(await liveOrgViewEnv(), project ? { project } : undefined),
   detail: teamDetail,
   ruleLines: countMergedRuleLines,
+  answersOnTelegram: liveAnswersOnTelegram,
 };
 
 /** Text one line long, however the AI or the user wrote it. */
@@ -67,8 +95,8 @@ function rowLines(row: TeamRow, n: number, full: boolean, rules: number): string
   return lines;
 }
 
-/** The chart as text; `project` limits it to one registered project. */
-export async function orgOverview(args: Record<string, unknown>, deps: OrgOverviewDeps = liveOrgOverviewDeps): Promise<Json> {
+/** The chart as text; `project` limits it to one registered project. `sessionId` is the Assistant session asking. */
+export async function orgOverview(args: Record<string, unknown>, deps: OrgOverviewDeps = liveOrgOverviewDeps, sessionId: string | null = null): Promise<Json> {
   if (args.project !== undefined && (typeof args.project !== "string" || !args.project.trim())) return errorResult("`project` must be a registered project's name.");
   const project = typeof args.project === "string" ? args.project.trim() : undefined;
   const view = await deps.view(project);
@@ -78,8 +106,10 @@ export async function orgOverview(args: Record<string, unknown>, deps: OrgOvervi
   if (shown.length === 0) return textResult("The agent org chart has no agents yet: no project has a manager chat or an agent.");
 
   const out: string[] = [`Agent org chart. Root: PPM Assistant${view.assistant.sessionId ? ` (session ${view.assistant.sessionId})` : ""}.`];
+  // Asked once: what Telegram may see only matters when the answer goes there.
+  const onTelegram = deps.answersOnTelegram(sessionId);
   for (const p of shown) {
-    const full = deps.detail(p.path) === "full";
+    const full = !onTelegram || deps.detail(p.path) === "full";
     out.push("", `Project ${flat(p.name, TITLE_MAX)}${full ? "" : " (Telegram detail is \"title\": names and states only)"}`);
     const departments = p.departments.map((d) => flat(d.name, TITLE_MAX));
     if (departments.length > 0) out.push(`Departments: ${departments.join(", ")}`);
@@ -98,8 +128,10 @@ export const ORG_TOOL_DEFINITIONS: readonly AssistantToolDefinition[] = [
     description: "The agent org chart as text, per project in chart order: each agent's title, state (working, waiting for the "
       + "user, idle), session id, whom it reports to, its department, how many rule lines apply to it and how many chats it "
       + "started, and — for a project whose Telegram detail is \"full\" — its chat, current task and schedules. A project "
-      + "whose Telegram detail is \"title\" shows names and states only. Use the session ids with org_member_update (to "
-      + "change an agent, which asks the user on a card) and the chat tools. Only while the agent org chart is on. Asks nothing.",
+      + "whose Telegram detail is \"title\" shows names and states only while your answer goes to Telegram (this session is "
+      + "connected to a Telegram chat, or the user wrote from there); in PPM alone everything shows. Use the session ids with "
+      + "org_member_update (to change an agent; it applies at once and the user is told) and the chat tools. Only while the "
+      + "agent org chart is on. Asks nothing.",
     inputSchema: {
       type: "object",
       properties: { project: { type: "string", description: "Only this registered project, as projects_list gives it." } },
@@ -111,9 +143,9 @@ export const ORG_TOOL_DEFINITIONS: readonly AssistantToolDefinition[] = [
 ];
 
 export const ORG_TOOL_HANDLERS: FamilyHandlers = {
-  [ORG_OVERVIEW_TOOL]: async (_ctx, args) => {
+  [ORG_OVERVIEW_TOOL]: async (ctx, args) => {
     try {
-      return await orgOverview(args);
+      return await orgOverview(args, liveOrgOverviewDeps, ctx.sessionId);
     } catch (e) {
       return errorResult(`The tool failed: ${(e as Error).message}.`);
     }
