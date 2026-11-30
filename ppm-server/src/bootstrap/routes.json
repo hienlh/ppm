@@ -340,11 +340,6 @@
     }
   },
   {
-    "route": "/api/project/{name}/chat/sessions/{id}/bookmarks",
-    "phase": 5,
-    "deferred": true
-  },
-  {
     "route": "/api/tasks",
     "phase": 8,
     "deferred": true

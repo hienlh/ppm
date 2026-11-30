@@ -1,0 +1,47 @@
+// Run inside the disposable two-listener namespace with independent, empty data homes.
+import assert from "node:assert/strict";
+import { Database } from "bun:sqlite";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+
+const listeners = [
+  [8293, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8291, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+];
+const clients = listeners.map(([port, home, file, query]) => {
+  assert(home?.startsWith("/scratch/"), "run in the scratch namespace");
+  const db = new Database(join(home,file), {readonly:true});
+  const {token} = db.query(query).get();
+  db.close();
+  return async (path,method,body,login) => {
+    const r=await fetch('http://127.0.0.1:'+port+path,{method,headers:{'Content-Type':'application/json',...(login?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body)});
+    return [r.status,await r.json()];
+  };
+});
+const failures=[];
+async function compare(path,method='GET',body,login=true,normalize=v=>v) {
+  const [a,b]=await Promise.all(clients.map(c=>c(path,method,body,login)));
+  try {assert.deepEqual(normalize(b),normalize(a)); console.log('PASS',method,path);}
+  catch {failures.push(path);console.log('FAIL',method,path,'HTTP',a[0],b[0]);}
+}
+const dir=mkdtempSync(join(tmpdir(),"bookmarks-"));
+await compare("/api/projects","POST",{name:"fixture",path:dir});
+const base="/api/project/fixture/chat/sessions/session-one/bookmarks";
+const timestamps=value=>{
+  if(Array.isArray(value?.data)) for(const row of value.data) {
+    assert.match(row.createdAt,/^\d{4}-\d{2}-\d{2}T/);
+    delete row.createdAt;
+  }
+  return value;
+};
+const normalize=([status,body])=>[status,timestamps(body)];
+await compare(base);
+await compare(base+"/bad","PUT",{label:"invalid"});
+await compare(base+"/turn-0001","PUT",{label:" First ",turnN:2},true,normalize);
+await compare(base+"/u:turn-0002","PUT",{label:"Other"},true,normalize);
+await compare(base+"/turn-0001","PUT",{label:"Renamed"},true,normalize);
+await compare(base+"/turn-0001","DELETE",undefined,true,normalize);
+await compare(base+"/u:turn-0002","DELETE",undefined,true,normalize);
+assert.deepEqual(failures,[]);

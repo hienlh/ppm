@@ -1,3 +1,4 @@
+mod chat;
 mod claude;
 mod accounts;
 mod bootstrap;
@@ -90,6 +91,7 @@ async fn main() -> storage::Result<()> {
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(accounts::routes())
+        .merge(chat::bookmarks::routes())
         .merge(files::routes())
         .merge(git::routes())
         .merge(metrics::routes())
