@@ -11,7 +11,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn parse<'a>(text: &'a str, id: &str) -> (Value, &'a str) {
+pub(super) fn parse<'a>(text: &'a str, id: &str) -> (Value, &'a str) {
     let text = text.trim_start_matches('\u{feff}');
     let mut fields = serde_json::json!({});
     let mut body = text;
@@ -49,7 +49,7 @@ fn parse<'a>(text: &'a str, id: &str) -> (Value, &'a str) {
         .filter(|v| matches!(*v, "claude" | "codex" | "antigravity" | "ppm"))
         .unwrap_or("ppm");
     (
-        serde_json::json!({"name":name,"description":description,"type":ty,"source":source,"updated":fields["updated"].as_str().unwrap_or(""),"archived":fields["archived"]==true || fields["archived"]=="true"}),
+        serde_json::json!({"name":name,"description":description,"type":ty,"source":source,"created":fields["created"],"origin":fields["origin"],"origin_hash":fields["origin_hash"],"updated":fields["updated"].as_str().unwrap_or(""),"archived":fields["archived"]==true || fields["archived"]=="true"}),
         body.trim_end_matches(['\r', '\n']),
     )
 }

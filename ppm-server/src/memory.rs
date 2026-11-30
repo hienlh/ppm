@@ -1,13 +1,15 @@
 mod embedding;
 pub(crate) mod status;
 mod index;
+mod sync;
+mod redact;
 pub mod install;
 use crate::{api, chat::prepare, Server};
 use axum::{body::Bytes, extract::State, routing::put, Router};
 use serde_json::{json, Value};
 
 pub fn routes() -> Router<Server> {
-    Router::new().route("/api/memory/status",axum::routing::get(status::read)).route("/api/memory/settings", put(update))
+    Router::new().route("/api/memory/sync",axum::routing::post(sync::run)).route("/api/memory/status",axum::routing::get(status::read)).route("/api/memory/settings", put(update))
         .route("/api/memory/embedding/install", axum::routing::post(install::start).delete(install::remove))
         .route("/api/memory/embedding/test", axum::routing::post(embedding::test))
 }

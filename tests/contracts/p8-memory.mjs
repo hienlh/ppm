@@ -110,6 +110,35 @@ for (const [port, home, file, query] of [
         assert.equal(readFileSync("/scratch/memory-install-steps","utf8"),"packages\nwarm\n");
         assert.deepEqual(await remove(),[200,{ok:true,data:{state:"not-installed"}}]);
     }
+    const sync=()=>request("memory/sync","POST");
+    assert.deepEqual(await sync(),[409,{ok:false,error:"PPM memory is off"}]);
+    const project="/scratch/memory-project-"+port;
+    mkdirSync(project);
+    const registered=await request("projects","POST",{name:"mem-proj",path:project});
+    assert.equal(registered[0],201);
+    const native="/scratch/home/.claude/projects/"+project.replace(/[^a-z0-9]/gi,"-")+"/memory";
+    mkdirSync(native,{recursive:true});
+    writeFileSync(native+"/topic.md","---\nname: Release notes\n---\npassword=fixture000123\n");
+    writeFileSync(native+"/MEMORY.md","index only");
+    await settings({enabled:true});
+    const first=await sync();
+    assert.equal(first[0],200,JSON.stringify(first));
+    assert.equal(first[1].data.results.find(r=>r.projectPath===project)?.written,1,JSON.stringify(first));
+    const second=await sync();
+    assert.equal(second[1].data.results.find(r=>r.projectPath===project)?.written,0);
+    const projectStatus=async()=>(await request("memory/status?project=mem-proj","GET"))[1].data;
+    const imported=await projectStatus();
+    assert.equal(imported.providers.claude.count,1);
+    assert.equal(imported.providers.claude.redacted,2);
+    assert.equal(imported.counts.project,1);
+    const hash=new Bun.CryptoHasher("sha256").update(project).digest("hex").slice(0,16);
+    const copy=readFileSync(home+"/memory/projects/"+hash+"/claude-topic.md","utf8");
+    assert.ok(copy.includes("[REDACTED]"));
+    assert.ok(!copy.includes("fixture000123"));
+    unlinkSync(native+"/topic.md");
+    assert.equal((await sync())[1].data.results.find(r=>r.projectPath===project).archived,1);
+    assert.equal((await projectStatus()).counts.archived,1);
+    console.log("PASS project Claude memory sync, redaction, repeated sync and archive",port);
     db.close();
     console.log("PASS memory settings validation, secret preservation and public shape",port);
 }

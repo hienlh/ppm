@@ -72,9 +72,6 @@ pub(super) async fn read(
     State(s): State<Server>,
     Query(q): Query<HashMap<String, String>>,
 ) -> api::Reply {
-    use std::process::Stdio;
-    static WORKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _worker = WORKER.lock().await;
     // The worker receives only the public settings and the requested scope.
     let install = install::status(&s);
     let (key, settings) = api::db(s.clone(), move |db| {
@@ -87,6 +84,12 @@ pub(super) async fn read(
     })
     .await?;
     let request = json!({"key":key,"settings":settings,"install":install});
+    dispatch(&s, request).await
+}
+pub(super) async fn dispatch(s: &Server, request: Value) -> api::Reply {
+    use std::process::Stdio;
+    static WORKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _worker = WORKER.lock().await;
     let mut worker = tokio::process::Command::new(std::env::current_exe().map_err(unavailable)?);
     worker
         .arg("__memory_status__")
@@ -138,6 +141,9 @@ pub(crate) fn worker() -> crate::storage::Result<()> {
     let settings = &request["settings"];
     let install = &request["install"];
     let result = (|| -> Result<Value, api::Failure> {
+        if let Some(projects) = request["projects"].as_array() {
+            return super::sync::all(&root, projects).map_err(unavailable);
+        }
         let providers = providers(&root, key)?;
         let mut embedding = settings["embedding"].clone();
 
