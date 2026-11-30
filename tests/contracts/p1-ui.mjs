@@ -3,19 +3,30 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
 const browser = await chromium.launch({executablePath:process.env.CHROME,headless:true,args:["--no-sandbox","--disable-dev-shm-usage"]});
+import { readFileSync } from "node:fs";
+const ownership=JSON.parse(readFileSync(new URL("../../ppm-server/src/bootstrap/routes.json",import.meta.url)));
+const phase=Number(process.env.PPM_RS_PHASE||1);
+const preLogin401=new Set();
+const firstLoad401=new Set(["/api/auth/check","/api/settings/theme","/api/settings/themes","/api/settings/ui-prefs"]);
+let enteringPassword=false;
 const errors=[];
 const failures=new Set();
-function publicPath(url){return new URL(url).pathname.replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi,"{id}").replace(/(\/project\/)[^/]+/g,"$1{name}").replace(/(\/projects\/)[^/]+\/image/g,"$1{name}/image");}
+function publicPath(url){return new URL(url).pathname.replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi,"{id}") .replace(/(\/providers\/)[^/]+/g,"$1{provider}").replace(/(\/project\/)[^/]+/g,"$1{name}").replace(/(\/projects\/)[^/]+\/image/g,"$1{name}/image");}
 try{
  const ctx=await browser.newContext({viewport:{width:1440,height:900}});
  const page=await ctx.newPage();
- page.on("console",m=>{if(m.type()==="error")errors.push([publicPath(m.location().url||"http://localhost"),m.text().match(/status of (\d+)/)?.[1]||"console error"]);});
+ page.on("console",m=>{if(m.type()!=="error")return;
+   const path=publicPath(m.location().url||"http://localhost");
+   const status=m.text().match(/status of (\d+)/)?.[1]||"console error";
+   if(!enteringPassword && status==="401" && firstLoad401.has(path))preLogin401.add(path);
+   else errors.push([path,status]);});
  page.on("pageerror",()=>errors.push(["page","exception"]));
  page.on("response",r=>{if(r.status()>=500)failures.add(r.status()+" "+publicPath(r.url()));});
  const base="http://127.0.0.1:8291";
  await page.goto(base);
  const token=execFileSync("ppm-server",["token"],{encoding:"utf8"}).trim();
  await page.locator('input[type=password]').fill(token);
+ enteringPassword=true;
  await page.getByRole("button",{name:"Unlock",exact:true}).click();
  const switcher=page.getByTitle("Switch project",{exact:true}).first();
  const popup=page.getByRole("button",{name:"Close",exact:true}).first();
@@ -33,8 +44,13 @@ try{
  console.log("PASS login, project open and deep-link reload");
 } finally{
  await browser.close();
- console.log("Unexpected HTTP 5xx:",[...failures].join(", ")||"none");
+ console.log("Pre-login 401:",[...preLogin401].sort().join(", "));
+ console.log("Remaining HTTP 5xx:",[...failures].join(", ")||"none");
  console.log("Console errors:",JSON.stringify([...new Set(errors.map(e=>e.join(" ")))]));
 }
-assert.equal(failures.size,0);
-assert.equal(errors.length,0);
+function deferred(path) {
+ return ownership.some(row=>row.route===path && row.deferred && row.phase>phase);
+}
+const unexpected=[...failures].filter(f=>!f.startsWith("501 ") || !deferred(f.slice(4)));
+assert.deepEqual(unexpected,[],"Unowned or overdue HTTP errors");
+assert.deepEqual(errors.filter(([path,status])=>status!=="501" || !deferred(path)),[],"Unexplained console errors");

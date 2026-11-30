@@ -15,7 +15,10 @@ use std::collections::HashMap;
 struct Read {
     route: String,
     phase: u8,
+    #[serde(default)]
     data: Value,
+    #[serde(default)]
+    deferred: bool,
 }
 
 pub fn routes() -> Router<Server> {
@@ -23,6 +26,7 @@ pub fn routes() -> Router<Server> {
         serde_json::from_str(include_str!("routes.json")).expect("bootstrap contracts");
     let mut router = Router::new();
     for read in reads {
+        if read.deferred { continue; }
         let route = read.route.clone();
         let phase = read.phase;
         router = router.route(&route, get(move |State(s): State<Server>, Path(params): Path<HashMap<String,String>>| async move {
