@@ -185,4 +185,18 @@ for (const [port, home, file, sql] of [
   assert.notEqual(git("rev-parse","HEAD").trim(),published);
   assert.equal(git("rev-parse","origin/review-copy").trim(),published);
   console.log("PASS port",port,"Undo of a tip ahead of its upstream preserves the published review copy");
+  git("checkout","-qb","conflict-side",published);
+  writeFileSync(repo+"/renamed","side edit\n");
+  git("add","renamed"); git("commit","-qm","side edit");
+  git("checkout","-qb","conflict-current",published);
+  writeFileSync(repo+"/renamed","current edit\n");
+  git("add","renamed"); git("commit","-qm","current edit");
+  const beforeConflict=git("rev-parse","HEAD");
+  assert((await action("merge",{source:"conflict-side"}))[0]>=400);
+  assert(git("ls-files","-u").includes("renamed"));
+  assert.equal((await action("operation/continue",{}))[0],409);
+  assert.equal((await action("operation/abort",{}))[0],200);
+  assert.equal(git("rev-parse","HEAD"),beforeConflict);
+  assert.equal(git("ls-files","-u"),"");
+  console.log("PASS port",port,"conflicted merge refuses continue and abort restores original HEAD and index");
 }
