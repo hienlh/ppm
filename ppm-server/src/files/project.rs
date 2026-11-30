@@ -153,6 +153,20 @@ impl Project {
         !self.path.join(rel).starts_with(&self.private)
             && !rel.components().any(|c| denied_part(c.as_os_str()))
     }
+    pub(super) fn entry(&self, name: &str) -> Result<(File, PathBuf, std::fs::Metadata)> {
+        let rel = self.relative(name)?;
+        let (dir, leaf) = if rel == Path::new(".") {
+            (self.directory("")?, OsString::from("."))
+        } else {
+            self.parent(name, false)?
+        };
+        let path = descriptor_path(&dir).join(leaf);
+        let m = std::fs::symlink_metadata(&path).map_err(|e| io_error(e, name))?;
+        if self.protected.refuses(&m).map_err(|_| forbidden(name))? {
+            return Err(forbidden(name));
+        }
+        Ok((dir, path, m))
+    }
     fn parent(&self, name: &str, create: bool) -> Result<(File, OsString)> {
         let p = self.relative(name)?;
         let leaf = p.file_name().ok_or_else(|| forbidden(name))?.to_owned();

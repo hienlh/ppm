@@ -174,6 +174,18 @@ for (const [port,home,dbFile,sql] of [
   const osPath=join(root+"-moved","desktop résumé.txt");
   assert.deepEqual(await api("/api/fs/write","PUT",{path:osPath,content:"sample"}),[200,{ok:true,data:true}]);
   assert.deepEqual(await api("/api/fs/read?path="+encodeURIComponent(osPath)),[200,{ok:true,data:{content:"sample",path:osPath}}]);
+  const baseDir=root+'-moved';
+  const osBrowse=(await api("/api/fs/browse?path="+encodeURIComponent(baseDir)))[1].data;
+  assert.equal(osBrowse.current,baseDir);assert.equal(osBrowse.parent,tmpdir());
+  assert.equal(osBrowse.sep,"/");assert.equal(osBrowse.breadcrumbs.at(-1).path,baseDir);
+  assert(!osBrowse.entries.some(e=>e.name===".gitignore"));
+  const visible=osBrowse.entries.find(e=>e.path===osPath);
+  assert.equal(visible.size,6);assert.equal(visible.kind,"file");
+  const metadata=(await api("/api/fs/stat?path="+encodeURIComponent(osPath)))[1].data;
+  assert.equal(metadata.mtime,visible.modified);assert.equal(metadata.readonly,false);
+  const listing=(await api("/api/fs/list?withDirs=1&dir="+encodeURIComponent(baseDir)))[1].data;
+  assert.equal(listing.truncated,false);assert(listing.dirs.includes(join(baseDir,"nested")));assert(listing.files.includes(osPath));
+  console.log("PASS port",port,"OS browse breadcrumbs, hidden names, file metadata and recursive palette listing");
   const [issued,ticket]=await api("/api/fs/download/token","POST",{path:osPath});
   assert.equal(issued,200);
   const downloadUrl=base+"/api/fs/raw?download=true&path="+encodeURIComponent(osPath)+"&dl_token="+encodeURIComponent(ticket.data.token);
