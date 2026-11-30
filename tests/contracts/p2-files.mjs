@@ -353,6 +353,11 @@ for (const [port,home,dbFile,sql] of [
     const reply=await api('/api/project/unmounted/files/'+route);
     assert.deepEqual(reply,route==="index"?[200,{ok:true,data:[]}]:[404,{ok:false,error:"Directory not found: /"}]);
   }
+  const velox=mkdtempSync(join(tmpdir(),"velox-layout-"));
+  assert.equal((await api("/api/projects","POST",{path:velox,name:"Velox"}))[0],201);
+  renameSync(velox,velox+"-hidden");
+  assert.equal((await api("/api/project/Velox/files/read?path=package.json"))[0],404);
+  console.log("PASS port",port,"restored Velox package.json tab returns 404 with project unmounted");
   const abort=new AbortController();
   const stream=await fetch(base+'/api/system/resources/stream?token='+token,{signal:abort.signal});
   assert.equal(stream.status,200);
