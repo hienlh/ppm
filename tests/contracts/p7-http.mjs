@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
 
+import {mkdirSync,writeFileSync,existsSync} from "node:fs";
 const id = "@ppm/ext-git-graph";
 const results = [];
 for (const [port, home, file, query] of [
@@ -17,6 +18,30 @@ for (const [port, home, file, query] of [
   assert.equal(result.status, 200);
   const {ok, data} = await result.json();
   assert.equal(ok, true);
+  async function call(method,path,body) {
+    const res=await fetch(new URL("/api/extensions"+path,url),{method,
+      headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
+      body:body===undefined?undefined:JSON.stringify(body)});
+    return [res.status,await res.json()];
+  }
+  const dir="/scratch/ext-"+port;
+  mkdirSync(dir);
+  const name="local-tree-fixture";
+  writeFileSync(dir+"/package.json",JSON.stringify({name,version:"1.0.0",main:"index.ts",ppm:{displayName:"Local Tree"},contributes:{commands:[{command:"tree.inspect",title:"Inspect tree"}]}}));
+  writeFileSync(dir+"/index.ts","export function activate(context, api){context.subscriptions.push(api.commands.registerCommand('tree.inspect',()=>42));}");
+  assert.equal((await call("POST","/dev-link",{path:dir}))[0],201);
+  const lookup=async()=> (await call("GET","/"+name))[1].data;
+  assert.equal((await lookup()).activated,true);
+  assert((await call("GET",""))[1].data.some(e=>e.id===name && !e.bundled));
+  assert.equal((await call("PATCH","/"+name,{enabled:false}))[1].data.enabled,false);
+  assert.equal((await lookup()).activated,false);
+  assert(!(await call("GET","/contributions"))[1].data.commands.some(c=>c.extId===name));
+  assert.equal((await call("PATCH","/"+name,{enabled:true}))[1].data.activated,true);
+  assert((await call("GET","/contributions"))[1].data.commands.some(c=>c.extId===name));
+  assert.equal((await call("DELETE","/"+name))[0],200);
+  assert.equal((await call("GET","/"+name))[0],404);
+  assert(existsSync(dir+"/index.ts"));
+  console.log("PASS local dev-link, list, detail, disable, enable, contributions and removal",port);
   const commands = data.commands.filter(c => c.extId === id);
   assert(commands.some(c => c.command === "git-graph.view"));
   results.push({commands, keys:data.keybindings.filter(c => c.extId === id),

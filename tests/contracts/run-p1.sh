@@ -36,7 +36,7 @@ fi
 if [ "$suite" = p1-ui-new ] || [ "$suite" = p7-extensions ]; then
     set -- "$@" --ro-bind "${PLAYWRIGHT_DIR:?}" /playwright --ro-bind "${CHROMIUM_DIR:?}" /chrome --setenv PLAYWRIGHT_MODULE /playwright/index.mjs --setenv CHROME /chrome/chrome
 fi
-if [ "$suite" = p7-extensions ]; then
+if [ "$suite" = p7-extensions ] || [ "$suite" = p7-http ]; then
     set -- "$@" --ro-bind "$repo/dist/web" /app/dist/web --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages --ro-bind "$repo/scripts" /app/scripts --ro-bind "$repo/node_modules" /app/node_modules
 fi
   bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
@@ -66,6 +66,7 @@ fi
     if [ "$PPM_CONTRACT" = p5-stop ]; then bun /fixtures/turn-limit.ts; fi
     bun src/server/index.ts __serve__ 8305 127.0.0.1 >/scratch/reference.log 2>&1 &
     old=$!
+    if [ "$PPM_CONTRACT" = p7-http ]; then cd /app; fi
     if [ "$PPM_CONTRACT" = p7-extensions ]; then
       cd /app
       mkdir -p /scratch/bin

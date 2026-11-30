@@ -1,0 +1,255 @@
+use super::{host::Host, ID};
+use crate::{api, Server};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
+use serde_json::{json, Value};
+use std::{
+    io,
+    path::{Path as FsPath, PathBuf},
+};
+
+pub struct Entry {
+    pub manifest: Value,
+    pub folder: PathBuf,
+    pub enabled: bool,
+}
+fn failure(e: impl ToString) -> api::Failure {
+    api::Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+fn manifest(pkg: &Value) -> Option<Value> {
+    let id = pkg["name"].as_str()?;
+    let parts: Vec<_> = id.split('/').collect();
+    if !(parts.len() == 1 || (parts.len() == 2 && parts[0].starts_with('@')))
+        || parts.iter().any(|s| {
+            let part = s.strip_prefix('@').unwrap_or(s);
+            !part
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._~-".contains(&c))
+        })
+    {
+        return None;
+    }
+    let mut m = json!({"id":id,"version":pkg["version"].as_str()?,"main":pkg["main"].as_str()?,"displayName":pkg["ppm"]["displayName"].as_str().or(pkg["displayName"].as_str()).unwrap_or(id)});
+    for k in [
+        "description",
+        "engines",
+        "activationEvents",
+        "contributes",
+        "ppm",
+        "permissions",
+    ] {
+        if let Some(v) = pkg.get(k) {
+            m[k] = v.clone();
+        }
+    }
+    if let Some(icon) = pkg["ppm"].get("icon") {
+        m["icon"] = icon.clone();
+    }
+    Some(m)
+}
+pub fn seed(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let pkg: Value =
+        serde_json::from_str(include_str!("../../../packages/ext-git-graph/package.json")).unwrap();
+    db.execute("INSERT INTO extension_catalog(id,folder,manifest,enabled) VALUES(?1,'packages/ext-git-graph',?2,1) ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest WHERE extension_catalog.folder=excluded.folder",rusqlite::params![ID,manifest(&pkg).unwrap().to_string()])?;
+    Ok(())
+}
+pub async fn entries(s: &Server) -> Result<Vec<Entry>, api::Failure> {
+    api::db(s.clone(), |db| {
+        let mut stmt =
+            db.prepare("SELECT folder,manifest,enabled FROM extension_catalog ORDER BY rowid")?;
+        let mut rows = stmt.query([])?;
+        let mut all = Vec::new();
+        while let Some(r) = rows.next()? {
+            all.push(Entry {
+                folder: PathBuf::from(r.get::<_, String>(0)?),
+                manifest: serde_json::from_str(&r.get::<_, String>(1)?)?,
+                enabled: r.get(2)?,
+            });
+        }
+        Ok(all)
+    })
+    .await
+}
+pub async fn activate(s: &Server, h: &Host, e: &Entry) -> io::Result<()> {
+    let folder = std::path::absolute(&e.folder)?;
+    let id = e.manifest["id"].as_str().unwrap();
+    let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
+    let reply = h
+        .call(
+            "ext:activate",
+            json!([
+                id,
+                folder.join(e.manifest["main"].as_str().unwrap()),
+                folder,
+                {},
+                format!("http://127.0.0.1:{port}"),
+                s.token.as_str(),
+                s.home.join("extension-data").join(id)
+            ]),
+        )
+        .await?;
+    if reply["ok"] != true {
+        return Err(io::Error::other(
+            reply["error"]
+                .as_str()
+                .unwrap_or("Activation failed")
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+fn info(e: &Entry, active: &Value) -> Value {
+    let m = &e.manifest;
+    json!({"id":m["id"],"version":m["version"],"displayName":m["displayName"],"description":m["description"].as_str().unwrap_or(""),"icon":m["icon"].as_str().unwrap_or(""),"enabled":e.enabled,"activated":active.as_array().is_some_and(|a|a.contains(&m["id"])),"manifest":m})
+}
+async fn active(s: &Server) -> Result<Value, api::Failure> {
+    super::ready(s)
+        .await
+        .map_err(failure)?
+        .call("ext:list-active", json!([]))
+        .await
+        .map_err(failure)
+}
+async fn list(State(s): State<Server>) -> api::Reply {
+    let active = active(&s).await?;
+    Ok(api::ok(json!(entries(&s)
+        .await?
+        .iter()
+        .map(|e| {
+            let mut v = info(e, &active);
+            v["bundled"] = json!(v["id"] == ID);
+            v
+        })
+        .collect::<Vec<_>>())))
+}
+async fn detail(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
+    let e = entries(&s)
+        .await?
+        .into_iter()
+        .find(|e| e.manifest["id"] == id)
+        .ok_or(api::Failure(
+            StatusCode::NOT_FOUND,
+            "Extension not found".into(),
+        ))?;
+    Ok(api::ok(info(&e, &active(&s).await?)))
+}
+async fn toggle(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> api::Reply {
+    let enabled = body["enabled"]
+        .as_bool()
+        .ok_or(api::bad("Missing 'enabled' field"))?;
+    let _guard = s.extension_changes.lock().await;
+    let e = entries(&s)
+        .await?
+        .into_iter()
+        .find(|e| e.manifest["id"] == id)
+        .ok_or_else(|| failure(format!("Extension {id} not found")))?;
+    let h = super::ready(&s).await.map_err(failure)?;
+    if enabled {
+        activate(&s, &h, &e).await.map_err(failure)?;
+    } else {
+        h.call("ext:deactivate", json!([id]))
+            .await
+            .map_err(failure)?;
+    }
+    let key = id.clone();
+    api::db(s.clone(), move |db| {
+        db.execute(
+            "UPDATE extension_catalog SET enabled=? WHERE id=?",
+            rusqlite::params![enabled, key],
+        )?;
+        Ok(())
+    })
+    .await?;
+    publish(&s, &h).await?;
+    detail(State(s.clone()), Path(id)).await
+}
+async fn publish(s: &Server, h: &Host) -> Result<(), api::Failure> {
+    let c = super::contributions(s).await?;
+    let _ = h
+        .events
+        .send(json!({"type":"contributions:update","contributions":c}));
+    let _ = s
+        .events
+        .send(json!({"type":"extensions:changed"}).to_string());
+    Ok(())
+}
+async fn register(s: &Server, folder: &FsPath) -> Result<Value, api::Failure> {
+    let error = || failure(format!("No valid package.json at {}", folder.display()));
+    let raw = tokio::fs::read(folder.join("package.json"))
+        .await
+        .map_err(|_| error())?;
+    let m = serde_json::from_slice(&raw)
+        .ok()
+        .and_then(|v: Value| manifest(&v))
+        .ok_or_else(error)?;
+    let e = Entry {
+        folder: folder.to_owned(),
+        manifest: m.clone(),
+        enabled: true,
+    };
+    let id = m["id"].as_str().unwrap().to_owned();
+    let h = super::ready(s).await.map_err(failure)?;
+    let path = folder.to_string_lossy().into_owned();
+    let serialized = m.to_string();
+    let enabled=api::db(s.clone(),move|db|Ok(db.query_row("INSERT INTO extension_catalog VALUES(?,?,?,1) ON CONFLICT(id) DO UPDATE SET folder=excluded.folder,manifest=excluded.manifest RETURNING enabled",rusqlite::params![id,path,serialized],|r|r.get::<_,bool>(0))?)).await?;
+    if enabled {
+        activate(s, &h, &e).await.map_err(failure)?;
+    }
+    publish(s, &h).await?;
+    Ok(m)
+}
+async fn link(
+    State(s): State<Server>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), api::Failure> {
+    let path = body["path"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or(api::bad("Missing 'path' field"))?;
+    let _guard = s.extension_changes.lock().await;
+    Ok((
+        StatusCode::CREATED,
+        api::ok(register(&s, &std::path::absolute(path).map_err(failure)?).await?),
+    ))
+}
+async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
+    if id == ID {
+        return Err(failure(format!(
+            "Cannot remove bundled extension \"{id}\". Use 'ppm ext disable {id}' instead."
+        )));
+    }
+    let _guard = s.extension_changes.lock().await;
+    let h = super::ready(&s).await.map_err(failure)?;
+    h.call("ext:deactivate", json!([id]))
+        .await
+        .map_err(failure)?;
+    let key = id.clone();
+    api::db(s.clone(), move |db| {
+        db.execute("DELETE FROM extension_catalog WHERE id=?", [key])?;
+        Ok(())
+    })
+    .await?;
+    publish(&s, &h).await?;
+    Ok(api::ok(json!({"removed":id})))
+}
+pub fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/extensions", get(list))
+        .route("/api/extensions/dev-link", post(link))
+        .route(
+            "/api/extensions/{*id}",
+            get(detail).patch(toggle).delete(remove),
+        )
+}

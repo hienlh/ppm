@@ -21,6 +21,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    extension_changes:std::sync::Arc<tokio::sync::Mutex<()>>,
     extensions:extensions::Runtime,
     notify_budget:extensions::notify::Budget,
     protected: std::sync::Arc<protected::Protected>,
@@ -56,7 +57,7 @@ async fn main() -> storage::Result<()> {
         return Ok(());
     }
     let port: u16 = std::env::var("PPM_RS_PORT")
-        .unwrap_or_else(|_| "8291".into())
+        .unwrap_or_else(|_| "8303".into())
         .parse()?;
     if port == 0 || port % 2 == 0 || [3210, 8080, 8081].contains(&port) {
         return Err("choose a free odd scratch port".into());
@@ -70,6 +71,7 @@ async fn main() -> storage::Result<()> {
         return Ok(());
     }
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+    extensions::catalog::seed(&db)?;
     drop(db);
     let user_home=std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?);
     let protected=std::sync::Arc::new(protected::Protected::new(&home,&user_home)?);
@@ -81,6 +83,7 @@ async fn main() -> storage::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let state = Server {
+        extension_changes:Default::default(),
         extensions:Default::default(),
         notify_budget:Default::default(),
         protected,
@@ -101,6 +104,7 @@ async fn main() -> storage::Result<()> {
     };
     let protected = Router::new()
         .merge(bootstrap::routes())
+        .merge(extensions::catalog::routes())
         .route("/api/extensions/contributions", get(extensions::http_contributions))
         .merge(accounts::routes())
         .merge(chat::prepare::routes())

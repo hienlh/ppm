@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod host;
 pub mod notify;
 use crate::{api, Server};
@@ -45,33 +46,26 @@ fn browser_event(frame: &Value) -> Option<Value> {
     Some(event)
 }
 
-fn contributions() -> Value {
-    let manifest: Value =
-        serde_json::from_str(include_str!("../../../packages/ext-git-graph/package.json"))
-            .expect("valid bundled manifest");
-    let c = &manifest["contributes"];
-    let owned = |list: &Value| -> Vec<Value> {
-        list.as_array()
-            .into_iter()
-            .flatten()
-            .cloned()
-            .map(|mut item| {
-                item["extId"] = json!(ID);
-                item
-            })
-            .collect()
-    };
-    let mut menus = json!({});
-    for (location, items) in c["menus"].as_object().into_iter().flatten() {
-        menus[location] = json!(owned(items));
+async fn contributions(s:&Server)->Result<Value,api::Failure>{
+    let mut result=json!({"commands":[],"keybindings":[],"menus":{},"views":{},"deepLinkCommands":[],"configuration":{}});
+    for e in catalog::entries(s).await?.into_iter().filter(|e|e.enabled){
+        let id=e.manifest["id"].as_str().unwrap();let c=&e.manifest["contributes"];
+        let owned=|items:&Value|items.as_array().into_iter().flatten().cloned().map(|mut item|{item["extId"]=json!(id);item}).collect::<Vec<_>>();
+        for key in ["commands","keybindings"]{result[key].as_array_mut().unwrap().extend(owned(&c[key]));}
+        for key in ["menus","views"]{for (place,items) in c[key].as_object().into_iter().flatten(){
+            let group=result[key].as_object_mut().unwrap().entry(place).or_insert_with(||json!([]));
+            group.as_array_mut().unwrap().extend(owned(items));
+        }}
+        if let Some(props)=c["configuration"].get("properties"){result["configuration"][id]=props.clone();}
+        for cmd in c["deepLinkCommands"].as_array().into_iter().flatten(){
+            if c["commands"].as_array().into_iter().flatten().any(|v|&v["command"]==cmd){
+                result["deepLinkCommands"].as_array_mut().unwrap().push(cmd.clone());
+            }
+        }
     }
-    json!({"commands":owned(&c["commands"]),"keybindings":owned(&c["keybindings"]),"menus":menus,"views":{},
-        "deepLinkCommands":[],"configuration":{(ID):c["configuration"]["properties"]}})
+    Ok(result)
 }
-
-pub async fn http_contributions() -> axum::Json<Value> {
-    api::ok(contributions())
-}
+pub async fn http_contributions(State(s):State<Server>)->api::Reply{Ok(api::ok(contributions(&s).await?))}
 
 async fn ready(s: &Server) -> io::Result<host::Host> {
     let mut slot = s.extensions.lock().await;
@@ -80,29 +74,8 @@ async fn ready(s: &Server) -> io::Result<host::Host> {
     }
     let root = std::env::current_dir()?;
     let host = host::Host::spawn(&root, s.into())?;
-    let folder = root.join("packages/ext-git-graph");
-    let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8291".into());
-    let result = host
-        .call(
-            "ext:activate",
-            json!([
-                ID,
-                folder.join("src/extension.ts"),
-                folder,
-                {},
-                format!("http://127.0.0.1:{port}"),
-                s.token.as_str(),
-                s.home.join("extension-data").join(ID)
-            ]),
-        )
-        .await?;
-    if result["ok"] != true {
-        return Err(io::Error::other(
-            result["error"]
-                .as_str()
-                .unwrap_or("Activation failed")
-                .to_owned(),
-        ));
+    for entry in catalog::entries(s).await.map_err(|e|io::Error::other(e.1))?.iter().filter(|e|e.enabled) {
+        catalog::activate(s,&host,entry).await?;
     }
     *slot = Some(host.clone());
     Ok(host)
@@ -141,14 +114,14 @@ async fn serve(s: Server, mut socket: WebSocket) {
                             generation=Some(host);
                         }
                         Err(error)=>{
-                            let ev=if msg["type"]=="ready"{json!({"type":"contributions:update","contributions":contributions(),"activationErrors":{(ID):error.to_string()}})}else{notice(&error.to_string())};
+                            let ev=if msg["type"]=="ready"{json!({"type":"contributions:update","contributions":contributions(&s).await.unwrap_or(Value::Null),"activationErrors":{(ID):error.to_string()}})}else{notice(&error.to_string())};
                             if socket.send(Message::Text(ev.to_string().into())).await.is_err(){break}continue
                         }
                     }
                 }
                 let host=generation.as_ref().unwrap().clone();
                 if msg["type"]=="ready"{
-                    let ev=json!({"type":"contributions:update","contributions":contributions()});
+                    let ev=json!({"type":"contributions:update","contributions":contributions(&s).await.unwrap_or(Value::Null)});
                     if socket.send(Message::Text(ev.to_string().into())).await.is_err(){break}
                     continue
                 }
