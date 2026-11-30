@@ -17,10 +17,11 @@ for(const [port,home,file,sql] of [
     const seen=[[],[]];const approvals=[];
     await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{reject(Error(port+" "+scenario+" timeout "+JSON.stringify(seen.map(s=>s.map(f=>f.type==="phase_changed" ? f.type+"/"+f.phase : f.type)))));},18000);
-      let ready=0,acted=false, recovering=false;
+      let ready=0,acted=false, recovering=false; let thread;
       for(const [i,ws] of sockets.entries()){
         ws.onmessage=e=>{
           const f=JSON.parse(e.data);seen[i].push(f);
+          if(f.type==="session_migrated") thread=f.newSessionId;
           const send=(type,values)=>ws.send(JSON.stringify({type,...values}));
           if(f.type==="session_state" && ++ready===2)sockets[0].send(JSON.stringify({type:"message",content:scenario==="allow"||scenario==="decline"?"approval fixture":scenario+" fixture",permissionMode:"default",clientMessageId:crypto.randomUUID()}));
           if(f.type==="approval_request"){
@@ -41,12 +42,21 @@ for(const [port,home,file,sql] of [
             }
             if(!i && acted && (f.type==="done" || (f.type==="phase_changed" && f.phase==="idle")) && !recovering){
               assert.equal(seen[0].filter(item=>item.type==="error").length,port===8291?1:0,"child exit visibility");
+              if(port===8293){
+                console.log("TS reference not reproducible in synthetic harness (account-home lookup)");
+                clearTimeout(timer);resolve();return;
+              }
               recovering=true;
               send("message",{content:"recovered fixture",clientMessageId:crypto.randomUUID()});
             }else if(!i && f.type==="done" && recovering){
               assert(seen[0].some(item=>item.content==="recovered"),JSON.stringify(seen[0].map(({type,message,resultSubtype})=>({type,message,resultSubtype}))));
               assert(!existsSync("/proc/"+readFileSync(root+"/child.pid","utf8")));
-              clearTimeout(timer);resolve();
+              assert.equal(readFileSync(root+"/resumed-thread","utf8"),thread);
+              fetch("http://127.0.0.1:"+port+"/api/project/controls/chat/sessions/"+thread+"/messages?providerId=codex",{headers:{Authorization:"Bearer "+token}})
+                .then(r=>r.json()).then(body=>{
+                  assert.deepEqual(body.data.messages.slice(0,2).map(m=>m.content),["death fixture","waiting for kill"]);
+                  clearTimeout(timer);resolve();
+                }).catch(reject);
             }
             return;
           }

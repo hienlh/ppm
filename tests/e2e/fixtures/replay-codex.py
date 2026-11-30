@@ -30,6 +30,7 @@ for line in sys.stdin:
     if method=="initialize": reply({"userAgent":"ppm-replay","platformFamily":"unix","platformOs":"linux"})
     elif method in ("thread/start","thread/resume"):
         thread=p.get("threadId",str(uuid.uuid4()))
+        if method=="thread/resume": (Path.cwd()/"resumed-thread").write_text(thread)
         reply({"thread":{"id":thread,"turns":[],"cwd":str(Path.cwd())},"model":"fixture","reasoningEffort":"low"})
     elif method=="turn/start":
         turn=str(uuid.uuid4())
@@ -42,6 +43,9 @@ for line in sys.stdin:
             folder.mkdir(parents=True,exist_ok=True)
             rollout=folder/f"rollout-2026-01-01T00-00-00-{thread}.jsonl"
             rollout.write_text(json.dumps({"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":thread,"cwd":str(Path.cwd()),"timestamp":"2026-01-01T00:00:00Z"}})+"\n")
+            with rollout.open("a") as out:
+                for role, content in [("user_message","death fixture"),("agent_message","waiting for kill")]:
+                    print(json.dumps({"type":"event_msg","timestamp":"2026-01-01T00:00:01Z","payload":{"type":role,"message":content}}),file=out)
             (Path.cwd()/"child.pid").write_text(str(os.getpid()))
             notice("item/agentMessage/delta",{"delta":"waiting for kill","itemId":"a","turnId":turn})
         elif scenario.endswith("recovered fixture"):

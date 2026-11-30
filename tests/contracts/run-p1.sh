@@ -67,7 +67,7 @@ fi
       sleep 0.1
     done
     bun "/contracts/$PPM_CONTRACT.mjs"
-    if [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
+    if [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
       kill "$old" "$new"
       wait "$old" || true
       wait "$new" || true
