@@ -6,6 +6,8 @@ import {extensionToolDecision} from "../../src/providers/extension-tool-policy.t
 import {validateToolset} from "../../src/shared/extension-mcp.ts";
 import {validateBindingInput} from "../../src/shared/extension-session-binding.ts";
 
+import {validateAiCompleteRequest} from "../../src/services/extension-ai/extension-ai-request.ts";
+
 const maxBytes = 64 * 1024 * 1024;
 const worker = new Worker(new URL("../../src/services/extension-host-worker.ts", import.meta.url).href);
 worker.onerror = () => process.exit(1);
@@ -52,6 +54,16 @@ worker.onmessage = ({data}) => {
   if (stdout.writableLength > maxBytes) process.exit(1);
   if(data?.type==="request"){
     try{
+      if (data.method === "ai:complete") {
+        try {
+          data.params[0].request = validateAiCompleteRequest(data.params[0]?.request);
+        } catch (error) {
+          worker.postMessage({type:"response",id:data.id,result:{ok:false,error:{
+            code:"BAD_REQUEST",message:error instanceof Error ? error.message : String(error),
+          }}});
+          return;
+        }
+      }
       if(data.method==="mcp:registerToolset") data.params[0].toolset=validateToolset(data.params[0].toolset);
       if(data.method==="chat:bind") data.params[0].binding=validateBindingInput(data.params[0].binding);
     }catch(error){
