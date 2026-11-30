@@ -46,3 +46,19 @@ try{
   console.log("PASS pending extension RPC fails on host death and next command reactivates Git Graph");
   console.log("PASS extension WS ready, Git Graph command, rendered panel HTML and tree response");
 }finally{socket.close();}
+
+const {chromium}=await import(process.env.PLAYWRIGHT_MODULE);
+const browser=await chromium.launch({executablePath:process.env.CHROME,args:["--no-sandbox","--disable-dev-shm-usage"]});
+try {
+  const page=await browser.newPage({viewport:{width:1440,height:900}});
+  await page.goto(base+"/project/graph");
+  await page.locator("input[type=password]").fill(token);
+  await page.getByRole("button",{name:"Unlock",exact:true}).click();
+  await page.getByTitle("Switch project",{exact:true}).first().waitFor();
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("F1");
+  await page.locator("input:visible").last().fill("Git Graph: View Repository",{timeout:5000});
+  await page.getByText("Git Graph: View Repository",{exact:true}).last().click({timeout:5000});
+  await page.locator('iframe[title*="Git Graph"]').first().waitFor({timeout:10000});
+  console.log("PASS browser command palette opens the Git Graph iframe");
+} finally {await browser.close();}
