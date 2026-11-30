@@ -10,9 +10,9 @@ for (const [port,home,file,query] of [
     const db=new Database(home+"/"+file);
     const {token}=db.query(query).get();
     const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
-    async function call(path,body) {
+    async function call(path,body,method=body?"POST":"GET") {
         const result=await fetch("http://127.0.0.1:"+port+"/api/"+path,{
-            headers,method:body?"POST":"GET",body:body&&JSON.stringify(body),
+            headers,method,body:body&&JSON.stringify(body),
         });
         return [result.status,await result.json()];
     }
@@ -35,6 +35,30 @@ for (const [port,home,file,query] of [
     const data=(await call(settings))[1].data;
     assert.deepEqual(data.project,{...base,enabled:true,enabledBy:"user",checkIntervalMin:30,open:2,now:1,snoozed:1});
     assert.deepEqual(data.statuses,[{id:"s",projectKey:key,name:"To do",baseGroup:"not_started",closedAs:null,position:0}]);
+    const put=body=>call(settings,body,"PUT");
+    assert.equal((await put({checkIntervalMin:9,statuses:{update:[{id:"foreign"}]}}))[0],404);
+    assert.equal((await call(settings))[1].data.project.checkIntervalMin,30);
+    const saved=(await put({checkIntervalMin:9,members:{add:[{name:"  Alice  ",githubLogin:" alice "}]},
+        fields:{upsert:[{key:"stage",type:"select",label:"Stage",options:["a","b","a"]}]},
+        statuses:{add:[{name:"Finished",baseGroup:"closed"}]}}))[1].data;
+    assert.equal(saved.members[0].name,"Alice");
+    assert.equal(saved.members[0].githubLogin,"alice");
+    assert.deepEqual(saved.fieldDefs[0].options,["a","b"]);
+    const closed=saved.statuses.find(row=>row.name==="Finished");
+    assert.equal(closed.closedAs,"done");
+    const changed=(await put({members:{update:[{id:saved.members[0].id,archived:true}]},
+        fields:{delete:["stage"]},statuses:{update:[{id:closed.id,name:"Closed"}]}}))[1].data;
+    assert(changed.members[0].archivedAt>0);
+    assert.deepEqual(changed.fieldDefs,[]);
+    assert.equal(changed.statuses.find(row=>row.id===closed.id).name,"Closed");
+    const invalid=await put({enabled:false,checkIntervalMin:241});
+    assert.equal(invalid[0],400);
+    assert.equal((await call(settings))[1].data.project.enabled,true);
+    const disabled=(await put({enabled:false}))[1].data;
+    assert.equal(disabled.project.open,0);
+    assert.equal((await put({checkIntervalMin:10}))[0],404);
+    assert.equal((await put({enabled:true}))[1].data.project.open,2);
+    console.log("PASS settings transaction, definitions, ownership and switch persistence",port);
     db.close();
     console.log("PASS project task settings and due, snoozed and resurfaced counts",port);
 }
