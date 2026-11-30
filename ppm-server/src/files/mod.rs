@@ -2,6 +2,7 @@ mod download;
 mod filters;
 pub(crate) mod index;
 mod project;
+pub(crate) mod preview;
 mod replace;
 mod resolve;
 pub(crate) mod system;
@@ -32,6 +33,7 @@ type Params = HashMap<String, String>;
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/html-preview", post(preview::issue))
         .merge(filters::routes())
         .merge(download::routes())
         .merge(system::routes())

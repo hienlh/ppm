@@ -70,7 +70,7 @@ pub(super) fn routes() -> Router<Server> {
         .route("/api/fs/raw", get(raw))
         .route("/api/fs/download/token", post(token))
 }
-fn resolve(input: &str) -> Result<PathBuf, Failure> {
+pub(super) fn resolve(input: &str) -> Result<PathBuf, Failure> {
     let home = || {
         std::env::var_os("HOME")
             .map(PathBuf::from)

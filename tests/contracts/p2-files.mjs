@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, renameSync, utimesSync, symlinkSync, lstatS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-let referenceIndex, referenceTree;
+let referenceIndex, referenceTree, referencePreview;
 const searchOracle=new Map();
 for (const [port,home,dbFile,sql] of [
   [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
@@ -214,6 +214,22 @@ for (const [port,home,dbFile,sql] of [
     unlinkSync(alias);
     console.log("PASS port",port,"scratch database inode denied and synthetic secret denied before and after rotation");
   }
+  mkdirSync(join(root, "preview"));
+  writeFileSync(join(root, "preview/page.html"), "<!DOCTYPE html><html><head><title>Demo</title></head><body>Demo</body></html>");
+  writeFileSync(join(root, "preview/theme.css"), "body{color:red}");
+  symlinkSync(join(external,"source.txt"),join(root,"preview/outside.css"));
+  const [issuedStatus, preview] = await api("/api/html-preview","POST",{filePath:"preview/page.html",projectName:"demo"});
+  assert.equal(issuedStatus,200);
+  const url = new URL(preview.data.url,base);
+  const page = await fetch(url);
+  assert.equal(page.status,200);
+  const policy = page.headers.get("content-security-policy").replaceAll(url.host,"HOST").replaceAll(url.pathname.split("/").at(-2),"TOKEN");
+  const markup = await page.text();
+  assert(markup.includes('<head><script data-ppm-bridge="1"'));
+  if(port===8293)referencePreview={policy,markup};else assert.deepEqual({policy,markup},referencePreview);
+  assert.equal(await (await fetch(new URL("theme.css",url))).text(),"body{color:red}");
+  assert.equal((await fetch(new URL("outside.css",url))).status,403);
+  console.log("PASS port",port,"preview HTML bridge and CSP match, sibling CSS loads and external symlink is refused");
   renameSync(root,root+'-moved');
   assert.deepEqual(await api(f+'read?path=missing'),[404,{ok:false,error:'File not found: missing'}]);
   assert.deepEqual(await api('/api/project/demo/git/repos'),[200,{ok:true,data:{root,rootIsRepo:false,repos:[]}}]);

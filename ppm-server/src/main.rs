@@ -15,6 +15,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 pub struct Server {
     protected: std::sync::Arc<protected::Protected>,
     db_id: (u64,u64),
+    previews:files::preview::Sessions,
     downloads:files::system::Downloads,
     indexes: files::index::Cache,
     watches: files::watch::Registry,
@@ -60,6 +61,7 @@ async fn main() -> storage::Result<()> {
     let state = Server {
         protected,
         db_id:(m.dev(),m.ino()),
+        previews:Default::default(),
         downloads:Default::default(),
         indexes: Default::default(),
         watches: Default::default(),
@@ -94,6 +96,7 @@ async fn main() -> storage::Result<()> {
             api::protect,
         ));
     let app=protected
+        .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
         .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
