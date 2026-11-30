@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
-  childPermissionMode, isModeRaise, parseChatPermissionMode, projectDefaultModeOf, stricterMode,
+  childPermissionMode, isModeRaise, parseChatPermissionMode, projectBypassApprovalOf, projectDefaultModeOf, stricterMode,
 } from "../../../src/shared/chat-permission-mode.ts";
 import {
   changeChatMode, describeModeChange, type ChatModeChangeEnv, type ChatModeTarget,
@@ -45,19 +45,27 @@ describe("chat permission mode rules", () => {
     expect(projectDefaultModeOf(null)).toBeNull();
   });
 
-  it("gives a created chat its creator's mode, the stricter of the two, or Bypass when the project says so", () => {
+  it("gives a created chat its creator's mode, or the higher of that and the project's", () => {
     expect(childPermissionMode("acceptEdits", null)).toBe("acceptEdits");
-    expect(childPermissionMode("bypassPermissions", "default")).toBe("default");
-    expect(childPermissionMode("plan", "acceptEdits")).toBe("plan");
+    expect(childPermissionMode("bypassPermissions", "default")).toBe("bypassPermissions");
+    expect(childPermissionMode("plan", "acceptEdits")).toBe("acceptEdits");
     expect(childPermissionMode("default", "bypassPermissions")).toBe("bypassPermissions");
+  });
+
+  it("reads the project's Bypass approval, and nothing that is not one", () => {
+    expect(projectBypassApprovalOf({ bypassApproval: { at: "2026-11-30T05:00:00Z" } })).toBe("2026-11-30T05:00:00Z");
+    expect(projectBypassApprovalOf({ bypassApproval: null })).toBeNull();
+    expect(projectBypassApprovalOf({ bypassApproval: true })).toBeNull();
   });
 });
 
 /** A chat world for the core: one chat whose mode the card may move while it is open. */
-function core(opts: { mode: string; answer?: CollabApprovalOutcome; moveTo?: string }) {
+function core(opts: { mode: string; answer?: CollabApprovalOutcome; moveTo?: string; bypassAllowed?: boolean }) {
   let mode = opts.mode;
+  let bypassAllowed = opts.bypassAllowed ?? false;
   const asked: Array<{ askIn: string; input: SessionCollabModeApproval }> = [];
   const applied: string[] = [];
+  const recorded: string[] = [];
   const env: ChatModeChangeEnv = {
     currentMode: () => mode,
     approve: async (askIn, input) => {
@@ -70,8 +78,10 @@ function core(opts: { mode: string; answer?: CollabApprovalOutcome; moveTo?: str
       mode = next;
       return { sessionId, restart: "after-turn" };
     },
+    bypassAllowed: () => bypassAllowed,
+    recordBypassAllowed: (target) => { recorded.push(target.projectName); bypassAllowed = true; },
   };
-  return { env, asked, applied };
+  return { env, asked, applied, recorded, setMode: (m: string) => { mode = m; } };
 }
 
 const TARGET: ChatModeTarget = { sessionId: "chat-1", providerId: "claude", title: "Fix the build", projectName: "app" };
@@ -97,7 +107,34 @@ describe("changing one chat's mode", () => {
     expect(input.summary.headline).toContain("Ask before edits → Bypass permissions");
     expect(input.summary.warning).toBeDefined();
     expect(input.summary.body?.text).toBe("It must run the release script.");
+    expect(input.summary.facts).toContainEqual(expect.objectContaining({ label: "After this" }));
     expect(w.applied).toEqual(["bypassPermissions"]);
+    expect(r).toMatchObject({ allowedBy: "card" });
+  });
+
+  it("asks for Bypass once per project: the allowed card covers the project's other chats", async () => {
+    const w = core({ mode: "default" });
+    await changeChatMode(w.env, { target: TARGET, mode: "bypassPermissions", askedBy: "manager", askIn: "m" });
+    expect(w.recorded).toEqual(["app"]);
+    w.setMode("plan");
+    const second = await changeChatMode(w.env, { target: { ...TARGET, sessionId: "chat-2" }, mode: "bypassPermissions", askedBy: "manager", askIn: "m" });
+    expect(second).toMatchObject({ ok: true, changed: true, raised: true, allowedBy: "project" });
+    expect(w.asked).toHaveLength(1);
+    expect(describeModeChange(second, "Other")).toContain("had allowed Bypass for this project");
+  });
+
+  it("still asks for every other raise, and records nothing for one", async () => {
+    const w = core({ mode: "plan", bypassAllowed: true });
+    const r = await changeChatMode(w.env, { target: TARGET, mode: "acceptEdits", askedBy: "manager", askIn: "m" });
+    expect(r).toMatchObject({ allowedBy: "card" });
+    expect(w.asked).toHaveLength(1);
+    expect(w.recorded).toEqual([]);
+  });
+
+  it("records no project approval when the Bypass card is declined", async () => {
+    const w = core({ mode: "default", answer: { allowed: false, reason: "denied", message: "no" } });
+    await changeChatMode(w.env, { target: TARGET, mode: "bypassPermissions", askedBy: "assistant", askIn: "a" });
+    expect(w.recorded).toEqual([]);
   });
 
   it("changes nothing when the user says no or nobody can be asked", async () => {
@@ -255,25 +292,27 @@ describe("create_session under a project's mode for new chats", () => {
     return { ...fake, caller: caller.value };
   }
 
-  it("takes the stricter of the creator's mode and the project's", async () => {
-    const w = world("bypassPermissions", "default");
-    await createSessionTool(w.env, w.caller, { title: "t", task: "x" }, signal());
-    expect(w.deliveries[0]!.permissionMode).toBe("default");
-    expect(w.asked).toEqual([]);
+  it("takes the higher of the creator's mode and the project's, with no card of its own", async () => {
+    const lower = world("bypassPermissions", "default");
+    await createSessionTool(lower.env, lower.caller, { title: "t", task: "x" }, signal());
+    expect(lower.deliveries[0]!.permissionMode).toBe("bypassPermissions");
+    const higher = world("plan", "acceptEdits");
+    await createSessionTool(higher.env, higher.caller, { title: "t", task: "x" }, signal());
+    expect(higher.deliveries[0]!.permissionMode).toBe("acceptEdits");
+    expect(higher.asked).toEqual([]);
   });
 
-  it("gives Bypass in a Bypass project, but always asks when that is more than the creator has", async () => {
-    const w = world("default", "bypassPermissions");
-    await createSessionTool(w.env, w.caller, { title: "t", task: "x" }, signal());
-    expect(w.asked).toEqual([expect.objectContaining({ kind: "create", permissionMode: "bypassPermissions", moreRightsThanCreator: { creatorMode: "default" } })]);
-    expect(w.deliveries[0]!.permissionMode).toBe("bypassPermissions");
-  });
-
-  it("creates nothing when the user declines the extra rights", async () => {
-    const w = world("plan", "bypassPermissions", ["deny"]);
-    const r = await createSessionTool(w.env, w.caller, { title: "t", task: "x" }, signal());
+  it("says on a create card shown anyway that the chat gets more rights than its creator", async () => {
+    const fake = fakeEnv({
+      sessions: { [PARENT]: { providerId: "claude", projectPath: PROJECT_PATH, title: "Parent", mode: "default" } },
+      projectDefaultMode: "bypassPermissions", answers: ["deny"],
+    });
+    const caller = resolveCaller(fake.env, PARENT);
+    if (!caller.ok) throw new Error(caller.message);
+    const r = await createSessionTool(fake.env, caller.value, { title: "t", task: "x" }, signal());
+    expect(fake.asked).toEqual([expect.objectContaining({ kind: "create", permissionMode: "bypassPermissions", moreRightsThanCreator: { creatorMode: "default" } })]);
     expect(r.isError).toBe(true);
-    expect(w.created).toEqual([]);
+    expect(fake.created).toEqual([]);
   });
 
   it("keeps today's behaviour when the project sets no mode", async () => {

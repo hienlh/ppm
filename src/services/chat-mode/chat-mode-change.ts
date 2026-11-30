@@ -12,6 +12,10 @@ import type { ApprovalSummary } from "../../shared/assistant-approval.ts";
  *   the command — answered once in PPM or on Telegram. Nothing here can answer it: the card goes
  *   through the session tools' broker, which Full mode and remembered rules never answer for this
  *   kind. Refused when nobody can be asked.
+ * - Bypass is allowed once per project: the first card allowing a chat of the project into Bypass
+ *   records it (`recordBypassAllowed`), and later raises to Bypass there ask nothing. A project whose
+ *   new chats start in Bypass counts as allowed. Revoked in Project menu → New chat mode. Every other
+ *   raise asks each time.
  * - The PPM Assistant's own chats and chats an extension bound with a tool policy are refused:
  *   their mode is decided by their policy, not by a stored mode.
  *
@@ -27,6 +31,8 @@ export interface ChatModeTarget {
   providerId: string;
   title: string;
   projectName: string;
+  /** The project's folder; needed for the per-project Bypass approval. */
+  projectPath?: string;
   /** A PPM Assistant chat: its mode is its policy's. */
   assistant?: boolean;
   /** An extension bound it with a tool policy: the mode is clamped by the policy. */
@@ -40,6 +46,10 @@ export interface ChatModeChangeEnv {
   approve(askIn: string, input: SessionCollabModeApproval, signal?: AbortSignal): Promise<CollabApprovalOutcome>;
   /** Stores the mode and puts it in force (`applyChatPermissionMode`). */
   apply(sessionId: string, mode: ChatPermissionMode): { sessionId: string; restart: "none" | "now" | "after-turn" };
+  /** Whether the user already allowed Bypass for the target's project. Absent: never. */
+  bypassAllowed?(target: ChatModeTarget): boolean;
+  /** Records that the user allowed Bypass for the target's project, after its card. */
+  recordBypassAllowed?(target: ChatModeTarget): void;
 }
 
 export interface ChatModeChangeRequest {
@@ -57,6 +67,8 @@ export type ChatModeChangeResult =
   | { ok: true; changed: false; sessionId: string; mode: string }
   | {
     ok: true; changed: true; sessionId: string; from: string; to: ChatPermissionMode; raised: boolean;
+    /** Who allowed it: nobody needed to (a lower), the user on this card, or the project's Bypass approval. */
+    allowedBy: "none" | "card" | "project";
     restart: "none" | "now" | "after-turn";
   }
   | { ok: false; refusal: "assistant_session" | "bound" | "not_allowed"; message: string; from?: string; to?: string };
@@ -67,6 +79,9 @@ const ASKER: Record<ChatModeAskedBy, string> = {
   manager: "This project's manager chat",
   cli: "The ppm command",
 };
+/** What allowing a Bypass card also allows, stated on it. */
+const BYPASS_FOR_PROJECT = (project: string): string =>
+  `Chats in ${project} can be moved to Bypass without asking again. Revoke it in the project's menu → New chat mode.`;
 const BYPASS_WARNING = "Bypass runs every tool without asking: whatever this chat does next will not ask you first.";
 const REASON_MAX = 500;
 
@@ -83,6 +98,7 @@ export function modeChangeSummary(req: ChatModeChangeRequest, from: string): App
       { label: "After", value: label(mode) },
       { label: "Asked by", value: ASKER[req.askedBy] },
       { label: "Takes effect", value: "From the chat's next turn; a turn already running finishes in its current mode" },
+      ...(mode === "bypassPermissions" ? [{ label: "After this", value: BYPASS_FOR_PROJECT(target.projectName) }] : []),
     ],
     ...(reason ? { body: { label: "Why", text: reason, format: "text" as const } } : {}),
     ...(mode === "bypassPermissions" ? { warning: BYPASS_WARNING } : {}),
@@ -100,24 +116,30 @@ export async function changeChatMode(env: ChatModeChangeEnv, req: ChatModeChange
   const from = env.currentMode(target.sessionId, target.providerId);
   if (from === mode) return { ok: true, changed: false, sessionId: target.sessionId, mode };
   const raised = isModeRaise(from, mode);
-  if (raised) {
+  let allowedBy: "none" | "card" | "project" = "none";
+  // Bypass, once allowed for the project, asks nothing more there.
+  if (raised && mode === "bypassPermissions" && env.bypassAllowed?.(target)) allowedBy = "project";
+  else if (raised) {
     const input: SessionCollabModeApproval = {
       kind: "mode", targetSessionId: target.sessionId, targetTitle: target.title, projectName: target.projectName,
       providerId: target.providerId, fromMode: from, toMode: mode, askedBy: req.askedBy, summary: modeChangeSummary(req, from),
     };
     const answer = await env.approve(req.askIn, input, req.signal);
     if (!answer.allowed) return { ok: false, refusal: "not_allowed", message: `The mode was not changed. ${answer.message}`, from, to: mode };
+    allowedBy = "card";
   }
   // Read again after the card: the chat may have been given another mode while the user read it.
-  const now = raised ? env.currentMode(target.sessionId, target.providerId) : from;
-  if (raised && now !== from) {
+  const now = allowedBy === "card" ? env.currentMode(target.sessionId, target.providerId) : from;
+  if (now !== from) {
     return {
       ok: false, refusal: "not_allowed", from: now, to: mode,
       message: `The mode was not changed: the chat moved from ${label(from)} to ${label(now)} while the card was open. Ask again if it is still needed.`,
     };
   }
+  // The card said allowing it covers the project's chats from then on.
+  if (allowedBy === "card" && mode === "bypassPermissions") env.recordBypassAllowed?.(target);
   const applied = env.apply(target.sessionId, mode);
-  return { ok: true, changed: true, sessionId: applied.sessionId, from, to: mode, raised, restart: applied.restart };
+  return { ok: true, changed: true, sessionId: applied.sessionId, from, to: mode, raised, allowedBy, restart: applied.restart };
 }
 
 /** One line saying what happened, for the AI's tool result and the command's output. */
@@ -129,5 +151,7 @@ export function describeModeChange(result: ChatModeChangeResult, title: string):
     : result.restart === "now"
       ? "Its idle session was restarted, so its next message starts in the new mode."
       : "Its next message starts in the new mode.";
-  return `"${title}" changed from ${label(result.from)} to ${label(result.to)}${result.raised ? " (the user allowed it)" : ""}. ${when}`;
+  const who = result.allowedBy === "card" ? " (the user allowed it)"
+    : result.allowedBy === "project" ? " (the user had allowed Bypass for this project)" : "";
+  return `"${title}" changed from ${label(result.from)} to ${label(result.to)}${who}. ${when}`;
 }

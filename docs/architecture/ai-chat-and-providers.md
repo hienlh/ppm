@@ -1341,11 +1341,11 @@ which every project shares.
 |---|---|
 | New chat opened by the user | The project's mode, else the provider's default |
 | Chat the PPM Assistant opens | The same (its create card says which) |
-| Chat another chat opens (`create_session`) | No project mode: the creator's. Project mode Bypass: Bypass. Any other: the stricter of the two (`childPermissionMode`) |
+| Chat another chat opens (`create_session`) | No project mode: the creator's. Otherwise the higher of the creator's and the project's (`childPermissionMode`) |
 
-Only a Bypass project can give a created chat more rights than its creator. That create card is
-then always shown, whatever Settings → Tools says about asking and even for an agent, answered once
-(`moreRightsThanCreator`), and never by a remembered rule.
+The project's mode is the user's own choice for every chat of the project, so a child it lifts above
+its creator asks no card of its own; a create card shown anyway (Settings → Tools asks before
+creating) says so (`moreRightsThanCreator`), is answered once and never by a remembered rule.
 
 **Changing one chat's mode** is `changeChatMode` (`chat-mode-change.ts`), behind three doors:
 `session_set_mode` on `ppm-sessions` for the PPM Assistant (any registered project) and a project's
@@ -1354,7 +1354,11 @@ manager chat (its own project, itself included; every other chat is refused), an
 at once. Raising shows a `ppm:session_collab` card of kind `mode` with a server-built summary: in the
 asking chat for the tool, in the changed chat for the command (which waits up to the card's hour). It
 reaches Telegram the way that chat's cards do, is answered once, and neither Full mode nor a remembered
-rule answers it. A raise is refused when nobody can be asked (an unattended turn, no PPM running), and
+rule answers it. **Bypass is asked once per project**: allowing a card that moves a chat to Bypass records
+`bypassApproval: { at }` in the project's settings (`recordProjectBypassApproval`; the settings route
+accepts only `null` for it, a revoke), and later raises to Bypass in that project ask nothing
+(`allowedBy: "project"`); a project whose new chats start in Bypass counts as allowed. The New chat mode
+dialog shows the approval with Revoke. Every other raise asks each time. A raise is refused when nobody can be asked (an unattended turn, no PPM running), and
 when the chat moved to another mode while the card was open. PPM Assistant chats and chats an extension
 bound with a tool policy are refused: their policy decides the mode. The tool is behind the
 `chat-mode-tool-2026-11` feature question (Settings → Tools → Chat modes); from an AI chat's shell,

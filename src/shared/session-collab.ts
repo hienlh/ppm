@@ -110,8 +110,8 @@ export interface SessionCollabCreateApproval {
   /** The new chat is a Design chat for this existing design. */
   design?: { slug: string; title: string };
   /**
-   * The new chat gets more rights than the chat asking for it (its project starts chats in Bypass):
-   * the card is then always shown, answered once, and never approved by a remembered rule.
+   * The new chat gets more rights than the chat asking for it (its project starts chats in a higher
+   * mode): the card says so, is answered once, and is never approved by a remembered rule.
    */
   moreRightsThanCreator?: { creatorMode: string };
 }

@@ -1,6 +1,8 @@
 import { configService } from "../config.service.ts";
 import { getSessionProjectPath, sessionIdAliases } from "../db.service.ts";
-import { projectDefaultModeOf, type ChatPermissionMode } from "../../shared/chat-permission-mode.ts";
+import {
+  PROJECT_BYPASS_APPROVAL_KEY, projectBypassApprovalOf, projectDefaultModeOf, type ChatPermissionMode,
+} from "../../shared/chat-permission-mode.ts";
 
 /**
  * The mode a project starts its new chats in (Project menu → New chat mode), as the server reads
@@ -20,6 +22,26 @@ export function projectDefaultModeForPath(projectPath: string | null | undefined
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether raising a chat of the project to Bypass needs no card: the user allowed it once for the
+ * project on a mode card, or chose Bypass as the mode its new chats start in. False when unreadable.
+ */
+export function projectBypassAllowed(projectPath: string | null | undefined): boolean {
+  if (!projectPath) return false;
+  try {
+    if (!configService.get("projects").some((p) => p.path === projectPath)) return false;
+    const settings = configService.getProjectSettings(projectPath);
+    return projectDefaultModeOf(settings) === "bypassPermissions" || projectBypassApprovalOf(settings) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Records that the user allowed Bypass for the project's chats on a mode card. Only the server writes it. */
+export function recordProjectBypassApproval(projectPath: string): void {
+  configService.setProjectSettings(projectPath, { [PROJECT_BYPASS_APPROVAL_KEY]: { at: new Date().toISOString() } });
 }
 
 /** The project default of the project a session belongs to, under any id the session has had. */

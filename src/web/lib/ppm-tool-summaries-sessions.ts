@@ -210,7 +210,12 @@ function setMode(ctx: PpmToolContext): PpmToolSummary {
   const refused = !ctx.ok && (answer?.refused === "not_allowed" ? "not changed" : answer?.refused ? "refused" : undefined);
   return {
     label: labelFor(ctx, "Change chat mode", "Changed chat mode"),
-    detail: joinParts(title && oneLine(title, 60), move, ctx.ok && answer?.approved_by_user === true ? "you allowed it" : undefined, refused),
+    detail: joinParts(
+      title && oneLine(title, 60), move,
+      ctx.ok && answer?.approved_by_user === true ? "you allowed it" : undefined,
+      ctx.ok && answer?.bypass_allowed_for_project === true ? "Bypass allowed for this project" : undefined,
+      refused,
+    ),
     ...(ctx.ok && answer?.takes_effect === "next_turn" ? { badge: "next turn" } : {}),
     ...session,
   };

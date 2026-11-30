@@ -6,6 +6,7 @@
  * (the chat's mode, the task) touch only the rows that have one.
  */
 import type { Schedule, ScheduleOverview, ScheduleTaskLink, ScheduleView } from "../types/scheduler.ts";
+import { projectDefaultModeForSession } from "./chat-mode/project-chat-mode.ts";
 import { formatTaskRef } from "../shared/ppm-tasks-refs.ts";
 import { configService } from "./config.service.ts";
 import { getSessionTitles, getStoredPermissionModeAnyAlias } from "./db.service.ts";
@@ -34,13 +35,17 @@ export function withChatTitles(views: ScheduleView[]): ScheduleView[] {
 /**
  * The mode a message would run in now in a chat. The routes pass the chat socket's own answer
  * (`chatTargetMode`: a running subprocess's mode, else the stored one, else the provider's default);
- * without one, the stored mode and the provider's configured default stand in.
+ * without one, the stored mode, the project's mode for new chats and the provider's configured
+ * default stand in.
  */
 export type ChatModeResolver = (sessionId: string, providerId: string) => string;
 
 const storedOrDefaultMode: ChatModeResolver = (sessionId, providerId) => {
   const stored = getStoredPermissionModeAnyAlias(sessionId);
   if (stored) return stored;
+  // A chat with none runs in its project's mode for new chats before the provider's default.
+  const projectDefault = sessionId ? projectDefaultModeForSession(sessionId) : null;
+  if (projectDefault) return projectDefault;
   try {
     return configService.get("ai")?.providers?.[providerId]?.permission_mode ?? "bypassPermissions";
   } catch {

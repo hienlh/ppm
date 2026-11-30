@@ -1,4 +1,5 @@
 import type { ChatModeChangeEnv } from "./chat-mode-change.ts";
+import { projectBypassAllowed, recordProjectBypassApproval } from "./project-chat-mode.ts";
 
 /**
  * The running server's {@link ChatModeChangeEnv}: the mode a chat runs in as the chat socket knows
@@ -13,6 +14,8 @@ export async function liveChatModeChangeEnv(): Promise<ChatModeChangeEnv> {
     currentMode: (sessionId, providerId) => chat.chatTargetMode(sessionId, providerId).mode,
     approve: (askIn, input, signal) => collabApprovalBroker.request(askIn, input, signal),
     apply: (sessionId, mode) => chat.applyChatPermissionMode(sessionId, mode),
+    bypassAllowed: (target) => projectBypassAllowed(target.projectPath),
+    recordBypassAllowed: (target) => { if (target.projectPath) recordProjectBypassApproval(target.projectPath); },
   };
 }
 

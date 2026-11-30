@@ -838,9 +838,9 @@ the Assistant manage the user's working chats instead of only reading them. They
 shell delegation was for, rebuilt as tools that ask.
 
 **Changing a chat's mode: `session_set_mode`.** The Assistant (any registered project) and a manager
-chat (its own project) switch one chat's permission mode. Stricter happens at once; more rights,
-Bypass above all, show a `mode` card in the asking chat, which reaches Telegram like the rest of its
-cards and which neither Full mode nor a remembered rule answers. The new mode applies from the chat's
+chat (its own project) switch one chat's permission mode. Stricter happens at once; more rights show
+a `mode` card in the asking chat, which reaches Telegram like the rest of its cards and which neither
+Full mode nor a remembered rule answers. Bypass is asked once per project. The new mode applies from the chat's
 next turn. Behind the `chat-mode-tool-2026-11` feature question. Details:
 `docs/architecture/ai-chat-and-providers.md` → Chat permission modes.
 

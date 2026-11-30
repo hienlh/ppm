@@ -16,6 +16,13 @@ export type ChatPermissionMode = (typeof CHAT_PERMISSION_MODES)[number];
 /** The project settings key (`projects.settings` JSON) holding the mode new chats start in. */
 export const PROJECT_DEFAULT_MODE_KEY = "defaultPermissionMode";
 
+/**
+ * The project settings key recording that the user allowed Bypass for the project's chats once, on a
+ * mode card (`{ at: ISO time }`): later raises to Bypass in that project ask nothing. Written only by
+ * the server after that card; the settings route accepts nothing but `null` for it (a revoke).
+ */
+export const PROJECT_BYPASS_APPROVAL_KEY = "bypassApproval";
+
 /** How each mode is named on screen, as the composer's picker names it. */
 export const CHAT_MODE_LABELS: Record<ChatPermissionMode, string> = {
   plan: "Plan mode",
@@ -54,6 +61,14 @@ export function projectDefaultModeOf(settings: unknown): ChatPermissionMode | nu
   return isChatPermissionMode(value) ? value : null;
 }
 
+/** When the user allowed Bypass for the project's chats, or null; read from its settings JSON. */
+export function projectBypassApprovalOf(settings: unknown): string | null {
+  if (!settings || typeof settings !== "object") return null;
+  const value = (settings as Record<string, unknown>)[PROJECT_BYPASS_APPROVAL_KEY];
+  const at = value && typeof value === "object" ? (value as { at?: unknown }).at : undefined;
+  return typeof at === "string" && at ? at : null;
+}
+
 /** Whether moving a chat from `from` to `to` gives it more rights. An unknown `from` counts as the most permissive. */
 export const isModeRaise = (from: string | null | undefined, to: string): boolean =>
   permissionRank(to) > permissionRank(from);
@@ -63,17 +78,18 @@ export function stricterMode(a: ChatPermissionMode, b: ChatPermissionMode): Chat
   return permissionRank(a) <= permissionRank(b) ? a : b;
 }
 
+/** The more permissive of two modes. */
+export function looserMode(a: ChatPermissionMode, b: ChatPermissionMode): ChatPermissionMode {
+  return permissionRank(a) >= permissionRank(b) ? a : b;
+}
+
 /**
- * The mode a chat created by another chat (`create_session`) starts in:
- * - the project has no default: its creator's mode, as before projects had one;
- * - the project's default is Bypass: Bypass — the user chose it for every chat of the project;
- * - any other default: the stricter of the creator's mode and the project's.
- *
- * Only the Bypass case can give the new chat more rights than its creator; the create card is then
- * always shown (`collab-create.ts`).
+ * The mode a chat created by another chat (`create_session`) starts in: its creator's mode when the
+ * project sets none (as before projects had one), else the higher of its creator's mode and the
+ * project's — a project the user set to a mode gets at least that mode in every chat, however it was
+ * opened. The project's mode is the user's own choice, so a child above its creator asks no card of its
+ * own; a create card shown anyway says so (`moreRightsThanCreator`).
  */
 export function childPermissionMode(parent: ChatPermissionMode, projectDefault: ChatPermissionMode | null): ChatPermissionMode {
-  if (!projectDefault) return parent;
-  if (projectDefault === "bypassPermissions") return projectDefault;
-  return stricterMode(parent, projectDefault);
+  return projectDefault ? looserMode(parent, projectDefault) : parent;
 }

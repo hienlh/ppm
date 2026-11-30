@@ -62,7 +62,7 @@ export async function changeChatModeCommand(t: ChatTarget, rawMode: string, reas
     console.log(`${C.dim}${result.message}${C.reset}`);
     return;
   }
-  console.log(`${C.green}Mode:${C.reset} ${result.sessionId} ${label(result.from)} → ${label(result.to)}${result.raised ? " (allowed on the card)" : ""}`);
+  console.log(`${C.green}Mode:${C.reset} ${result.sessionId} ${label(result.from)} → ${label(result.to)}${result.allowedBy === "card" ? " (allowed on the card)" : result.allowedBy === "project" ? " (Bypass already allowed for this project)" : ""}`);
   console.log(`${C.dim}${result.message}${C.reset}`);
 }
 

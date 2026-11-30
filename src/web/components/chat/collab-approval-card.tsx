@@ -152,7 +152,7 @@ function CollabApprovalBody({ input }: { input: SessionCollabApprovalInput }) {
         {input.moreRightsThanCreator && (
           <p className="text-xs font-medium text-warning">
             More rights than the chat asking for it, which runs in {modeLabel(input.moreRightsThanCreator.creatorMode)} mode:
-            this project starts its new chats in {modeLabel(input.permissionMode ?? "")} mode.
+            this project starts its chats in at least {modeLabel(input.permissionMode ?? "")} mode.
           </p>
         )}
         {input.manager && <p className="text-xs font-medium text-text-primary">{MANAGER_CREATE_CONSEQUENCE}</p>}

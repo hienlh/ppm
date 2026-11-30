@@ -2,7 +2,8 @@
  * Project menu → New chat mode: the permission mode every new chat of one project starts in
  * (`defaultPermissionMode` in the project's settings). "Provider's default" keeps today's
  * behaviour. Existing chats keep their own mode; a chat another chat creates follows the rule in
- * `childPermissionMode` (`src/shared/chat-permission-mode.ts`).
+ * `childPermissionMode` (`src/shared/chat-permission-mode.ts`). When the user once allowed a chat
+ * of the project into Bypass on a mode card, the dialog says so and offers to revoke it.
  *
  * A centred dialog on desktop, a bottom sheet below `md` with its buttons at the bottom.
  */
@@ -19,8 +20,8 @@ import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { getModeIcon } from "@/components/chat/mode-selector";
 import {
-  CHAT_MODE_LABELS, CHAT_PERMISSION_MODES, PROJECT_DEFAULT_MODE_KEY, isChatPermissionMode, projectDefaultModeOf,
-  type ChatPermissionMode,
+  CHAT_MODE_LABELS, CHAT_PERMISSION_MODES, PROJECT_BYPASS_APPROVAL_KEY, PROJECT_DEFAULT_MODE_KEY, isChatPermissionMode,
+  projectBypassApprovalOf, projectDefaultModeOf, type ChatPermissionMode,
 } from "../../../shared/chat-permission-mode";
 
 const DESCRIPTIONS: Record<ChatPermissionMode, string> = {
@@ -64,6 +65,8 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
   const [saved, setSaved] = useState<Choice>(null);
   const [choice, setChoice] = useState<Choice>(null);
   const [providerDefault, setProviderDefault] = useState<string | null>(null);
+  const [bypassAllowedAt, setBypassAllowedAt] = useState<string | null>(null);
+  const [revoking, setRevoking] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -81,6 +84,7 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
       const current = projectDefaultModeOf(settings);
       setSaved(current);
       setChoice(current);
+      setBypassAllowedAt(projectBypassApprovalOf(settings));
       const mode = ai?.providers?.[ai.default_provider]?.permission_mode;
       setProviderDefault(isChatPermissionMode(mode) ? mode : null);
     }).catch((e: unknown) => {
@@ -103,6 +107,21 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const revokeBypass = async () => {
+    if (!projectName) return;
+    setRevoking(true);
+    setError(null);
+    try {
+      await api.patch(`/api/projects/${encodeURIComponent(projectName)}/settings`, { [PROJECT_BYPASS_APPROVAL_KEY]: null });
+      setBypassAllowedAt(null);
+      toast.success(`Moving a chat in ${projectName} to Bypass asks you again`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRevoking(false);
     }
   };
 
@@ -129,8 +148,19 @@ export function ProjectChatModeDialog({ projectName, open, onClose }: { projectN
       ))}
       {choice === "bypassPermissions" && <p className="pt-1 text-xs font-medium text-warning">{BYPASS_NOTE}</p>}
       <p className="pt-1 text-xs text-text-subtle">
-        A chat another chat opens takes the stricter of its creator's mode and this one, or Bypass when this is Bypass.
+        A chat another chat opens takes the higher of its creator's mode and this one.
       </p>
+      {bypassAllowedAt && (
+        <div className="mt-1 flex items-center gap-2 rounded-md border border-warning/40 bg-warning/10 px-2.5 py-2" data-project-bypass-approval="">
+          <p className="min-w-0 flex-1 text-xs text-text">
+            You allowed Bypass for this project's chats on {new Date(bypassAllowedAt).toLocaleDateString()}: PPM Assistant
+            and the manager chat move a chat here to Bypass without asking.
+          </p>
+          <Button variant="outline" className={TEXT_BUTTON} onClick={() => void revokeBypass()} disabled={revoking}>
+            {revoking ? "Revoking…" : "Revoke"}
+          </Button>
+        </div>
+      )}
       {error && <p className="text-xs text-error">{error}</p>}
     </div>
   );

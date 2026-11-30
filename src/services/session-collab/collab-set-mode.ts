@@ -22,7 +22,8 @@ export function sessionSetModeToolDefinition() {
       + "project) may call it. Modes, least to most permissive: plan, default (ask before edits), acceptEdits (edit "
       + "without asking), bypassPermissions (run every tool without asking). Making a chat stricter happens at once. "
       + "Giving it more rights shows the user a card and waits for their answer; you cannot allow it yourself, so say "
-      + "why in `reason`. A turn already running finishes in its old mode; the new one applies from the chat's next turn.",
+      + "why in `reason`. Bypass is asked once per project: after the user allows it, other chats of that project move "
+      + "to Bypass without a card. A turn already running finishes in its old mode; the new one applies from the chat's next turn.",
     inputSchema: {
       type: "object",
       properties: {
@@ -54,12 +55,12 @@ function isManagerOf(env: CollabEnv, caller: CollabCaller): boolean {
 /** The chat to change: the caller itself (a manager), else a chat the caller's session tools reach. */
 function targetOf(env: CollabEnv, caller: CollabCaller, rawId: unknown): ChatModeTarget | string {
   if (typeof rawId === "string" && env.canonical(rawId) === env.canonical(caller.sessionId)) {
-    return { sessionId: caller.sessionId, providerId: caller.providerId, title: caller.title, projectName: caller.projectName };
+    return { sessionId: caller.sessionId, providerId: caller.providerId, title: caller.title, projectName: caller.projectName, projectPath: caller.projectPath };
   }
   const resolved = resolveTarget(env, caller, rawId);
   if (!resolved.ok) return resolved.message;
   const t = resolved.value;
-  return { sessionId: t.sessionId, providerId: t.providerId, title: t.title || t.sessionId, projectName: t.projectName };
+  return { sessionId: t.sessionId, providerId: t.providerId, title: t.title || t.sessionId, projectName: t.projectName, projectPath: t.projectPath };
 }
 
 export async function sessionSetModeTool(
@@ -87,7 +88,7 @@ export async function sessionSetModeTool(
   return jsonResult(result.changed
     ? {
       ok: true, session_id: result.sessionId, provider: target.providerId, title: target.title, project: target.projectName, from: result.from, to: result.to,
-      changed: true, approved_by_user: result.raised, takes_effect: result.restart === "after-turn" ? "next_turn" : "next_message", message,
+      changed: true, approved_by_user: result.allowedBy === "card", ...(result.allowedBy === "project" ? { bypass_allowed_for_project: true } : {}), takes_effect: result.restart === "after-turn" ? "next_turn" : "next_message", message,
     }
     : {
       ok: true, session_id: result.sessionId, provider: target.providerId, title: target.title, project: target.projectName,

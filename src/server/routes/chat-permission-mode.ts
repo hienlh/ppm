@@ -39,15 +39,18 @@ chatPermissionModeRoutes.post("/sessions/:id/permission-mode", async (c) => {
   const title = getSessionTitle(sessionId) || sessionId;
 
   const chat = await import("../ws/chat.ts");
-  // A card needs the chat's entry to sit in, whether or not a tab has it open.
-  if (!chat.ensureCardEntry(sessionId, projectName, providerId)) {
-    return c.json(err(`Project "${projectName}" is not registered any more.`), 404);
-  }
+  const live = await liveChatModeChangeEnv();
   // A raise can wait an hour for the user; Bun's 10 s idle timeout would cut it.
   (c.env as { timeout?: (req: Request, seconds: number) => void } | undefined)?.timeout?.(c.req.raw, 0);
-  const result = await changeChatMode(await liveChatModeChangeEnv(), {
+  const result = await changeChatMode({
+    ...live,
+    // The card sits in the chat's entry, which no tab may have open; a lower never needs one.
+    approve: (askIn, input, signal) => (chat.ensureCardEntry(askIn, projectName, providerId)
+      ? live.approve(askIn, input, signal)
+      : Promise.resolve({ allowed: false, reason: "no-chat", message: `Project "${projectName}" is not registered any more.` })),
+  }, {
     target: {
-      sessionId, providerId, title, projectName,
+      sessionId, providerId, title, projectName, projectPath,
       assistant: isAssistantSession(sessionId), boundByExtension: await boundWithToolPolicy(sessionId),
     },
     mode, askedBy: "cli", askIn: sessionId, reason, signal: c.req.raw.signal,
@@ -57,7 +60,7 @@ chatPermissionModeRoutes.post("/sessions/:id/permission-mode", async (c) => {
     return c.json(err(message), result.refusal === "not_allowed" ? 403 : 409);
   }
   const data: ChatModeChangeResponse = result.changed
-    ? { sessionId: result.sessionId, title, changed: true, from: result.from, to: result.to, raised: result.raised, restart: result.restart, message }
-    : { sessionId: result.sessionId, title, changed: false, from: result.mode, to: result.mode, raised: false, restart: "none", message };
+    ? { sessionId: result.sessionId, title, changed: true, from: result.from, to: result.to, raised: result.raised, allowedBy: result.allowedBy, restart: result.restart, message }
+    : { sessionId: result.sessionId, title, changed: false, from: result.mode, to: result.mode, raised: false, allowedBy: "none", restart: "none", message };
   return c.json(ok(data));
 });

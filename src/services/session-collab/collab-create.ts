@@ -21,10 +21,9 @@ import { childPermissionMode, isChatPermissionMode, isModeRaise } from "../../sh
  * An ordinary session creates in its own project, at its own depth + 1, under its own permission
  * mode read from what it actually runs under; when PPM cannot tell what that is, nothing is created
  * — a child never falls back to the most permissive mode. A project that sets a mode for its new
- * chats changes that (`childPermissionMode`): the stricter of the two, or Bypass when the project's
- * mode is Bypass — the one case where the child gets more rights than its creator, so the card is
- * then always shown, answered once and never by a remembered rule. Otherwise, unless the user
- * switched it off, they are asked first, and shown the whole task.
+ * chats changes that (`childPermissionMode`): the higher of the two. A card shown for such a child
+ * says it gets more rights than its creator, and is answered once, never by a remembered rule.
+ * Unless the user switched it off, they are asked first, and shown the whole task.
  *
  * The PPM Assistant names the project, and the chat it opens is set up as one the user opens
  * there: depth 0, not recorded as AI-created, the project's mode for new chats (else the
@@ -149,7 +148,7 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
     ? (isChatPermissionMode(projectDefault) ? projectDefault : isMode(configured) ? configured : "bypassPermissions")
     : childPermissionMode(creatorMode as Parameters<typeof childPermissionMode>[0], isChatPermissionMode(projectDefault) ? projectDefault : null);
   const assistantModeSource = isChatPermissionMode(projectDefault) ? "project-default" as const : "provider-default" as const;
-  // Only a Bypass project can give the child more than its creator has: the user is always asked.
+  // The project's mode can give the child more than its creator has; a card shown says so.
   const moreRightsThanCreator = !assistant && creatorMode && isModeRaise(creatorMode, permissionMode) ? { creatorMode } : null;
   // Checked and reserved in one synchronous step: nothing may await between the two.
   const busy = runningLimitHit(env, project.name, 0);
@@ -169,10 +168,9 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
 async function createReserved(env: CollabEnv, caller: CollabCaller, plan: CreatePlan, releaseSlot: () => void, signal: AbortSignal): Promise<Json> {
   const { title, task, providerId, model, depth, permissionMode, project, design, role, moreRightsThanCreator } = plan;
   const assistant = caller.kind === "assistant";
-  // An agent is made without asking (the user chose to be told after instead): no card, whatever Settings
-  // say — unless the chat would get more rights than its creator, which the user always decides.
+  // An agent is made without asking (the user chose to be told after instead): no card, whatever Settings say.
   const asks = assistant || (env.settings().askBeforeCreate && !env.pairs.canCreateWithoutAsking(caller.sessionId));
-  if (moreRightsThanCreator || (!role && asks)) {
+  if (!role && asks) {
     const card: SessionCollabApprovalInput = {
       kind: "create", title, providerId, model, task, depth,
       ...(assistant ? { askedBy: "assistant" as const, projectName: project.name, permissionMode, modeSource: plan.assistantModeSource } : {}),

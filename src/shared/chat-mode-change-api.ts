@@ -14,8 +14,10 @@ export interface ChatModeChangeResponse {
   changed: boolean;
   from: string;
   to: string;
-  /** The change gave the chat more rights and the user allowed it on a card. */
+  /** The change gave the chat more rights. */
   raised: boolean;
+  /** Who allowed it: nobody needed to, the user on its card, or the project's earlier Bypass approval. */
+  allowedBy: "none" | "card" | "project";
   restart: "none" | "now" | "after-turn";
   message: string;
 }

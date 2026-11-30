@@ -168,8 +168,8 @@ export const FEATURE_INTROS: readonly FeatureIntro[] = [
     id: "chat-mode-tool-2026-11",
     title: "The Assistant and manager chats can change a chat's mode",
     body: "PPM Assistant, and a project's manager chat for that project, can switch one chat to another permission "
-      + "mode. Making a chat stricter happens at once; giving it more rights, Bypass above all, always waits for "
-      + "you to allow a card in PPM or on Telegram. It stays off until you choose.",
+      + "mode. Making a chat stricter happens at once; giving it more rights waits for you to allow a card in PPM or "
+      + "on Telegram, and Bypass is asked once per project. It stays off until you choose.",
     tools: CHAT_MODE_TOOLS,
     since: "2026-11",
   },

@@ -21,6 +21,12 @@ describe("session_set_mode's card", () => {
     expect(ppmToolIcon("ppm_sessions:session_set_mode")).toBe("mode");
   });
 
+  it("says when Bypass was already allowed for the project", () => {
+    const answer = JSON.stringify({ ok: true, session_id: "s-2", title: "Docs", from: "default", to: "bypassPermissions", changed: true, approved_by_user: false, bypass_allowed_for_project: true });
+    expect(ppmToolSummary(TOOL, { session_id: "s-2", mode: "bypassPermissions" }, { output: blocks(answer), isError: false })?.detail)
+      .toBe("Docs · Ask → Bypass · Bypass allowed for this project");
+  });
+
   it("reads the request while it runs, a refusal, an unchanged chat and odd output", () => {
     expect(ppmToolSummary(TOOL, { session_id: "s-1", mode: "plan" }, { isError: false }))
       .toEqual({ label: "Change chat mode", detail: "→ Plan", session: { sessionId: "s-1" } });

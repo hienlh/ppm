@@ -4,9 +4,11 @@
 //
 // 1. `POST …/permission-mode` (what `ppm chat mode` calls) lowers a chat at once, with no card.
 // 2. Project menu → New chat mode sets the project's mode for new chats; `/chat/prepare` sends it.
-// 3. The manager chat calls `session_set_mode` to give a chat more rights: the card waits in the
-//    manager chat until the user allows it; then it lowers the chat again, with no card.
-// 4. The same dialog on a 390px phone, from the project sheet's long-press menu.
+// 3. The manager chat calls `session_set_mode` to move a chat to Bypass: the card waits in the
+//    manager chat until the user allows it, which allows Bypass for the project; a second chat then
+//    moves to Bypass with no card, and the first is lowered again, with no card.
+// 4. The same dialog on a 390px phone, from the project sheet's long-press menu: it shows the
+//    project's Bypass approval, and Revoke takes it back.
 //
 //   PPM_PLAYWRIGHT_MODULE=/path/to/playwright-core/index.mjs node tests/e2e/chat-mode-e2e.mjs
 //
@@ -79,6 +81,7 @@ try {
   await command("git", ["init", "-q", project]);
   await api("/api/projects", { method: "POST", body: JSON.stringify({ name: NAME, path: project }) });
   const worker = (await api(`/api/project/${NAME}/chat/sessions`, { method: "POST", body: JSON.stringify({ providerId: "claude", title: "Fix the build" }) })).data.id;
+  const docs = (await api(`/api/project/${NAME}/chat/sessions`, { method: "POST", body: JSON.stringify({ providerId: "claude", title: "Write the docs" }) })).data.id;
   const manager = (await api(`/api/project/${NAME}/chat/sessions`, { method: "POST", body: JSON.stringify({ providerId: "claude", title: "QL demo" }) })).data.id;
   const assigned = await fetch(`${web}/api/assistant/managers/${NAME}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sessionId: manager }) });
   assert.ok(assigned.ok, `set as manager chat: ${assigned.status} ${await assigned.text()}`);
@@ -115,21 +118,26 @@ try {
   await page.getByRole("menuitem", { name: /New Chat Mode/ }).click();
   const dialog = page.locator("[data-project-chat-mode]");
   await dialog.waitFor({ timeout: 10000 });
+  // Bypass first, to show its warning; then the mode this project keeps.
   await dialog.getByRole("radio", { name: /Bypass permissions/ }).click();
   await page.waitForTimeout(300);
   await shot(page, "desktop-1440-project-chat-mode");
+  await dialog.getByRole("radio", { name: /Edit automatically/ }).click();
   await page.getByRole("button", { name: "Save" }).click();
-  await until("project default saved", async () => (await api(`/api/projects/${NAME}/settings`)).data?.defaultPermissionMode === "bypassPermissions");
+  await until("project default saved", async () => (await api(`/api/projects/${NAME}/settings`)).data?.defaultPermissionMode === "acceptEdits");
   const prepared = (await api(`/api/project/${NAME}/chat/prepare`, { method: "POST", body: JSON.stringify({ skipPick: true }) })).data;
-  assert.equal(prepared.settings.project_permission_mode, "bypassPermissions", JSON.stringify(prepared.settings));
+  assert.equal(prepared.settings.project_permission_mode, "acceptEdits", JSON.stringify(prepared.settings));
   const badDefault = await fetch(`${web}/api/projects/${NAME}/settings`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ defaultPermissionMode: "root" }) });
   assert.equal(badDefault.status, 400);
+  const forgedApproval = await fetch(`${web}/api/projects/${NAME}/settings`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ bypassApproval: { at: new Date().toISOString() } }) });
+  assert.equal(forgedApproval.status, 400, "the settings route cannot grant Bypass");
   record("the project menu sets the mode new chats start in, and /chat/prepare sends it");
 
   // 3. The manager gives the chat more rights (a card), then takes some back (no card).
   await api("/__cards-test/script", { method: "POST", body: JSON.stringify({ ops: [
     { tool: "mcp__ppm-sessions__session_set_mode", real: true,
       input: { session_id: worker, mode: "bypassPermissions", reason: "It has to run the release script, which asks for every command." } },
+    { tool: "mcp__ppm-sessions__session_set_mode", real: true, input: { session_id: docs, mode: "bypassPermissions" } },
     { tool: "mcp__ppm-sessions__session_set_mode", real: true, input: { session_id: worker, mode: "acceptEdits" } },
   ] }) });
   await composer.fill("let the build chat run the release");
@@ -155,13 +163,16 @@ try {
   await card.getByRole("button", { name: "Allow once" }).click();
   await page.locator("text=Turn 1:").first().waitFor({ state: "attached", timeout: 20000 });
   const toolCards = page.locator('[data-ppm-tool-card="mcp__ppm-sessions__session_set_mode"]');
-  await until("both mode cards answered", async () => (await toolCards.count()) === 2 && /you allowed it/.test(await toolCards.first().innerText()));
+  await until("every mode card answered", async () => (await toolCards.count()) === 3 && /you allowed it/.test(await toolCards.first().innerText()));
   const text = async (i) => (await toolCards.nth(i).innerText()).replace(/\s+/g, " ");
   assert.match(await text(0), /Changed chat mode.*Fix the build.*Plan → Bypass.*you allowed it/);
-  assert.match(await text(1), /Changed chat mode.*Fix the build.*Bypass → Auto-edit/);
+  assert.match(await text(1), /Changed chat mode.*Write the docs.*Auto-edit → Bypass.*Bypass allowed for this project/);
+  assert.match(await text(2), /Changed chat mode.*Fix the build.*Bypass → Auto-edit/);
+  assert.equal(await page.locator('[data-collab-approval="mode"]').count(), 0, "only the first Bypass asked");
   const real = (await api("/__cards-test/real")).answers;
   await writeFile(join(artifacts, "real-answers.json"), JSON.stringify(real, null, 2));
-  assert.equal(real.length, 2);
+  assert.equal(real.length, 3);
+  assert.ok((await api(`/api/projects/${NAME}/settings`)).data?.bypassApproval?.at, "the allowed card records Bypass for the project");
   assert.ok(real.every((a) => !a.isError), JSON.stringify(real));
   assert.equal((await api(modeRoute, { method: "POST", body: JSON.stringify({ mode: "acceptEdits" }) })).data.changed, false, "the chat now runs in acceptEdits");
   await toolCards.first().scrollIntoViewIfNeeded();
@@ -173,7 +184,7 @@ try {
   const overflow = await mobile.evaluate(() => [...document.querySelectorAll("[data-tool-ref], [data-collab-approval]")]
     .filter((el) => el.getBoundingClientRect().right > window.innerWidth + 1).length);
   assert.equal(overflow, 0, "no card overflows a 390px screen");
-  record("the user's Allow applies the raise; lowering needs no card; both cards read as one line");
+  record("Bypass asks once per project; lowering needs no card; every call reads as one line");
 
   // 4. The same dialog on a phone: the project sheet's long press.
   await mobile.locator('button[title="Switch project"]:visible').first().tap();
@@ -184,10 +195,15 @@ try {
   await mobile.getByText("New Chat Mode…").click();
   const sheet = mobile.locator("[data-project-chat-mode]");
   await sheet.waitFor({ timeout: 10000 });
-  assert.equal(await sheet.getByRole("radio", { name: /Bypass permissions/ }).getAttribute("aria-checked"), "true", "the saved mode is ticked");
+  assert.equal(await sheet.getByRole("radio", { name: /Edit automatically/ }).getAttribute("aria-checked"), "true", "the saved mode is ticked");
+  const approval = mobile.locator("[data-project-bypass-approval]");
+  await approval.waitFor({ timeout: 10000 });
+  await approval.scrollIntoViewIfNeeded();
   await mobile.waitForTimeout(400);
   await shot(mobile, "phone-390-project-chat-mode");
-  record("the phone opens the same dialog from the project sheet, with the saved mode ticked");
+  await approval.getByRole("button", { name: "Revoke" }).click();
+  await until("Bypass revoked", async () => !(await api(`/api/projects/${NAME}/settings`)).data?.bypassApproval);
+  record("the phone opens the same dialog from the project sheet, shows the project's Bypass approval and revokes it");
 
   assert.deepEqual(pageErrors, [], `page errors: ${pageErrors.join("\n")}`);
   await writeFile(join(artifacts, "results.json"), JSON.stringify(results, null, 2));
