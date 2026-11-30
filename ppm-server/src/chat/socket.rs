@@ -49,17 +49,19 @@ pub async fn upgrade(
                 StatusCode::NOT_FOUND,
                 "Session not found".into(),
             ))?;
-        let started = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",[session],|r| r.get::<_,bool>(0))?;
-        Ok((path, title, started))
+        let started = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",[&session],|r| r.get::<_,bool>(0))?;
+        let stop:Option<String>=db.query_row("SELECT stop FROM chat_turn_stops WHERE id=?",[session],|r|r.get(0)).optional()?;
+        let stop:Option<Value>=stop.map(|v|serde_json::from_str(&v)).transpose()?;
+        Ok((path,title,started,stop))
     })
     .await;
-    let (path, title, started) = match info {
+    let (path,title,started,stop) = match info {
         Ok(x) => x,
         Err(e) => return e.into_response(),
     };
     let handle=s.chats.0.lock().unwrap().entry(id.clone()).or_insert_with(||{
         let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
-        let h=Handle{commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":null,"permissionMode":null,"boundPermissionMode":null})))};
+        let h=Handle{commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":null,"boundPermissionMode":null})))};
         tokio::spawn(run(s.clone(),started,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone())); h
     }).clone();
     ws.on_upgrade(move |socket| attach(socket, handle))
@@ -132,7 +134,17 @@ impl Turn {
             Some("plan") => "plan",
             _ => "default",
         };
-        let args = [
+        let id=self.id.clone();
+        let provider=api::db(self.server.clone(),move|db|{
+            use rusqlite::OptionalExtension;
+            db.execute("DELETE FROM chat_turn_stops WHERE id=?",[id])?;
+            let raw:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
+            let ai:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
+            Ok(ai["providers"]["claude"].clone())
+        }).await.map_err(|e|io::Error::other(e.1))?;
+        self.state.lock().unwrap()["turnStop"]=Value::Null;
+        let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
+        let mut args = vec![
             "--include-partial-messages",
             if self.started {
                 "--resume"
@@ -143,8 +155,9 @@ impl Turn {
             "--permission-mode",
             mode,
             "--model",
-            msg["model"].as_str().unwrap_or("haiku"),
+            msg["model"].as_str().or(provider["model"].as_str()).unwrap_or("claude-opus-5-5"),
         ];
+        if limit!="0"{args.extend(["--max-turns",&limit]);}
         let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &CliLogin::default(), &args)?;
         if mode == "plan" {
             conn.initialize().await?;
@@ -156,10 +169,11 @@ impl Turn {
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut pending = HashMap::new();
+        let mut cancelled=false;
         loop {
             tokio::select! {
                 input=rx.recv()=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
-                    Some("cancel")=>{conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;}
+                    Some("cancel")=>{cancelled=true;conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;}
                     Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if let Some((hook,input))=pending.remove(id){
                         let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
@@ -198,7 +212,25 @@ impl Turn {
                         Some("tool_use")=>self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]})),
                         Some("tool_result")=>self.emit(json!({"type":"tool_result","output":block["content"],"toolUseId":block["tool_use_id"]})),_=>{}
                     }},
-                    Some("result")=>{self.emit(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));let _=conn.finish().await;return Ok(())},
+                    Some("result")=>{
+                        if !cancelled && f["subtype"]!="success"{
+                            let subtype=f["subtype"].as_str().unwrap_or("error_during_execution");
+                            let mut message=match subtype{
+                                "error_max_turns"=>"Agent reached maximum turn limit.".into(),
+                                "error_max_budget_usd"=>"Agent reached budget limit.".into(),
+                                "error_during_execution"=>"Agent encountered an error during execution.".into(),
+                                other=>format!("Agent stopped: {other}")
+                            };
+                            for error in f["errors"].as_array().into_iter().flatten().filter_map(Value::as_str){message.push('\n');message.push_str(error);}
+                            let at=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                            let stop=json!({"message":message,"subtype":subtype,"at":at});
+                            let id=self.id.clone();let raw=stop.to_string();
+                            api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_turn_stops VALUES (?,?)",[id,raw])?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
+                            self.state.lock().unwrap()["turnStop"]=stop.clone();
+                            self.emit(json!({"type":"error","message":message}));
+                            self.emit(json!({"type":"turn_stop","stop":stop}));
+                        }
+                        self.emit(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));let _=conn.finish().await;return Ok(())},
                     _=>{}
                 }}
             }

@@ -1,7 +1,7 @@
 import {startBashScriptApi} from "./fixtures/bash-script-anthropic-api";
 import { startFakeAnthropicApi } from "./fixtures/fake-anthropic-api";
 const api = startFakeAnthropicApi({firstToken:"fixture-only-key"});
-const target = ["p5-approval","p5-mcp"].includes(process.env.PPM_CONTRACT ?? "") ? startBashScriptApi() : api;
+const target = ["p5-approval","p5-mcp","p5-stop"].includes(process.env.PPM_CONTRACT ?? "") ? startBashScriptApi() : api;
 await Bun.write("/scratch/fixture-url", target.url);
 // Expose only a boolean about the synthetic marker, never the staged prompt.
 Bun.serve({hostname:"127.0.0.1", port:8295, fetch:() => Response.json({
