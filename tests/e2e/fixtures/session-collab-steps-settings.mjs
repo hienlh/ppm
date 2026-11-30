@@ -89,6 +89,9 @@ export async function runSettingsSteps(ctx) {
   await kit.scenario("10", async () => {
     const phone = await ctx.browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2, serviceWorkers: "block" });
     await phone.addInitScript(ctx.pageInit);
+    // A button or chip with text is 26px tall on a phone (docs/design-guidelines.md, Mobile-First
+    // rule 3: the chat footer's chip row, not 44px).
+    const PHONE_TEXT_BUTTON = 26;
     const p = ctx.current = await phone.newPage();
     try {
       await p.goto(`${ctx.web}/project/alpha`);
@@ -97,7 +100,7 @@ export async function runSettingsSteps(ctx) {
       const header = p.locator(`[data-from-session="${A.id}"] button:visible`).first();
       await header.waitFor({ timeout: 20000 });
       const hb = await header.boundingBox();
-      assert(hb.height >= 44, `the bubble header is a 44px target (${hb.height})`);
+      assert(hb.height >= PHONE_TEXT_BUTTON, `the bubble header is at least a ${PHONE_TEXT_BUTTON}px target (${hb.height})`);
       await p.screenshot({ path: `${ctx.artifacts}/10a-phone-bubble-header.png` });
 
       await p.getByRole("button", { name: "History", exact: true }).first().tap();
@@ -108,7 +111,7 @@ export async function runSettingsSteps(ctx) {
       await open.waitFor({ timeout: 5000 });
       await p.locator("text=Created by Planner").first().waitFor();
       const ob = await open.boundingBox();
-      assert(ob.height >= 44 && ob.y + ob.height <= 844, `the sheet's button is a reachable 44px target (${JSON.stringify(ob)})`);
+      assert(ob.height >= PHONE_TEXT_BUTTON && ob.y + ob.height <= 844, `the sheet's button is a reachable ${PHONE_TEXT_BUTTON}px target (${JSON.stringify(ob)})`);
       await p.screenshot({ path: `${ctx.artifacts}/10b-phone-badge-sheet.png` });
 
       await ck.show(p, [A]);
@@ -143,16 +146,19 @@ export async function runSettingsSteps(ctx) {
         ab = next;
         return settled;
       }, 5000);
-      assert(ab.height >= 44 && ab.y >= (844 * 2) / 3 && ab.y + ab.height <= 844, `Allow once is a 44px target in the bottom third (${JSON.stringify(ab)})`);
+      // The button reaches into the bottom third and stays on screen: a 26px button that starts just
+      // above the line is still under the thumb (a 44px one used to start below it).
+      assert(ab.height >= PHONE_TEXT_BUTTON && ab.y + ab.height >= (844 * 2) / 3 && ab.y + ab.height <= 844,
+        `Allow once is a ${PHONE_TEXT_BUTTON}px target reaching the bottom third (${JSON.stringify(ab)})`);
       for (const name of ["Allow for this session", "Deny"]) {
         const box = await card.getByRole("button", { name, exact: true }).boundingBox();
-        assert(box.height >= 44 && box.y + box.height <= 844, `${name} is a 44px target on screen (${JSON.stringify(box)})`);
+        assert(box.height >= PHONE_TEXT_BUTTON && box.y + box.height <= 844, `${name} is a ${PHONE_TEXT_BUTTON}px target on screen (${JSON.stringify(box)})`);
       }
       await p.screenshot({ path: `${ctx.artifacts}/10d-phone-approval-card.png` });
       await allow.tap();
       const [made] = await ck.answered(from, 1, (c) => c.sessionId === lead.id);
       assert.equal(made.isError, false, made.text);
-      kit.record("10: phone — bubble header and badge sheet button are 44px, the badge opens Created by Planner on tap, the bar collapses to a summary, and the card's Allow once is a 44px target in the bottom third", { header: hb, sheetButton: ob, allow: ab });
+      kit.record("10: phone — bubble header and badge sheet button are at least 26px, the badge opens Created by Planner on tap, the bar collapses to a summary, and the card's Allow once is a 26px target reaching the bottom third", { header: hb, sheetButton: ob, allow: ab });
     } finally {
       ctx.current = page;
       await phone.close();
