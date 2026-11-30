@@ -12,7 +12,7 @@ for port in 8291 8293; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
+case "$suite" in p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
 test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
@@ -34,6 +34,9 @@ if [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] || [ "$suite" = p6-control
 fi
 if [ "$suite" = p1-ui-new ]; then
     set -- "$@" --ro-bind "${PLAYWRIGHT_DIR:?}" /playwright --ro-bind "${CHROMIUM_DIR:?}" /chrome --setenv PLAYWRIGHT_MODULE /playwright/index.mjs --setenv CHROME /chrome/chrome
+fi
+if [ "$suite" = p7-extensions ]; then
+    set -- --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages --ro-bind "$repo/scripts" /app/scripts --ro-bind "$repo/node_modules" /app/node_modules
 fi
   bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
@@ -62,6 +65,13 @@ fi
     if [ "$PPM_CONTRACT" = p5-stop ]; then bun /fixtures/turn-limit.ts; fi
     bun src/server/index.ts __serve__ 8293 127.0.0.1 >/scratch/reference.log 2>&1 &
     old=$!
+    if [ "$PPM_CONTRACT" = p7-extensions ]; then
+      cd /app
+      mkdir -p /scratch/bin
+      cp /contracts/tracked-extension-host.sh /scratch/bin/bun
+      chmod +x /scratch/bin/bun
+      export PATH=/scratch/bin:$PATH
+    fi
     ppm-server >/scratch/rust.log 2>&1 &
     new=$!
     trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT

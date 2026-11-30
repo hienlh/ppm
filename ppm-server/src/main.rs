@@ -1,3 +1,4 @@
+mod extensions;
 mod lsp;
 mod codex;
 mod chat;
@@ -20,6 +21,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    extensions:extensions::Runtime,
     protected: std::sync::Arc<protected::Protected>,
     discards:std::sync::Arc<tokio::sync::Mutex<()>>,
     db_id: (u64,u64),
@@ -78,6 +80,7 @@ async fn main() -> storage::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let state = Server {
+        extensions:Default::default(),
         protected,
         discards:Default::default(),
         db_id:(m.dev(),m.ino()),
@@ -141,6 +144,7 @@ async fn main() -> storage::Result<()> {
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
         .route("/ws/project/{project}/chat/{id}",get(chat::socket::upgrade))
+        .route("/ws/extensions",get(extensions::upgrade))
         .route("/ws/global",get(api::socket))
         .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(|uri:axum::http::Uri,headers:axum::http::HeaderMap|async move{
             if uri.path().starts_with("/assets/") || uri.path().starts_with("/monacoeditorwork/") || headers.get("Sec-Fetch-Dest").and_then(|x|x.to_str().ok()).is_some_and(|v|!matches!(v,"empty"|"document")){
