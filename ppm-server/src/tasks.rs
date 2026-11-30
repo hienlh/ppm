@@ -1,4 +1,5 @@
 mod config;
+mod lifecycle;
 mod list;
 use crate::{api, Server};
 use axum::{
@@ -13,6 +14,14 @@ use serde_json::{json, Value};
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/tasks", get(list::list))
+        .route(
+            "/api/tasks/{id}/close",
+            axum::routing::post(lifecycle::close),
+        )
+        .route(
+            "/api/tasks/{id}/reopen",
+            axum::routing::post(lifecycle::reopen),
+        )
         .route("/api/tasks/projects", get(projects))
         .route(
             "/api/tasks/projects/{name}/settings",

@@ -26,7 +26,7 @@ pub(super) async fn list(
         let closed=param("closed")=="1" || groups.iter().any(|g|g=="closed");
         let mut stmt=db.prepare(include_str!("list.sql"))?;
         let rows=stmt.query_map(named_params!{
-            ":today":jiff::Zoned::now().date().to_string(),":project":scope,":closed":closed,
+            ":today":jiff::Zoned::now().date().to_string(),":id":Option::<String>::None,":project":scope,":closed":closed,
             ":groups":json!(groups).to_string(),":types":json!(csv("type")).to_string(),
             ":person":param("person"),":tag":param("tag"),":session":param("session").trim().chars().take(200).collect::<String>(),
             ":text":param("q").chars().take(200).collect::<String>().trim().to_lowercase(),":snoozed":param("snoozed")=="1"
@@ -96,4 +96,21 @@ fn decorate(
     t["workingSession"] = working;
     t["check"] = check;
     Ok(())
+}
+
+pub(super) fn one(
+    db: &Connection,
+    chats: &crate::chat::socket::Chats,
+    id: &str,
+) -> Result<Option<Value>, api::Failure> {
+    let row=db.query_row(include_str!("list.sql"),named_params!{
+        ":today":jiff::Zoned::now().date().to_string(),":project":"all",":id":id,":closed":true,
+        ":groups":"[]",":types":"[]",":person":"",":tag":"",":session":"",":text":"",":snoozed":true
+    },|r|r.get::<_,String>(0)).optional()?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let mut task = serde_json::from_str(&row)?;
+    decorate(db, chats, &mut task)?;
+    Ok(Some(task))
 }

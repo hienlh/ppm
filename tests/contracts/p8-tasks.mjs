@@ -69,6 +69,23 @@ for (const [port,home,file,query] of [
     assert.equal((await put({checkIntervalMin:10}))[0],404);
     assert.equal((await put({enabled:true}))[1].data.project.open,2);
     console.log("PASS settings transaction, definitions, ownership and switch persistence",port);
+    insert.run("facade",key,4,null,null);
+    const action=(kind,body)=>call("tasks/facade/"+kind,body);
+    const raced=await Promise.all([action("close",{revision:1}),action("close",{revision:1})]);
+    assert.deepEqual(raced.map(r=>r[0]).sort(),[200,409]);
+    assert.equal(raced.find(r=>r[0]===409)[1].revision,2);
+    const done=raced.find(r=>r[0]===200)[1].data;
+    assert.equal(done.task.closedAs,"done");
+    assert.equal(done.task.revision,2);
+    assert.equal(done.managerPrompt,false);
+    const noop=await action("close",{revision:2});
+    assert.equal(noop[1].data.task.revision,2);
+    const again=await action("reopen",{revision:"2"});
+    assert.equal(again[1].data.task.baseGroup,"not_started");
+    assert.equal(again[1].data.task.closedAt,null);
+    assert.equal(again[1].data.task.revision,3);
+    assert.deepEqual(db.query("SELECT kind FROM task_history WHERE task_id='facade' ORDER BY id").all().map(r=>r.kind),["closed","reopened"]);
+    console.log("PASS concurrent close, stale revision, idempotent close, reopen and history",port);
     db.close();
     console.log("PASS project task settings and due, snoozed and resurfaced counts",port);
 }
