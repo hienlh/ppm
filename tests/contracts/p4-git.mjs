@@ -40,6 +40,12 @@ for (const [port, home, file, sql] of [
   const hover=(await request(base+"commit-line?path=tracked&line=1&hash="+baseHash+"&repo="+encodeURIComponent(repo)))[1].data;
   assert.deepEqual(hover.added,["one"]);assert.deepEqual(hover.removed,[]);assert.equal(hover.message,"base");
   console.log("PASS port",port,"blame lines and hover resolve commit, author and source text");
+  {
+    writeFileSync(repo+"/untracked-note","fresh\n");
+    const d=(await request(base+"file-diff?file=untracked-note&repo="+encodeURIComponent(repo)))[1].data;
+    assert(d.diff.includes("+fresh\n"));console.log("PASS port",port,"untracked single-file diff");
+    (await import("node:fs")).unlinkSync(repo+"/untracked-note");
+  }
   const indexPath=base+"index-base?path=tracked&repo="+encodeURIComponent(repo);
   const indexed=(await request(indexPath))[1].data;
   assert.deepEqual(indexed,{state:"ok",oid:git("rev-parse",":tracked").trim(),content:"one\n"});

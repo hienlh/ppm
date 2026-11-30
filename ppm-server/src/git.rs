@@ -23,6 +23,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/file-diff", get(blob::file_diff))
         .merge(changes::routes())
         .route(
             "/api/project/{name}/git/operation/abort",

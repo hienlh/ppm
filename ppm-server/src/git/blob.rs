@@ -259,3 +259,37 @@ pub(super) async fn index_base(
         )),
     }
 }
+
+pub(super) async fn file_diff(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    Query(q): Query<Params>,
+) -> Reply {
+    let repo = repo(s, name, &q).await?;
+    let file = q
+        .get("file")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("Missing query: file"))?;
+    let mut args = vec!["diff"];
+    if let Some(rev) = q.get("ref").filter(|s| !s.is_empty()) {
+        args.push(safe_rev(rev)?)
+    }
+    args.extend(["--", file]);
+    let mut text = git(&repo, &args).await?;
+    if text.trim().is_empty() {
+        text = git(&repo, &["diff", "--cached", "--", file]).await?
+    }
+    if text.trim().is_empty() {
+        let output = tokio::process::Command::new("git")
+            .current_dir(repo)
+            .args(["diff", "--no-index", "--", "/dev/null", file])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(internal)?;
+        if output.status.code() == Some(1) {
+            text = String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+    }
+    Ok(api::ok(json!({"diff":text})))
+}
