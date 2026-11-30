@@ -59,20 +59,11 @@ fn scan(root: &Project, db: &Connection) -> Result<(Vec<ppm_walk::Entry>, bool),
         .iter()
         .map(|p| ppm_walk::glob_to_regex(p))
         .collect::<Vec<_>>();
-    let mut builder = GitignoreBuilder::new(&root.path);
-    let _ = builder.case_insensitive(true);
-    if use_ignore {
-        if let Ok(file) = root.file(".gitignore") {
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                let _ = builder.add_line(None, &line);
-            }
-        }
-    }
-    let ignore = builder.build().map_err(|e| bad(e.to_string()))?;
+    let ignore = ignore_rules(root, use_ignore);
     Ok(ppm_walk::walk_with(
         FsPath::new(""),
         &excludes,
-        Some(&ignore),
+        ignore.as_ref(),
         ppm_walk::MAX_INDEX_ENTRIES,
         |path| {
             let dir = root

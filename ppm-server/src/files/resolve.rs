@@ -11,14 +11,7 @@ pub(super) async fn by_name(
         .ok_or_else(|| bad("Invalid filename"))?
         .clone();
     in_project(s, project, String::new(), move |root, _| {
-        let mut builder = GitignoreBuilder::new(&root.path);
-        let _ = builder.case_insensitive(true);
-        if let Ok(file) = root.file(".gitignore") {
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                let _ = builder.add_line(None, &line);
-            }
-        }
-        let ignore = builder.build().map_err(|e| bad(e.to_string()))?;
+        let ignore = ignore_rules(&root, true);
         let mut pending = vec![(PathBuf::new(), true)];
         let mut matches = Vec::new();
         while let Some((path, directory)) = pending.pop() {
@@ -48,9 +41,10 @@ pub(super) async fn by_name(
                     continue;
                 };
                 if root.visible(&child)
-                    && !ignore
-                        .matched_path_or_any_parents(&child, kind.is_dir())
-                        .is_ignore()
+                    && !ignore.as_ref().is_some_and(|g| {
+                        g.matched_path_or_any_parents(&child, kind.is_dir())
+                            .is_ignore()
+                    })
                 {
                     children.push((child, kind.is_dir()));
                 }

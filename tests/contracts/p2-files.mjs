@@ -1,11 +1,11 @@
 // Each scratch server gets its own writable tree. All fixture paths and tokens stay in the namespace.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, writeFileSync, renameSync } from "node:fs";
+import { mkdtempSync, writeFileSync, renameSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-let referenceIndex;
+let referenceIndex, referenceTree;
 const searchOracle=new Map();
 for (const [port,home,dbFile,sql] of [
   [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
@@ -70,6 +70,13 @@ for (const [port,home,dbFile,sql] of [
     else assert.deepEqual(body,searchOracle.get(params));
   }
   console.log("PASS port",port,"ranked file search: Unicode, fuzzy, words, directories, limit and no match");
+  const fixed=new Date('2020-05-07T01:02:03.425Z');
+  for(const {path} of entries)utimesSync(join(root,path),fixed,fixed);
+  const [treeStatus,tree]=await api(f+"tree?depth=2");
+  assert.equal(treeStatus,200);
+  assert.equal(tree.data.find(e=>e.name==="nested").children.find(e=>e.name==="blob.bin").ignored,true);
+  if(port===8293)referenceTree=tree;else assert.deepEqual(tree,referenceTree);
+  console.log("PASS port",port,"recursive file tree ordering, sizes, UTC timestamps and ignored fields");
   const clients=await Promise.all([1,2].map(()=>new Promise((resolve,reject)=>{
     const socket=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
     const timeout=setTimeout(()=>reject(new Error("watch handshake timed out")),5000);

@@ -1,6 +1,7 @@
 mod index;
 mod project;
 mod resolve;
+mod tree;
 mod upload;
 pub(crate) mod watch;
 use crate::{
@@ -42,6 +43,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/project/{name}/files/create", post(create))
         .route("/api/project/{name}/files/rename", post(rename))
         .route("/api/project/{name}/files/list", get(list))
+        .route("/api/project/{name}/files/tree", get(tree::list))
         .route("/api/project/{name}/files/list-batch", post(batch))
 }
 async fn in_project<T: Send + 'static>(
@@ -192,6 +194,18 @@ fn project_filters(
             .unwrap_or(true),
     ))
 }
+fn ignore_rules(root: &Project, use_ignore: bool) -> Option<ignore::gitignore::Gitignore> {
+    let mut builder = GitignoreBuilder::new(&root.path);
+    let _ = builder.case_insensitive(true);
+    if use_ignore {
+        if let Ok(file) = root.file(".gitignore") {
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                let _ = builder.add_line(None, &line);
+            }
+        }
+    }
+    builder.build().ok()
+}
 fn entries(root: &Project, db: &Connection, path: &str) -> Result<Value, Failure> {
     let dir = root.directory(path).map_err(|e| {
         if e.0 == StatusCode::NOT_FOUND {
@@ -211,16 +225,7 @@ fn entries(root: &Project, db: &Connection, path: &str) -> Result<Value, Failure
         .iter()
         .map(|p| ppm_walk::glob_to_regex(p))
         .collect();
-    let mut builder = GitignoreBuilder::new(&root.path);
-    let _ = builder.case_insensitive(true);
-    if use_ignore {
-        if let Ok(file) = root.file(".gitignore") {
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                let _ = builder.add_line(None, &line);
-            }
-        }
-    }
-    let ignore = builder.build().ok();
+    let ignore = ignore_rules(root, use_ignore);
     let mut rows = Vec::new();
     for entry in std::fs::read_dir(descriptor_path(&dir))
         .map_err(|e| bad(e.to_string()))?
