@@ -32,11 +32,13 @@ export interface TurnIntoAgentFacts {
   sessionId: string;
   design?: boolean;
   assistant?: boolean;
-  /** The project's manager chat keeps its own role. */
-  manager?: boolean;
 }
 
-/** Whether "Turn into agent" is offered: the feature is on and the chat is none of those it refuses. */
+/**
+ * Whether "Turn into agent" is offered: the feature is on, the chat is no design chat, no Assistant
+ * and not on the team yet. A project's manager chat is offered it too: it keeps its role and only
+ * takes a title and an icon of its own.
+ */
 export function canTurnIntoAgent(view: OrgView | null, agents: Map<string, OrgAgentMark>, chat: TurnIntoAgentFacts): boolean {
-  return !!view?.enabled && !chat.design && !chat.assistant && !chat.manager && !agents.has(chat.sessionId);
+  return !!view?.enabled && !chat.design && !chat.assistant && !agents.has(chat.sessionId);
 }

@@ -374,10 +374,16 @@ and re-sent like every entry there: when it changes, after a compaction, after a
 holds the fixed manager block (the chat's role, who may authorize what, how to report), then
 **Approved rules (authoritative)** — what the user approved, or the template — then, when there
 are any, **Rules the manager added since**, labelled unreviewed and told it may only add caution.
-Rules text has PPM's message-block markers broken, like every other door.
+That label stays on lines an AI put in force through `org_rules_propose` with the agent org chart
+on, even one that loosens: the tool applies them without asking, and the reader is still told an
+unreviewed line cannot relax an approved one. Rules text has PPM's message-block markers broken,
+like every other door.
 
 **The guard** (`manager-rules-guard.ts`) runs at every manager turn start, one rules operation per
-project at a time, and keeps the file and the prompt in agreement. The file is read only when it is
+project at a time, and keeps the file and the prompt in agreement. With "AI rule changes wait for
+my approval" on (the default, `rule_changes_need_approval`), every change to the file is held whole
+with reason `approval_required` and no model is asked; the manager block then tells the manager its
+changes wait. The judgement below runs only with the setting off. The file is read only when it is
 a plain file of its own (not a link, not one name of a hardlinked file, inside a real `.ppm`) of at
 most 16 KB (`RULES_FILE_MAX_BYTES`), and judged against the rules in force with an ordered line diff
 (whitespace and blank lines ignored, so a moved line is a removal and an addition):
@@ -393,7 +399,8 @@ most 16 KB (`RULES_FILE_MAX_BYTES`), and judged against the rules in force with 
 
 A held change is kept off disk (`rules_proposed`, `rules_pending_hash`) and the file goes back to
 the rules in force, so the manager never reads rules that are not in force. Writing the same change
-again is put back without a second announcement. A missing file is written back. A file git tracks
+again is put back without a second announcement. A different held change takes the waiting one's
+place, and the older card is withdrawn ("Replaced by a newer proposal"). A missing file is written back. A file git tracks
 is never read or written ("Untrack .ppm/manager.md (git rm --cached) to use it as manager rules"):
 a cloned repository may ship one and `git pull` may rewrite it. A file that already exists when the
 project gets its manager is untrusted the same way: the template goes in force and the old text
@@ -1762,21 +1769,28 @@ Telegram.
 | Tool or command | What it does | Asks the user? |
 |---|---|---|
 | `org_overview` (optional `project`) | The team as text, per project, in chart order: who each agent is, its state, whom it reports to, its department and session id. | No (read only) |
-| `org_member_update` | Changes an agent's title, icon, superior or department. The caller must oversee the agent: a chat above it in the chart, or the Assistant. Refused in an unattended turn. | Always, on an `org` card |
-| `create_session` with `role` | Makes a new chat an agent of the project, reporting to the Assistant (or the project's manager). Refused together with `manager` or `design`. | Always, on an `org` card showing the whole role |
-| `/team [project]` on Telegram | A read-only deck of the team: a list in chart order with paging and project chips, and a card for each member with **Open in PPM**. | No |
+| `org_member_update` | Changes an agent's title, icon, superior or department, or archives it (`archive: true`). The caller must oversee the agent: a chat above it in the chart, or the Assistant. | No: applied at once, then a "Team changed" note |
+| `create_session` with `role` | Makes a new chat an agent of the project, reporting to the Assistant (or the project's manager), with its first rules. Refused together with `manager` or `design`. | No: made at once, then a "Team changed" note showing the whole role |
+| `/team [project]` on Telegram | A read-only deck of the team: a list in chart order with paging and project chips, each member's name linking to its chat in PPM (over a public https address), and a card for each member with **Open in PPM**. | No |
 
-**Privacy.** `org_overview` follows the project's Telegram detail in every Assistant turn, not only
-in turns that came from Telegram, because the model's answer is what Telegram relays. A project
-whose detail is "title" shows names and states only. The `/team` deck uses the same setting: chat
+**Privacy.** `org_overview` follows the project's Telegram detail only when the turn's answer goes
+to Telegram (`liveAnswersOnTelegram`). Then a project whose detail is "title" shows names and states
+only. A turn whose answer stays in PPM sees every task and schedule. The answer goes to Telegram when
+the Assistant session is bound to a connected Telegram chat, because the bridge mirrors every answer
+of a bound session, a turn typed in PPM included. It also goes there when the turn came from
+Telegram (`turnOrigin`). When this cannot be read, the details stay hidden. The `/team` deck uses the same setting: chat
 titles, the current task and schedules stay hidden, while the role, state, superior, department and
 the number of rule lines show. Archived agents are left out of `/team`. Child chats appear as
 "+N chats" on their creator's row.
 
-**Cards.** An `org` card is never remembered (no "allow for this session" or rule), and the user
-answers it once or denies it. Full mode does not skip it, and Settings cannot turn it off. A held
-rules change raises a `rules_change` card with its scope (`rulesScope`), decided on PPM or
-Telegram. The Assistant itself cannot propose rules (`org_rules_propose` refuses it; `global` is
+**Cards.** A change to the team leaves a "Team changed" note (`rules_note` with
+`payload.teamChange`), in PPM and on Telegram. The note names the chat that made the change, shows
+each field before and after, and opens the agent's chat; the change is undone on the chart. A rules
+change by an AI waits for the user on a `rules_change` card with its scope (`rulesScope`), decided
+on PPM or Telegram, unless Settings → PPM Assistant → Manager chats → "AI rule changes wait for my
+approval" is off. Off, the change is in force at once and leaves a "Rules updated" note with the
+lines added and removed, undone from the layer's History; only new duty lines in a layer other
+chats read are held then. The Assistant itself cannot propose rules (`org_rules_propose` refuses it; `global` is
 only the user's).
 
 **Rules from the Assistant.** The chain of superiors ends at the Assistant, so the Assistant's own

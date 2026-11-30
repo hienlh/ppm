@@ -56,6 +56,9 @@ const LOOK: Record<AssistantCard["kind"], { icon: string; label: string }> = {
   budget: { icon: "⏸", label: "Assistant paused messaging" },
 };
 
+/** A rules note that is about the team, not the rules (`payload.teamChange`). */
+const TEAM_NOTE_LOOK = { icon: "👥", label: "Team changed" };
+
 /** The icon a card of this kind leads with, as its line on the pinned card desk shows it too. */
 export const cardIcon = (kind: AssistantCard["kind"]): string => LOOK[kind]?.icon ?? "🔔";
 
@@ -259,7 +262,8 @@ function choiceLines(options: readonly CardOption[], counter: { hidden: number }
 }
 
 function renderCard(card: CardForTelegram, detail: CardDetail, offerWhole: boolean, descriptionCap?: number): FormattedManagerCard {
-  const look = LOOK[card.kind];
+  // A note about the team (an agent an AI created or changed) rides the rules note kind.
+  const look = card.kind === "rules_note" && card.payload.teamChange ? TEAM_NOTE_LOOK : LOOK[card.kind];
   const counter = { hidden: 0 };
   const project = card.projectName ? ` · ${clean(oneLine(card.projectName), counter)}` : "";
   const lines = [`${look.icon} <b>${look.label}</b>${project}`];
@@ -298,8 +302,15 @@ function renderCard(card: CardForTelegram, detail: CardDetail, offerWhole: boole
     if (card.payload.projects) lines.push(...digestLines(card.payload.projects, counter, card.payload.resurfaced, card.payload.voiceLearned));
     else for (const item of (card.payload.items ?? []).slice(0, 12)) lines.push(`• ${clean(oneLine(item), counter)}`);
   } else if (card.kind === "rules_note" && full) {
+    for (const f of card.payload.teamChange?.facts ?? []) {
+      const value = f.from === null ? clean(oneLine(f.to), counter) : `${clean(oneLine(f.from), counter)} → ${clean(oneLine(f.to), counter)}`;
+      lines.push(`${escapeTelegramHtml(f.label)}: ${value}`);
+    }
     const added = card.payload.added ?? [];
-    if (added.length) lines.push(`<blockquote>${clean(added.join("\n"), counter)}</blockquote>`);
+    const removed = card.payload.removed ?? [];
+    // Only additions read as a quote; a note that also removed lines shows both, as a diff does.
+    if (removed.length) lines.push(`<pre>${clean([...removed.map((l) => `- ${l}`), ...added.map((l) => `+ ${l}`)].join("\n"), counter)}</pre>`);
+    else if (added.length) lines.push(`<blockquote>${clean(added.join("\n"), counter)}</blockquote>`);
   } else if (card.kind === "rules_change") {
     // In file order, removals as removals: the same change Settings shows.
     const diff = (card.payload.changes ?? []).map((c) => `${c.op === "remove" ? "-" : "+"} ${c.line}`).join("\n");

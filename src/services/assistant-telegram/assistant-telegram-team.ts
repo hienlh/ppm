@@ -23,10 +23,18 @@ import type { BridgeAction, TeamPress } from "./assistant-telegram-actions.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
 import type { CardDetail } from "./assistant-telegram-card-kinds.ts";
 import { chatLink, placeLink, type PlacedLink } from "./assistant-telegram-links.ts";
+import { notificationLink } from "../notification-link.ts";
+import { notificationPath } from "../notification-format.ts";
 import { outcomeOf, sendMessageTask, type AssistantTelegramSendQueue } from "./assistant-telegram-send-queue.ts";
 import { drawTeam, findTeamRow, type TeamDeckView } from "./assistant-telegram-team-draw.ts";
 import { teamDetail } from "./assistant-telegram-team-facts.ts";
-import { pageOf, teamProjectNames, teamRows } from "./assistant-telegram-team-list.ts";
+import { pageOf, teamProjectNames, teamRows, type TeamRow } from "./assistant-telegram-team-list.ts";
+
+/** The links a deck draws: Open in PPM on the detail card, and each listed member's chat. */
+interface DeckLinks {
+  detail: PlacedLink | null;
+  rows: Map<string, string>;
+}
 
 const log = createLogger("assistant-telegram");
 
@@ -116,7 +124,10 @@ export class AssistantTelegramTeam {
     this.evictOldest();
     const deck: TeamDeck = { id: crypto.randomUUID().slice(0, 12), chatId, messageId: null, projectName, page: 0, detail: null, pages: 1, seq: 0 };
     this.decks.set(deck.id, deck);
-    const { html, rows } = this.draw(deck, view, null);
+    const links = await this.linksFor(deck, view);
+    // A newer /team (or a disconnect) replaced this deck while the links were made.
+    if (this.latestShow.get(chatId) !== call || this.decks.get(deck.id) !== deck) return;
+    const { html, rows } = this.draw(deck, view, links);
     this.deps.queue.enqueue(chatId, sendMessageTask(this.deps.queue, chatId, { html, ...(rows.length ? { markup: { inline_keyboard: rows } } : {}) }, {
       label: "team deck", ifMaybeSent: "drop",
       onSent: (sent) => { deck.messageId = sent.message_id; },
@@ -217,27 +228,53 @@ export class AssistantTelegramTeam {
 
   private async redraw(deck: TeamDeck, view: OrgView): Promise<void> {
     if (deck.messageId === null) return;
-    const link = await this.linkFor(deck, view);
-    // A newer deck (or a disconnect) replaced this one while the link was made.
+    const links = await this.linksFor(deck, view);
+    // A newer deck (or a disconnect) replaced this one while the links were made.
     if (this.decks.get(deck.id) !== deck) return;
-    const { html, rows } = this.draw(deck, view, link);
+    const { html, rows } = this.draw(deck, view, links);
     editTeamMessage(this.deps.queue, deck.chatId, deck.messageId, html, rows);
   }
 
-  /** The Open in PPM link for the member the deck shows; none when it shows the list. */
-  private async linkFor(deck: TeamDeck, view: OrgView): Promise<PlacedLink | null> {
-    const row = deck.detail ? findTeamRow(view, deck.detail.sessionId) : null;
-    if (!row) return null;
-    try {
-      return placeLink(await (this.deps.chatLink ?? chatLink)(row.projectName, row.providerId, row.sessionId));
-    } catch (e) {
-      log.warn(`/team: no link for a member of ${row.projectName}: ${(e as Error).message}`);
-      return null;
+  /**
+   * Open in PPM for the member the detail card shows; on the list, a link per member of the page,
+   * each opening that agent's chat straight in PPM.
+   */
+  private async linksFor(deck: TeamDeck, view: OrgView): Promise<DeckLinks> {
+    const make = this.deps.chatLink ?? chatLink;
+    const urlOf = async (row: TeamRow): Promise<string | null> => {
+      try {
+        return await make(row.projectName, row.providerId, row.sessionId);
+      } catch (e) {
+        log.warn(`/team: no link for a member of ${row.projectName}: ${(e as Error).message}`);
+        return null;
+      }
+    };
+    const shown = deck.detail ? findTeamRow(view, deck.detail.sessionId) : null;
+    if (shown) {
+      const url = await urlOf(shown);
+      return { detail: url ? placeLink(url) : null, rows: new Map() };
     }
+    // PPM's address is looked up once per page, not per member: finding it may run the Tailscale CLI.
+    const page = pageOf(teamRows(view, deck.projectName), deck.page).rows;
+    let base: string | null = null;
+    if (!this.deps.chatLink) {
+      try { base = (await notificationLink({ path: "/", project: "", sessionId: "" })).replace(/\/+$/, ""); } catch (e) {
+        log.warn(`/team: no PPM address for the member links: ${(e as Error).message}`);
+        return { detail: null, rows: new Map() };
+      }
+    }
+    const rows = new Map<string, string>();
+    for (const row of page) {
+      const url = base !== null
+        ? `${base}${notificationPath({ project: row.projectName, sessionId: row.sessionId, ...(row.providerId ? { providerId: row.providerId } : {}) })}`
+        : await urlOf(row);
+      if (url) rows.set(row.sessionId, url);
+    }
+    return { detail: null, rows };
   }
 
   /** The deck's message as it stands, with a fresh group of buttons. */
-  private draw(deck: TeamDeck, view: OrgView, link: PlacedLink | null): { html: string; rows: InlineKeyboardButton[][] } {
+  private draw(deck: TeamDeck, view: OrgView, links: DeckLinks): { html: string; rows: InlineKeyboardButton[][] } {
     this.deps.codes.dropGroup(groupOf(deck));
     deck.seq++;
     const group = groupOf(deck);
@@ -246,7 +283,7 @@ export class AssistantTelegramTeam {
       if (!path) return "title";
       try { return (this.deps.detail ?? teamDetail)(path); } catch { return "title"; }
     };
-    const drawn = drawTeam(deck, { view, detailOf, link }, (text, press) =>
+    const drawn = drawTeam(deck, { view, detailOf, link: links.detail, rowLinks: links.rows }, (text, press) =>
       ({ text, callback_data: this.deps.codes.mint(deck.chatId, group, { kind: "team", ref: deck.id, ...press }) }));
     deck.page = drawn.view.page;
     deck.detail = drawn.view.detail;

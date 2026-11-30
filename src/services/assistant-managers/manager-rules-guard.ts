@@ -14,6 +14,7 @@ import { managerChats } from "./manager-chats.service.ts";
 import { askClaudeForRulesCheck, type RulesCheckAsk } from "../org-rules/org-rules-check.ts";
 import { judgeRulesChange } from "../org-rules/org-rules-judge.ts";
 import { isOrgEnabled } from "../org/org-settings.ts";
+import { aiRuleChangesWaitForApproval } from "../assistant/assistant-settings.service.ts";
 import { classifyRulesChange, heldChangeLines } from "../org-rules/org-rules-diff.ts";
 import { ensureRulesGitignore, readRulesFile, rulesFileTracked, writeRulesFile, type RulesFileUnsafe } from "./manager-rules-file.ts";
 import { acceptManagerRules, getManagerRules, holdManagerRules, seedManagerRules, type ManagerRules } from "./manager-rules-db.ts";
@@ -40,6 +41,8 @@ export interface RulesGuardEnv {
   emit(event: ManagerRulesEvent): void;
   /** Whether a change is waiting on the user changed for this project. */
   pendingChanged(projectName: string): void;
+  /** Every change the manager makes waits for the user, whatever it is (Settings → PPM Assistant). */
+  needsApproval(): boolean;
 }
 
 export const UNTRACK_MESSAGE = "Untrack .ppm/manager.md (git rm --cached) to use it as manager rules";
@@ -56,6 +59,7 @@ const UNREADABLE: Record<RulesFileUnsafe | "unknown_tracked" | "too_large", stri
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
 const realEnv: RulesGuardEnv = {
+  needsApproval: aiRuleChangesWaitForApproval,
   ask: askClaudeForRulesCheck,
   checkTimeoutMs: RULES_CHECK_TIMEOUT_MS,
   now: () => Date.now(),
@@ -106,6 +110,10 @@ export function createManagerRulesGuard(overrides: Partial<RulesGuardEnv> = {}) 
   async function hold(t: RulesTarget, rules: ManagerRules, text: string, hash: string, reason: RulesHeldReason, lines: string[], detail?: string) {
     holdManagerRules(t.projectKey, text, hash);
     await write(t, rules.accepted ?? "");
+    // This change takes the place of the one that waited: that card's buttons would decide nothing, so it goes.
+    if (rules.pendingHash && rules.pendingHash !== hash) {
+      env.emit({ type: "rules_change_withdrawn", layer: `Project ${t.projectName}`, hash: rules.pendingHash, why: "replaced" });
+    }
     // The card shows the whole change, the way Settings does, never only the lines that held it.
     const diff = reason === "too_large" ? null : heldChangeLines(rules.accepted ?? rules.approved ?? "", text);
     env.emit({ ...base(t), type: "rules_loosen_pending", hash, reason, lines, diff, ...(detail ? { detail } : {}) });
@@ -214,6 +222,8 @@ export function createManagerRulesGuard(overrides: Partial<RulesGuardEnv> = {}) 
       return rules;
     }
     if (!change) await hold(t, rules, read.text, hash, "too_large", []);
+    // The user asked to see every change first: no judgement lets any part of it in alone.
+    else if (env.needsApproval()) await hold(t, rules, read.text, hash, "approval_required", change.lines);
     else {
       const judged = await judgeRulesChange({ approved: rules.approved ?? "", accepted, next: read.text, ask: env.ask, timeoutMs: env.checkTimeoutMs, reachesOthers: isOrgEnabled() });
       if (judged.kind === "hold") await hold(t, rules, read.text, hash, judged.reason, judged.lines, judged.detail);

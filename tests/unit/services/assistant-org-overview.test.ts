@@ -1,17 +1,20 @@
 /**
  * `org_overview`, the PPM Assistant's read of the agent org chart: the chart as text in chart order
  * with the session ids the Assistant needs, a project set to Telegram "title" showing names and
- * states only (the answer is what the Assistant relays to a phone), and the tool absent while the
- * chart is off.
+ * states only while the answer goes to Telegram (and everything while it stays in PPM), and the
+ * tool absent while the chart is off.
  */
 import { describe, expect, it } from "bun:test";
-import { orgOverview, ORG_TOOL_DEFINITIONS, type OrgOverviewDeps } from "../../../src/services/assistant-mcp/assistant-org-tools.ts";
+import "../../test-setup.ts";
+import { liveAnswersOnTelegram, orgOverview, ORG_TOOL_DEFINITIONS, type OrgOverviewDeps } from "../../../src/services/assistant-mcp/assistant-org-tools.ts";
 import { assistantToolOff } from "../../../src/services/assistant-mcp/assistant-mcp-endpoint.ts";
 import { ASSISTANT_TOOLS } from "../../../src/shared/assistant-tool-names.ts";
 import { ORG_OVERVIEW_TOOL } from "../../../src/shared/assistant-org-tool-names.ts";
 import { ORG_OFF_MESSAGE } from "../../../src/shared/org-tools.ts";
 import type { OrgMemberView, OrgProjectView, OrgView } from "../../../src/shared/org.ts";
 import { textOf } from "./session-collab-fake-env.ts";
+import { deleteTelegramBinding, setTelegramBinding } from "../../../src/services/assistant-hub/assistant-hub-db.ts";
+import { connectChat, disconnectChat } from "./assistant-telegram/bridge-test-kit.ts";
 
 function member(over: Partial<OrgMemberView> & Pick<OrgMemberView, "sessionId" | "title">): OrgMemberView {
   return {
@@ -38,10 +41,11 @@ function project(name: string, over: Partial<OrgProjectView> = {}): OrgProjectVi
 }
 
 const view = (projects: OrgProjectView[], enabled = true): OrgView => ({ enabled, assistant: { sessionId: "assist-1" }, projects });
-const deps = (v: OrgView, detail: "title" | "full" = "full"): OrgOverviewDeps => ({
+const deps = (v: OrgView, detail: "title" | "full" = "full", onTelegram = true): OrgOverviewDeps => ({
   view: async (name) => ({ ...v, projects: name ? v.projects.filter((p) => p.name === name) : v.projects }),
   detail: () => detail,
   ruleLines: (id) => (id === "rev" ? 3 : 0),
+  answersOnTelegram: () => onTelegram,
 });
 
 describe("the chart as text", () => {
@@ -72,6 +76,37 @@ describe("the chart as text", () => {
     expect(text).not.toContain("Reviewing PR 4120");
     expect(text).not.toContain("Review the login fix");
     expect(text).not.toContain("schedule");
+  });
+
+  it("shows a title project whole when the answer stays in PPM", async () => {
+    const asked: Array<string | null> = [];
+    const d: OrgOverviewDeps = { ...deps(view([project("alpha")]), "title", false), answersOnTelegram: (id) => { asked.push(id); return false; } };
+    const text = textOf(await orgOverview({}, d, "assist-1"));
+    expect(asked).toEqual(["assist-1"]);
+    expect(text).not.toContain("Telegram detail is \"title\"");
+    expect(text).toContain("Reviewing PR 4120");
+    expect(text).toContain("Review the login fix");
+    expect(text).toContain("2 schedules");
+  });
+
+  it("keeps a title project hidden when it cannot tell where the answer goes", () => {
+    // No session to ask about: the answer may go anywhere.
+    expect(liveAnswersOnTelegram(null)).toBe(true);
+  });
+
+  it("knows an answer goes to Telegram while its session is bound to a connected chat, a PPM-typed turn too", () => {
+    const session = `assist-${crypto.randomUUID()}`;
+    expect(liveAnswersOnTelegram(session)).toBe(false);
+    const chatId = connectChat(910_000 + Math.floor(Math.random() * 1000));
+    setTelegramBinding(chatId, session, "claude");
+    try {
+      // The bridge mirrors every answer of a bound session, whoever typed the message.
+      expect(liveAnswersOnTelegram(session)).toBe(true);
+      disconnectChat(chatId);
+      expect(liveAnswersOnTelegram(session)).toBe(false);
+    } finally {
+      deleteTelegramBinding(chatId);
+    }
   });
 
   it("applies each project's own detail level", async () => {

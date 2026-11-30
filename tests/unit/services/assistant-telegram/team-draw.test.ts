@@ -45,6 +45,21 @@ describe("the list", () => {
     expect(lines.at(-1)).toBe("🟢 working · 🔴 needs you · ⚪ idle");
   });
 
+  it("links each member's name to its chat in PPM, but only over a public https address", () => {
+    const lead = member("alpha", "Lead", { state: "working" });
+    const mail = member("alpha", "Mail");
+    const rowLinks = new Map([
+      [lead.sessionId, "https://ppm.example.com/project/alpha/chat/claude/s-Lead?x=1&y=2"],
+      [mail.sessionId, "http://localhost:8080/project/alpha/chat/claude/s-Mail"],
+    ]);
+    const { html } = drawTeam(list(), { view: view(project("alpha", [lead, mail])), detailOf: full, link: null, rowLinks }, key);
+    const lines = html.split("\n");
+    expect(lines).toContain(`└ 2. 🟢 <a href="https://ppm.example.com/project/alpha/chat/claude/s-Lead?x=1&amp;y=2"><b>Lead</b></a> · chat of Lead · working`);
+    // Telegram would refuse the whole message over a localhost link: the name stays plain.
+    expect(lines).toContain("└ 3. ⚪ <b>Mail</b> · chat of Mail · idle");
+    expect(html).not.toContain("localhost");
+  });
+
   it("has a button per member, paging, filter chips and Refresh", () => {
     const members = Array.from({ length: 12 }, (_, i) => member("alpha", `Agent ${i + 1}`));
     const v = view(project("alpha", members), project("beta", [member("beta", "B1")]));

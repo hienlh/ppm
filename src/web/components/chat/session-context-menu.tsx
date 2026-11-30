@@ -43,8 +43,8 @@ export function SessionContextMenu({
   useOrgFeed();
   const orgView = useOrgStore((s) => s.view);
   const orgAgents = useOrgStore((s) => s.agents);
-  // A manager chat keeps its own role; any other chat that is not a design chat or an agent can join the team.
-  const canJoinTeam = canTurnIntoAgent(orgView, orgAgents, { sessionId: session.id, design: !!session.designSlug, manager: isManager });
+  // Any chat that is not a design chat or on the team already can join it; a manager chat keeps its role and takes a title and icon.
+  const canJoinTeam = canTurnIntoAgent(orgView, orgAgents, { sessionId: session.id, design: !!session.designSlug });
   const [assigning, setAssigning] = useState(false);
   // Optimistic: the row shows the new tag before the request goes out. A refused change
   // puts the previous tag back in the lists this menu was opened from, and
@@ -96,7 +96,7 @@ export function SessionContextMenu({
             </ContextMenuItem>
           )}
           {canJoinTeam && (
-            <ContextMenuItem onClick={() => openOrgChart({ addAgent: { project: projectName, sessionId: session.id, title: session.title, providerId: session.providerId } })}>
+            <ContextMenuItem onClick={() => openOrgChart({ addAgent: { project: projectName, sessionId: session.id, title: session.title, providerId: session.providerId, ...(isManager ? { manager: true } : {}) } })}>
               <UserPlus className="size-3.5 mr-2" />
               Turn into agent
             </ContextMenuItem>

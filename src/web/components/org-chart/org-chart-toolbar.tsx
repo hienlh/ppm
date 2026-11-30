@@ -1,8 +1,9 @@
 /**
- * The chart's controls: the project filter (chips on a desktop, a select on a phone), the toggles
- * for chats and archived agents, Departments and Add agent, and one line saying how big the team is.
+ * The chart's controls: the project filter (chips on a desktop, a select on a phone), the toggle for
+ * archived agents, Departments and Add agent, and one line saying how big the team is. There is no
+ * toggle for chats: they are always folded under their node, which unfolds them one at a time.
  */
-import { Archive, FolderTree, MessageSquare, UserPlus } from "@/lib/icons";
+import { Archive, FolderTree, UserPlus } from "@/lib/icons";
 import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { CHIP, PRIMARY_BUTTON, TEXT_BUTTON } from "@/components/schedules/schedules-ui";
 import type { OrgTreeCounts } from "@/lib/org/org-tree";
@@ -13,8 +14,6 @@ export interface OrgToolbarProps {
   projects: Array<{ name: string; count: number }>;
   project: string | null;
   onProject: (name: string | null) => void;
-  showChats: boolean;
-  onShowChats: (v: boolean) => void;
   showArchived: boolean;
   onShowArchived: (v: boolean) => void;
   counts: OrgTreeCounts;
@@ -42,7 +41,6 @@ export function OrgChartToolbar(p: OrgToolbarProps) {
   );
   const toggles = (
     <>
-      {!p.phone && <button type="button" className={CHIP} aria-pressed={p.showChats} data-org-toggle="chats" onClick={() => p.onShowChats(!p.showChats)}><MessageSquare className="size-3" />Chats</button>}
       <button type="button" className={CHIP} aria-pressed={p.showArchived} data-org-toggle="archived" onClick={() => p.onShowArchived(!p.showArchived)}><Archive className="size-3" />Archived</button>
     </>
   );

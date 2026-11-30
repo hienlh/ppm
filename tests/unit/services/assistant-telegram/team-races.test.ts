@@ -26,7 +26,10 @@ function harness(loadView: () => Promise<OrgView>, chatLink?: () => Promise<stri
     mint: (_c: string, group: string, press: TeamPress) => { minted.push({ group, press }); return `code${minted.length}`; },
     dropGroup: () => {},
   };
-  const team = new AssistantTelegramTeam({ queue: queue as never, codes: codes as never, enabled: () => true, loadView, detail: () => "full", ...(chatLink ? { chatLink } : {}) });
+  const team = new AssistantTelegramTeam({
+    queue: queue as never, codes: codes as never, enabled: () => true, loadView, detail: () => "full",
+    chatLink: chatLink ?? (async () => "https://ppm.example.com/x"),
+  });
   const client = { sendMessage: async () => ({ ok: true, result: { message_id: 5 } }), editMessageText: async () => ({ ok: true }) };
   const runAll = async () => { for (const t of tasks.splice(0)) await t.run(client as never); };
   return { team, tasks, minted, runAll };
@@ -50,13 +53,17 @@ describe("two quick /team commands in one chat", () => {
 describe("a press whose link lookup outlasts its deck", () => {
   it("draws no edit for the replaced deck", async () => {
     let release!: (url: string) => void;
-    const h = harness(async () => view, () => new Promise<string>((r) => { release = r; }));
+    // The list's own links come back at once; only the link the press asks for is slow.
+    let slow = false;
+    const h = harness(async () => view, () => (slow ? new Promise<string>((r) => { release = r; }) : Promise.resolve("https://ppm.example.com/x")));
     h.team.show("c1", "", () => {});
     await Bun.sleep(5);
     await h.runAll();
+    slow = true;
     const open = h.minted.findLast((m) => m.press.op === "open")!;
     const pressing = h.team.press("c1", open.press, open.group);
     await Bun.sleep(5);
+    slow = false;
     h.team.show("c1", "", () => {});
     await Bun.sleep(5);
     release("https://ppm.example.com/x");

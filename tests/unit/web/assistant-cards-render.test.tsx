@@ -180,7 +180,7 @@ describe("assistant cards", () => {
     const changes = [{ op: "remove" as const, line: "Never merge to master without the user's OK." }, { op: "add" as const, line: "Keep PRs small." }];
     view = await mount(<AssistantCard card={base({ kind: "rules_change", payload: { changes, rulesComplete: true, rulesHash: "h" } })} />);
     const ops = [...view.container.querySelectorAll("[data-diff-op]")].map((l) => `${l.getAttribute("data-diff-op")}:${l.textContent}`);
-    expect(ops).toEqual(["remove:- Never merge to master without the user's OK.", "add:+ Keep PRs small."]);
+    expect(ops).toEqual(["remove:−Removed: Never merge to master without the user's OK.", "add:+Added: Keep PRs small."]);
     expect(buttons()).toEqual(["Approve change", "Revert"]);
     await view.unmount();
     // Not the whole change (or none at all): approved in Settings, never from the card.

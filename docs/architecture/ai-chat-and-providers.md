@@ -1088,38 +1088,64 @@ The sessions server is attached to every chat's turn while the chart is on (`cha
 these tools reach team chats even with every session tool switched off. A chat already running
 keeps the tools it started with.
 
-**Changes always ask.** `create_session` with `role`, and `org_member_update`, put an `org` card in
-the asking chat, which shows the whole change. Settings, "allow for this session", remembered
-approvals and Full mode cannot skip it, and the card offers only "allow once" or "deny". `org` cards are never remembered
-(`collabPattern` returns null for them). The cards also reach Telegram, and one answer there settles
-the card in PPM too.
+**Changes apply at once, and the user is told after.** `create_session` with `role`, and
+`org_member_update`, ask nobody: no card, whatever Settings say, in an unattended turn too. Each
+change emits an `OrgChangeEvent` (`org/org-change-events.ts`). `assistant-cards/org-change-cards.ts`
+turns it into a `rules_note` card carrying `payload.teamChange`. The card is shown as "Team changed"
+in PPM and on Telegram. It names the chat that made the change, lists each field as it was and as
+it is, quotes a new agent's first rules and opens the agent's chat. The undo is on the chart:
+archive an agent made by mistake, move one back, restore an archived one. The note and the server
+log are the record. The `org` approval card kind is no longer raised by these tools.
 
 - **`create_session { role: { title, icon?, department?, rules? } }`** (`collab-create-role.ts`).
   The chat becomes an agent of the caller's project, reporting to the caller. When the PPM Assistant
   is the caller, it reports to the project's manager, or to the Assistant when the project has none.
-  The chart's checks run before the card and again after
-  it. `rules` (at most 4 KB, one rule per line) become the agent's own layer once the user approves
-  the card; for a new Codex chat they are saved after its id settles. `role` is refused with
-  `manager` or `design`.
-- **`org_member_update { session, title?, icon?, superior?, department? }`**
+  A role create skips the create card even for the Assistant and even with "ask before creating"
+  on; a plain create still follows those settings. The chart's checks run before the chat is made
+  and again just before it becomes an agent. `rules` (at most 4 KB, one rule per line) become the
+  agent's own layer at once, recorded in its history as `ai_added` by the creating AI. For a new
+  Codex chat they are saved after its id settles. `role` is refused with `manager` or `design`.
+- **`org_member_update { session, title?, icon?, superior?, department?, archive? }`**
   (`collab-org-tools.ts`). The caller must oversee the agent (a chat above it, or the Assistant). An
-  agent may change only its own title and icon. `superior: null` reports to the project's manager.
-  The change is checked against the agent's current fields, not only its timestamp, so a change made
-  while the card waited is seen and the card fails as stale. Refused in an unattended turn.
+  agent may change only its own title and icon; it cannot move or archive itself. `superior: null`
+  reports to the project's manager. `archive: true` goes alone: the agent leaves the active team,
+  its chat stays, and those under it move up to its superior.
 - **`org_rules_propose { scope, text, reason, department?, mode? }`** (`org-rules-propose.ts`).
   `scope` is `project` (the project's manager layer), `dept` (its head's department), `reports` or
   `self` (the caller's own layers). `global` is refused by name, and so is any proposal from the
   Assistant or a child chat. `mode` is `append` (default: `text` is added after the layer's rules)
-  or `replace` (`text` is the whole new layer; any line it drops or changes waits for the user). The
-  proposal is read and judged under the project's lock, and its base is checked again when it is
-  written. A cautious line (a restriction) applies at once, recorded as an AI-added line. Anything
-  else (a removal, a loosening, or a duty when the layer reaches other chats) is held and raises a
-  `rules_change` card with `payload.rulesScope`, decided through `POST /api/org/rules/layer/decision`.
-  The judgement is the same one the manager guard uses (`org-rules-judge.ts`: a Haiku check through
-  `completeOnce`), and it fails closed: an error, a timeout or an unreadable answer holds the change.
+  or `replace` (`text` is the whole new layer). The proposal is read and judged under the project's
+  lock, and its base is checked again when it is written. **By default the whole change waits for the
+  user** (reason `approval_required`): nothing is applied or judged, no model is asked, and the
+  `rules_change` card shows every added and removed line. That is Settings → PPM Assistant →
+  Manager chats → "AI rule changes wait for my approval" (`rule_changes_need_approval`, on unless
+  turned off; `aiRuleChangesWaitForApproval`). It covers every layer, a new agent's first rules
+  (`create_session` with `role`: the agent is made at once, its rules wait on their own card) and a
+  manager's own edit of `.ppm/manager.md` (the guard holds it whole, chart on or off). With the
+  setting off, the change is in force at once, whatever it does: added lines, a rewrite, deleted lines, a loosening. Lines it deletes also leave the
+  approved text (`approvedLinesKept`); new lines sit apart as AI-added, under the merge's
+  "unreviewed: may only add caution" heading. The user gets a
+  `rules_note` card naming the chat, the layer, the lines and the reason (`rules_layer_changed`),
+  and restores an earlier version from the layer's History on the Rules screen. One part still
+  waits: in a layer other chats read (`project`, `dept`, `reports`), a new line that orders an
+  action is held, with reason `duty`. So is a new line holding characters nobody can see, in any
+  layer (`hidden_characters`). The other new lines of the same change apply; while anything is held,
+  no line is removed yet, because a removed line may be the old wording of a held one. The held part
+  goes to a `rules_change` card with `payload.rulesScope`, decided through
+  `POST /api/org/rules/layer/decision`.
+  The duty check is one Haiku question through `completeOnce` (`org-rules-duty-check.ts`). It fails
+  closed: an error, a timeout or an unreadable answer holds every new line, with reason
+  `check_failed`. The own `self` layer is never checked for duties. Any write by a proposal to a
+  layer where a change waits withdraws the older card ("Replaced by a newer proposal"), whether the
+  new change is held or applied, and the tool answer tells the AI to propose those lines again if
+  still wanted. The notes name the chat by its chart title, else "The project's manager chat",
+  never by its chat title, because they reach Telegram. With the setting off, a manager's own
+  edit of `.ppm/manager.md` still goes through the guard's judgement (`org-rules-judge.ts`). In both
+  modes a newer held edit withdraws the older card the same way.
 
-**Card kinds.** `org` for the two change tools and `rules_change` for a held proposal, with its
-scope. The tool cards read through `src/web/lib/ppm-tool-summaries-org.ts` (chip `org`), so a
+**Card kinds.** `rules_note` for what the tools did (with `teamChange` for an agent, with
+`added`/`removed` for rules) and `rules_change` for a held change (the whole change by default,
+or held duty lines with the setting off), with its scope. The tool cards read through `src/web/lib/ppm-tool-summaries-org.ts` (chip `org`), so a
 created or changed agent is named in the chat rather than shown as a raw tool call.
 
 ### Session schedules

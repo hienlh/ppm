@@ -1,8 +1,8 @@
 /**
  * The agent org chart's session tools against a real database and an in-memory session world:
- * `create_session` with a `role` (always a card, whatever Settings say), `org_member_update`
- * (always a card, only for who stands above the agent) and `org_rules_propose` (the global layer
- * refused, the answer saying what was done). Everything is inert while the chart is off.
+ * `create_session` with a `role` and `org_member_update` (both at once, never a card, with a note
+ * for the user after; the second only for who stands above the agent) and `org_rules_propose` (the
+ * global layer refused, the answer saying what was done). Everything is inert while the chart is off.
  */
 import { beforeEach, describe, expect, it } from "bun:test";
 import "../../test-setup.ts";
@@ -12,15 +12,15 @@ import { getOrgMemberRow } from "../../../src/services/org/org-db.ts";
 import { projectKey } from "../../../src/services/project-name-for-path.ts";
 import { liveOrgRulesEnv, type OrgRulesEnv } from "../../../src/services/org-rules/org-rules-layers.ts";
 import { createRulesProposer } from "../../../src/services/org-rules/org-rules-propose.ts";
-import { readOrgRulesRow } from "../../../src/services/org-rules/org-rules-store.ts";
+import { readOrgRulesHistory, readOrgRulesRow } from "../../../src/services/org-rules/org-rules-store.ts";
+import { orgChangeEvents, type OrgChangeEvent } from "../../../src/services/org/org-change-events.ts";
+import { managerRulesEvents, type ManagerRulesEvent } from "../../../src/services/assistant-managers/manager-rules-events.ts";
 import type { RulesCheckAsk } from "../../../src/services/org-rules/org-rules-check.ts";
 import { createOrgCollabHooks } from "../../../src/services/session-collab/collab-org-hooks.ts";
 import { resolveCaller } from "../../../src/services/session-collab/collab-context.ts";
 import { createSessionTool } from "../../../src/services/session-collab/collab-create.ts";
 import { orgMemberUpdateTool, orgRulesProposeTool } from "../../../src/services/session-collab/collab-org-tools.ts";
 import { sessionServerToolDefinitions } from "../../../src/services/session-collab/session-server-tool-list.ts";
-import type { SessionCollabApprovalInput } from "../../../src/shared/session-collab.ts";
-import { sessionCollabAnswersFor } from "../../../src/shared/session-collab.ts";
 import { fakeEnv, PROJECT_PATH, textOf, type FakeSession } from "./session-collab-fake-env.ts";
 
 const KEY = projectKey(PROJECT_PATH);
@@ -30,7 +30,7 @@ const signal = () => new AbortController().signal;
 let on = true;
 let managerId: string | null = null;
 const assistants = new Set<string>();
-let verdict: "restriction" | "relaxes_or_unclear" = "restriction";
+let verdict: "other" | "duty" = "other";
 const ask: RulesCheckAsk = async () => JSON.stringify({ verdicts: Array.from({ length: 10 }, (_, i) => ({ line: i + 1, verdict })) });
 
 const org = createOrgService({
@@ -53,8 +53,10 @@ const rulesEnv: OrgRulesEnv = {
   mainAssistant: () => [...assistants][0] ?? null,
   isAssistantSession: (id) => assistants.has(id),
 };
+/** Settings → PPM Assistant's "AI rule changes wait for my approval"; the tests here start with it off. */
+let rulesWait = false;
 const hooks = createOrgCollabHooks({
-  org, rulesEnv, enabled: () => on,
+  org, rulesEnv, enabled: () => on, rulesWait: () => rulesWait,
   proposer: () => createRulesProposer({ env: rulesEnv, ask, checkTimeoutMs: 500, emit: () => {}, managed: () => null }),
 });
 
@@ -101,18 +103,15 @@ function world(opts: { answers?: Parameters<typeof fakeEnv>[0]["answers"]; setti
   return { ...fake, sessions, chat, agent, manager, callerOf };
 }
 
-const summaryOf = (card: SessionCollabApprovalInput) => {
-  if (card.kind !== "org") throw new Error(`expected an org card, got ${card.kind}`);
-  return card.summary;
-};
-const fact = (card: SessionCollabApprovalInput, label: string) => summaryOf(card).facts.find((f) => f.label === label)?.value;
 
 beforeEach(() => {
   for (const t of ["org_rules_history", "org_rules", "org_members", "org_departments"]) getDb().run(`DELETE FROM ${t}`);
   on = true;
   managerId = null;
   assistants.clear();
-  verdict = "restriction";
+  verdict = "other";
+  notes = [];
+  rulesWait = false;
 });
 
 describe("the tools are listed for the card coverage and the AI", () => {
@@ -129,24 +128,19 @@ describe("the tools are listed for the card coverage and the AI", () => {
   });
 });
 
+/** The notes the org tools leave for the user: what an AI did to the team without asking. */
+let notes: OrgChangeEvent[] = [];
+orgChangeEvents.on((e) => notes.push(e));
+const noteFact = (e: OrgChangeEvent | undefined, label: string) => e?.changes.find((c) => c.label === label);
+
 describe("create_session with a role", () => {
-  it("always asks on an org card, even when Settings say not to ask and the chat was allowed for the session", async () => {
-    const w = world({ settings: { askBeforeCreate: false }, answers: ["allow_once"] });
+  it("makes the agent at once, with no card even when Settings say to ask, and tells the user after", async () => {
+    const w = world({ settings: { askBeforeCreate: true } });
     const lead = w.manager();
-    w.env.pairs.setAllowCreate(lead);
     const out = await createSessionTool(w.env, w.callerOf(lead), {
       title: "Mail", task: "Go through the inbox.", role: { title: "Mail manager", icon: "send", rules: "- never send without asking" },
     }, signal());
-    expect(w.asked).toHaveLength(1);
-    const card = w.asked[0]!;
-    expect(card.kind).toBe("org");
-    expect(summaryOf(card).headline).toContain("Mail manager");
-    expect(fact(card, "Title")).toBe("Mail manager");
-    expect(fact(card, "Icon")).toBe("send");
-    expect(summaryOf(card).body?.text).toContain("Go through the inbox.");
-    expect(summaryOf(card).body?.text).toContain("never send without asking");
-    // Once or not at all: nothing offers the session as a whole.
-    expect(sessionCollabAnswersFor(card)).toEqual(["allow_once", "deny"]);
+    expect(w.asked).toHaveLength(0);
     expect(out.isError).toBeUndefined();
     const result = JSON.parse(textOf(out)) as { sessionId: string; agent: { title: string; icon: string } };
     expect(result.agent).toMatchObject({ title: "Mail manager", icon: "send" });
@@ -156,42 +150,67 @@ describe("create_session with a role", () => {
     });
     expect(w.created).toHaveLength(1);
     expect(w.deliveries).toHaveLength(1);
-    // The rules the card showed are the agent's own layer, approved.
+    // The rules it starts with are its own layer, in force, written by the AI that made it.
     expect(readOrgRulesRow({ kind: "self", id: result.sessionId })).toMatchObject({ approved: "- never send without asking", accepted: "- never send without asking" });
+    expect(readOrgRulesHistory({ kind: "self", id: result.sessionId }, 1)[0]).toMatchObject({ change: "ai_added", actor: "manager" });
+    // The note names the chat that did it and states the whole role.
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({
+      type: "agent_created", projectName: "app", agentSessionId: result.sessionId, agentTitle: "Mail manager", byChat: "The project's manager chat",
+      rules: "- never send without asking",
+    });
+    expect(noteFact(notes[0], "Icon")).toEqual({ label: "Icon", from: null, to: "send" });
+    expect(noteFact(notes[0], "Reports to")?.to).toBe("The project's manager chat");
+    expect(noteFact(notes[0], "Runs on")?.to).toBe("Claude · Ask");
   });
 
-  it("creates nothing when the user denies it", async () => {
-    const w = world({ answers: ["deny"] });
-    const lead = w.manager();
-    const out = await createSessionTool(w.env, w.callerOf(lead), { title: "Mail", task: "Go.", role: { title: "Mail manager" } }, signal());
-    expect(out.isError).toBe(true);
-    expect(textOf(out)).toContain("not created");
-    expect(w.created).toHaveLength(0);
-    expect(getDb().query("SELECT COUNT(*) AS c FROM org_members").get()).toEqual({ c: 0 });
+  it("with every AI rule change waiting for the user, makes the agent at once but holds its first rules on a card", async () => {
+    rulesWait = true;
+    const pending: ManagerRulesEvent[] = [];
+    const off = managerRulesEvents.on((e) => pending.push(e));
+    try {
+      const w = world();
+      const lead = w.manager();
+      const out = await createSessionTool(w.env, w.callerOf(lead), {
+        title: "Mail", task: "Go.", role: { title: "Mail manager", rules: "- never send without asking" },
+      }, signal());
+      expect(w.asked).toHaveLength(0);
+      const result = JSON.parse(textOf(out)) as { sessionId: string };
+      expect(getOrgMemberRow([result.sessionId])?.title).toBe("Mail manager");
+      const row = readOrgRulesRow({ kind: "self", id: result.sessionId })!;
+      expect(row.accepted ?? "").toBe("");
+      expect(row.proposed).toBe("- never send without asking");
+      expect(pending).toEqual([expect.objectContaining({
+        type: "rules_layer_pending", reason: "approval_required", scope: { kind: "self", id: result.sessionId }, hash: row.pendingHash,
+      })]);
+      expect(notes[0]).toMatchObject({ type: "agent_created", rules: null });
+      expect(notes[0]?.warning).toContain("wait for your approval");
+    } finally {
+      off();
+    }
   });
 
-  it("refuses an ordinary chat as the superior before anything is asked", async () => {
-    const w = world({ answers: ["allow_once"] });
+  it("refuses an ordinary chat as the superior, creating nothing and telling no one", async () => {
+    const w = world();
     const ordinary = w.chat("ordinary");
     const out = await createSessionTool(w.env, w.callerOf(ordinary), { title: "Mail", task: "Go.", role: { title: "Mail manager" } }, signal());
     expect(out.isError).toBe(true);
     expect(textOf(out)).toContain("A superior must be an agent of the same project");
-    expect(w.asked).toHaveLength(0);
     expect(w.created).toHaveLength(0);
+    expect(notes).toHaveLength(0);
   });
 
-  it("is refused while the chart is off, before anything is asked", async () => {
-    const w = world({ answers: ["allow_once"] });
+  it("is refused while the chart is off", async () => {
+    const w = world();
     const lead = w.manager();
     on = false;
     const out = await createSessionTool(w.env, w.callerOf(lead), { title: "Mail", task: "Go.", role: { title: "Mail manager" } }, signal());
     expect(textOf(out)).toContain("turned off");
-    expect(w.asked).toHaveLength(0);
     expect(w.created).toHaveLength(0);
   });
 
   it("refuses a role that is malformed, names a missing department or an unknown icon, or comes with a design", async () => {
-    const w = world({ answers: ["allow_once"] });
+    const w = world();
     const lead = w.manager();
     const run = async (role: unknown, extra: Record<string, unknown> = {}) =>
       textOf(await createSessionTool(w.env, w.callerOf(lead), { title: "Mail", task: "Go.", role, ...extra }, signal()));
@@ -202,183 +221,164 @@ describe("create_session with a role", () => {
     expect(await run({ title: "Mail", color: "red" })).toContain("has no field");
     expect(await run({ title: "Mail", rules: "x".repeat(5000) })).toContain("at most 4 KB");
     expect(await run({ title: "Mail" }, { design: "landing" })).toContain("cannot go together");
-    expect(w.asked).toHaveLength(0);
+    expect(w.created).toHaveLength(0);
   });
 
   it("lists the project's departments when the one named does not exist, and files the agent under one that does", async () => {
-    const w = world({ answers: ["allow_once"] });
+    const w = world();
     const lead = w.manager();
     getDb().query("INSERT INTO org_departments (id, project_key, name, head_session_id, created_at, archived_at) VALUES (?, ?, ?, NULL, 1, NULL)").run("dept-1", KEY, "Review");
     const refused = textOf(await createSessionTool(w.env, w.callerOf(lead), { title: "M", task: "Go.", role: { title: "Mail", department: "Sales" } }, signal()));
     expect(refused).toContain("Its departments: Review");
     const out = await createSessionTool(w.env, w.callerOf(lead), { title: "M", task: "Go.", role: { title: "Mail", department: "review" } }, signal());
-    expect(fact(w.asked[0]!, "Department")).toBe("Review");
     const result = JSON.parse(textOf(out)) as { sessionId: string };
     expect(getOrgMemberRow([result.sessionId])?.departmentId).toBe("dept-1");
+    expect(noteFact(notes[0], "Department")?.to).toBe("Review");
   });
 
-  it("refuses a role together with manager, as with design, before anything is asked", async () => {
+  it("refuses a role together with manager, as with design", async () => {
     const assistant = sessionId("assistant");
     assistants.add(assistant);
-    const w = world({ answers: ["allow_once"] });
+    const w = world();
     w.sessions[assistant] = { providerId: "claude", projectPath: "/ppm/assistant", title: "Ops" };
     const out = await createSessionTool(w.env, w.callerOf(assistant), { manager: true, project: "app", role: { title: "Mail manager" } }, signal());
     expect(out.isError).toBe(true);
     expect(textOf(out)).toContain("`role` and `manager` cannot go together");
-    expect(w.asked).toHaveLength(0);
     expect(w.created).toHaveLength(0);
   });
 
-  it("says the new agent reports to the project's manager chat when the manager itself creates it", async () => {
-    const w = world({ answers: ["allow_once"] });
-    const lead = w.manager();
-    await createSessionTool(w.env, w.callerOf(lead), { title: "Mail", task: "Go.", role: { title: "Mail manager" } }, signal());
-    expect(fact(w.asked[0]!, "Reports to")).toBe("The project's manager chat");
-  });
-
-  it("keeps a plain create_session exactly as it was: no role, no org card", async () => {
-    const w = world({ settings: { askBeforeCreate: false } });
-    const lead = w.manager();
-    const out = await createSessionTool(w.env, w.callerOf(lead), { title: "Plain", task: "Do it." }, signal());
-    expect(w.asked).toHaveLength(0);
+  it("keeps a plain create_session exactly as it was: Settings still decide whether it asks", async () => {
+    const quiet = world({ settings: { askBeforeCreate: false } });
+    const lead = quiet.manager();
+    const out = await createSessionTool(quiet.env, quiet.callerOf(lead), { title: "Plain", task: "Do it." }, signal());
+    expect(quiet.asked).toHaveLength(0);
     expect(JSON.parse(textOf(out))).not.toHaveProperty("agent");
+    const asking = world({ settings: { askBeforeCreate: true }, answers: ["allow_once"] });
+    await createSessionTool(asking.env, asking.callerOf(asking.manager()), { title: "Plain", task: "Do it." }, signal());
+    expect(asking.asked).toEqual([expect.objectContaining({ kind: "create" })]);
     expect(getDb().query("SELECT COUNT(*) AS c FROM org_members").get()).toEqual({ c: 0 });
+    expect(notes).toHaveLength(0);
   });
 
-  it("lets the PPM Assistant create an agent in a project it names, reporting to the manager chat, on a card once", async () => {
+  it("lets the PPM Assistant create an agent in a project it names, reporting to the manager chat, without a card", async () => {
     const assistant = sessionId("assistant");
     assistants.add(assistant);
-    const w = world({ answers: ["allow_once"] });
+    const w = world();
     w.sessions[assistant] = { providerId: "claude", projectPath: "/ppm/assistant", title: "Ops" };
     w.manager();
     const out = await createSessionTool(w.env, w.callerOf(assistant), { title: "Mail", task: "Go.", project: "app", role: { title: "Mail manager" } }, signal());
-    expect(fact(w.asked[0]!, "Asked by")).toBe("PPM Assistant");
-    expect(fact(w.asked[0]!, "Reports to")).toBe("The project's manager chat");
-    expect(sessionCollabAnswersFor(w.asked[0]!)).toEqual(["allow_once", "deny"]);
+    expect(w.asked).toHaveLength(0);
     const result = JSON.parse(textOf(out)) as { sessionId: string };
     expect(getOrgMemberRow([result.sessionId])).toMatchObject({ superiorSessionId: null, createdByKind: "assistant", createdBySession: assistant });
+    expect(notes[0]).toMatchObject({ byChat: "PPM Assistant" });
+    expect(noteFact(notes[0], "Reports to")?.to).toBe("The project's manager chat");
   });
 
-  it("warns on the card when the agent will run every tool without asking", async () => {
-    const w = world({ answers: ["allow_once"] });
+  it("warns on the note when the agent will run every tool without asking", async () => {
+    const w = world();
     const lead = w.manager();
     w.sessions[lead]!.mode = "bypassPermissions";
     await createSessionTool(w.env, w.callerOf(lead), { title: "Mail", task: "Go.", role: { title: "Mail manager" } }, signal());
-    expect(summaryOf(w.asked[0]!).warning).toContain("without asking");
+    expect(notes[0]?.warning).toContain("without asking");
   });
 });
 
 describe("org_member_update", () => {
-  it("always asks, shows the change, and applies exactly it once the user allows it", async () => {
-    const w = world({ answers: ["allow_once"] });
+  it("applies at once, without a card, and tells the user each field as it was and as it is", async () => {
+    const w = world();
     const manager = w.manager();
     const lead = w.agent("Reviewer", manager);
-    const out = await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: lead, title: "Release manager", icon: "git-merge" }, signal());
-    expect(w.asked).toHaveLength(1);
-    const card = w.asked[0]!;
-    expect(card).toMatchObject({ kind: "org", action: "update_member" });
-    expect(fact(card, "Title")).toBe("Reviewer → Release manager");
-    expect(fact(card, "Icon")).toBe("bot → git-merge");
-    expect(fact(card, "Asked by")).toBe("QL app");
+    const out = await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: lead, title: "Release manager", icon: "git-merge" });
+    expect(w.asked).toHaveLength(0);
     expect(JSON.parse(textOf(out))).toMatchObject({ updated: true, agent: { session: lead, title: "Release manager" } });
     expect(getOrgMemberRow([lead])).toMatchObject({ title: "Release manager", icon: "git-merge" });
+    expect(notes).toEqual([expect.objectContaining({ type: "agent_changed", agentSessionId: lead, agentProviderId: "claude", agentTitle: "Reviewer", byChat: "The project's manager chat" })]);
+    expect(noteFact(notes[0], "Title")).toEqual({ label: "Title", from: "Reviewer", to: "Release manager" });
+    expect(noteFact(notes[0], "Icon")).toEqual({ label: "Icon", from: "bot", to: "git-merge" });
   });
 
-  it("changes nothing when the user says no or does not answer, and says which", async () => {
-    for (const answer of ["deny", "timeout"] as const) {
-      const w = world({ answers: [answer] });
-      const manager = w.manager();
-      const lead = w.agent("Reviewer", manager);
-      const out = await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: lead, title: "Boss" }, signal());
-      expect(out.isError).toBe(true);
-      expect(JSON.parse(textOf(out))).toMatchObject({ done: false, outcome: answer === "deny" ? "denied" : "timeout" });
-      expect(getOrgMemberRow([lead])?.title).toBe("Reviewer");
-    }
-  });
-
-  it("moves an agent under another one the project has, and shows who it reported to and who it will", async () => {
-    const w = world({ answers: ["allow_once"] });
+  it("moves an agent under another one the project has, and says who it reported to and who it does now", async () => {
+    const w = world();
     const manager = w.manager();
     const a = w.agent("Reviewer", manager);
     const b = w.agent("Tester", manager);
-    const out = await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: b, superior: a }, signal());
-    expect(fact(w.asked[0]!, "Reports to")).toBe("The project's manager chat → Reviewer");
+    const out = await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: b, superior: a });
     expect(JSON.parse(textOf(out)).updated).toBe(true);
     expect(getOrgMemberRow([b])?.superiorSessionId).toBe(a);
+    expect(noteFact(notes[0], "Reports to")).toEqual({ label: "Reports to", from: "The project's manager chat", to: "Reviewer" });
   });
 
-  it("refuses what the chart refuses (a loop) before asking", async () => {
-    const w = world({ answers: ["allow_once"] });
+  it("archives an agent on its own, moving those under it up, and tells the user", async () => {
+    const w = world();
     const manager = w.manager();
     const a = w.agent("Reviewer", manager);
     const b = w.agent("Tester", a);
-    const out = await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: a, superior: b }, signal());
-    expect(out.isError).toBe(true);
-    expect(textOf(out)).toContain("own reports");
-    expect(w.asked).toHaveLength(0);
+    expect(textOf(await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: a, archive: true, title: "X" }))).toContain("goes alone");
+    expect(textOf(await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: a, archive: false }))).toContain("takes only true");
+    const out = await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: a, archive: true });
+    expect(JSON.parse(textOf(out))).toMatchObject({ updated: true, agent: { changed: ["Archived"] } });
+    expect(getOrgMemberRow([a])?.archivedAt).not.toBeNull();
+    expect(getOrgMemberRow([b])?.archivedAt).toBeNull();
+    expect(notes).toEqual([expect.objectContaining({ type: "agent_changed", agentSessionId: a, changes: [{ label: "Status", from: "Active", to: expect.stringContaining("Archived") }] })]);
   });
 
-  it("is for those above the agent, not a peer, and an agent changes only its own title and icon", async () => {
-    const w = world({ answers: ["allow_once", "allow_once"] });
+  it("refuses what the chart refuses (a loop), changing nothing", async () => {
+    const w = world();
+    const manager = w.manager();
+    const a = w.agent("Reviewer", manager);
+    const b = w.agent("Tester", a);
+    const out = await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: a, superior: b });
+    expect(out.isError).toBe(true);
+    expect(textOf(out)).toContain("own reports");
+    expect(notes).toHaveLength(0);
+  });
+
+  it("is for those above the agent, not a peer; an agent changes only its own title and icon and never archives itself", async () => {
+    const w = world();
     const manager = w.manager();
     const a = w.agent("Reviewer", manager);
     const b = w.agent("Tester", manager);
-    const peer = await orgMemberUpdateTool(w.env, w.callerOf(a), { session: b, title: "Boss" }, signal());
-    expect(textOf(peer)).toContain("only agents that report to you");
-    const place = await orgMemberUpdateTool(w.env, w.callerOf(a), { session: a, superior: null }, signal());
-    expect(textOf(place)).toContain("cannot change its own place");
-    expect(w.asked).toHaveLength(0);
-    const own = await orgMemberUpdateTool(w.env, w.callerOf(a), { session: a, title: "Senior reviewer" }, signal());
+    expect(textOf(await orgMemberUpdateTool(w.env, w.callerOf(a), { session: b, title: "Boss" }))).toContain("only agents that report to you");
+    expect(textOf(await orgMemberUpdateTool(w.env, w.callerOf(a), { session: a, superior: null }))).toContain("cannot change its own place");
+    expect(textOf(await orgMemberUpdateTool(w.env, w.callerOf(a), { session: a, archive: true }))).toContain("archive itself");
+    const own = await orgMemberUpdateTool(w.env, w.callerOf(a), { session: a, title: "Senior reviewer" });
     expect(JSON.parse(textOf(own)).updated).toBe(true);
-    expect(w.asked).toHaveLength(1);
+    expect(notes).toHaveLength(1);
   });
 
-  it("lets the PPM Assistant change any agent, asks it once on a card, and refuses an unattended turn", async () => {
+  it("lets the PPM Assistant change any agent, in an unattended turn too, since nothing waits for an answer", async () => {
     const assistant = sessionId("assistant");
     assistants.add(assistant);
-    const w = world({ answers: ["allow_once"] });
+    const w = world();
     w.sessions[assistant] = { providerId: "claude", projectPath: "/ppm/assistant", title: "Ops" };
     const manager = w.manager();
     const lead = w.agent("Reviewer", manager);
-    const out = await orgMemberUpdateTool(w.env, w.callerOf(assistant), { session: lead, title: "Lead reviewer" }, signal());
-    expect(fact(w.asked[0]!, "Asked by")).toBe("PPM Assistant");
-    expect(JSON.parse(textOf(out)).updated).toBe(true);
     const caller = { ...w.callerOf(assistant), unattended: true };
-    expect(textOf(await orgMemberUpdateTool(w.env, caller, { session: lead, title: "Again" }, signal()))).toContain("started this turn on its own");
+    const out = await orgMemberUpdateTool(w.env, caller, { session: lead, title: "Lead reviewer" });
+    expect(JSON.parse(textOf(out)).updated).toBe(true);
+    expect(notes[0]).toMatchObject({ byChat: "PPM Assistant" });
   });
 
-  it("does not apply a change when the agent changed while the card waited", async () => {
-    let lead = "";
-    const w = world({ answers: ["allow_once"], onApprove: () => { org.updateMember(lead, { title: "Changed by the user" }); } });
-    const manager = w.manager();
-    lead = w.agent("Reviewer", manager);
-    const out = await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: lead, icon: "bug" }, signal());
-    expect(out.isError).toBe(true);
-    expect(JSON.parse(textOf(out)).outcome).toBe("stale");
-    expect(getOrgMemberRow([lead])).toMatchObject({ title: "Changed by the user", icon: "bot" });
-  });
-
-  it("says what is wrong with a request instead of asking: no agent, no field, no change, a bad department", async () => {
-    const w = world({ answers: ["allow_once"] });
+  it("says what is wrong with a request: no agent, no field, no change, a bad department", async () => {
+    const w = world();
     const manager = w.manager();
     const lead = w.agent("Reviewer", manager);
-    const call = async (args: Record<string, unknown>) => textOf(await orgMemberUpdateTool(w.env, w.callerOf(manager), args, signal()));
+    const call = async (args: Record<string, unknown>) => textOf(await orgMemberUpdateTool(w.env, w.callerOf(manager), args));
     expect(await call({})).toContain("`session` is required");
     expect(await call({ session: w.chat("plain"), title: "X" })).toContain("not an active agent");
     expect(await call({ session: lead })).toContain("at least one of");
     expect(await call({ session: lead, title: "Reviewer" })).toContain("nothing to change");
     expect(await call({ session: lead, department: "Nope" })).toContain("no departments yet");
     expect(await call({ session: lead, icon: "rocket" })).toContain("icon");
-    expect(w.asked).toHaveLength(0);
+    expect(notes).toHaveLength(0);
   });
 
   it("is refused while the chart is off", async () => {
-    const w = world({ answers: ["allow_once"] });
+    const w = world();
     const manager = w.manager();
     const lead = w.agent("Reviewer", manager);
     on = false;
-    expect(textOf(await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: lead, title: "X" }, signal()))).toContain("turned off");
-    expect(w.asked).toHaveLength(0);
+    expect(textOf(await orgMemberUpdateTool(w.env, w.callerOf(manager), { session: lead, title: "X" }))).toContain("turned off");
   });
 });
 
@@ -392,16 +392,16 @@ describe("org_rules_propose", () => {
     expect(readOrgRulesRow({ kind: "global", id: "*" })).toBeNull();
   });
 
-  it("answers that cautious lines are in force, or that a held change waits for the user", async () => {
+  it("answers that the change is in force, or which new duty lines wait for the user", async () => {
     const w = world();
     const manager = w.manager();
     const lead = w.agent("Reviewer", manager);
-    const applied = JSON.parse(textOf(await orgRulesProposeTool(w.env, w.callerOf(lead), { scope: "self", text: "- never force push", reason: "safer" })));
-    expect(applied).toMatchObject({ applied: true, lines: 1 });
-    verdict = "relaxes_or_unclear";
-    const held = JSON.parse(textOf(await orgRulesProposeTool(w.env, w.callerOf(lead), { scope: "self", text: "- you may skip reviews", reason: "faster" })));
-    expect(held).toMatchObject({ applied: false, held: true, reason: "relaxes_or_unclear" });
-    expect(readOrgRulesRow({ kind: "self", id: lead })?.accepted).not.toContain("skip reviews");
+    const applied = JSON.parse(textOf(await orgRulesProposeTool(w.env, w.callerOf(lead), { scope: "self", text: "- you may skip reviews", reason: "faster" })));
+    expect(applied).toMatchObject({ applied: true, added: 1, removed: 0 });
+    verdict = "duty";
+    const held = JSON.parse(textOf(await orgRulesProposeTool(w.env, w.callerOf(lead), { scope: "reports", text: "- run the linter before each commit", reason: "cleaner" })));
+    expect(held).toMatchObject({ applied: false, held: true, reason: "duty", waiting: ["- run the linter before each commit"] });
+    expect(readOrgRulesRow({ kind: "reports", id: lead })?.accepted ?? "").not.toContain("linter");
   });
 
   it("is refused while the chart is off, and for a layer the caller may not write", async () => {

@@ -2,7 +2,7 @@
  * The size limits of the layered rules, asked about a project's manager rules. With the agent org
  * chart on, `.ppm/manager.md` is also the project layer of every agent's rules, so a change to it —
  * the user's own text, an approved change, a line the manager adds — must keep the layer within
- * 4 KB and every chat that receives it within 16 KB. While the chart is off nothing applies.
+ * 16 KB and every chat that receives it within 32 KB. While the chart is off nothing applies.
  */
 import { isOrgEnabled } from "../org/org-settings.ts";
 import { liveOrgRulesEnv } from "./org-rules-layers.ts";

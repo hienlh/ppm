@@ -53,6 +53,7 @@ export function createManagerRulesFixture(name: string) {
   let original: AIProvider | undefined;
   let projectsBefore = configService.get("projects");
   let shareBefore: boolean | undefined;
+  let assistantBefore: unknown;
   let off: (() => void) | null = null;
   let counter = 0;
 
@@ -65,14 +66,24 @@ export function createManagerRulesFixture(name: string) {
       shareBefore = configService.get("ai").share_provider_context;
       // The manager entry must not depend on sharing provider context.
       configService.get("ai").share_provider_context = false;
+      // These tests are about how PPM judges a change; the default (every AI rule change waits for
+      // the user) is turned on per test with `rulesApproval(true)`.
+      assistantBefore = (configService as any).config.assistant;
+      this.rulesApproval(false);
       off = managerRulesEvents.on((e) => events.push(e));
     },
     teardown() {
       for (const p of configService.get("projects")) if (p.name.startsWith(name)) managerChats.unassign(p.name);
       (configService as any).config.projects = projectsBefore;
       configService.get("ai").share_provider_context = shareBefore;
+      (configService as any).config.assistant = assistantBefore;
       off?.();
       if (original) providerRegistry.register(original);
+    },
+    /** Settings → PPM Assistant's "AI rule changes wait for my approval", set in memory only. */
+    rulesApproval(on: boolean) {
+      const cur = (configService as any).config.assistant ?? {};
+      (configService as any).config.assistant = { ...cur, rule_changes_need_approval: on };
     },
     /** A fresh git project, registered with PPM. */
     project() {

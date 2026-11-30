@@ -32,7 +32,7 @@ const ASSISTANT_PERMISSIONS = "It changes what the Assistant itself may do";
 const KEPT_WHEN_UNNAMED = [
   "digest", "quiet_hours", "timezone", "manager_default_mode", "manager_template", "restart_news", "persona",
   "auto_readonly_commands", "act_on_own", "permission_mode", "db_write_connections", "settings_tools", "main_session",
-  "report_file_dirs",
+  "report_file_dirs", "rule_changes_need_approval",
 ] as const;
 
 /**
@@ -181,6 +181,8 @@ function assistantRows(): SettingEntry[] {
     row("manager_template", "Template for new manager rules", card({ type: "text", maxLength: 32_000, multiline: true }, TRUSTED_TEXT), (s) => s.manager_template, (s, v) => { s.manager_template = v as string; }),
     row("permission_mode", "Permissions (Full or Ask)", card({ type: "enum", values: ["full", "ask"], labels: { full: "Full", ask: "Ask" } }, ASSISTANT_PERMISSIONS),
       (s) => s.permission_mode ?? null, (s, v) => { s.permission_mode = v as "full" | "ask"; }),
+    row("rule_changes_need_approval", "AI rule changes wait for my approval", card(BOOL, "It decides whether an AI can change rules without you"),
+      (s) => s.rule_changes_need_approval, (s, v) => { s.rule_changes_need_approval = v as boolean; }),
     row("act_on_own", "Let the Assistant act on its own", card(BOOL, ASSISTANT_PERMISSIONS), (s) => s.act_on_own, (s, v) => { s.act_on_own = v as boolean; }),
     row("auto_readonly_commands", "Run read-only commands without asking", card(BOOL, ASSISTANT_PERMISSIONS), (s) => s.auto_readonly_commands, (s, v) => { s.auto_readonly_commands = v as boolean; }),
     row("db_write_connections", "Connections it writes to without a card", card({ type: "id_list", maxItems: 100 }, ASSISTANT_PERMISSIONS), (s) => s.db_write_connections, (s, v) => { s.db_write_connections = v as number[]; }),

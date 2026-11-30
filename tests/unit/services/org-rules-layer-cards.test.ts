@@ -28,13 +28,21 @@ const pending: Extract<ManagerRulesEvent, { type: "rules_layer_pending" }> = {
   hash: "h".repeat(64), reason: "relaxes_or_unclear", lines: ["- skip reviews"], diff: [{ op: "add", line: "- skip reviews" }], note: "saves time",
 };
 
-describe("an agent's cautious lines", () => {
-  it("raise a note naming who added them and where", () => {
+describe("a change an AI made, in force already", () => {
+  it("raises a note naming the chat, the layer, the lines and its reason, with the way to undo it", () => {
     const h = harness();
-    rulesEventCard(h.deps, { type: "rules_layer_tightened", layer: "Own", by: "manager", projectName: "alpha", projectKey: "k", lines: ["- never force push", "- run tests"] });
+    rulesEventCard(h.deps, {
+      type: "rules_layer_changed", layer: "Project alpha", by: "manager", byChat: "QL PPM", projectName: "alpha", projectKey: "k",
+      added: ["- never force push", "- run tests"], removed: ["- old line"], note: "the old line was wrong",
+    });
     expect(h.created).toHaveLength(1);
-    expect(h.created[0]).toMatchObject({ kind: "rules_note", projectName: "alpha", payload: { added: ["- never force push", "- run tests"] } });
-    expect(h.created[0]!.title).toBe("A manager added 2 rule lines to its rules (Own)");
+    expect(h.created[0]).toMatchObject({
+      kind: "rules_note", projectName: "alpha",
+      payload: { added: ["- never force push", "- run tests"], removed: ["- old line"], openRules: { project: "alpha" } },
+    });
+    expect(h.created[0]!.title).toBe("QL PPM added 2 lines and removed 1 line in Project alpha");
+    expect(h.created[0]!.body).toContain("restore an earlier version from the layer's History");
+    expect(h.created[0]!.body).toContain("the old line was wrong");
   });
 });
 

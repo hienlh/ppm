@@ -3,7 +3,8 @@
  * mints a button's code; this file only decides what is on screen.
  *
  * - list: the members of the chart in chart order (indented under who they report to), ten to a
- *   page, with a button per member, paging, the project filter and Refresh.
+ *   page, with a button per member, paging, the project filter and Refresh. Each member's name is a
+ *   link that opens its chat straight in PPM, when PPM has a public https address to link to.
  * - detail: one member — who it reports to, its department, what it is working on, its schedules
  *   and rule lines — with Open in PPM, Back and Refresh.
  *
@@ -12,12 +13,12 @@
  * through `cleanTelegramText` before a tag is put around it.
  */
 import type { OrgChatState, OrgView } from "../../shared/org.ts";
-import { truncateText } from "../notification-format.ts";
+import { escapeTelegramHtml, truncateText } from "../notification-format.ts";
 import { redactForTelegram } from "../telegram/telegram-html-format.ts";
 import type { InlineKeyboardButton } from "../telegram/telegram-types.ts";
 import type { TeamPress } from "./assistant-telegram-actions.ts";
 import { cleanTelegramText, type CardDetail } from "./assistant-telegram-card-kinds.ts";
-import type { PlacedLink } from "./assistant-telegram-links.ts";
+import { isPublicHttpsUrl, type PlacedLink } from "./assistant-telegram-links.ts";
 import { orgRuleLineCount } from "./assistant-telegram-team-facts.ts";
 import { pageOf, TEAM_PAGE_SIZE, teamProjectNames, teamRows, type TeamRow } from "./assistant-telegram-team-list.ts";
 import { inRows } from "./assistant-telegram-task-card.ts";
@@ -38,6 +39,8 @@ export interface TeamDrawContext {
   detailOf(projectName: string): CardDetail;
   /** The link that opens the member in PPM, for the detail card (null when none was made). */
   link: PlacedLink | null;
+  /** The chat links of the list's members, by session id; only public https links are drawn. */
+  rowLinks?: ReadonlyMap<string, string>;
   /** A note above the card ("That agent is no longer on the team."). */
   note?: string;
 }
@@ -89,7 +92,7 @@ function listCard(deck: TeamDeckView, ctx: TeamDrawContext, key: TeamKeyMaker, c
         project = row.projectName;
         lines.push("", `<b>${clean(project, 40)}</b>`);
       }
-      lines.push(rowLine(row, page * TEAM_PAGE_SIZE + i + 1, ctx.detailOf(row.projectName), clean));
+      lines.push(rowLine(row, page * TEAM_PAGE_SIZE + i + 1, ctx.detailOf(row.projectName), clean, ctx.rowLinks?.get(row.sessionId)));
     });
     lines.push("", LEGEND);
   }
@@ -99,10 +102,13 @@ function listCard(deck: TeamDeckView, ctx: TeamDrawContext, key: TeamKeyMaker, c
   return { html: lines.join("\n"), rows: [...inRows(members, 2), ...paging, ...filterRows(deck, names, key), [key("↻ Refresh", { op: "refresh" })]] };
 }
 
-function rowLine(row: TeamRow, n: number, detail: CardDetail, clean: Clean): string {
+function rowLine(row: TeamRow, n: number, detail: CardDetail, clean: Clean, link: string | undefined): string {
   // A visible branch mark: Telegram may trim or collapse plain leading spaces.
   const indent = row.depth > 0 ? `${"  ".repeat(row.depth - 1)}└ ` : "";
-  const parts = [`${STATE_ICON[row.state]} <b>${clean(row.role, ROLE_MAX)}</b>`];
+  // Telegram refuses a whole message over a link it does not accept, so only a public https one is drawn.
+  const name = `<b>${clean(row.role, ROLE_MAX)}</b>`;
+  const named = link && isPublicHttpsUrl(link) ? `<a href="${escapeTelegramHtml(link)}">${name}</a>` : name;
+  const parts = [`${STATE_ICON[row.state]} ${named}`];
   if (detail === "full" && row.chatTitle) parts.push(clean(row.chatTitle, CHAT_TITLE_MAX));
   parts.push(STATE_WORD[row.state]);
   if (row.childChats > 0) parts.push(`+${row.childChats} chat${row.childChats === 1 ? "" : "s"}`);

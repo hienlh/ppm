@@ -24,16 +24,22 @@ function propose(ctx: PpmToolContext): PpmToolSummary {
   const answer = jsonAnswer(ctx.text);
   const layer = str(answer?.layer);
   const where = layer ? oneLine(layer, 40) : scopeWords(ctx.args.scope);
-  if (answer?.applied === true) {
-    const lines = posInt(answer.lines);
-    return { label: "Added rules", detail: where, badge: lines ? plural(lines, "line") : undefined };
+  if (answer?.held === true) {
+    const waiting = Array.isArray(answer.waiting) ? answer.waiting.length : 0;
+    return { label: answer.applied === true ? "Changed rules" : "Proposed a rule change", detail: where, badge: waiting ? `${plural(waiting, "line")} wait for the user` : "waits for the user" };
   }
-  if (answer?.held === true) return { label: "Proposed a rule change", detail: where, badge: "waits for the user" };
+  if (answer?.applied === true) {
+    // An older answer said only how many lines it added (`lines`).
+    const added = posInt(answer.added) ?? posInt(answer.lines);
+    const removed = posInt(answer.removed);
+    if (removed) return { label: "Changed rules", detail: where, badge: `+${added ?? 0} −${removed}` };
+    return { label: "Added rules", detail: where, badge: added ? plural(added, "line") : undefined };
+  }
   if (answer && answer.applied === false) return { label: "Proposed rules", detail: where, badge: "no change" };
   return { label: labelFor(ctx, "Propose rules", "Proposed rules"), detail: where };
 }
 
-const FIELDS = new Set(["Title", "Icon", "Reports to", "Department"]);
+const FIELDS = new Set(["Title", "Icon", "Reports to", "Department", "Archived"]);
 
 function memberUpdate(ctx: PpmToolContext): PpmToolSummary {
   // Read on an error too: a refused or stale card answers `{ done: false, outcome }` as an error.
@@ -43,16 +49,17 @@ function memberUpdate(ctx: PpmToolContext): PpmToolSummary {
   const session = sessionId ? { sessionId } : undefined;
   if (answer?.updated === true && agent) {
     const changed = Array.isArray(agent.changed) ? agent.changed.filter((c): c is string => typeof c === "string" && FIELDS.has(c)) : [];
+    const archived = changed.includes("Archived");
     return {
-      label: "Changed agent",
-      detail: joinParts(str(agent.title) && `“${oneLine(str(agent.title)!, 50)}”`, changed.length ? changed.join(", ").toLowerCase() : undefined),
+      label: archived ? "Archived agent" : "Changed agent",
+      detail: joinParts(str(agent.title) && `“${oneLine(str(agent.title)!, 50)}”`, changed.length && !archived ? changed.join(", ").toLowerCase() : undefined),
       ...(session ? { session } : {}),
     };
   }
   const outcome = answer?.done === false ? str(answer.outcome) : undefined;
   const asked = ["title", "icon", "superior", "department"].filter((k) => ctx.args[k] !== undefined);
   return {
-    label: labelFor(ctx, "Change agent", "Changed agent"),
+    label: ctx.args.archive === true ? labelFor(ctx, "Archive agent", "Archived agent") : labelFor(ctx, "Change agent", "Changed agent"),
     detail: joinParts(str(ctx.args.title) && `“${oneLine(str(ctx.args.title)!, 50)}”`, asked.length ? asked.join(", ") : undefined),
     badge: outcome && oneLine(outcome.replace(/_/g, " "), 20),
     ...(session ? { session } : {}),

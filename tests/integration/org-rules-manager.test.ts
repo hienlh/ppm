@@ -23,7 +23,7 @@ import { setOrgEnabled } from "../../src/services/org/org-settings.ts";
 import { createOrgRulesService } from "../../src/services/org-rules/org-rules.service.ts";
 import { liveOrgRulesEnv } from "../../src/services/org-rules/org-rules-layers.ts";
 import { readManagerColumns } from "../../src/services/org-rules/org-rules-manager-columns.ts";
-import { readOrgRulesHistory, readOrgRulesRow } from "../../src/services/org-rules/org-rules-store.ts";
+import { readOrgRulesHistory, readOrgRulesRow, writeOrgRules } from "../../src/services/org-rules/org-rules-store.ts";
 import { recordSpawn } from "../../src/services/session-collab/session-links.service.ts";
 import { projectKey } from "../../src/services/project-name-for-path.ts";
 import { createManagerRulesFixture, RESTRICTS_ALL } from "../helpers/manager-rules-fixture.ts";
@@ -282,29 +282,32 @@ describe("turning the chart off again", () => {
 });
 
 describe("a limit on the project layer", () => {
-  it("holds a manager's additions that take the layer past 4 KB, with the limit as the reason, while the chart is on", async () => {
+  it("holds a manager's additions that take what a chat receives past 32 KB, with the limit as the reason, while the chart is on", async () => {
     on();
     const { project, sessionId } = await fx.managed();
     await context(sessionId);
+    // A global layer stored before the limits (over its own 4 KB) leaves little room for the project's.
+    writeOrgRules({
+      scope: { kind: "global", id: "*" }, change: "user_edit", actor: "user",
+      next: () => ({ approved: "- Be careful.\n".repeat(2000), accepted: "- Be careful.\n".repeat(2000), proposed: null, pendingHash: null, approvedAt: 1 }),
+    });
     fx.state.check = async () => RESTRICTS_ALL(200);
     fx.writeRules(project.path, `${T}${"- Never deploy on Fridays.\n".repeat(200)}`);
     await context(sessionId);
     const held = fx.events.filter((e) => e.type === "rules_loosen_pending");
     // Its own reason, naming the limit, with the change shown line by line (a file past the file limit has no diff).
-    expect(held).toEqual([expect.objectContaining({ reason: "over_org_limit", detail: expect.stringContaining("at most 4.0 KB") })]);
+    expect(held).toEqual([expect.objectContaining({ reason: "over_org_limit", detail: expect.stringContaining("over the 32.0 KB one chat receives") })]);
     expect((held[0] as { diff: unknown[] | null }).diff?.length).toBeGreaterThan(0);
     expect(fx.readRules(project.path)).toBe(T);
   });
 
-  it("refuses Settings' own text past 4 KB while on, and accepts up to 16 KB while off", async () => {
+  it("lets Settings save up to 16 KB while on, the size the rules file always allowed", async () => {
     const { project } = await fx.managed();
     const big = `${T}${"- Never deploy on Fridays.\n".repeat(200)}`;
     on();
-    const refused = await fx.call("PUT", `/api/assistant/managers/${project.name}/rules`, { text: big });
-    expect(refused.status).toBe(400);
-    expect(refused.json.error).toContain("at most 4.0 KB");
-    off();
     expect((await fx.call("PUT", `/api/assistant/managers/${project.name}/rules`, { text: big })).status).toBe(200);
+    const tooBig = `${T}${"- Never deploy on Fridays.\n".repeat(700)}`;
+    expect((await fx.call("PUT", `/api/assistant/managers/${project.name}/rules`, { text: tooBig })).status).toBe(400);
   });
 });
 

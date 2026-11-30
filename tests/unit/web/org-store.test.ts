@@ -87,7 +87,11 @@ describe("canTurnIntoAgent", () => {
     expect(canTurnIntoAgent(v, marks, { sessionId: "plain", assistant: true })).toBe(false);
     expect(canTurnIntoAgent(view(false), indexAgents(view(false)), { sessionId: "plain" })).toBe(false);
     expect(canTurnIntoAgent(null, new Map(), { sessionId: "plain" })).toBe(false);
-    expect(canTurnIntoAgent(v, marks, { sessionId: "plain", manager: true })).toBe(false);
+  });
+  it("is offered for the project's manager chat, which takes a title and an icon, until it has one", () => {
+    expect(canTurnIntoAgent(v, marks, { sessionId: "mgr-plain" })).toBe(true);
+    const titled = indexAgents({ ...v, projects: v.projects.map((p) => ({ ...p, members: [...p.members, member("mgr-plain")] })) });
+    expect(canTurnIntoAgent(v, titled, { sessionId: "mgr-plain" })).toBe(false);
   });
 });
 

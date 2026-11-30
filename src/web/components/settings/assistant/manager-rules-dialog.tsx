@@ -16,7 +16,7 @@ import {
 } from "@/lib/assistant-settings-client";
 import { RULES_GUARD_HINT } from "@/lib/assistant-manager-table";
 import { RULES_FILE_MAX_BYTES } from "../../../../shared/assistant-limits";
-import { ORG_RULES_LAYER_MAX_BYTES } from "../../../../shared/org-rules";
+import { ORG_RULES_PROJECT_LAYER_MAX_BYTES } from "../../../../shared/org-rules";
 import { openOrgRules } from "@/components/org-rules/open-org-rules";
 import { useOrgEnabled } from "@/components/org-rules/use-org-enabled";
 import { hasManagerDelegateRule, MANAGER_DELEGATE_RULE, withManagerDelegateRule } from "../../../../shared/manager-default-rules";
@@ -84,10 +84,10 @@ export function ManagerRulesDialog({ projectName, onClose }: { projectName: stri
 
   const original = rules ? rules.accepted ?? rules.approved ?? "" : "";
   const bytes = utf8Bytes(text);
-  // With the agent org chart on these rules are also one layer of every agent's rules, held to a
-  // layer's limit; text already over it may still be shortened.
+  // With the agent org chart on these rules are also the project layer of every agent's rules, held
+  // to that layer's limit; text already over it may still be shortened.
   const orgOn = useOrgEnabled(projectName);
-  const limit = orgOn ? ORG_RULES_LAYER_MAX_BYTES : RULES_FILE_MAX_BYTES;
+  const limit = orgOn ? ORG_RULES_PROJECT_LAYER_MAX_BYTES : RULES_FILE_MAX_BYTES;
   const tooBig = bytes > limit && (!orgOn || bytes > utf8Bytes(original));
 
   const run = async (work: () => Promise<ManagerRulesView>, done: string, close: boolean) => {

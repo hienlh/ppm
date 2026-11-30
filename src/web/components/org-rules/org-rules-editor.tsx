@@ -10,7 +10,7 @@ import { Check, Info } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
-import { ORG_RULES_LAYER_MAX_BYTES, type OrgRulesLayerDetail } from "../../../shared/org-rules";
+import { orgRulesLayerMaxBytes, type OrgRulesLayerDetail } from "../../../shared/org-rules";
 import { LAYER_SWATCH } from "./org-rules-layer-style";
 import { editedLines, kilobytes } from "./org-rules-lines";
 
@@ -40,7 +40,8 @@ export function LayerEditor({ detail, busy, error, onSave, onCancel }: Props) {
 
   const bytes = bytesOf(text);
   // Text already past the limit may be shortened step by step; only a save that grows it is refused.
-  const over = bytes > ORG_RULES_LAYER_MAX_BYTES && bytes > bytesOf(layer.accepted);
+  const max = orgRulesLayerMaxBytes(layer.scope.kind);
+  const over = bytes > max && bytes > bytesOf(layer.accepted);
   const { added, removed } = editedLines(layer.accepted, text);
   const unchanged = text === layer.accepted;
 
@@ -57,7 +58,7 @@ export function LayerEditor({ detail, busy, error, onSave, onCancel }: Props) {
         data-testid="org-rules-textarea"
       />
       <p className={cn("text-[11px]", over ? "text-error-ink" : "text-text-3")} data-testid="org-rules-size">
-        {kilobytes(bytes)} of {kilobytes(ORG_RULES_LAYER_MAX_BYTES)}{over ? ": too long, shorten it to save" : ""}
+        {kilobytes(bytes)} of {kilobytes(max)}{over ? ": too long, shorten it to save" : ""}
       </p>
       {(added.length > 0 || removed.length > 0) && (
         <div className="max-h-40 overflow-y-auto rounded-lg border border-border-soft" data-testid="org-rules-diff">

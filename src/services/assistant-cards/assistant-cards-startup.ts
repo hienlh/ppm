@@ -19,6 +19,8 @@ import { createLogger } from "../logger.ts";
 import { assistantCards } from "./assistant-cards.service.ts";
 import { CARD_RETENTION_MS, countSessionCardsSince, findOpenCardsBy, findOpenRequestCard, pruneOldCardRows } from "./assistant-cards-db.ts";
 import { budgetEventCard, rulesEventCard, type EventCardsDeps } from "./assistant-event-cards.ts";
+import { orgChangeCard } from "./org-change-cards.ts";
+import { orgChangeEvents } from "../org/org-change-events.ts";
 import { sweepGoneRequestCards } from "./assistant-card-actions.ts";
 import { startCardDelivery } from "./card-delivery.ts";
 import { startCardReplyFollowups } from "./card-reply-followup.ts";
@@ -104,6 +106,8 @@ export function startAssistantCards(): void {
       }
     }),
     managerRulesEvents.on((e) => rulesEventCard(eventDeps, e)),
+    // An agent an AI created or changed without asking: said after the fact, in PPM and on Telegram.
+    orgChangeEvents.on((e) => orgChangeCard(assistantCards, e)),
     assistantBudgetEvents.on((e) => budgetEventCard(eventDeps, e)),
     // A turn that only carries manager news needs no "Chat completed": its cards are the news.
     // A watch report keeps its own push (the watch service's), so a batch with one is left alone.

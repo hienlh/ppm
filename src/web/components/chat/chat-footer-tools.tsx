@@ -260,7 +260,7 @@ export function ChatFooterTools({
               providerId={providerId}
               onOpenAISettings={() => setPanel("config")}
               agent={agentMark && !agentMark.archived && !agentMark.manager && sessionId ? { title: agentMark.title, onShow: () => { close(); openOrgChart({ select: sessionId }); } } : null}
-              onTurnIntoAgent={sessionId && canTurnIntoAgent(orgView, orgAgents, { sessionId, design: !canBeAgent, manager: isManagerChat }) ? () => { close(); openOrgChart({ addAgent: { project: projectName, sessionId, providerId } }); } : undefined}
+              onTurnIntoAgent={sessionId && canTurnIntoAgent(orgView, orgAgents, { sessionId, design: !canBeAgent }) ? () => { close(); openOrgChart({ addAgent: { project: projectName, sessionId, providerId, ...(isManagerChat ? { manager: true } : {}) } }); } : undefined}
               team={teamActivity?.hasTeams ? { unread: teamActivity.unreadCount ?? 0, onOpen: () => { setPanel("team"); onTeamOpen?.(); } } : null}
               isConnected={isConnected}
               onReload={onReload ? () => { close(); onReload(); } : undefined}

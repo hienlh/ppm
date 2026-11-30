@@ -87,6 +87,9 @@ export function diffRuleLines(before: string, after: string): RulesDiffOp[] | nu
   return ops;
 }
 
+/** Whether a line holds characters a reader cannot see (controls, bidi marks, zero-width spaces). */
+export const hasHiddenCharacters = (line: string): boolean => HIDDEN_CHARS.test(line);
+
 /** Why an added line may not be judged by the check, or null for a plain line. */
 export function addedLineHoldReason(line: string): "structural" | "keyword" | null {
   if (HIDDEN_CHARS.test(line)) return "structural";
@@ -151,4 +154,14 @@ export function linesAddedSince(base: string, next: string): string[] {
 /** The lines `next` dropped from `base`, in order. */
 export function linesRemovedSince(base: string, next: string): string[] {
   return (diffRuleLines(base, next) ?? []).filter((o) => o.op === "remove").map((o) => o.line);
+}
+
+/**
+ * `approved` with only the lines `next` still holds, so lines an AI deleted or rewrote leave what the
+ * user approved too: what is left of it stays approved, and the rest of `next` reads as lines added
+ * on top (`linesAddedSince`). Blank lines are kept so the text keeps its shape.
+ */
+export function approvedLinesKept(approved: string, next: string): string {
+  const kept = new Set(ruleLines(next).map(normalizeRulesLine));
+  return approved.split(/\r?\n/).filter((line) => normalizeRulesLine(line) === "" || kept.has(normalizeRulesLine(line))).join("\n");
 }
