@@ -1,0 +1,96 @@
+[
+  {
+    "name": "skills",
+    "category": "tools",
+    "handler": "ppm",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "List available skills and their sources",
+    "aliases": [
+      "sk"
+    ]
+  },
+  {
+    "name": "version",
+    "category": "session",
+    "handler": "ppm",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "Show PPM and SDK version info"
+  },
+  {
+    "name": "clear",
+    "category": "session",
+    "argumentHint": "[title]",
+    "handler": "client",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "Start a new chat tab with empty context"
+  },
+  {
+    "name": "btw",
+    "category": "session",
+    "argumentHint": "<question>",
+    "handler": "client",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "Ask a quick side question; not added to the chat"
+  },
+  {
+    "name": "help",
+    "category": "session",
+    "handler": "sdk",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "Show available commands and skills"
+  },
+  {
+    "name": "status",
+    "category": "session",
+    "handler": "sdk",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "Show session status and context usage"
+  },
+  {
+    "name": "cost",
+    "category": "session",
+    "handler": "sdk",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "Show token usage and estimated cost"
+  },
+  {
+    "name": "compact",
+    "category": "session",
+    "handler": "sdk",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "Compact conversation to reduce context"
+  },
+  {
+    "name": "model",
+    "category": "config",
+    "argumentHint": "[model-name]",
+    "handler": "sdk",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "View or change the AI model"
+  },
+  {
+    "name": "config",
+    "category": "config",
+    "handler": "sdk",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "View or modify configuration"
+  },
+  {
+    "name": "memory",
+    "category": "config",
+    "handler": "sdk",
+    "type": "builtin",
+    "scope": "bundled",
+    "description": "View or edit AI memory"
+  }
+]

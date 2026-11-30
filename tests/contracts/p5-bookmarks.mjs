@@ -141,4 +141,12 @@ for(const payload of [{content:"first",attachments:"[]",voice:{path:"/tmp/upload
 }
 await compare(draft,"DELETE");
 await compare(draft);
+const slash="/api/project/fixture/chat/slash-items";
+mkdirSync(join(dir,".claude/skills/port-fixture"),{recursive:true});
+writeFileSync(join(dir,".claude/skills/port-fixture/SKILL.md"),"---\nname: port-fixture\ndescription: Local fixture command\n---\nHello");
+await compare(slash);
+await compare(slash+"?q=port-fixture");
+await compare(slash+"?q=compa");
+await compare("/api/project/fixture/chat/slash-recents","POST",{name:"compact",type:"builtin"});
+await compare(slash+"?q=compa");
 assert.deepEqual(failures,[]);

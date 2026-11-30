@@ -347,11 +347,6 @@
     "deferred": true
   },
   {
-    "route": "/api/project/{name}/chat/slash-items",
-    "phase": 5,
-    "deferred": true
-  },
-  {
     "route": "/api/teams",
     "phase": 8,
     "deferred": true
