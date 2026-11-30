@@ -53,6 +53,8 @@ try{
    }
  }
  await page.locator('input[type=password]').fill(token);
+ // Compare an entire unauthenticated first load before submitting the token.
+ await page.waitForLoadState("networkidle",{timeout:10000});
  enteringPassword=true;
  await page.getByRole("button",{name:"Unlock",exact:true}).click();
  const switcher=page.getByTitle("Switch project",{exact:true}).first();
