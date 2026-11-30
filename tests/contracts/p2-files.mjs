@@ -38,6 +38,8 @@ for (const [port,home,dbFile,sql] of [
   await expect('resolve?name=blob.bin','GET',undefined,200,{matches:[]});
   assert.deepEqual(await api(f+'resolve?name=a%2Fb'),[400,{ok:false,error:'Invalid filename'}]);
   console.log('PASS port',port,'filename lookup, ignored match and invalid basename');
+  await expect('compare?file1=nested%2Fblob.bin&file2='+encodeURIComponent(join(root,renamed)),'GET',undefined,200,{original:'AAEC',modified:'Xin chào\n'});
+  console.log('PASS port',port,'file diff reads relative binary and absolute text sides');
   const form=new FormData();
   form.append('files',new Blob(['upload contents']), 'résumé.txt');
   form.append('targetDir','drop');

@@ -46,6 +46,7 @@ pub fn routes() -> Router<Server> {
             post(replace::run).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/api/project/{name}/files/read", get(read))
+        .route("/api/project/{name}/files/compare", get(compare))
         .route("/api/project/{name}/files/write", put(write))
         .route("/api/project/{name}/files/create", post(create))
         .route("/api/project/{name}/files/rename", post(rename))
@@ -81,12 +82,53 @@ async fn read(State(s): State<Server>, Path(name): Path<String>, Query(q): Query
         .clone();
     in_project(s, name, path.clone(), move |root, _| {
         let bytes = root.bytes(&path)?;
-        let data = if bytes.iter().take(8192).any(|b| *b == 0) {
-            json!({"content":STANDARD.encode(bytes),"encoding":"base64"})
-        } else {
-            json!({"content":String::from_utf8_lossy(&bytes),"encoding":"utf-8"})
-        };
+        let data = content(&bytes);
         Ok(api::ok(data))
+    })
+    .await
+}
+fn content(bytes: &[u8]) -> Value {
+    if bytes.iter().take(8192).any(|b| *b == 0) {
+        json!({"content":STANDARD.encode(bytes),"encoding":"base64"})
+    } else {
+        json!({"content":String::from_utf8_lossy(bytes),"encoding":"utf-8"})
+    }
+}
+async fn compare(
+    State(s): State<Server>,
+    Path(project): Path<String>,
+    Query(q): Query<Params>,
+) -> Reply {
+    let get = |key: &str| {
+        q.get(key)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .ok_or_else(|| bad("Missing query parameters: file1, file2"))
+    };
+    let first = get("file1")?;
+    let second = get("file2")?;
+    let private = s.home.clone();
+    in_project(s, project, String::new(), move |root, _| {
+        let read = |side: &str| -> Result<Value, Failure> {
+            let path = std::path::Path::new(side);
+            if path.is_absolute() {
+                let system = Project::open(PathBuf::from("/"), &private, side)?;
+                let file = system.file(side)?;
+                let mut bytes = std::io::Read::take(file, 5 * 1024 * 1024 + 1);
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut bytes, &mut data)
+                    .map_err(|e| bad(e.to_string()))?;
+                if data.len() > 5 * 1024 * 1024 {
+                    return Err(bad("File too large (>5MB)"));
+                }
+                Ok(json!(String::from_utf8_lossy(&data)))
+            } else {
+                Ok(content(&root.bytes(side)?)["content"].take())
+            }
+        };
+        Ok(api::ok(
+            json!({"original":read(&first)?,"modified":read(&second)?}),
+        ))
     })
     .await
 }
