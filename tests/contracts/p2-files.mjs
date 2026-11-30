@@ -32,6 +32,10 @@ for (const [port,home,dbFile,sql] of [
   writeFileSync(join(root,'nested/blob.bin'),Buffer.from([0,1,2]));
   await expect('list?path=nested','GET',undefined,200,[{name:'blob.bin',type:'file',isIgnored:true},{name:'renamed.txt',type:'file',isIgnored:false}]);
   await expect('read?path=nested/blob.bin','GET',undefined,200,{content:'AAEC',encoding:'base64'});
+  await expect('resolve?name=renamed.txt','GET',undefined,200,{matches:[{name:'renamed.txt',path:renamed,type:'file'}]});
+  await expect('resolve?name=blob.bin','GET',undefined,200,{matches:[]});
+  assert.deepEqual(await api(f+'resolve?name=a%2Fb'),[400,{ok:false,error:'Invalid filename'}]);
+  console.log('PASS port',port,'filename lookup, ignored match and invalid basename');
   const form=new FormData();
   form.append('files',new Blob(['upload contents']), 'résumé.txt');
   form.append('targetDir','drop');

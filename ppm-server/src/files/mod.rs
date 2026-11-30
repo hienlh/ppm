@@ -1,4 +1,5 @@
 mod project;
+mod resolve;
 mod upload;
 use crate::{
     api::{self, bad, Failure, Reply},
@@ -31,6 +32,7 @@ pub fn routes() -> Router<Server> {
             )),
         )
         .route("/api/project/{name}/files/raw", get(raw))
+        .route("/api/project/{name}/files/resolve", get(resolve::by_name))
         .route("/api/project/{name}/files/read", get(read))
         .route("/api/project/{name}/files/write", put(write))
         .route("/api/project/{name}/files/create", post(create))
