@@ -357,11 +357,6 @@
     "deferred": true
   },
   {
-    "route": "/api/project/{name}/specs/by-session/{id}",
-    "phase": 5,
-    "deferred": true
-  },
-  {
     "route": "/api/project/{name}/chat/drafts/{id}",
     "phase": 5,
     "deferred": true

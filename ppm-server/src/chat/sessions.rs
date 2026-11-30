@@ -11,6 +11,23 @@ use std::collections::HashMap;
 pub fn routes() -> Router<Server> {
     Router::new().route("/api/project/{name}/chat/sessions", get(list).post(create))
         .route("/api/project/{name}/chat/sessions/{id}/design", get(design))
+        .route("/api/project/{name}/specs/by-session/{id}", get(spec))
+}
+async fn spec(State(server): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
+    api::db(server, move |db| {
+        api::project_path(db, &name)?;
+        let binding = db.query_row(
+            "SELECT b.slug,b.task_id,s.id IS NOT NULL FROM spec_session_bindings b
+             LEFT JOIN chat_sessions s ON s.id=b.session_id
+             WHERE b.project=? AND b.session_id=?",
+            [name, id], |row| Ok(json!({
+                "slug": row.get::<_, String>(0)?,
+                "taskId": row.get::<_, Option<String>>(1)?,
+                "providerId": row.get::<_, bool>(2)?.then_some("claude"),
+            })),
+        ).optional()?;
+        Ok(api::ok(json!(binding)))
+    }).await
 }
 async fn design(State(server): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
     api::db(server, move |db| {

@@ -65,4 +65,21 @@ for (const client of clients) {
   assert.equal(status,200);
   assert.equal(body.data.designSlug,"workbench");
 }
+const spec="/api/project/fixture/specs/by-session/";
+mkdirSync(join(process.env.PPM_HOME,"specs"),{recursive:true});
+writeFileSync(join(process.env.PPM_HOME,"specs/sessions.json"),JSON.stringify({
+  "spec-chat": {projectPath:dir,slug:"chat-review",taskId:"2"},
+  "other-chat": {projectPath:dir+"-other",slug:"other-spec"}
+}));
+const bindings=new Database(join(process.env.PPM_RS_HOME,"ppm-rs.db"));
+bindings.query("INSERT INTO spec_session_bindings VALUES (?,?,?,?)").run("spec-chat","fixture","chat-review","2");
+bindings.close();
+await compare(spec+"unknown-session");
+await compare(spec+"other-chat");
+await compare(spec+"spec-chat");
+for (const client of clients) {
+  const [status,body]=await client(spec+"spec-chat","GET",undefined,true);
+  assert.equal(status,200);
+  assert.deepEqual(body.data,{slug:"chat-review",taskId:"2",providerId:null});
+}
 assert.deepEqual(failures,[]);
