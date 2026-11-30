@@ -1341,6 +1341,15 @@ as **Smart** and is the default for new installs.
    reset`…), money, secrets (credential files, also inside pipes and `$(…)`, secret stores,
    `$…_TOKEN`), or **permissions**: anything that changes what an AI may do (`ppm chat mode`,
    `ppm config set`, `ppm projects settings set`, PPM's approval and permission routes, `ppm.db`).
+   A delete of a folder the same command made with `mktemp -d`, or of a path strictly inside the OS
+   temp folder (every chat's scratchpad is in it), is scratch, not destructive: the command's own
+   variables are filled in where it assigns each exactly once (`shell-temp-paths.ts`), and one PPM
+   cannot pin down still counts as outside. A `PPM_HOME` set the same way makes `ppm …` and
+   `sqlite3 …/ppm.db` an isolated test, not a permission change; the real `~/.ppm`, `ppm.db` and
+   `PPM_LIVE_HOME` still ask. A secret file named only in a listing, an existence test or a search
+   pattern (`ls ~/.ppm`, `Test-Path .env.test`, `grep "\.env"`) is not read, so it does not count.
+   A GraphQL query through `gh api` and a reply on a pull request are not writes to people; a
+   mutation is. PowerShell commands are split without bash's backslash escapes.
    A `cd` earlier in the command moves the folder deletes are judged from, and `bash -c`/`eval` are
    read as commands of their own. MCP inputs are searched for SQL that deletes, messaging hosts and
    PPM's permission routes; only PPM's own servers, by exact name, are trusted. Asks in every mode,

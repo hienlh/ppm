@@ -9,7 +9,13 @@
 const WRAPPERS = new Set(["sudo", "env", "time", "nohup", "nice", "exec", "command", "npx", "bunx", "pnpx", "doas", "stdbuf"]);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
-export function simpleCommands(command: string): string[][] {
+/**
+ * `powershell`: a backslash is a path separator there, never an escape (PowerShell escapes with a
+ * backtick), so `"$s\m7.csv"` keeps it. Read as bash, the backslash would vanish with the next
+ * character's meaning.
+ */
+export function simpleCommands(command: string, opts: { powershell?: boolean } = {}): string[][] {
+  const escapes = !opts.powershell;
   const out: string[][] = [];
   let words: string[] = [];
   let word = "";
@@ -21,12 +27,12 @@ export function simpleCommands(command: string): string[][] {
     const ch = command[i]!;
     if (quote) {
       if (ch === quote) quote = null;
-      else if (ch === "\\" && quote === '"' && i + 1 < command.length) word += command[++i];
+      else if (escapes && ch === "\\" && quote === '"' && i + 1 < command.length) word += command[++i];
       else word += ch;
       continue;
     }
     if (ch === "'" || ch === '"') { quote = ch; inWord = true; continue; }
-    if (ch === "\\" && i + 1 < command.length) { word += command[++i]; inWord = true; continue; }
+    if (escapes && ch === "\\" && i + 1 < command.length) { word += command[++i]; inWord = true; continue; }
     if (ch === ";" || ch === "|" || ch === "&" || ch === "\n" || ch === "\r" || ch === "(" || ch === ")") { endCommand(); continue; }
     if (/\s/.test(ch)) { endWord(); continue; }
     word += ch;

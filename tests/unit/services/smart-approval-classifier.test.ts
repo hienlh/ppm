@@ -40,7 +40,7 @@ describe("hard limits in shell commands", () => {
     ["ssh prod-box uptime", ["production"]],
     ["npx vercel --prod", ["production"]],
     // Deleting what is hard to get back.
-    ["rm -rf /tmp/build", ["destructive"]],
+    ["rm -rf /var/lib/build", ["destructive"]],
     ["rm -rf ~/projects", ["destructive"]],
     ["git push --force origin feature", ["destructive"]],
     ["git push origin :old-branch", ["destructive"]],
@@ -136,7 +136,7 @@ describe("gaps the security review found", () => {
     // git's own options before the subcommand.
     ["git -C . push --force origin main", "destructive"],
     // A delete the folder moved under, nested in a shell, or handed on.
-    ["cd .. && rm -rf x", "destructive"],
+    ["cd / && rm -rf x", "destructive"],
     ["bash -c 'rm -rf ~/x'", "destructive"],
     ["find ~ -name '*.log' -delete", "destructive"],
     ["git ls-files -o | xargs rm", "destructive"],
@@ -232,5 +232,54 @@ describe("cards the audit after 0.26.50 found to be friction", () => {
 
   it("runs a message to one of the chat's own agents, which reaches no person", () => {
     expect(isReadOnlyTool("SendMessage")).toBe(true);
+  });
+});
+
+describe("hard-limit cards of 30/11 that were false (ppm/131)", () => {
+  const scratch = join(tmpdir(), "claude", "abc", "scratchpad", "pr-watch").replace(/\\/g, "/");
+  const ps = (command: string) => hardLimitsOf(claudeSmartCall("PowerShell", { command }, ROOT), ctx).map((h) => h.category);
+
+  it("a temporary PPM_HOME the command made and then removes is neither destructive nor a permission change", () => {
+    // 1eee01f4, 16:25Z: the test harness a Bypass chat ran.
+    expect(categories(`S="${scratch}" && export PPM_HOME=$(mktemp -d) && bun "$S/build-template.ts" 2>&1 | tail -2 && bun "$S/run-harness.ts" > "$S/harness-output.txt" 2>&1; echo "exit=$?"; rm -rf "$PPM_HOME"; grep -E "^===|^error" "$S/harness-output.txt"; git status --short`)).toEqual([]);
+    expect(categories(`export PPM_HOME=$(mktemp -d) && bun x.ts; rm -rf "$PPM_HOME"`)).toEqual([]);
+    expect(categories(`PPM_HOME=$(mktemp -d) ppm config set ai.providers.claude.permission_mode bypassPermissions`)).toEqual([]);
+    expect(categories(`PPM_HOME=$(mktemp -d); sqlite3 "$PPM_HOME/ppm.db" .tables`)).toEqual([]);
+  });
+
+  it("still asks when the folder is not provably a fresh temporary one", () => {
+    expect(categories(`rm -rf "$PPM_HOME"`)).toContain("destructive");
+    expect(categories(`PPM_HOME=$PPM_LIVE_HOME; rm -rf "$PPM_HOME"`)).toContain("destructive");
+    expect(categories(`D=$(mktemp -d); D=/var/lib/app; rm -rf "$D"`)).toContain("destructive");
+    expect(categories(`T=$(mktemp -d); rm -rf "$T/../.."`)).toContain("destructive");
+    expect(categories(`rm -rf "${tmpdir().replace(/\\/g, "/")}"`)).toContain("destructive");
+    expect(categories(`PPM_HOME=$PPM_LIVE_HOME ppm config set ai.x y`)).toContain("permissions");
+    expect(categories(`ppm config set ai.providers.claude.permission_mode bypassPermissions`)).toContain("permissions");
+    expect(categories(`sqlite3 ~/.ppm/ppm.db "update config set value=1"`)).toContain("permissions");
+  });
+
+  it("a delete inside the chat's scratchpad or the OS temp folder is scratch", () => {
+    // 893d3a1b, 13:08Z: a CSV the command itself wrote into the scratchpad.
+    expect(ps(`$s="${scratch.replace(/\//g, "\\")}"; Remove-Item "$s\\m7-rows.csv"`)).toEqual([]);
+    expect(categories(`rm -f "${scratch}/out.txt"`)).toEqual([]);
+  });
+
+  it("listing a folder, testing a path or searching for a pattern reads no secret", () => {
+    expect(ps(`cd ${ROOT}; Test-Path .env.test; Test-Path ${ROOT}\\.claude\\x.sh`)).toEqual([]);
+    expect(categories("ls templates/schedules/ .ppm/ 2>&1; git ls-files .ppm | head")).toEqual([]);
+    expect(categories("ls ~/.ppm/ | head -60")).toEqual([]);
+    expect(categories(`for d in a b; do ls -la $d | grep -E "node_modules|\\.env" ; done`)).toEqual([]);
+    expect(ps(`Select-String -Path x.ts -Pattern 'taxPeriod|argv|process\\.env|WHERE'`)).toEqual([]);
+    // Reading, copying or using one still asks.
+    expect(categories("cat .env")).toContain("secrets");
+    expect(ps("Copy-Item D:\\Projects\\x\\.env.test .env.test")).toContain("secrets");
+    expect(categories(`grep -E "^DATABASE_URL=" .env.test`)).toContain("secrets");
+  });
+
+  it("a GraphQL query and a reply on a pull request are not messages; a mutation and other writes are", () => {
+    expect(categories(`gh api graphql -F owner=o -F name=r -f query='query($owner:String!){repository(owner:$owner){id}}' --jq .data`)).toEqual([]);
+    expect(categories(`gh api -X POST repos/o/r/pulls/11255/comments/99/replies -f body='Fixed in c4c5cec.'`)).toEqual([]);
+    expect(categories(`gh api graphql -f query='mutation { addComment(input:{subjectId:"x", body:"hi"}) { clientMutationId } }'`)).toContain("message");
+    expect(categories(`gh api -X POST repos/o/r/issues -f title=x -f body=y`)).toContain("message");
   });
 });
