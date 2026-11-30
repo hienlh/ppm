@@ -72,10 +72,12 @@ for (const [port,home,dbFile,sql] of [
   console.log("PASS port",port,"ranked file search: Unicode, fuzzy, words, directories, limit and no match");
   const fixed=new Date('2020-05-07T01:02:03.425Z');
   for(const {path} of entries)utimesSync(join(root,path),fixed,fixed);
-  const [treeStatus,tree]=await api(f+"tree?depth=2");
-  assert.equal(treeStatus,200);
+  const treeResponse=await fetch(base+f+"tree?depth=2",{headers});
+  assert.equal(treeResponse.status,200);
+  const treeBytes=await treeResponse.text();
+  const tree=JSON.parse(treeBytes);
   assert.equal(tree.data.find(e=>e.name==="nested").children.find(e=>e.name==="blob.bin").ignored,true);
-  if(port===8293)referenceTree=tree;else assert.deepEqual(tree,referenceTree);
+  if(port===8293)referenceTree=treeBytes;else assert.equal(treeBytes,referenceTree);
   console.log("PASS port",port,"recursive file tree ordering, sizes, UTC timestamps and ignored fields");
   const clients=await Promise.all([1,2].map(()=>new Promise((resolve,reject)=>{
     const socket=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
