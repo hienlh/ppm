@@ -97,6 +97,9 @@ async fn create(State(s): State<Server>, raw: Bytes) -> api::Reply {
         if members.iter().filter(|m|m["role"]=="leader").count()!=1{return Err(api::bad("group must include exactly one leader"));}
         if members.iter().any(|m|m["name"].as_str().unwrap_or("").is_empty()||!matches!(m["role"].as_str(),Some("leader"|"member"))){return Err(api::bad("each member needs a name and a valid role"));}
         let tx=db.transaction()?;
+        if !tx.prepare("SELECT 1 FROM projects WHERE name=? AND path=?")?.exists(params![project,path])? {
+            return Err(api::bad("projectName and projectPath must match a registered project"));
+        }
         let id=uuid::Uuid::new_v4().to_string();
         tx.execute("INSERT INTO chat_groups(id,project_name,project_path,name,max_turns,max_cost_usd) VALUES(?,?,?,?,?,?)",params![id,project,path,name,b["maxTurns"].as_i64().unwrap_or(10),b["maxCostUsd"].as_f64().unwrap_or(5.)])?;
         for m in members{insert(&tx,&id,m,m["name"].as_str().unwrap(),m["role"].as_str().unwrap())?;}

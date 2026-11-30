@@ -16,12 +16,28 @@ for (const [port,home,file,query] of [
     }
     const projectPath="/scratch/group-"+port;
     mkdirSync(projectPath);
+    const projectName = "group-contract";
+    const registration = await fetch(`http://127.0.0.1:${port}/api/projects`, {
+        method:"POST", headers, body:JSON.stringify({name:projectName,path:projectPath})
+    });
+    assert.ok(registration.ok, await registration.text());
     const listing="?projectPath="+encodeURIComponent(projectPath);
-    const base={projectPath,projectName:"fixture",name:"Daily"};
+    const base={projectPath,projectName,name:"Daily"};
     const leader={role:"leader",name:"Lead"};
     const helper={role:"member",name:"Reader"};
     const create=members=>call("","POST",{...base,members});
     assert.deepEqual((await call(listing))[1].data,[]);
+    for (const invalid of [{projectName:"unregistered"}, {projectPath:"/scratch"}]) {
+        const response = await call("", "POST", {...base,...invalid,members:[leader]});
+        if (port === 8303) {
+            assert.deepEqual(response, [400,{ok:false,error:"projectName and projectPath must match a registered project"}]);
+            assert.equal(db.query("SELECT count(*) n FROM chat_groups WHERE name=?").get(base.name).n,0);
+        } else {
+            assert.equal(response[0], 200);
+            await call("/"+response[1].data.id,"DELETE");
+        }
+    }
+    console.log("PASS group creation checks registered name and working directory",port);
     const duplicate=await create([leader,{role:"leader",name:"Second lead"}]);
     if(port===8303){
         assert.deepEqual(duplicate,[400,{ok:false,error:"group must include exactly one leader"}]);
