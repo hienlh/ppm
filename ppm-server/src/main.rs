@@ -5,6 +5,7 @@ mod metrics;
 mod git_repos;
 mod import;
 mod storage;
+mod protected;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -12,6 +13,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    protected: std::sync::Arc<protected::Protected>,
+    db_id: (u64,u64),
     watches: files::watch::Registry,
     leases: metrics::Leases,
     home: std::sync::Arc<std::path::PathBuf>,
@@ -43,7 +46,18 @@ async fn main() -> storage::Result<()> {
     }
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     drop(db);
+    let user_home=std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?);
+    let protected=std::sync::Arc::new(protected::Protected::new(&home,&user_home)?);
+    let refreshed=protected.clone();
+    std::thread::Builder::new().name("credential-inodes".into()).spawn(move||loop{
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Err(e)=refreshed.refresh(){eprintln!("Credential metadata refresh failed: {e}");}
+    })?;
+    use std::os::unix::fs::MetadataExt;
+    let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let state = Server {
+        protected,
+        db_id:(m.dev(),m.ino()),
         watches: Default::default(),
         leases: Default::default(),
         home: home.into(),

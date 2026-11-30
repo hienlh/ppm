@@ -1,7 +1,7 @@
 // Each scratch server gets its own writable tree. All fixture paths and tokens stay in the namespace.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, writeFileSync, renameSync, utimesSync, linkSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, renameSync, utimesSync, linkSync, readFileSync, mkdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -140,7 +140,33 @@ for (const [port,home,dbFile,sql] of [
   linkSync(join(root,'shared-a.txt'),join(root,'shared-b.txt'));
   const hardRead=await api(f+'read?path=shared-a.txt');
   const hardSave=await api(f+'write','PUT',{path:'shared-a.txt',content:'after'});
-  console.log('Editor hard links',port,'read',hardRead[0],'save',hardSave[0],'sibling contents',readFileSync(join(root,'shared-b.txt'),'utf8'));
+  assert.deepEqual(hardRead,[200,{ok:true,data:{content:"before",encoding:"utf-8"}}]);
+  assert.deepEqual(hardSave,[200,{ok:true,data:{written:"shared-a.txt"}}]);
+  assert.equal(readFileSync(join(root,'shared-b.txt'),'utf8'),'after');
+  console.log("PASS port",port,"ordinary hard-linked editor file reads and saves through both names");
+  if(port===8291){
+    const secretDir=join(home,"secrets");
+    mkdirSync(secretDir,{recursive:true});
+    const secret=join(secretDir,"fixture");
+    const linkedProject=mkdtempSync("/scratch/linked-project-");
+    assert.equal((await api("/api/projects","POST",{path:linkedProject,name:"links"}))[0],201);
+    const protectedRoute="/api/project/links/files/";
+    const alias=join(linkedProject,"fixture-alias.txt");
+    writeFileSync(secret,"synthetic fixture");
+    for(let version=0;version<2;version++){
+      linkSync(secret,alias);
+      assert.equal((await api(protectedRoute+"read?path=fixture-alias.txt"))[0],403);
+      assert.equal((await api(protectedRoute+"write","PUT",{path:"fixture-alias.txt",content:"changed"}))[0],403);
+      assert.equal(readFileSync(secret,"utf8"),"synthetic fixture");
+      unlinkSync(alias);
+      if(version===0){writeFileSync(secret+".new","synthetic fixture");renameSync(secret+".new",secret);}
+    }
+    linkSync(join(home,dbFile),alias);
+    assert.equal((await api(protectedRoute+"read?path=fixture-alias.txt"))[0],403);
+    assert.equal((await api(protectedRoute+"write","PUT",{path:"fixture-alias.txt",content:"changed"}))[0],403);
+    unlinkSync(alias);
+    console.log("PASS port",port,"scratch database inode denied and synthetic secret denied before and after rotation");
+  }
   renameSync(root,root+'-moved');
   assert.deepEqual(await api(f+'read?path=missing'),[404,{ok:false,error:'File not found: missing'}]);
   assert.deepEqual(await api('/api/project/demo/git/repos'),[200,{ok:true,data:{root,rootIsRepo:false,repos:[]}}]);

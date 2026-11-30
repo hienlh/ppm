@@ -67,9 +67,10 @@ async fn in_project<T: Send + 'static>(
     run: impl FnOnce(Project, &Connection) -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
     let private = s.home.clone();
+    let protected = s.protected.clone();
     api::db(s, move |db| {
         let path = api::project_path(db, &name)?;
-        let root = Project::open(path.into(), &private, &requested)?;
+        let root = Project::open(path.into(), &private, &requested, protected)?;
         run(root, db)
     })
     .await
@@ -108,11 +109,12 @@ async fn compare(
     let first = get("file1")?;
     let second = get("file2")?;
     let private = s.home.clone();
+    let protected = s.protected.clone();
     in_project(s, project, String::new(), move |root, _| {
         let read = |side: &str| -> Result<Value, Failure> {
             let path = std::path::Path::new(side);
             if path.is_absolute() {
-                let system = Project::open(PathBuf::from("/"), &private, side)?;
+                let system = Project::open(PathBuf::from("/"), &private, side, protected.clone())?;
                 let file = system.file(side)?;
                 let mut bytes = std::io::Read::take(file, 5 * 1024 * 1024 + 1);
                 let mut data = Vec::new();

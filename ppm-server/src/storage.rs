@@ -35,6 +35,9 @@ pub fn data_home() -> Result<PathBuf> {
 }
 
 pub fn open(home: &Path) -> Result<Connection> {
+    open_known(home,None)
+}
+pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
     let path = home.join("ppm-rs.db");
     for name in [
         "ppm-rs.db",
@@ -43,7 +46,7 @@ pub fn open(home: &Path) -> Result<Connection> {
         "ppm-rs.db-journal",
     ] {
         match fs::symlink_metadata(home.join(name)) {
-            Ok(m) if !m.is_file() || m.nlink() != 1 => return Err("unsafe database file".into()),
+            Ok(m) if !m.is_file() || (m.nlink() != 1 && !(name=="ppm-rs.db" && known==Some((m.dev(),m.ino())))) => return Err("unsafe database file".into()),
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => (),
         }

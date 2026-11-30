@@ -15,9 +15,15 @@ fn forbidden(name: &str) -> Failure {
     Failure(StatusCode::FORBIDDEN, format!("Access denied: {name}"))
 }
 fn denied_part(name: &OsStr) -> bool {
-    [".ppm", ".ppm-rs", ".ppm-backups", ".cloudflared"]
-        .iter()
-        .any(|v| name == OsStr::new(v))
+    [
+        ".ppm",
+        ".ppm-rs",
+        ".ppm-backups",
+        ".ppm-rs-backups",
+        ".cloudflared",
+    ]
+    .iter()
+    .any(|v| name == OsStr::new(v))
 }
 fn io_error(e: io::Error, name: &str) -> Failure {
     let code = match e.kind() {
@@ -48,9 +54,15 @@ pub struct Project {
     root: File,
     pub path: PathBuf,
     private: PathBuf,
+    protected: std::sync::Arc<crate::protected::Protected>,
 }
 impl Project {
-    pub fn open(path: PathBuf, private: &Path, name: &str) -> Result<Self> {
+    pub fn open(
+        path: PathBuf,
+        private: &Path,
+        name: &str,
+        protected: std::sync::Arc<crate::protected::Protected>,
+    ) -> Result<Self> {
         if !path.is_absolute()
             || path.starts_with(private)
             || path
@@ -75,6 +87,7 @@ impl Project {
             root,
             path,
             private: private.into(),
+            protected,
         })
     }
     fn relative(&self, name: &str) -> Result<PathBuf> {
@@ -105,7 +118,7 @@ impl Project {
         if meta.is_dir() {
             return Err(bad("Cannot read a directory"));
         }
-        if !meta.is_file() || meta.nlink() != 1 {
+        if !meta.is_file() || self.protected.refuses(&meta).map_err(|_| forbidden(name))? {
             return Err(forbidden(name));
         }
         Ok(f)
@@ -173,10 +186,22 @@ impl Project {
     pub fn write(&self, name: &str, mut content: impl Read) -> Result<()> {
         let (parent, leaf) = self.parent(name, true)?;
         let existing = match opened(&parent, Path::new(&leaf), OFlags::WRONLY, name) {
-            Ok(f) => {
+            Ok(mut f) => {
                 let meta = f.metadata().map_err(|e| io_error(e, name))?;
-                if !meta.is_file() || meta.nlink() != 1 {
+                if !meta.is_file() || self.protected.refuses(&meta).map_err(|_| forbidden(name))? {
                     return Err(forbidden(name));
+                }
+                if meta.nlink() > 1 {
+                    // Write the verified descriptor so all ordinary links retain their inode.
+                    let mut stage = tempfile::tempfile().map_err(|e| io_error(e, name))?;
+                    io::copy(&mut content, &mut stage).map_err(|e| io_error(e, name))?;
+                    std::io::Seek::rewind(&mut stage).map_err(|e| io_error(e, name))?;
+                    if self.protected.refuses(&meta).map_err(|_| forbidden(name))? {
+                        return Err(forbidden(name));
+                    }
+                    f.set_len(0).map_err(|e| io_error(e, name))?;
+                    io::copy(&mut stage, &mut f).map_err(|e| io_error(e, name))?;
+                    return Ok(());
                 }
                 Some(meta.permissions())
             }
@@ -307,6 +332,13 @@ impl Project {
             }
             let meta = std::fs::symlink_metadata(descriptor_path(&parent).join(leaf))
                 .map_err(|e| io_error(e, &name))?;
+            if self
+                .protected
+                .refuses(&meta)
+                .map_err(|_| forbidden(&name))?
+            {
+                return Err(forbidden(&name));
+            }
             if meta.is_dir() {
                 let dir = self.directory(&name)?;
                 for item in
@@ -317,9 +349,7 @@ impl Project {
                     if !self.visible(&child) {
                         return Err(forbidden(&child.to_string_lossy()));
                     }
-                    if entry.file_type().map_err(|e| io_error(e, &name))?.is_dir() {
-                        pending.push(child);
-                    }
+                    pending.push(child);
                 }
             }
         }
