@@ -183,6 +183,19 @@ for (const [port, home, file, query] of [
     await sync();
     assert.equal((await projectStatus()).counts.project,0);
     console.log("PASS Codex project scope, disabled threads and unavailable source recovery",port);
+    const knowledge="/scratch/home/.gemini/antigravity/knowledge/item-"+port;
+    mkdirSync(knowledge+"/artifacts/nested",{recursive:true});
+    writeFileSync(knowledge+"/metadata.json",JSON.stringify({title:" Fixture ",summary:" Generated "}));
+    writeFileSync(knowledge+"/artifacts/nested/file.md","Fixture note.");
+    await sync();
+    const artifactCopy=readFileSync(home+"/memory/global/agy-item-"+port+".md","utf8");
+    assert.ok(artifactCopy.includes("## nested/file.md\n\nFixture note."));
+    assert.equal((await projectStatus()).providers.antigravity.count,1);
+    assert.equal((await sync())[1].data.results.reduce((n,r)=>n+r.written,0),0);
+    unlinkSync(knowledge+"/metadata.json");
+    await sync();
+    assert.equal((await projectStatus()).counts.global,0);
+    console.log("PASS Antigravity global artifact import, repeated sync and archive",port);
     db.close();
     console.log("PASS memory settings validation, secret preservation and public shape",port);
 }

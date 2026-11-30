@@ -218,6 +218,7 @@ fn claude(copies: &mut Copies<'_>, project: &str) -> Result<()> {
     }
     Ok(())
 }
+mod antigravity;
 mod codex;
 fn codex_homes() -> Result<Vec<PathBuf>> {
     let mut homes =
@@ -316,6 +317,13 @@ pub(super) fn all(root: &Path, projects: &[Value]) -> Result<Value> {
         let global = results.is_empty();
         if global {
             let dir = root.join("global");
+            let mut copies = Copies::new(&dir, "antigravity", &now);
+            let error = antigravity::import(&mut copies).err().map(|e| e.to_string());
+            let (status, w, a) = copies.finish(error)?;
+            file["global"]["providers"]["antigravity"] = status.clone();
+            file["providers"]["antigravity"] = status;
+            written += w;
+            archived += a;
             let mut copies = Copies::new(&dir, "codex", &now);
             let error = codex_summary(&mut copies).err().map(|e| e.to_string());
             let (status, w, a) = copies.finish(error)?;
