@@ -38,7 +38,6 @@ async fn archive(
         .filter(|p| !p.is_empty())
         .cloned()
         .ok_or_else(|| bad("Missing query parameter: path"))?;
-    let ticket = q.contains_key("dl_token");
     let (file, name) = in_project(s, project, path.clone(), move |root, _| {
         let requested = root.relative(&path)?;
         let folder = root.path.join(&requested);
@@ -53,9 +52,6 @@ async fn archive(
             StatusCode::BAD_REQUEST => bad("Path is not a directory"),
             _ => e,
         })?;
-        if ticket {
-            root.check_download_root(&directory)?;
-        }
         let spool = tempfile::tempfile().map_err(|e| bad(e.to_string()))?;
         let mut writer = zip::ZipWriter::new(spool);
         let options = SimpleFileOptions::default()
@@ -82,9 +78,6 @@ async fn archive(
                     dirs.push((rel, root.directory(&source.to_string_lossy())?));
                 } else if kind.is_file() {
                     let mut file = root.file(&source.to_string_lossy())?;
-                    if ticket {
-                        root.check_download_root(&file)?;
-                    }
                     writer
                         .start_file(rel.to_string_lossy(), options)
                         .map_err(|e| bad(e.to_string()))?;

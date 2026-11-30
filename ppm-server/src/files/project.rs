@@ -172,14 +172,6 @@ impl Project {
         }
         Ok(f)
     }
-    pub(super) fn check_download_root(&self, file: &File) -> Result<()> {
-        let actual =
-            std::fs::read_link(descriptor_path(file)).map_err(|_| forbidden("download"))?;
-        if !actual.starts_with(&self.path) {
-            return Err(forbidden("download"));
-        }
-        Ok(())
-    }
     pub fn bytes(&self, name: &str) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         const LIMIT: u64 = 5 * 1024 * 1024;

@@ -184,6 +184,13 @@ for (const [port,home,dbFile,sql] of [
     assert.equal(status,200);
     return fetch(base+prefix+"raw?download=true&path="+encodeURIComponent(path)+"&dl_token="+encodeURIComponent(issued.data.token));
   }
+  symlinkSync(external,join(root,"external-folder"));
+  const folderTicket=(await api(f+"download/token","POST"))[1].data.token;
+  const folderZip=await fetch(base+f+"download/zip?path=external-folder&dl_token="+encodeURIComponent(folderTicket));
+  assert.equal(folderZip.status,200);
+  const zipPath=join(tmpdir(),"linked-folder-"+port+".zip");
+  writeFileSync(zipPath,Buffer.from(await folderZip.arrayBuffer()));
+  assert.equal(Bun.spawnSync(["unzip","-p",zipPath,"source.txt"]).stdout.toString(),"edited");
   const linkedDownload = await ticketDownload(f, "outside-link.txt");
   assert.equal(linkedDownload.status, 200);
   assert.equal(await linkedDownload.text(), "edited");
