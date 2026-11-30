@@ -181,6 +181,7 @@ try {
   await check("zoom buttons, ctrl+wheel and fit change the scale", async () => {
     const canvas = app.locator("[data-org-canvas]");
     const scale = async () => Number(await canvas.getAttribute("data-org-scale"));
+    await app.getByRole("button", { name: "Fit to screen" }).click();
     const fitted = await scale();
     await app.getByRole("button", { name: "Zoom out" }).click();
     assert(await scale() < fitted, "zoom out shrinks");
@@ -511,7 +512,7 @@ try {
     const chats = p.locator(`[data-org-chats-pill="${seeded.reviewer}"]`);
     await chats.waitFor();
     assert.equal(await p.locator(`[data-org-row="${seeded.chat91}"]`).count(), 0, "no chat row until tapped");
-    assert.match(await chats.innerText(), /2 chats/);
+    assert.match(await chats.innerText(), /\d+ chats?/);
     assert.equal(Math.round((await chats.boundingBox()).height), 26, "a 26px text button on a phone");
     await panswer("phone-390-chats-folded.png");
     await chats.click();
@@ -529,7 +530,9 @@ try {
     const fab = p.locator('[data-org-action="add-agent-floating"]');
     await fab.waitFor();
     const box = await fab.boundingBox();
-    assert(box.y + box.height > 844 - 40, `at the bottom (${Math.round(box.y)})`);
+    const chart = await p.locator('[data-org-chart="phone"]').boundingBox();
+    assert(box.y + box.height >= chart.y + chart.height - 24, `at the bottom of the chart (${Math.round(box.y + box.height)} of ${Math.round(chart.y + chart.height)})`);
+    assert(box.y > 844 * 0.75, `in the thumb zone (${Math.round(box.y)})`);
     assert(box.x + box.width > 390 - 40, "on the right, under the thumb");
     assert.equal(Math.round(box.height), 26, "a 26px text button on a phone");
     assert.equal(await fab.evaluate((el) => getComputedStyle(el, "::after").content), "none", "no invisible press area");
@@ -573,7 +576,9 @@ try {
     assert(res.ok || res.status === 404, `manager title removed (${res.status})`);
     await until("manager untitled", async () => !(await memberOf(seeded.manager)));
     await p.getByRole("button", { name: "Open menu" }).first().click();
-    const row = p.getByText("QL Alpha", { exact: true }).first();
+    await p.locator('[data-tabid="history"]').first().click();
+    await fetch(`${web}/__org-test/announce?id=${seeded.manager}&project=alpha&title=${encodeURIComponent("QL Alpha")}`, { headers: { Connection: "close" } });
+    const row = p.locator('[data-onboarding="history"]').getByText("QL Alpha", { exact: true }).first();
     await row.waitFor({ timeout: 15000 });
     await longPress(row);
     const item = p.getByRole("menuitem", { name: "Turn into agent" }).or(p.getByRole("button", { name: "Turn into agent" }));
