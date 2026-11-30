@@ -51,6 +51,13 @@ for(const [port,home,file,sql] of [
   await b.until(f=>f.includes("replay_marker")&&f.includes(folder));
   a.ws.close();await Bun.sleep(100);
   b.ws.send("printf 'after_%s\\n' reconnect\r");await b.until(f=>f.includes("after_reconnect"));
-  b.ws.send("exit\r");await b.until(f=>f==='{"type":"exited"}');b.ws.close();
+  let current=b;
+  for(let reload=0;reload<9;reload++){
+    current.ws.close();
+    current=connect(url(session.id));
+    assert.equal(JSON.parse(await current.until(sessionFrame)).id,session.id);
+    await current.until(f=>f.includes("replay_marker"));
+  }
+  current.ws.send("exit\r");await current.until(f=>f==='{"type":"exited"}');current.ws.close();
   console.log("PASS port",port,"shell run preserves cwd, output order and exit status; PTY ping, resize floor, replay, stale close and exit");
 }

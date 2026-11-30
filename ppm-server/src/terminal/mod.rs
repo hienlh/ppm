@@ -25,6 +25,7 @@ struct Output {
     generation: u64,
     connected: bool,
     exited: bool,
+    expiry: Option<tokio::task::AbortHandle>,
 }
 struct Session {
     master: Mutex<Box<dyn MasterPty + Send>>,
@@ -55,7 +56,7 @@ fn size(cols: u16, rows: u16) -> PtySize {
         pixel_height: 0,
     }
 }
-fn create(s: &Server, cwd: PathBuf) -> Result<Arc<Session>, String> {
+fn create(home: &std::path::Path, cwd: PathBuf) -> Result<Arc<Session>, String> {
     if !cwd.is_dir() {
         return Err(format!("Directory not found: {}", cwd.display()));
     }
@@ -67,8 +68,8 @@ fn create(s: &Server, cwd: PathBuf) -> Result<Arc<Session>, String> {
     cmd.cwd(cwd);
     cmd.env_remove("PPM_AI_CHAT");
     cmd.env("TERM", "xterm-256color");
-    cmd.env("PPM_HOME", s.home.join("cli"));
-    cmd.env("PPM_RS_HOME", s.home.as_path());
+    cmd.env("PPM_HOME", home.join("cli"));
+    cmd.env("PPM_RS_HOME", home);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
@@ -82,6 +83,7 @@ fn create(s: &Server, cwd: PathBuf) -> Result<Arc<Session>, String> {
             generation: 0,
             connected: false,
             exited: false,
+            expiry: None,
         }),
         events: broadcast::channel(256).0,
     });
@@ -133,6 +135,7 @@ async fn attach(
     cwd: Option<String>,
 ) {
     let existing = s.terminals.0.lock().unwrap().get(&id).cloned();
+    let existing_id = existing.is_some();
     let session = if let Some(old) = existing {
         old
     } else {
@@ -148,7 +151,7 @@ async fn attach(
         };
         let app = s.clone();
         let created =
-            tokio::task::spawn_blocking(move || dir.and_then(|cwd| create(&app, cwd))).await;
+            tokio::task::spawn_blocking(move || dir.and_then(|cwd| create(&app.home, cwd))).await;
         match created {
             Ok(Ok(session)) => {
                 id = uuid::Uuid::new_v4().to_string();
@@ -176,6 +179,9 @@ async fn attach(
     };
     let (mut events, generation, replay, exited) = {
         let mut state = session.state.lock().unwrap();
+        if let Some(timer) = state.expiry.take() {
+            timer.abort();
+        }
         state.generation += 1;
         state.connected = true;
         (
@@ -212,23 +218,82 @@ async fn attach(
             }
         }
     }
-    {
-        let mut state = session.state.lock().unwrap();
-        if state.generation != generation {
-            return;
-        }
-        state.connected = false;
+    // A socket that never received the session ID cannot reconnect to this new shell.
+    let grace = if connected || existing_id {
+        Duration::from_secs(1800)
+    } else {
+        Duration::ZERO
+    };
+    detach(&s.terminals, id, &session, generation, grace);
+}
+
+fn detach(
+    sessions: &Sessions,
+    id: String,
+    session: &Arc<Session>,
+    generation: u64,
+    grace: Duration,
+) {
+    let mut state = session.state.lock().unwrap();
+    if state.generation != generation {
+        return;
     }
-    let sessions = s.terminals;
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(1800)).await;
-        let mut map = sessions.0.lock().unwrap();
-        let state = session.state.lock().unwrap();
-        if state.generation == generation && !state.connected {
-            map.remove(&id);
-            if !state.exited {
-                let _ = session.killer.lock().unwrap().kill();
+    state.connected = false;
+    let registry = Arc::downgrade(&sessions.0);
+    state.expiry = Some(
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            let Some(registry) = registry.upgrade() else {
+                return;
+            };
+            let mut map = registry.lock().unwrap();
+            let Some(session) = map.get(&id).cloned() else {
+                return;
+            };
+            let state = session.state.lock().unwrap();
+            if state.generation == generation && !state.connected {
+                map.remove(&id);
+                if !state.exited {
+                    let _ = session.killer.lock().unwrap().kill();
+                }
             }
-        }
-    });
+        })
+        .abort_handle(),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn detached_shell_expires_and_is_reaped() {
+        let sessions = Sessions::default();
+        let cwd = std::env::temp_dir();
+        let session = create(&cwd, cwd.clone()).unwrap();
+        let id = "fixture".to_owned();
+        sessions
+            .0
+            .lock()
+            .unwrap()
+            .insert(id.clone(), session.clone());
+        detach(
+            &sessions,
+            id.clone(),
+            &session,
+            0,
+            Duration::from_millis(20),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session.state.lock().unwrap().exited {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("detached shell must exit and be reaped");
+        assert!(!sessions.0.lock().unwrap().contains_key(&id));
+    }
 }
