@@ -1,12 +1,15 @@
 // The agent org chart, end to end, on the production Vite bundle against a disposable server
 // (tests/e2e/fixtures/org-chart-server.ts) seeded with a demo team: project alpha with a manager
 // chat, two departments, three agents, the chats they started and one working task; project beta
-// with one agent. Desktop (1440x900): the rail button, the tree with its department zones and
-// chats, zoom and fit, the detail panel, Add agent (new chat with a first message) and Add
+// with one agent. Desktop (1440x900): the rail button, the tree with its department zones (one
+// Review zone when the junior reports to the Review lead) and its chats folded into one pill per
+// node until tapped, zoom and fit, the detail panel, Add agent (new chat with a first message) and Add
 // subordinate, departments, change superior / department / profile, archive and restore, remove
-// role, Turn into agent from a chat node, and drag to re-parent (valid, invalid). Phone (390x844):
-// the drawer tile, one level at a time, the details sheet and Add agent as a sheet, no sideways
-// scroll, and every text button 28px (26px on a phone) and every icon button 24px (22px).
+// role, Turn into agent from a chat node, drag to re-parent (valid, invalid), and the manager chat's
+// menu giving the manager a title and an icon. Phone (390x844): the drawer tile, one level at a
+// time with the chats folded, the floating Add agent button, the details sheet and Add agent as a
+// sheet, the manager's Turn into agent from a long press, no sideways scroll, and every text button
+// 28px (26px on a phone) and every icon button 24px (22px).
 //
 // Run it (Chromium through the system Chrome channel; run with node, never bun):
 //
@@ -14,7 +17,8 @@
 //   PPM_ORG_WEB_DIR=<scratch web build> PPM_ORG_ARTIFACTS=<screenshot dir> node tests/e2e/org-chart-e2e.mjs
 //
 // PPM_ORG_WEB_DIR keeps the bundle (built on the first run); PPM_ORG_ARTIFACTS keeps screenshots and
-// the server log. The server runs on a free port with a scratch PPM_HOME; it never touches ~/.ppm.
+// the server log; PPM_ORG_ANSWERS (default <artifacts>/answers) keeps the shots of the answered
+// questions (folded chats, floating Add agent, the manager's menu). The server runs on a free port with a scratch PPM_HOME; it never touches ~/.ppm.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -27,7 +31,8 @@ import { pathToFileURL } from "node:url";
 const sandbox = await mkdtemp(join(tmpdir(), "ppm-org-e2e-"));
 const artifacts = process.env.PPM_ORG_ARTIFACTS ? resolve(process.env.PPM_ORG_ARTIFACTS) : join(sandbox, "artifacts");
 const ppm = join(sandbox, "ppm"), home = join(sandbox, "home"), projects = join(sandbox, "projects");
-await Promise.all([artifacts, ppm, home, projects].map((p) => mkdir(p, { recursive: true })));
+const answers = process.env.PPM_ORG_ANSWERS ? resolve(process.env.PPM_ORG_ANSWERS) : join(artifacts, "answers");
+await Promise.all([artifacts, answers, ppm, home, projects].map((p) => mkdir(p, { recursive: true })));
 
 async function command(cmd, args) {
   const child = spawn(cmd, args, { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
@@ -116,13 +121,39 @@ try {
     return !!above && above !== own;
   }, parentId);
   const shot = (name) => page.screenshot({ path: join(artifacts, name) });
+  const answerShot = (name) => page.screenshot({ path: join(answers, name) });
+  const pill = (id) => app.locator(`[data-org-chats-pill="${id}"]`);
 
   await check("the rail button opens the chart as a window", async () => {
     await rail.waitFor({ timeout: 30000 });
     assert.equal(Math.round((await rail.boundingBox()).height), 32, "rail utility size");
     await rail.click();
     await app.waitFor({ timeout: 15000 });
-    await until("nodes", async () => (await app.locator("[data-org-node]").count()) === 9);
+    // The Assistant, the manager and five agents; the three chats are folded away.
+    await until("nodes", async () => (await app.locator("[data-org-node]").count()) === 6);
+  });
+
+  await check("child chats are folded: the chart shows agents, and a node's pill opens its chats", async () => {
+    for (const id of [seeded.manager, seeded.reviewer, seeded.releaser, seeded.junior, seeded.mail]) {
+      assert.equal(await node(id).count(), 1, `node ${id}`);
+    }
+    assert.equal(await app.locator('[data-org-kind="chat"]').count(), 0, "no chat drawn until asked");
+    assert.equal(await app.locator('[data-org-toggle="chats"]').count(), 0, "no global Chats toggle");
+    assert.equal(await app.locator("[data-org-chats-pill]").count(), 2, "one pill per node that started chats");
+    assert.match(await pill(seeded.reviewer).innerText(), /2 chats/);
+    assert.equal(await pill(seeded.reviewer).evaluate((el) => el.offsetHeight), 28, "the pill is a 28px text control");
+    await answerShot("desktop-1440-chats-folded.png");
+    await pill(seeded.reviewer).click();
+    await until("reviewer's chats", async () => (await node(seeded.chat91).count()) === 1 && (await node(seeded.chat93).count()) === 1);
+    assert.equal(await node(seeded.chatRelease).count(), 0, "only the tapped node unfolds");
+    assert.match(await pill(seeded.reviewer).innerText(), /Hide chats/);
+    await answerShot("desktop-1440-chats-one-node-open.png");
+    await pill(seeded.reviewer).click();
+    await until("folded again", async () => (await node(seeded.chat91).count()) === 0);
+    // Open both for the rest of the desktop run, which acts on chat nodes.
+    await pill(seeded.reviewer).click();
+    await pill(seeded.releaser).click();
+    await until("all chats", async () => (await app.locator('[data-org-kind="chat"]').count()) === 3);
   });
 
   await check("the tree shows the Assistant, managers, agents in department zones and chats", async () => {
@@ -131,7 +162,11 @@ try {
     }
     assert.equal(await app.locator('[data-org-kind="assistant"]').count(), 1);
     assert.equal(await app.locator('[data-org-kind="manager"]').count(), 1);
-    assert.equal(await app.locator("[data-org-dept]").count(), 3, "department zones");
+    // The junior reports to the Review lead and is in Review too: one Review zone, its name once.
+    assert.equal(await app.locator("[data-org-dept]").count(), 2, "department zones");
+    assert.equal(await app.locator(`[data-org-dept="${seeded.departments.review}"]`).count(), 1, "one Review zone");
+    assert.equal(await app.locator(".org-dept-label", { hasText: "Review" }).count(), 1, "the name Review once");
+    assert.equal(await app.locator(`[data-org-dept="${seeded.departments.review}"] [data-org-node="${seeded.junior}"]`).count(), 1, "the junior sits inside the Review zone");
     assert.equal(await app.locator(`[data-org-dept="${seeded.departments.review}"]`).first().locator("[data-org-node]").first().getAttribute("data-org-node"), seeded.reviewer);
     assert.match(await node(seeded.reviewer).innerText(), /QL Review PR/);
     assert.match(await node(seeded.reviewer).innerText(), /Reviews pull requests/);
@@ -392,6 +427,37 @@ try {
     assert.match((await res.json()).error, /itself/);
     assert.equal((await memberOf(seeded.releaser)).superiorSessionId, seeded.reviewer);
   });
+
+  await check("the manager chat's menu offers Turn into agent, for a title and an icon only", async () => {
+    await fetch(`${web}/__org-test/announce?id=${seeded.manager}&project=alpha&title=${encodeURIComponent("QL Alpha")}`, { headers: { Connection: "close" } });
+    const row = page.getByText("QL Alpha", { exact: true }).first();
+    await row.waitFor({ timeout: 15000 });
+    await row.click({ button: "right" });
+    const item = page.getByRole("menuitem", { name: "Turn into agent" });
+    await item.waitFor();
+    await answerShot("desktop-1440-manager-menu.png");
+    await item.click();
+    const form = sheet("add-agent");
+    await form.waitFor();
+    assert.match(await form.innerText(), /Title and icon for the manager/);
+    await form.locator("[data-org-manager-note]").waitFor();
+    for (const field of ["superior", "department", "chat"]) assert.equal(await form.locator(`[data-org-field="${field}"]`).count(), 0, `no ${field} field`);
+    assert.equal(await form.locator("[data-org-source]").count(), 0, "no new/existing choice");
+    await form.locator('[data-org-field="title"]').fill("Runs the alpha team");
+    await answerShot("desktop-1440-manager-title-form.png");
+    await form.locator('[data-org-submit="add-agent"]').click();
+    await form.waitFor({ state: "detached" });
+    await until("manager titled", async () => (await memberOf(seeded.manager))?.title === "Runs the alpha team");
+    const m = await memberOf(seeded.manager);
+    assert.equal(m.superiorSessionId, null, "the manager stays under the Assistant");
+    assert.equal(m.departmentId, null);
+    assert.equal(await node(seeded.manager).getAttribute("data-org-kind"), "manager", "still the manager");
+    // Titled once, the menu no longer offers it.
+    await row.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Delete" }).waitFor();
+    assert.equal(await page.getByRole("menuitem", { name: "Turn into agent" }).count(), 0);
+    await page.keyboard.press("Escape");
+  });
   assert.deepEqual(errors.filter((e) => !/serviceWorker/.test(e)), [], "no page errors on the desktop");
   await desktop.close();
 
@@ -402,6 +468,17 @@ try {
   const phoneErrors = []; p.on("pageerror", (e) => phoneErrors.push(String(e)));
   await p.goto(`${web}/project/alpha`);
   const pshot = (name) => p.screenshot({ path: join(artifacts, name) });
+  const panswer = (name) => p.screenshot({ path: join(answers, name) });
+  /** A long press where a finger would make one: the adaptive context menu opens its sheet after 400 ms. */
+  async function longPress(locator) {
+    const box = await locator.boundingBox();
+    const cdp = await p.context().newCDPSession(p);
+    const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at] });
+    await p.waitForTimeout(700);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await cdp.detach();
+  }
   const noSideScroll = () => p.evaluate(() => document.scrollingElement.scrollWidth <= window.innerWidth + 1 && !!document.querySelector("[data-org-chart]") && [...document.querySelectorAll("[data-org-chart] *")].every((el) => el.getBoundingClientRect().right <= window.innerWidth + 1 || getComputedStyle(el).position === "fixed" || !el.offsetParent));
 
   await check("390: the drawer tile opens the chart as a tab, at the Assistant level", async () => {
@@ -429,14 +506,40 @@ try {
     await pshot("09-phone-390-levels-manager.png");
     await p.locator(`[data-org-row="${seeded.reviewer}"] [data-org-row-open]`).click();
     await p.locator(`[data-org-focus="${seeded.reviewer}"]`).waitFor();
-    await p.locator('[data-org-chats-toggle="with"]').click();
+    // The chats are folded on the phone too: one button, the rows only once it is tapped.
+    assert.equal(await p.locator('[data-org-chats-toggle]').count(), 0, "no Agents / With chats toggle");
+    const chats = p.locator(`[data-org-chats-pill="${seeded.reviewer}"]`);
+    await chats.waitFor();
+    assert.equal(await p.locator(`[data-org-row="${seeded.chat91}"]`).count(), 0, "no chat row until tapped");
+    assert.match(await chats.innerText(), /2 chats/);
+    assert.equal(Math.round((await chats.boundingBox()).height), 26, "a 26px text button on a phone");
+    await panswer("phone-390-chats-folded.png");
+    await chats.click();
     await p.locator(`[data-org-row="${seeded.chat91}"]`).waitFor();
+    await panswer("phone-390-chats-open.png");
     assert(await noSideScroll(), "no sideways scroll");
     await pshot("10-phone-390-levels-agent.png");
     await p.locator('[data-org-up]').click();
     await p.locator(`[data-org-focus="${seeded.manager}"]`).waitFor();
     await p.locator('nav[aria-label="Level"] button', { hasText: "PPM Assistant" }).click();
     await p.locator(`[data-org-focus="assistant"]`).waitFor();
+  });
+
+  await check("390: a floating Add agent button sits at the bottom, in the thumb zone", async () => {
+    const fab = p.locator('[data-org-action="add-agent-floating"]');
+    await fab.waitFor();
+    const box = await fab.boundingBox();
+    assert(box.y + box.height > 844 - 40, `at the bottom (${Math.round(box.y)})`);
+    assert(box.x + box.width > 390 - 40, "on the right, under the thumb");
+    assert.equal(Math.round(box.height), 26, "a 26px text button on a phone");
+    assert.equal(await fab.evaluate((el) => getComputedStyle(el, "::after").content), "none", "no invisible press area");
+    await panswer("phone-390-floating-add-agent.png");
+    await fab.click();
+    const form = p.locator('[data-org-sheet="add-agent"]');
+    await form.waitFor();
+    await panswer("phone-390-floating-add-agent-form.png");
+    await p.mouse.click(195, 30);
+    await form.waitFor({ state: "detached" });
   });
 
   await check("390: the details sheet and Add agent sheet open from the thumb zone", async () => {
@@ -462,6 +565,30 @@ try {
     await form.waitFor({ state: "detached" });
     await until("created from the phone", async () => (await org()).projects.flatMap((x) => x.members).some((m) => m.title === "QL Phone agent" && m.superiorSessionId === seeded.manager));
     await until("row appears", async () => (await p.locator('[data-org-row]').count()) >= 3);
+  });
+
+  await check("390: a long press on the manager chat offers Turn into agent, for a title and an icon", async () => {
+    // A fresh project without a titled manager: beta has no manager, so title alpha's again by removing it first.
+    const res = await fetch(`${web}/api/org/members/${seeded.manager}`, { method: "DELETE", headers: { Connection: "close" } });
+    assert(res.ok || res.status === 404, `manager title removed (${res.status})`);
+    await until("manager untitled", async () => !(await memberOf(seeded.manager)));
+    await p.getByRole("button", { name: "Open menu" }).first().click();
+    const row = p.getByText("QL Alpha", { exact: true }).first();
+    await row.waitFor({ timeout: 15000 });
+    await longPress(row);
+    const item = p.getByRole("menuitem", { name: "Turn into agent" }).or(p.getByRole("button", { name: "Turn into agent" }));
+    await item.first().waitFor({ timeout: 10000 });
+    await panswer("phone-390-manager-menu.png");
+    await item.first().click();
+    const form = p.locator('[data-org-sheet="add-agent"]');
+    await form.waitFor({ timeout: 15000 });
+    await form.locator("[data-org-manager-note]").waitFor();
+    assert.equal(await form.locator('[data-org-field="superior"]').count(), 0, "no superior field");
+    await form.locator('[data-org-field="title"]').fill("Runs the alpha team");
+    await panswer("phone-390-manager-title-form.png");
+    await form.locator('[data-org-submit="add-agent"]').click();
+    await form.waitFor({ state: "detached" });
+    await until("manager titled from the phone", async () => (await memberOf(seeded.manager))?.title === "Runs the alpha team");
   });
 
   await check("390: toolbar and level buttons follow the standard heights (26px text, 22px icon)", async () => {
