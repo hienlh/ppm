@@ -119,10 +119,10 @@ try {
   const dialog = page.locator("[data-project-chat-mode]");
   await dialog.waitFor({ timeout: 10000 });
   // Bypass first, to show its warning; then the mode this project keeps.
-  await dialog.getByRole("radio", { name: /Bypass permissions/ }).click();
+  await dialog.getByRole("radio", { name: /^Bypass permissions/ }).click();
   await page.waitForTimeout(300);
   await shot(page, "desktop-1440-project-chat-mode");
-  await dialog.getByRole("radio", { name: /Edit automatically/ }).click();
+  await dialog.getByRole("radio", { name: /^Edit automatically/ }).click();
   await page.getByRole("button", { name: "Save" }).click();
   await until("project default saved", async () => (await api(`/api/projects/${NAME}/settings`)).data?.defaultPermissionMode === "acceptEdits");
   const prepared = (await api(`/api/project/${NAME}/chat/prepare`, { method: "POST", body: JSON.stringify({ skipPick: true }) })).data;
@@ -195,7 +195,7 @@ try {
   await mobile.getByText("New Chat Mode…").click();
   const sheet = mobile.locator("[data-project-chat-mode]");
   await sheet.waitFor({ timeout: 10000 });
-  assert.equal(await sheet.getByRole("radio", { name: /Edit automatically/ }).getAttribute("aria-checked"), "true", "the saved mode is ticked");
+  assert.equal(await sheet.getByRole("radio", { name: /^Edit automatically/ }).getAttribute("aria-checked"), "true", "the saved mode is ticked");
   const approval = mobile.locator("[data-project-bypass-approval]");
   await approval.waitFor({ timeout: 10000 });
   await approval.scrollIntoViewIfNeeded();

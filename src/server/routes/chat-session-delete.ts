@@ -43,7 +43,7 @@ export function samePath(a: string, b: string, platform: string = process.platfo
  * folder, or under its name. A moved project keeps its name while its chats keep the folder they
  * were recorded under, which no longer matches.
  */
-function heldByProject(id: string, projectPath: string, projectName: string): boolean {
+export function heldByProject(id: string, projectPath: string, projectName: string): boolean {
   const recorded = getSessionProjectPath(id);
   if (!recorded || samePath(recorded, projectPath)) return true;
   return getSessionProjectName(id) === projectName;

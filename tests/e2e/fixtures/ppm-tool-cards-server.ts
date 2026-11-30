@@ -81,6 +81,13 @@ class ToolCardsMock extends MockProvider {
     this.id = "claude";
     this.name = "Claude";
   }
+  /** Records the chat's project as the real providers do when they create one. */
+  override async createSession(config: Parameters<MockProvider["createSession"]>[0]) {
+    const session = await super.createSession(config);
+    const { setSessionMetadata } = await import("../../../src/services/db.service");
+    setSessionMetadata(session.id, config.projectName, config.projectPath);
+    return session;
+  }
   /** What "Set as manager chat" asks to find the chat: the mock keeps its sessions in memory. */
   async getSessionInfoById(sessionId: string) {
     return (await this.listSessions()).find((s) => s.id === sessionId) ?? null;

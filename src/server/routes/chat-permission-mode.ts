@@ -1,12 +1,12 @@
 import { Hono } from "hono";
-import { getSessionProjectPath, getSessionProvider, getSessionTitle } from "../../services/db.service.ts";
+import { getSessionProvider, getSessionTitle } from "../../services/db.service.ts";
 import { isAssistantSession } from "../../services/assistant/assistant-session.ts";
 import { changeChatMode, describeModeChange } from "../../services/chat-mode/chat-mode-change.ts";
 import { boundWithToolPolicy, liveChatModeChangeEnv } from "../../services/chat-mode/chat-mode-change-live.ts";
 import { CHAT_PERMISSION_MODES, parseChatPermissionMode } from "../../shared/chat-permission-mode.ts";
 import type { ChatModeChangeResponse } from "../../shared/chat-mode-change-api.ts";
 import { ok, err } from "../../types/api.ts";
-import { samePath } from "./chat-session-delete.ts";
+import { heldByProject } from "./chat-session-delete.ts";
 
 type Env = { Variables: { projectPath: string; projectName: string } };
 
@@ -19,8 +19,8 @@ const REASON_MAX = 500;
  * — up to the card's own hour — so the command can say what happened. A command run where nobody
  * can be asked gets the refusal, never the change.
  *
- * A chat PPM recorded under another project is answered 404, like every chat route reached through
- * a project's name. PPM Assistant chats and chats an extension bound with a tool policy are
+ * A chat PPM recorded under another project is answered 404, by the same rule `DELETE` uses
+ * (`heldByProject`). PPM Assistant chats and chats an extension bound with a tool policy are
  * refused (409): their mode is their policy's.
  */
 export const chatPermissionModeRoutes = new Hono<Env>();
@@ -29,8 +29,7 @@ chatPermissionModeRoutes.post("/sessions/:id/permission-mode", async (c) => {
   const sessionId = c.req.param("id");
   const projectPath = c.get("projectPath");
   const projectName = c.get("projectName");
-  const recorded = getSessionProjectPath(sessionId);
-  if (!recorded || !samePath(recorded, projectPath)) return c.json(err(`No chat ${sessionId} in project ${projectName}`), 404);
+  if (!heldByProject(sessionId, projectPath, projectName)) return c.json(err(`No chat ${sessionId} in project ${projectName}`), 404);
   const body = await c.req.json().catch(() => null) as { mode?: unknown; reason?: unknown } | null;
   const mode = parseChatPermissionMode(body?.mode);
   if (!mode) return c.json(err(`mode must be one of: ${CHAT_PERMISSION_MODES.join(", ")}`), 400);
