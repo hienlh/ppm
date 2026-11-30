@@ -267,10 +267,3 @@ pub async fn repos(State(s): State<Server>, Path(name): Path<String>) -> Reply {
 }
 
 // Until a manager is assigned or Tasks explicitly enabled, project task lists stay disabled.
-pub async fn task_projects(State(s): State<Server>) -> Reply {
-    db(s,|c|{
-        let mut query=c.prepare("SELECT name,path FROM projects ORDER BY sort_order,rowid")?;
-        let rows=query.query_map([],|r|Ok(json!({"name":r.get::<_,String>(0)?,"projectKey":r.get::<_,String>(1)?,"enabled":false,"hasManager":false,"open":0,"now":0,"snoozed":0})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ok(json!(rows)))
-    }).await
-}

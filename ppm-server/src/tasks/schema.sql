@@ -1,3 +1,19 @@
+CREATE TABLE IF NOT EXISTS manager_chats (
+  project_key TEXT PRIMARY KEY,
+  project_path TEXT NOT NULL,
+  session_id TEXT NOT NULL UNIQUE,
+  provider_id TEXT NOT NULL,
+  digest INTEGER NOT NULL DEFAULT 1,
+  telegram_detail TEXT NOT NULL DEFAULT 'full' CHECK (telegram_detail IN ('full','title')),
+  rules_approved TEXT,
+  rules_accepted TEXT,
+  rules_proposed TEXT,
+  rules_pending_hash TEXT,
+  rules_approved_at INTEGER,
+  assigned_by TEXT NOT NULL CHECK (assigned_by IN ('user','assistant')),
+  assigned_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS task_projects (
     project_key TEXT PRIMARY KEY,
     project_path TEXT NOT NULL,

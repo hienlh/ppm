@@ -1,3 +1,4 @@
+mod tasks;
 mod teams;
 mod journal;
 mod extensions;
@@ -129,6 +130,7 @@ async fn main() -> storage::Result<()> {
         .merge(bootstrap::routes())
         .merge(journal::routes())
         .merge(teams::routes())
+        .merge(tasks::routes())
         .merge(lsp::catalog::routes())
         .merge(lsp::install::routes())
         .merge(extensions::catalog::routes())
@@ -155,7 +157,6 @@ async fn main() -> storage::Result<()> {
             "/api/project/{name}/workspace",
             get(api::workspace).put(api::save_workspace),
         )
-        .route("/api/tasks/projects", get(api::task_projects))
         .route("/api/project/{name}/tags", get(api::tags))
         .route("/api/project/{name}/git/repos", get(api::repos))
         .route("/api/settings/{key}", get(api::setting))

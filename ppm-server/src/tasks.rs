@@ -1,0 +1,90 @@
+use crate::{api, Server};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    routing::get,
+    Json, Router,
+};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+pub fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/tasks/projects", get(projects))
+        .route("/api/tasks/projects/{name}/settings", get(settings))
+}
+
+fn summary(db: &Connection, name: &str, key: &str) -> rusqlite::Result<Value> {
+    let has_manager: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",
+        [key],
+        |r| r.get(0),
+    )?;
+    let enabled = db
+        .query_row(
+            "SELECT enabled FROM task_projects WHERE project_key=?",
+            [key],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    let (open, now, snoozed) = db.query_row(
+        "WITH visible AS (
+          SELECT t.urgency, t.due_date,
+            ((t.snoozed_until IS NOT NULL OR t.snooze_until_change)
+              AND (t.snoozed_until IS NULL OR t.snoozed_until > ?2)
+              AND NOT (t.snooze_until_change AND EXISTS (
+                SELECT 1 FROM task_links l JOIN task_link_state s ON s.kind=l.kind AND s.ref=l.ref
+                WHERE l.task_id=t.id AND l.kind IN ('pr','jira') AND s.project_key=t.project_key
+                AND s.snooze_changed_at > coalesce(t.snoozed_at,0)))) AS snoozed
+          FROM tasks t LEFT JOIN task_statuses st ON st.id=t.status_id
+          WHERE ?3 AND t.project_key=?1 AND t.deleted_at IS NULL AND coalesce(st.base_group,'') <> 'closed'
+        ) SELECT count(*) FILTER (WHERE NOT snoozed),
+          count(*) FILTER (WHERE NOT snoozed AND (urgency='now' OR due_date<=?2)),
+          count(*) FILTER (WHERE snoozed) FROM visible",
+        rusqlite::params![key,jiff::Zoned::now().date().to_string(),enabled],
+        |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)),
+    )?;
+    Ok(
+        json!({"name":name,"projectKey":key,"enabled":enabled,"hasManager":has_manager,"open":open,"now":now,"snoozed":snoozed}),
+    )
+}
+
+async fn projects(State(s): State<Server>) -> api::Reply {
+    api::db(s, |db| {
+        let mut q = db.prepare("SELECT name,path FROM projects ORDER BY sort_order,rowid")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut data = Vec::new();
+        for row in rows {
+            let (name, key) = row?;
+            data.push(summary(db, &name, &key)?);
+        }
+        Ok(api::ok(json!(data)))
+    })
+    .await
+}
+
+fn config_rows(db: &Connection, sql: &str, key: &str) -> Result<Vec<Value>, api::Failure> {
+    let mut query = db.prepare(sql)?;
+    let rows = query.query_map([key], |r| r.get::<_, String>(0))?;
+    rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+}
+
+async fn settings(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+) -> Result<(StatusCode, Json<Value>), api::Failure> {
+    api::db(s,move |db| {
+        let Some(key)=db.query_row("SELECT path FROM projects WHERE name=?",[&name],|r| r.get::<_,String>(0)).optional()? else {
+            return Ok((StatusCode::NOT_FOUND,Json(json!({"ok":false,"code":"project_not_found","error":format!("No PPM project named {name}")}))));
+        };
+        let mut project=summary(db,&name,&key)?;
+        let (by,interval)=db.query_row("SELECT enabled_by,check_interval_min FROM task_projects WHERE project_key=?",[&key],|r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?))).optional()?.unwrap_or((None,30));
+        project["enabledBy"]=json!(by);
+        project["checkIntervalMin"]=json!(interval);
+        let statuses=config_rows(db,"SELECT json_object('id',id,'projectKey',project_key,'name',name,'baseGroup',base_group,'closedAs',closed_as,'position',position) FROM task_statuses WHERE project_key=? ORDER BY position,name",&key)?;
+        let members=config_rows(db,"SELECT json_object('id',id,'projectKey',project_key,'name',name,'jiraAccountId',jira_account_id,'githubLogin',github_login,'slackUserId',slack_user_id,'position',position,'archivedAt',archived_at) FROM task_members WHERE project_key=? ORDER BY position,name",&key)?;
+        let fields=config_rows(db,"SELECT json_object('projectKey',project_key,'key',key,'label',label,'type',type,'options',json(CASE WHEN json_valid(options_json) THEN options_json END),'position',position) FROM task_field_defs WHERE project_key=? ORDER BY position,key",&key)?;
+        Ok((StatusCode::OK,api::ok(json!({"project":project,"statuses":statuses,"members":members,"fieldDefs":fields}))))
+    }).await
+}
