@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import {mkdtempSync,readFileSync,existsSync} from "node:fs";
 for (const warmup of [false,true]) for(const [port,home,file,sql] of [
-  [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
-  [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"]]){
+  [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"]]){
   assert(home.startsWith("/scratch/"));
   const db=new Database(home+"/"+file,{readonly:true});
   const {token}=db.query(sql).get();db.close();

@@ -4,8 +4,8 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port, home, file, sql] of [
-  [8293, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
-  [8291, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+  [8305, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8303, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
 ]) {
   assert(home.startsWith("/scratch/"));
   const db = new Database(home + "/" + file, { readonly: true });
@@ -169,10 +169,10 @@ for (const [port, home, file, sql] of [
   writeFileSync(repo+"/fixture.bin",Buffer.alloc(50*1024*1024+1));
   git("add","fixture.bin");git("commit","-qm","large blob");
   const large=await fetch("http://127.0.0.1:"+port+base+"file-blob?file=fixture.bin&repo="+encodeURIComponent(repo),{headers:{Authorization:"Bearer "+token}});
-  assert.equal(large.status,port===8293?200:413);
-  if(port===8293)assert.equal((await large.arrayBuffer()).byteLength,50*1024*1024+1);
+  assert.equal(large.status,port===8305?200:413);
+  if(port===8305)assert.equal((await large.arrayBuffer()).byteLength,50*1024*1024+1);
   else assert.deepEqual(await large.json(),{ok:false,error:"File too large (>50MB)"});
-  assert.equal((await request(base+"file-full-diff?file=fixture.bin&repo="+encodeURIComponent(repo)))[0],port===8293?200:413);
+  assert.equal((await request(base+"file-full-diff?file=fixture.bin&repo="+encodeURIComponent(repo)))[0],port===8305?200:413);
   console.log("PASS port",port,"full working-tree diff and documented Git blob size limit");
   console.log("PASS port",port,"ignored and renamed status plus detached worktree");
   console.log("PASS port", port, "nested repo diff, diff-stat, stage and unstage with index readback");

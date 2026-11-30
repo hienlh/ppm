@@ -8,7 +8,7 @@ shift
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 reference=${PPM_REFERENCE:-"$repo/../ppm"}
 binary=${PPM_RS_BINARY:-"$repo/target/debug/ppm-server"}
-for port in 8291 8293; do
+for port in 8303 8305; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
@@ -47,7 +47,7 @@ fi
   --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
   --ro-bind "$repo/tests/e2e" /fixtures --ro-bind "$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude" /tools/claude --ro-bind "$repo/scripts/converters" /oracle/scripts/converters --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
   --setenv SHELL /bin/bash --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
-  --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
+  --setenv PPM_RS_PORT 8303 --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
   "$@" /bin/sh -ec '
     if [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p1-ui-new ]; then
       python3 /contracts/p6-app-server.py --serve &
@@ -64,7 +64,7 @@ fi
       export ANTHROPIC_API_KEY=fixture-only-key CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
     fi
     if [ "$PPM_CONTRACT" = p5-stop ]; then bun /fixtures/turn-limit.ts; fi
-    bun src/server/index.ts __serve__ 8293 127.0.0.1 >/scratch/reference.log 2>&1 &
+    bun src/server/index.ts __serve__ 8305 127.0.0.1 >/scratch/reference.log 2>&1 &
     old=$!
     if [ "$PPM_CONTRACT" = p7-extensions ]; then
       cd /app
@@ -77,7 +77,7 @@ fi
     new=$!
     trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
     for i in $(seq 1 100); do
-      if curl -fs http://127.0.0.1:8293/api/health >/dev/null && curl -fs http://127.0.0.1:8291/api/health >/dev/null; then break; fi
+      if curl -fs http://127.0.0.1:8305/api/health >/dev/null && curl -fs http://127.0.0.1:8303/api/health >/dev/null; then break; fi
       sleep 0.1
     done
     if [ "$PPM_CONTRACT" = p1-ui-new ]; then
@@ -89,13 +89,13 @@ fi
       kill "$old" "$new"
       wait "$old" || true
       wait "$new" || true
-      bun src/server/index.ts __serve__ 8293 127.0.0.1 >>/scratch/reference.log 2>&1 &
+      bun src/server/index.ts __serve__ 8305 127.0.0.1 >>/scratch/reference.log 2>&1 &
       old=$!
       ppm-server >>/scratch/rust.log 2>&1 &
       new=$!
       trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
       for i in $(seq 1 100); do
-        if curl -fs http://127.0.0.1:8293/api/health >/dev/null && curl -fs http://127.0.0.1:8291/api/health >/dev/null; then break; fi
+        if curl -fs http://127.0.0.1:8305/api/health >/dev/null && curl -fs http://127.0.0.1:8303/api/health >/dev/null; then break; fi
         sleep .1
       done
       RESTARTED=1 bun "/contracts/$PPM_CONTRACT.mjs"

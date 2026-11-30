@@ -4,8 +4,8 @@ import {mkdtempSync,readFileSync,writeFileSync} from "node:fs";
 const root=mkdtempSync("/tmp/codex-paired-");
 const catalogs=new Map();
 for(const [port,home,file,sql] of [
-  [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
-  [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"]]){
+  [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+  [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"]]){
   assert(home.startsWith("/scratch/"));
   const db=new Database(home+"/"+file,{readonly:true});
   const {token}=db.query(sql).get();db.close();
@@ -27,11 +27,11 @@ for(const [port,home,file,sql] of [
           if(f.type==="session_state")send("Say fixture hello",key);
           if(f.type==="message_accepted" && f.clientMessageId===key && !accepted){
             accepted=true;
-            if(port===8291)send("After restart",crypto.randomUUID());
+            if(port===8303)send("After restart",crypto.randomUUID());
           }
           if(f.type==="turn_started") starts++;
           if(f.type==="error"){
-            if(port===8293 && /transcript was not found/.test(f.message))missing=true;
+            if(port===8305 && /transcript was not found/.test(f.message))missing=true;
             else throw Error(f.message);
           }
           if(f.type==="done"){clearTimeout(timer);resolve();}
@@ -43,7 +43,7 @@ for(const [port,home,file,sql] of [
     const {data}=await response.json();
     if(!missing){
       assert.equal(starts,1);assert.equal(data.total,6);
-      assert.deepEqual(data.messages.filter(m=>m.role==="user").map(m=>m.content),["Say fixture hello","Say fixture hello",port===8291?"After restart":"Say fixture hello"]);
+      assert.deepEqual(data.messages.filter(m=>m.role==="user").map(m=>m.content),["Say fixture hello","Say fixture hello",port===8303?"After restart":"Say fixture hello"]);
     }
     console.log(missing?"TS reference not reproducible in synthetic harness (account-home lookup)":"PASS port "+port+" restart and duplicate receipt contract");
     continue;
@@ -54,8 +54,8 @@ for(const [port,home,file,sql] of [
   const {permissionModeToCodex}=await import("/oracle/src/providers/codex-app-server/codex-permission-map.ts");
   assert.deepEqual(permissionModeToCodex("invalid-fixture"),{sandbox:"danger-full-access",approvalPolicy:"never"});
   assert.deepEqual(permissionModeToCodex("default"),{sandbox:"read-only",approvalPolicy:"on-request"});
-  if(port===8291){
-    const ws=new WebSocket("ws://127.0.0.1:8291/ws/project/codex-fixture/chat/"+id+"?providerId=codex&token="+encodeURIComponent(token));
+  if(port===8303){
+    const ws=new WebSocket("ws://127.0.0.1:8303/ws/project/codex-fixture/chat/"+id+"?providerId=codex&token="+encodeURIComponent(token));
     await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{ws.close();reject(Error("malformed mode was not rejected"))},5000);
       ws.onmessage=e=>{
@@ -98,7 +98,7 @@ for(const [port,home,file,sql] of [
     }
     assert.equal(response.status,200);
     const key=suffix.replace(session,"SESSION");
-    if(port===8291)catalogs.set(key,body.data);
+    if(port===8303)catalogs.set(key,body.data);
     else {assert.deepEqual(body.data,catalogs.get(key),key);console.log("PASS paired",key);}
 
   }

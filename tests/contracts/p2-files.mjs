@@ -9,8 +9,8 @@ let referenceIndex, referenceTree, referencePreview, referenceSheet, referenceMe
 const searchOracle=new Map();
 const contentOracle=new Map();
 for (const [port,home,dbFile,sql] of [
-  [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
-  [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+  [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
 ]) {
   assert(home.startsWith("/scratch/"));
   const db=new Database(join(home,dbFile),{readonly:true});
@@ -80,14 +80,14 @@ for (const [port,home,dbFile,sql] of [
   const entries=JSON.parse(indexBytes).data;
   assert(entries.some(e=>e.path==='nested/blob.bin' && e.isIgnored));
   assert(entries.some(e=>e.path==='drop/résumé.txt'));
-  if(port===8293)referenceIndex=indexBytes;
+  if(port===8305)referenceIndex=indexBytes;
   else assert.equal(indexBytes,referenceIndex);
   await expect('index?max=1','GET',undefined,200,{tooLarge:true,count:entries.length});
   console.log('PASS port',port,'file index, Unicode, ignored flag and remote threshold');
   for(const params of ["q=résumé","q=ntxt","q=nested%20ren","kind=all&q=./nested","limit=1","q=absent"]) {
     const [status,body]=await api(f+"index/search?"+params);
     assert.equal(status,200);
-    if(port===8293)searchOracle.set(params,body);
+    if(port===8305)searchOracle.set(params,body);
     else assert.deepEqual(body,searchOracle.get(params));
   }
   console.log("PASS port",port,"ranked file search: Unicode, fuzzy, words, directories, limit and no match");
@@ -98,13 +98,13 @@ for (const [port,home,dbFile,sql] of [
   const treeBytes=await treeResponse.text();
   const tree=JSON.parse(treeBytes);
   assert.equal(tree.data.find(e=>e.name==="nested").children.find(e=>e.name==="blob.bin").ignored,true);
-  if(port===8293)referenceTree=treeBytes;else assert.equal(treeBytes,referenceTree);
+  if(port===8305)referenceTree=treeBytes;else assert.equal(treeBytes,referenceTree);
   console.log("PASS port",port,"recursive file tree ordering, sizes, UTC timestamps and ignored fields");
   writeFileSync(join(root,'replace.txt'),'\ufeff🌱ab\r\nsecond');
   for (const query of ["q=ab&include=replace.txt", "q=ab&include=replace.txt&replace=OK", "q=(a)(b)&regex=true&include=replace.txt&replace=$2$1","q=NEVERmatches","q=ab&wholeWord=true&include=replace.txt"]) {
     const result=await api(f+"search?"+query);
     assert.equal(result[0],200);
-    if(port===8293)contentOracle.set(query,result);else assert.deepEqual(result,contentOracle.get(query));
+    if(port===8305)contentOracle.set(query,result);else assert.deepEqual(result,contentOracle.get(query));
   }
   console.log("PASS port",port,"content search Unicode columns, literal and regex replacements, include glob and whole words");
   const edits={files:[{file:'replace.txt',matches:[{line:1,column:2,text:'ab',replacement:'done'}]}]};
@@ -126,7 +126,7 @@ for (const [port,home,dbFile,sql] of [
   const invalid=await api(settings,'PATCH',{filesExclude:['**/partial'],useIgnoreFiles:'no'});
   const afterInvalid=(await api(settings))[1].data;
   assert.deepEqual(invalid,[400,{ok:false,error:'useIgnoreFiles must be a boolean'}]);
-  assert.deepEqual(afterInvalid,port===8293?{...beforeInvalid,filesExclude:['**/partial']}:beforeInvalid);
+  assert.deepEqual(afterInvalid,port===8305?{...beforeInvalid,filesExclude:['**/partial']}:beforeInvalid);
   console.log('PASS port',port,'invalid filter PATCH returns 400 with documented persisted state');
   const clients=await Promise.all([1,2].map(()=>new Promise((resolve,reject)=>{
     const socket=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
@@ -197,7 +197,7 @@ for (const [port,home,dbFile,sql] of [
   assert.equal(await linkedDownload.text(), "edited");
   console.log("PASS port", port, "project ticket downloaded the external source symlink");
   console.log("PASS port", port, "editor follows in-project, registered-peer and external symlinks on read and save");
-  if(port===8291){
+  if(port===8303){
     const secretDir=join(home,"secrets");
     mkdirSync(secretDir,{recursive:true});
     const secret=join(secretDir,"fixture");
@@ -242,7 +242,7 @@ for (const [port,home,dbFile,sql] of [
   const media=await api(f+"probe?path=sample.avi");
   assert.equal(media[0],200);
   assert.equal(media[1].data.video.codec,"mpeg4");
-  if(port===8293)referenceMedia=media;else assert.deepEqual(media,referenceMedia);
+  if(port===8305)referenceMedia=media;else assert.deepEqual(media,referenceMedia);
   assert.deepEqual(await api("/api/fs/probe?path="+encodeURIComponent(clip)),media);
   const video=await fetch(base+f+"transcode?path=sample.avi&sid=scratch-player&token="+encodeURIComponent(token));
   assert.equal(video.status,200);
@@ -257,11 +257,11 @@ for (const [port,home,dbFile,sql] of [
   assert.equal(converted[0],200);
   assert(converted[1].data.html.includes("<strong>Xin chào &amp; hello</strong>"));
   assert(converted[1].data.warnings.length>0);
-  if(port===8293)referenceDocx=converted;else assert.deepEqual(converted,referenceDocx);
+  if(port===8305)referenceDocx=converted;else assert.deepEqual(converted,referenceDocx);
   assert.deepEqual(await api("/api/fs/docx-html?path="+encodeURIComponent(docx)),converted);
   truncateSync(docx,50*1024*1024);
   appendFileSync(docx,documentBytes);
-  const limitReply=port===8293 ? converted : [413,{ok:false,error:"File too large to preview."}];
+  const limitReply=port===8305 ? converted : [413,{ok:false,error:"File too large to preview."}];
   assert.deepEqual(await api(f+"docx-html?path=sample.docx"),limitReply);
   assert.deepEqual(await api("/api/fs/docx-html?path="+encodeURIComponent(docx)),limitReply);
   console.log("PASS port",port,"Mammoth HTML, warnings and documented 50 MiB limit on both routes");
@@ -269,7 +269,7 @@ for (const [port,home,dbFile,sql] of [
   writeFileSync(logFile,"x".repeat(6*1024*1024));
   assert.equal((await api(f+"read?path=review-large.log"))[0],200);
   unlinkSync(logFile);
-  if(port===8291){
+  if(port===8303){
     const large = join(root,"large.txt");
     writeFileSync(large,"");
     truncateSync(large,50*1024*1024+1);
@@ -283,7 +283,7 @@ for (const [port,home,dbFile,sql] of [
   writeFileSync(workbook,readFileSync(join(import.meta.dir,"libreoffice.xlsx")));
   const sheet = await api(f+"xlsx-sheet?path=sample.xlsx");
   assert.equal(sheet[0],200);
-  if(port===8293)referenceSheet=sheet;else assert.deepEqual(sheet,referenceSheet);
+  if(port===8305)referenceSheet=sheet;else assert.deepEqual(sheet,referenceSheet);
   assert.deepEqual(await api("/api/fs/xlsx-sheet?path="+encodeURIComponent(workbook)),sheet);
   assert.deepEqual(await api(f+"xlsx-sheet?path=sample.xlsx&sheet=8"),[404,{ok:false,error:"Sheet not found."}]);
   console.log("PASS port",port,"project and disk preview LibreOffice cells, Unicode, number and date formats");
@@ -299,7 +299,7 @@ for (const [port,home,dbFile,sql] of [
   const policy = page.headers.get("content-security-policy").replaceAll(url.host,"HOST").replaceAll(url.pathname.split("/").at(-2),"TOKEN");
   const markup = await page.text();
   assert(markup.includes('<head><script data-ppm-bridge="1"'));
-  if(port===8293)referencePreview={policy,markup};else assert.deepEqual({policy,markup},referencePreview);
+  if(port===8305)referencePreview={policy,markup};else assert.deepEqual({policy,markup},referencePreview);
   assert.equal(await (await fetch(new URL("theme.css",url))).text(),"body{color:red}");
   assert.equal((await fetch(new URL("outside.css",url))).status,403);
   console.log("PASS port",port,"preview HTML bridge and CSP match, sibling CSS loads and external symlink is refused");

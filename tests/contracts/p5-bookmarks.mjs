@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 
 
 const listeners = [
-  [8293, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
-  [8291, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+  [8305, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8303, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
 ];
 const clients = listeners.map(([port, home, file, query]) => {
   assert(home?.startsWith("/scratch/"), "run in the scratch namespace");
@@ -55,7 +55,7 @@ await compare(design);
 for (const [port,home,file] of listeners) {
   const db=new Database(join(home,file));
   try {
-    const table=port===8291?"session_designs":"session_metadata";
+    const table=port===8303?"session_designs":"session_metadata";
     db.query(`INSERT INTO ${table}(session_id,design_slug) VALUES (?,?)`).run("session-one","workbench");
   } finally { db.close(); }
 }
@@ -93,7 +93,7 @@ for(const [port,home,file] of listeners) {
 await compare(changes("changed-session"));
 for(const [port,home,file] of listeners) {
   const db=new Database(join(home,file));
-  if (port===8291) db.query("INSERT INTO chat_sessions VALUES (?,?,?,?)").run("changed-session","fixture","fixture","now");
+  if (port===8303) db.query("INSERT INTO chat_sessions VALUES (?,?,?,?)").run("changed-session","fixture","fixture","now");
   else db.query("INSERT INTO session_metadata(session_id,project_name,project_path) VALUES (?,?,?)").run("changed-session","fixture",dir);
   db.close();
 }
@@ -109,10 +109,10 @@ for(const [port,home,file] of listeners) {
   const db=new Database(join(home,file));
   try {
     for(const id of [parent,child]) {
-      if(port===8291) db.query("INSERT INTO chat_sessions VALUES (?,?,?,?)").run(id,"fixture","fixture","now");
+      if(port===8303) db.query("INSERT INTO chat_sessions VALUES (?,?,?,?)").run(id,"fixture","fixture","now");
       else db.query("INSERT INTO session_metadata(session_id,project_name,project_path,spawned_by) VALUES (?,?,?,?)").run(id,"fixture",dir,id===child?parent:null);
     }
-    if(port===8291) {
+    if(port===8303) {
       db.query("INSERT INTO chat_spawns VALUES (?,?)").run(child,parent);
       db.query("INSERT INTO chat_pairs VALUES (?,?,?)").run(child,parent,123456789);
     } else {

@@ -4,8 +4,8 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port, home, file, sql] of [
-  [8293, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
-  [8291, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+  [8305, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8303, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
 ]) {
   assert(home.startsWith("/scratch/"));
   const db = new Database(home + "/" + file, { readonly: true });
@@ -29,7 +29,7 @@ for (const [port, home, file, sql] of [
   assert.equal(status,201);
   id=body.data.id; writeFileSync(record,id);
   }
-  for(const variant of restarting?[]:(port===8291?["queue","now","change-mode"]:["queue","now"])){
+  for(const variant of restarting?[]:(port===8303?["queue","now","change-mode"]:["queue","now"])){
     const now=variant!=="queue";
     const [,other]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Queued follow-up"});
     const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/review/chat/"+other.data.id+"?providerId=claude&token="+encodeURIComponent(token));
@@ -107,13 +107,13 @@ for (const [port, home, file, sql] of [
       ws.onmessage=e=>{
         const f=JSON.parse(e.data);frames.push(f);
         if(f.type==="session_state")ws.send(JSON.stringify({type:"message",content:"fixture hello",clientMessageId,permissionMode:"default"}));
-        if(f.type==="done" || (port===8291 && f.type==="message_accepted")){
+        if(f.type==="done" || (port===8303 && f.type==="message_accepted")){
           clearTimeout(timeout);setTimeout(()=>{ws.close();resolve()},250);
         }
       };
     });
     assert(frames.some(f=>f.type==="message_accepted"));
-    assert.equal(frames.some(f=>f.type==="turn_started"),port===8293,"repeat start on "+port);
+    assert.equal(frames.some(f=>f.type==="turn_started"),port===8305,"repeat start on "+port);
     console.log("PASS port",port,"duplicate send after restart follows expected receipt behavior");
   }
   const [usageStatus,usage]=await request("/api/project/review/chat/usage?providerId=claude&session="+id);
@@ -123,7 +123,7 @@ for (const [port, home, file, sql] of [
   const [code,history]=await request(historyUrl);
   assert.equal(code,200);
   const users=history.data.messages.filter(m=>m.role==="user");
-  assert.deepEqual(users.map(m=>m.content),restarting?["fixture hello","slow fixture answer","fixture followup","fixture after restart",...(port===8293?["fixture hello"]:[])]:["fixture hello","slow fixture answer","fixture followup"]);
+  assert.deepEqual(users.map(m=>m.content),restarting?["fixture hello","slow fixture answer","fixture followup","fixture after restart",...(port===8305?["fixture hello"]:[])]:["fixture hello","slow fixture answer","fixture followup"]);
   assert.deepEqual(users.map(m=>m.turnN),users.map((_,i)=>i+1));
   const [,page]=await request(historyUrl+"&limit=1");
   assert.equal(page.data.messages[0].id,users.at(-1).id);

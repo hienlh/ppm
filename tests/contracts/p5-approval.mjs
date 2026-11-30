@@ -4,8 +4,8 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port, home, file, sql] of [
-  [8293, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
-  [8291, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+  [8305, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8303, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
 ]) {
   assert(home.startsWith("/scratch/"));
   const db = new Database(home + "/" + file, { readonly: true });
@@ -110,7 +110,7 @@ for (const [port, home, file, sql] of [
     console.log("PASS port",port,"Send now backgrounds live Bash, succeeds, and receives its completion");
   }finally{ws.close();}
 
-  if(port===8291){
+  if(port===8303){
     const [,session]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Switch to Ask"});
     const client=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/review/chat/"+session.data.id+"?providerId=claude&token="+encodeURIComponent(token));
     const events=[];

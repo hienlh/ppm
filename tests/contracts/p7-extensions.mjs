@@ -8,7 +8,7 @@ mkdirSync("/scratch/graph");
 writeFileSync("/scratch/graph/test.ts","const point = {alpha: 1};\nconst broken: string = 1;\npoint.\n");
 writeFileSync("/scratch/graph/tsconfig.json",'{"compilerOptions":{"strict":true}}');
 symlinkSync("/app/node_modules","/scratch/graph/node_modules");
-const base="http://127.0.0.1:8291";
+const base="http://127.0.0.1:8303";
 const created=await fetch(base+"/api/projects",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({name:"graph",path:"/scratch/graph"})});
 assert.equal(created.status,201);
 const socket=new WebSocket(base.replace("http:","ws:")+"/ws/extensions?token="+encodeURIComponent(token));

@@ -3,8 +3,8 @@ import {Database} from "bun:sqlite";
 import {mkdtempSync,readFileSync,existsSync} from "node:fs";
 let footer,turnUsage;
 for(const [port,home,file,sql] of [
-  [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
-  [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"]]){
+  [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+  [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"]]){
   assert(home.startsWith("/scratch/"));
   const db=new Database(home+"/"+file,{readonly:true});
   const {token}=db.query(sql).get();db.close();
@@ -55,8 +55,8 @@ for(const [port,home,file,sql] of [
               process.kill(pid,"SIGKILL");
             }
             if(!i && acted && (f.type==="done" || (f.type==="phase_changed" && f.phase==="idle")) && !recovering){
-              assert.equal(seen[0].filter(item=>item.type==="error").length,port===8291?1:0,"child exit visibility");
-              if(port===8293){
+              assert.equal(seen[0].filter(item=>item.type==="error").length,port===8303?1:0,"child exit visibility");
+              if(port===8305){
                 console.log("TS reference not reproducible in synthetic harness (account-home lookup)");
                 clearTimeout(timer);resolve();return;
               }
@@ -90,7 +90,7 @@ for(const [port,home,file,sql] of [
       const {data}=await response.json();assert.equal(data.fiveHour,0.25);assert.equal(data.sevenDay,0.5);
       const usage=seen.flat().find(f=>f.type==="done")?.usage;
       assert.equal(usage.inputTokens,40);assert.equal(usage.cacheReadTokens,60);
-      if(port===8291){footer=data;turnUsage=usage;}else{assert.deepEqual(data,footer);assert.deepEqual(usage,turnUsage);console.log("PASS paired populated Codex footer and turn usage");}
+      if(port===8303){footer=data;turnUsage=usage;}else{assert.deepEqual(data,footer);assert.deepEqual(usage,turnUsage);console.log("PASS paired populated Codex footer and turn usage");}
       const frames=seen.flat();assert(!frames.some(f=>f.content==="foreign-thread"&&!f.parentToolUseId));
       assert(frames.some(f=>f.type==="status_update" && f.phase==="retrying"));
       assert(frames.some(f=>f.type==="tool_use" && f.tool==="Agent"));
