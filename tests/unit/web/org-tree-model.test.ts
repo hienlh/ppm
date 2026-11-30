@@ -145,6 +145,26 @@ describe("groupReports, descendantIds, counts", () => {
     expect(root[0]!.department).toBeNull();
   });
 
+  it("draws one Review region when a superior and its report are both in Review: the report sits in its superior's region", () => {
+    const v = team();
+    // QL Junior reports to QL Review PR, both in Review.
+    v.projects[0]!.members.find((x) => x.sessionId === "sub")!.departmentId = "d-rev";
+    const m = buildOrgTree(v);
+    expect(groupReports(m.nodes.get("mgr")!, m.departments).filter((g) => g.department?.name === "Review").map((g) => g.nodes.map((n) => n.id))).toEqual([["rev"]]);
+    // Under the Review lead the junior is no second Review region.
+    expect(groupReports(m.nodes.get("rev")!, m.departments)).toEqual([{ department: null, nodes: [m.nodes.get("sub")!] }]);
+  });
+
+  it("gives people of one department in two different branches a region each", () => {
+    const v = team();
+    // The junior is in Review but reports to the Release agent: its region is under Release.
+    const sub = v.projects[0]!.members.find((x) => x.sessionId === "sub")!;
+    Object.assign(sub, { departmentId: "d-rev", superiorSessionId: "rel", reportsTo: { kind: "member", sessionId: "rel" } });
+    const m = buildOrgTree(v);
+    expect(groupReports(m.nodes.get("mgr")!, m.departments).find((g) => g.department?.name === "Review")?.nodes.map((n) => n.id)).toEqual(["rev"]);
+    expect(groupReports(m.nodes.get("rel")!, m.departments).map((g) => [g.department?.name ?? null, g.nodes.map((n) => n.id)])).toEqual([["Review", ["sub"]]]);
+  });
+
   it("collects everything below a node, chats excluded", () => {
     const m = buildOrgTree(team());
     expect([...descendantIds(m.nodes.get("mgr")!)].sort()).toEqual(["rel", "rev", "sub"]);

@@ -24,7 +24,7 @@ export interface OrgChartRequest {
   /** Select this node (a session id). */
   select?: string;
   /** Open Add agent, optionally for an existing chat or under a superior. */
-  addAgent?: { project: string; sessionId?: string; superiorSessionId?: string; title?: string; providerId?: string };
+  addAgent?: { project: string; sessionId?: string; superiorSessionId?: string; title?: string; providerId?: string; manager?: boolean };
 }
 
 let pending: OrgChartRequest | null = null;

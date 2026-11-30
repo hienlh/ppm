@@ -22,7 +22,8 @@ import { DepartmentField, SuperiorField } from "./org-reporting-fields";
 import { Field, FIELD_AREA, FIELD_CONTROL, OrgSheet, OrgSheetFooter } from "./org-sheet";
 
 /** What the form starts with. `title` and `providerId` describe the chat when it is not in the loaded session list. */
-export interface AddAgentSeed { project?: string; sessionId?: string; superiorSessionId?: string; title?: string; providerId?: string }
+/** `manager`: the chat is the project's manager, which keeps its place and only takes a title and an icon. */
+export interface AddAgentSeed { project?: string; sessionId?: string; superiorSessionId?: string; title?: string; providerId?: string; manager?: boolean }
 
 export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
   model: OrgTreeModel;
@@ -88,7 +89,8 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
     setBusy(true);
     setError(null);
     try {
-      const common = { project, title: title.trim(), icon, superiorSessionId: superior, departmentId: department };
+      // The manager stays where it is: under the Assistant, in no department.
+      const common = { project, title: title.trim(), icon, superiorSessionId: seed.manager ? null : superior, departmentId: seed.manager ? null : department };
       if (source === "existing") {
         await addOrgMember({ ...common, sessionId: chatId, providerId: chosen?.providerId ?? seed.providerId });
       } else {
@@ -111,7 +113,7 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
   );
 
   return (
-    <OrgSheet open onClose={onClose} title="Add agent" testId="add-agent">
+    <OrgSheet open onClose={onClose} title={seed.manager ? "Title and icon for the manager" : "Add agent"} testId="add-agent">
       <form onSubmit={(e) => { e.preventDefault(); void submit(); }}>
         <Field label="Project" htmlFor="org-project">
           <select id="org-project" data-org-field="project" className={FIELD_CONTROL} value={project} disabled={!!seed.sessionId || (!!seed.superiorSessionId && !!seed.project)}
@@ -120,10 +122,17 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
           </select>
         </Field>
 
-        <Field label="Chat">
-          <span className="flex overflow-hidden rounded-full border border-border">{segment("new", "New chat")}{segment("existing", "Existing chat")}</span>
-        </Field>
-        {source === "existing" ? (
+        {seed.manager && (
+          <p data-org-manager-note="" className="mb-3 text-xs text-text-2">
+            The manager chat keeps its role and its place under the Assistant; it only takes a title and an icon of its own.
+          </p>
+        )}
+        {!seed.manager && (
+          <Field label="Chat">
+            <span className="flex overflow-hidden rounded-full border border-border">{segment("new", "New chat")}{segment("existing", "Existing chat")}</span>
+          </Field>
+        )}
+        {seed.manager ? null : source === "existing" ? (
           <Field label="Which chat" htmlFor="org-chat">
             <select id="org-chat" data-org-field="chat" className={FIELD_CONTROL} value={chatId} disabled={!!seed.sessionId} onChange={(e) => setChatId(e.target.value)}>
               {!chatId && <option value="">Choose a chat…</option>}
@@ -151,8 +160,8 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
             placeholder="Review PR agent" onChange={(e) => { setTitle(e.target.value); setTitleTouched(true); }} />
         </Field>
         <Field label="Icon"><OrgIconPicker value={icon} onChange={setIcon} /></Field>
-        {project && <SuperiorField model={model} project={project} value={superior} onChange={setSuperior} />}
-        {project && <DepartmentField model={model} project={project} value={department} onChange={setDepartment} />}
+        {project && !seed.manager && <SuperiorField model={model} project={project} value={superior} onChange={setSuperior} />}
+        {project && !seed.manager && <DepartmentField model={model} project={project} value={department} onChange={setDepartment} />}
         {source === "new" && (
           <Field label="First message" htmlFor="org-first" hint="Optional. Sent to the new chat as its first task.">
             <textarea id="org-first" data-org-field="first-message" className={FIELD_AREA} value={firstMessage} onChange={(e) => setFirstMessage(e.target.value)} />
@@ -163,7 +172,7 @@ export function OrgAddAgentDialog({ model, agentIds, seed, onClose }: {
         <OrgSheetFooter>
           <button type="button" className={TEXT_BUTTON} onClick={onClose}>Cancel</button>
           <button type="submit" className={PRIMARY_BUTTON} disabled={!ready || busy} data-org-submit="add-agent">
-            {busy ? <Loader2 className="animate-spin" /> : <UserPlus />}Create agent
+            {busy ? <Loader2 className="animate-spin" /> : <UserPlus />}{seed.manager ? "Save" : "Create agent"}
           </button>
         </OrgSheetFooter>
       </form>

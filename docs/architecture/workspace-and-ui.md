@@ -599,17 +599,22 @@ tab. `open-org-chart.ts` opens it and carries a request made while it was closed
 and "Turn into agent" from a chat's menu).
 
 **Desktop.** The tree draws the Assistant at the top, then each project's manager, then the
-agents under whoever they report to, grouped into department zones (one zone per parent, so a
-department can appear twice when its agents report to different superiors). Child chats are drawn
-under their creator and shown by the **Chats** toggle; **Archived** shows archived agents. Project
+agents under whoever they report to, grouped into department zones. A report in its superior's
+own department sits inside the zone its superior is in, so a department whose people report to one
+another is one zone with its name once. People of one department in two different branches get a
+zone in each (`groupReports`). Child chats are always folded: the chart shows agents, and each node
+that started chats carries one "N chats" pill (with a red dot when one waits on the user). Tapping
+the pill lists that node's chats, and "Hide chats" folds them again. **Archived** shows archived
+agents. Project
 chips filter the tree, and the choice is kept on this device. The canvas fits the whole tree when it
 opens and when the project changes, never on a plain re-render. Zoom buttons, ctrl/cmd + wheel
 around the pointer, and drag to pan. Each node shows its state: working, waiting on the user, or
 idle.
 
-**Phone.** One level at a time: a breadcrumb with an up button, rows that descend into the level
-below or open the detail sheet, and an **Agents | With chats** toggle. The levels never scroll
-sideways.
+**Phone.** One level at a time: a breadcrumb with an up button, and rows that descend into the
+level below or open the detail sheet. A row that started chats descends too. There its chats are
+one "N chats" button, listed only once tapped. The levels never scroll sideways. A floating **Add
+agent** button sits at the bottom right, in the thumb zone, beside the toolbar's own.
 
 **Detail.** A side panel on desktop, a bottom sheet on a phone. It shows the agent's state, who it
 reports to, its department, its current task (opens the task), its schedules, who created it and
@@ -619,6 +624,8 @@ confirmation), and **View merged rules**, which opens the Rules screen on that c
 
 **Forms.** Add agent makes a new chat (provider chips and an optional first message) or takes an
 existing chat; it sets the title, icon, superior (only valid choices are offered) and department.
+Opened for a project's manager chat, the same form asks only for a title and an icon: the manager
+keeps its role and its place under the Assistant.
 Departments: create, rename, set the head, delete (with confirmation). Forms are dialogs on a
 desktop and bottom sheets below `md`.
 
@@ -629,7 +636,8 @@ shows its reason in a toast.
 **Agent mark.** An agent carries an Agent badge and its own icon in the three session lists, its
 icon in the chat tab in place of the provider logo, and an Agent row in the chat's ··· menu. The
 session context menu and the chat's menu offer **Turn into agent**, hidden for design chats, the
-Assistant, a manager chat and an agent already on the chart.
+Assistant and a chat already on the chart. On a manager chat it gives the manager a title and an
+icon.
 
 **Live.** The chart re-reads on `org:changed` and on `assistant:managers_changed`, and again (at
 most every two seconds) when a chat's run or an approval changes, so state dots and waiting counts

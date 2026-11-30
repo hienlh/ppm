@@ -5,7 +5,8 @@
  * every `org:changed`, so a change from anywhere shows without a refresh.
  */
 import { useEffect, useMemo, useState } from "react";
-import { Users } from "@/lib/icons";
+import { UserPlus, Users } from "@/lib/icons";
+import { cn } from "@/lib/utils";
 import { BottomSheet } from "@/components/ui/mobile-bottom-sheet";
 import { PRIMARY_BUTTON } from "@/components/schedules/schedules-ui";
 import { toast } from "sonner";
@@ -59,7 +60,13 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
   const phone = mode === "phone";
 
   const [project, setProject] = useState<string | null>(savedProject);
-  const [showChats, setShowChats] = useState(!phone);
+  // Chats are always folded: the chart shows agents, and a node's chats open only when its pill is tapped.
+  const [openChats, setOpenChats] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleChats = (id: string) => setOpenChats((cur) => {
+    const next = new Set(cur);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  });
   const [showArchived, setShowArchived] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [path, setPath] = useState<string[]>([]);
@@ -123,14 +130,14 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
     }
     if (phone) {
       return (
-        <OrgPhoneLevels model={shown} path={path} onPath={setPath} showChats={showChats} onShowChats={setShowChats}
+        <OrgPhoneLevels model={shown} path={path} onPath={setPath} openChats={openChats} onToggleChats={toggleChats}
           onDetail={setSelectedId} onDialog={setDialog} actions={actions} />
       );
     }
     return (
       <div className="flex min-h-0 flex-1 border-t border-border">
-        <OrgTreeCanvas model={shown} showChats={showChats} selectedId={selectedId} onSelect={setSelectedId}
-          fitKey={`${effectiveProject ?? "*"}|${showArchived}|${showChats}`} dragPropsFor={reparent.dragPropsFor} />
+        <OrgTreeCanvas model={shown} openChats={openChats} onToggleChats={toggleChats} selectedId={selectedId} onSelect={setSelectedId}
+          fitKey={`${effectiveProject ?? "*"}|${showArchived}`} dragPropsFor={reparent.dragPropsFor} />
         {selected && (
           <aside data-org-panel="" className="w-[340px] shrink-0 overflow-y-auto border-l border-border bg-bg p-3.5">
             <OrgNodeDetail key={selected.id} node={selected} model={full} actions={actions} onDialog={setDialog} onSelect={setSelectedId} onViewMergedRules={viewMergedRules} />
@@ -151,15 +158,13 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
   );
 
   return (
-    <div data-org-chart={mode} className="@container flex h-full min-h-0 flex-col bg-background text-foreground">
+    <div data-org-chart={mode} className="@container relative flex h-full min-h-0 flex-col bg-background text-foreground">
       {view?.enabled && shown && (
         <OrgChartToolbar
           phone={phone}
           projects={projectChips(view)}
           project={effectiveProject}
           onProject={chooseProject}
-          showChats={showChats}
-          onShowChats={setShowChats}
           showArchived={showArchived}
           onShowArchived={setShowArchived}
           counts={countTree(shown)}
@@ -168,6 +173,16 @@ export function OrgChartApp({ mode }: { mode: "window" | "phone" }) {
         />
       )}
       {body}
+      {/* The phone's main action floats at the bottom, in the thumb zone; the toolbar keeps its own too. */}
+      {phone && view?.enabled && shown && (
+        <button
+          type="button" data-org-action="add-agent-floating"
+          className={cn(PRIMARY_BUTTON, "absolute bottom-4 right-4 z-10 shadow-lg")}
+          onClick={() => setDialog({ kind: "add", project: effectiveProject ?? undefined })}
+        >
+          <UserPlus />Add agent
+        </button>
+      )}
       {phone && full && (
         <BottomSheet open={!!selected} onClose={() => setSelectedId(null)} className="max-h-[85vh] overflow-y-auto">
           {selected && <div className="px-3 pb-4"><OrgNodeDetail key={selected.id} node={selected} model={full} actions={actions} onDialog={(d) => { setSelectedId(null); setDialog(d); }} onSelect={setSelectedId} onViewMergedRules={viewMergedRules} /></div>}
