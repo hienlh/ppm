@@ -99,6 +99,7 @@ async fn main() -> storage::Result<()> {
     };
     let protected = Router::new()
         .merge(bootstrap::routes())
+        .route("/api/extensions/contributions", get(extensions::http_contributions))
         .merge(accounts::routes())
         .merge(chat::prepare::routes())
         .merge(chat::bookmarks::routes())

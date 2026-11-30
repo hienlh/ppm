@@ -68,6 +68,10 @@ fn contributions() -> Value {
         "deepLinkCommands":[],"configuration":{(ID):c["configuration"]["properties"]}})
 }
 
+pub async fn http_contributions() -> axum::Json<Value> {
+    api::ok(contributions())
+}
+
 async fn ready(s: &Server) -> io::Result<host::Host> {
     let mut slot = s.extensions.lock().await;
     if let Some(host) = slot.as_ref().filter(|h| !h.stopped()) {
