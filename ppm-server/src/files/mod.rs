@@ -3,6 +3,7 @@ pub(crate) mod index;
 mod project;
 mod replace;
 mod resolve;
+pub(crate) mod system;
 mod tree;
 mod upload;
 pub(crate) mod watch;
@@ -31,6 +32,7 @@ type Params = HashMap<String, String>;
 pub fn routes() -> Router<Server> {
     Router::new()
         .merge(filters::routes())
+        .merge(system::routes())
         .route(
             "/api/project/{name}/files/upload",
             post(upload::receive).layer(axum::extract::DefaultBodyLimit::max(
@@ -125,7 +127,7 @@ async fn compare(
         let read = |side: &str| -> Result<Value, Failure> {
             let path = std::path::Path::new(side);
             if path.is_absolute() {
-                let system = Project::open(PathBuf::from("/"), &private, side, protected.clone())?;
+                let system = Project::system(&private, protected.clone())?;
                 let file = system.file(side)?;
                 let mut bytes = std::io::Read::take(file, 5 * 1024 * 1024 + 1);
                 let mut data = Vec::new();
@@ -418,7 +420,6 @@ async fn raw(
     Query(q): Query<Params>,
     req: axum::extract::Request,
 ) -> Result<axum::response::Response, Failure> {
-    use axum::response::IntoResponse;
     let path = q
         .get("path")
         .filter(|v| !v.is_empty())
@@ -427,6 +428,15 @@ async fn raw(
     let source = path.clone();
     let file = in_project(s, name, path.clone(), move |root, _| root.file(&source)).await?;
     let download = q.get("download").is_some_and(|v| v == "true");
+    raw_response(file, &path, download, req).await
+}
+async fn raw_response(
+    file: std::fs::File,
+    path: &str,
+    download: bool,
+    req: axum::extract::Request,
+) -> Result<axum::response::Response, Failure> {
+    use axum::response::IntoResponse;
     let mime = if download {
         mime_guess::mime::APPLICATION_OCTET_STREAM
     } else {

@@ -1,0 +1,233 @@
+use super::*;
+use axum::response::{IntoResponse, Response};
+use std::{
+    io::Read,
+    path::{Component, Path as FsPath},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Default)]
+pub(crate) struct Downloads(Arc<Mutex<HashMap<String, (PathBuf, Instant)>>>);
+impl Downloads {
+    pub(crate) fn valid(&self, token: &str) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(token)
+                    .map(|(_, t)| t.elapsed() < Duration::from_secs(30))
+            })
+            .unwrap_or(false)
+    }
+    fn consume(&self, token: &str, path: &FsPath) -> bool {
+        let Ok(mut m) = self.0.lock() else {
+            return false;
+        };
+        if m.get(token)
+            .is_some_and(|(p, t)| p == path && t.elapsed() < Duration::from_secs(30))
+        {
+            m.remove(token);
+            true
+        } else {
+            false
+        }
+    }
+}
+pub(super) fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/fs/read", get(read))
+        .route("/api/fs/write", put(write))
+        .route("/api/fs/raw", get(raw))
+        .route("/api/fs/download/token", post(token))
+}
+fn resolve(input: &str) -> Result<PathBuf, Failure> {
+    let home = || {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| bad("HOME required"))
+    };
+    let path = if input == "~" {
+        home()?
+    } else if let Some(rest) = input
+        .strip_prefix("~/")
+        .or_else(|| input.strip_prefix("~\\"))
+    {
+        home()?.join(rest)
+    } else {
+        std::env::current_dir()
+            .map_err(|e| bad(e.to_string()))?
+            .join(input)
+    };
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => (),
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+async fn with_path<T: Send + 'static>(
+    s: Server,
+    input: String,
+    run: impl FnOnce(&Project, &FsPath) -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    tokio::task::spawn_blocking(move || {
+        let path = resolve(&input)?;
+        let root = Project::system(&s.home, s.protected)?;
+        run(&root, &path)
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+}
+fn failure(e: Failure) -> Response {
+    let code = match e.0 {
+        StatusCode::NOT_FOUND => "ENOENT",
+        StatusCode::FORBIDDEN => "EDENIED",
+        StatusCode::CONFLICT => "EEXIST",
+        _ if e.1.contains("too large") => "EFBIG",
+        _ => "EINVAL",
+    };
+    let message = if code == "EDENIED" {
+        "Access denied".into()
+    } else {
+        e.1
+    };
+    (e.0, Json(json!({"ok":false,"error":message,"code":code}))).into_response()
+}
+fn query_path(q: &Params) -> Result<String, Failure> {
+    q.get("path")
+        .filter(|p| !p.is_empty())
+        .cloned()
+        .ok_or_else(|| bad("path is required"))
+}
+async fn read(State(s): State<Server>, Query(q): Query<Params>) -> Response {
+    let path = match query_path(&q) {
+        Ok(path) => path,
+        Err(e) => return e.into_response(),
+    };
+    with_path(s, path, |root, path| {
+        let file = root.file(&path.to_string_lossy())?;
+        let mut bytes = Vec::new();
+        file.take(5 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| bad(e.to_string()))?;
+        if bytes.len() > 5 * 1024 * 1024 {
+            return Err(bad("File too large (>5MB)"));
+        }
+        Ok(api::ok(json!({"content":String::from_utf8_lossy(&bytes),"path":path})).into_response())
+    })
+    .await
+    .unwrap_or_else(failure)
+}
+async fn write(State(s): State<Server>, Json(v): Json<Value>) -> Response {
+    let (Some(path), Some(content)) = (
+        v["path"].as_str().filter(|p| !p.is_empty()),
+        v["content"].as_str(),
+    ) else {
+        return bad("path and content required").into_response();
+    };
+    let bytes = content.as_bytes().to_owned();
+    with_path(s, path.to_owned(), move |root, path| {
+        if let Some(p) = path.parent() {
+            root.directory(&p.to_string_lossy())?;
+        }
+        root.write(&path.to_string_lossy(), &bytes[..])?;
+        Ok(api::ok(json!(true)).into_response())
+    })
+    .await
+    .unwrap_or_else(failure)
+}
+async fn token(State(s): State<Server>, Json(v): Json<Value>) -> Response {
+    let Some(path) = v["path"].as_str().filter(|p| !p.is_empty()) else {
+        return bad("path is required").into_response();
+    };
+    let downloads = s.downloads.clone();
+    with_path(s, path.to_owned(), move |root, path| {
+        root.relative(&path.to_string_lossy())?;
+        if let Err(e) = root.file(&path.to_string_lossy()) {
+            if e.0 != StatusCode::NOT_FOUND {
+                return Err(e);
+            }
+        }
+        let mut bytes = [0u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .map_err(|e| bad(e.to_string()))?;
+        let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut m = downloads
+            .0
+            .lock()
+            .map_err(|_| bad("Download unavailable"))?;
+        m.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(30));
+        m.insert(token.clone(), (path.to_owned(), Instant::now()));
+        Ok(api::ok(json!({"token":token})).into_response())
+    })
+    .await
+    .unwrap_or_else(failure)
+}
+async fn raw(
+    State(s): State<Server>,
+    Query(q): Query<Params>,
+    req: axum::extract::Request,
+) -> Response {
+    let input = match query_path(&q) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let downloads = s.downloads.clone();
+    let dl = q.get("dl_token").cloned();
+    let download = q.get("download").is_some_and(|v| v == "true");
+    let opened = with_path(s, input, move |root, path| {
+        if dl.as_ref().is_some_and(|v| !downloads.consume(v, path)) {
+            return Err(Failure(
+                StatusCode::FORBIDDEN,
+                "Download token invalid for this path".into(),
+            ));
+        }
+        Ok((root.file(&path.to_string_lossy())?, path.to_owned()))
+    })
+    .await;
+    let (file, path) = match opened {
+        Ok(value) => value,
+        Err(e) if e.1.starts_with("Download token") => return e.into_response(),
+        Err(e) if e.0 == StatusCode::NOT_FOUND => {
+            return Failure(e.0, "File not found".into()).into_response()
+        }
+        Err(e) => return failure(e),
+    };
+    match super::raw_response(file, &path.to_string_lossy(), download, req).await {
+        Err(e) => failure(e),
+        Ok(mut response) => {
+            let h = response.headers_mut();
+            h.insert(
+                "cache-control",
+                if download {
+                    "no-store"
+                } else {
+                    "private, max-age=3600"
+                }
+                .parse()
+                .unwrap(),
+            );
+            if download {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let mut disposition = String::from("attachment; filename*=UTF-8''");
+                for b in name.bytes() {
+                    if b.is_ascii_alphanumeric() || b"-_.!~".contains(&b) {
+                        disposition.push(b as char);
+                    } else {
+                        use std::fmt::Write;
+                        write!(disposition, "%{b:02X}").unwrap();
+                    }
+                }
+                h.insert("content-disposition", disposition.parse().unwrap());
+            }
+            response
+        }
+    }
+}

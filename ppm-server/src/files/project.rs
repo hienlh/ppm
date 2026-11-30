@@ -55,6 +55,7 @@ pub struct Project {
     pub path: PathBuf,
     private: PathBuf,
     protected: std::sync::Arc<crate::protected::Protected>,
+    project_scope: bool,
 }
 impl Project {
     pub fn open(
@@ -88,9 +89,18 @@ impl Project {
             path,
             private: private.into(),
             protected,
+            project_scope: true,
         })
     }
-    fn relative(&self, name: &str) -> Result<PathBuf> {
+    pub fn system(
+        private: &Path,
+        guard: std::sync::Arc<crate::protected::Protected>,
+    ) -> Result<Self> {
+        let mut root = Self::open(PathBuf::from("/"), private, "/", guard)?;
+        root.project_scope = false;
+        Ok(root)
+    }
+    pub(super) fn relative(&self, name: &str) -> Result<PathBuf> {
         let p = Path::new(name);
         let p = if p.is_absolute() {
             p.strip_prefix(&self.path).map_err(|_| forbidden(name))?
@@ -101,7 +111,8 @@ impl Project {
             || p.components().any(|c| {
                 c == Component::ParentDir
                     || denied_part(c.as_os_str())
-                    || matches!(c.as_os_str().to_str(), Some(".git" | "node_modules"))
+                    || (self.project_scope
+                        && matches!(c.as_os_str().to_str(), Some(".git" | "node_modules")))
             })
         {
             return Err(forbidden(name));

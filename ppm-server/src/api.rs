@@ -36,8 +36,13 @@ pub fn ok(v: Value) -> Json<Value> {
     Json(json!({"ok":true,"data":v}))
 }
 pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Response {
-    let stream_token = req.method()==axum::http::Method::GET && (req.uri().path()=="/api/system/resources/stream" || (req.uri().path().starts_with("/api/project/") && req.uri().path().ends_with("/files/raw"))) && axum::extract::Query::<std::collections::HashMap<String,String>>::try_from_uri(req.uri()).ok().and_then(|q|q.get("token").cloned()).as_deref()==Some(s.token.as_str());
-    if !stream_token && req
+    let path=req.uri().path();
+    let query=axum::extract::Query::<std::collections::HashMap<String,String>>::try_from_uri(req.uri()).ok();
+    let get=req.method()==axum::http::Method::GET;
+    let media=path=="/api/system/resources/stream" || path=="/api/fs/raw" || (path.starts_with("/api/project/") && path.ends_with("/files/raw"));
+    let stream_token=get && media && query.as_ref().and_then(|q|q.get("token"))==Some(&*s.token);
+    let ticket=get && path=="/api/fs/raw" && query.as_ref().and_then(|q|q.get("dl_token")).is_some_and(|v|s.downloads.valid(v));
+    if !stream_token && !ticket && req
         .headers()
         .get("Authorization")
         .and_then(|x| x.to_str().ok())

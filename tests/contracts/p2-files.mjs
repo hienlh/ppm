@@ -171,6 +171,18 @@ for (const [port,home,dbFile,sql] of [
   assert.deepEqual(await api(f+'read?path=missing'),[404,{ok:false,error:'File not found: missing'}]);
   assert.deepEqual(await api('/api/project/demo/git/repos'),[200,{ok:true,data:{root,rootIsRepo:false,repos:[]}}]);
   console.log('PASS port',port,'registered directory absent: files/read 404, git/repos 200 with empty repos');
+  const osPath=join(root+"-moved","desktop résumé.txt");
+  assert.deepEqual(await api("/api/fs/write","PUT",{path:osPath,content:"sample"}),[200,{ok:true,data:true}]);
+  assert.deepEqual(await api("/api/fs/read?path="+encodeURIComponent(osPath)),[200,{ok:true,data:{content:"sample",path:osPath}}]);
+  const [issued,ticket]=await api("/api/fs/download/token","POST",{path:osPath});
+  assert.equal(issued,200);
+  const downloadUrl=base+"/api/fs/raw?download=true&path="+encodeURIComponent(osPath)+"&dl_token="+encodeURIComponent(ticket.data.token);
+  const transfer=await fetch(downloadUrl,{headers:{Range:"bytes=1-3"}});
+  assert.equal(transfer.status,206);assert.equal(await transfer.text(),"amp");
+  assert.equal(transfer.headers.get("content-disposition"),"attachment; filename*=UTF-8''desktop%20r%C3%A9sum%C3%A9.txt");
+  assert.equal(transfer.headers.get("cache-control"),"no-store");
+  assert.equal((await fetch(downloadUrl)).status,401);
+  console.log("PASS port",port,"OS editor read/write and single-use Unicode download with byte ranges");
   const absent=mkdtempSync(join(tmpdir(),"unmounted-"));
   assert.equal((await api('/api/projects','POST',{path:absent,name:"unmounted"}))[0],201);
   renameSync(absent,absent+'-hidden');
