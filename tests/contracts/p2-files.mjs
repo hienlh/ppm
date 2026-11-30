@@ -89,10 +89,12 @@ for (const [port,home,dbFile,sql] of [
   assert(!filtered.some(e=>['drop','nested'].includes(e.name)));
   assert.deepEqual(await api(projectSettings,'PATCH',{files:{useIgnoreFiles:false}}),[200,{ok:true,data:{files:{filesExclude:['**/nested'],useIgnoreFiles:false}}}]);
   console.log("PASS port",port,"global and project filters persist, merge, and affect the index");
+  const beforeInvalid=(await api(settings))[1].data;
   const invalid=await api(settings,'PATCH',{filesExclude:['**/partial'],useIgnoreFiles:'no'});
-  const afterInvalid=(await api(settings))[1].data.filesExclude;
+  const afterInvalid=(await api(settings))[1].data;
   assert.deepEqual(invalid,[400,{ok:false,error:'useIgnoreFiles must be a boolean'}]);
-  console.log('Mixed invalid filter PATCH:',port,'status',invalid[0],'persisted filesExclude',JSON.stringify(afterInvalid));
+  assert.deepEqual(afterInvalid,port===8293?{...beforeInvalid,filesExclude:['**/partial']}:beforeInvalid);
+  console.log('PASS port',port,'invalid filter PATCH returns 400 with documented persisted state');
   const clients=await Promise.all([1,2].map(()=>new Promise((resolve,reject)=>{
     const socket=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
     const timeout=setTimeout(()=>reject(new Error("watch handshake timed out")),5000);
