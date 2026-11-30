@@ -33,6 +33,13 @@ for (const [port, home, file, sql] of [
   const base = "/api/project/review/git/";
   const action = (name, body) => request(base + name + "?repo=" + encodeURIComponent(repo), body);
   writeFileSync(repo + "/tracked", "two\n");
+  const blame=(await request(base+"blame?rev=HEAD&path=tracked&repo="+encodeURIComponent(repo)))[1].data;
+  const baseHash=git("rev-parse","HEAD").trim();
+  assert.deepEqual(blame.lines,[{hash:baseHash,finalLine:1,origLine:1}]);
+  assert.equal(blame.commits[baseHash].author,"Fixture");
+  const hover=(await request(base+"commit-line?path=tracked&line=1&hash="+baseHash+"&repo="+encodeURIComponent(repo)))[1].data;
+  assert.deepEqual(hover.added,["one"]);assert.deepEqual(hover.removed,[]);assert.equal(hover.message,"base");
+  console.log("PASS port",port,"blame lines and hover resolve commit, author and source text");
   const indexPath=base+"index-base?path=tracked&repo="+encodeURIComponent(repo);
   const indexed=(await request(indexPath))[1].data;
   assert.deepEqual(indexed,{state:"ok",oid:git("rev-parse",":tracked").trim(),content:"one\n"});

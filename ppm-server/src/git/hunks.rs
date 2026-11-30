@@ -107,7 +107,7 @@ impl Hunk {
         json!({"oldStart":self.old,"oldLines":self.old_count,"newStart":self.new,"newLines":self.new_count,"heading":String::from_utf8_lossy(&self.heading),"lines":lines,"id":self.id()})
     }
 }
-fn check_path(file: &str) -> Result<(), Failure> {
+pub(super) fn check_path(file: &str) -> Result<(), Failure> {
     if file.is_empty() || file.starts_with(['-', '/']) || file.bytes().any(|b| b.is_ascii_control())
     {
         return Err(fail(format!("Invalid file path: \"{file}\"")));

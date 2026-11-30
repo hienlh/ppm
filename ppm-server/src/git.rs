@@ -1,3 +1,4 @@
+mod blame;
 mod blob;
 mod branch;
 mod draft;
@@ -20,6 +21,8 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/blame", get(blame::blame))
+        .route("/api/project/{name}/git/commit-line", get(blame::detail))
         .route("/api/project/{name}/git/hunks", get(hunks::list))
         .route("/api/project/{name}/git/stage-hunks", post(hunks::apply))
         .route("/api/project/{name}/git/unstage-hunks", post(hunks::apply))

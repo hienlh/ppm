@@ -4,7 +4,7 @@ use std::{path::Path as Directory, process::Stdio};
 use tokio::io::AsyncReadExt;
 const MAX: usize = 5 * 1024 * 1024;
 
-fn safe_rev(rev: &str) -> Result<&str, Failure> {
+pub(super) fn safe_rev(rev: &str) -> Result<&str, Failure> {
     if rev.starts_with('-')
         || rev.contains("..")
         || rev
