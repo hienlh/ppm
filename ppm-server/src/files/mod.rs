@@ -1,3 +1,4 @@
+mod index;
 mod project;
 mod resolve;
 mod upload;
@@ -31,6 +32,7 @@ pub fn routes() -> Router<Server> {
                 20 * 50 * 1024 * 1024 + 1024 * 1024,
             )),
         )
+        .route("/api/project/{name}/files/index", get(index::list))
         .route("/api/project/{name}/files/raw", get(raw))
         .route("/api/project/{name}/files/resolve", get(resolve::by_name))
         .route("/api/project/{name}/files/read", get(read))
@@ -120,7 +122,11 @@ async fn rename(State(s): State<Server>, Path(name): Path<String>, Json(v): Json
     })
     .await
 }
-fn project_filters(db: &Connection, root: &Project) -> Result<(Vec<String>, bool), Failure> {
+fn project_filters(
+    db: &Connection,
+    root: &Project,
+    search: bool,
+) -> Result<(Vec<String>, bool), Failure> {
     let stored: Option<String> = db.query_row(
         "SELECT filters FROM projects WHERE path=?1",
         [root.path.to_string_lossy().as_ref()],
@@ -150,6 +156,29 @@ fn project_filters(db: &Connection, root: &Project) -> Result<(Vec<String>, bool
                 .map(String::from),
         );
     }
+    if search {
+        excluded.extend(
+            [
+                "node_modules",
+                "dist",
+                "build",
+                ".next",
+                "target",
+                ".venv",
+                ".cache",
+            ]
+            .map(|name| format!("**/{name}")),
+        );
+        for v in [setting("files.searchExclude")?, per["searchExclude"].clone()] {
+            excluded.extend(
+                v.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(String::from),
+            );
+        }
+    }
     Ok((
         excluded,
         per["useIgnoreFiles"]
@@ -172,7 +201,7 @@ fn entries(root: &Project, db: &Connection, path: &str) -> Result<Value, Failure
             e
         }
     })?;
-    let (patterns, use_ignore) = project_filters(db, root)?;
+    let (patterns, use_ignore) = project_filters(db, root, false)?;
     let exclude: Vec<_> = patterns
         .iter()
         .map(|p| ppm_walk::glob_to_regex(p))

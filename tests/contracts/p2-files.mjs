@@ -5,6 +5,7 @@ import { mkdtempSync, writeFileSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+let referenceIndex;
 for (const [port,home,dbFile,sql] of [
   [8293,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
   [8291,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
@@ -51,6 +52,16 @@ for (const [port,home,dbFile,sql] of [
   assert.deepEqual([missing,err],[404,{ok:false,error:'File not found: missing'}]);
   assert.equal((await api(f+'read?path=.git/config'))[0],403);
   console.log('PASS port',port,'nested create, Unicode edit, rename, ignored listing, binary read, byte range, missing and denied paths');
+  const indexResponse=await fetch(base+f+'index',{headers:{...headers,'Accept-Encoding':'identity'}});
+  assert.equal(indexResponse.status,200);
+  const indexBytes=await indexResponse.text();
+  const entries=JSON.parse(indexBytes).data;
+  assert(entries.some(e=>e.path==='nested/blob.bin' && e.isIgnored));
+  assert(entries.some(e=>e.path==='drop/résumé.txt'));
+  if(port===8293)referenceIndex=indexBytes;
+  else assert.equal(indexBytes,referenceIndex);
+  await expect('index?max=1','GET',undefined,200,{tooLarge:true,count:entries.length});
+  console.log('PASS port',port,'file index, Unicode, ignored flag and remote threshold');
   renameSync(root,root+'-moved');
   assert.deepEqual(await api(f+'read?path=missing'),[404,{ok:false,error:'File not found: missing'}]);
   assert.deepEqual(await api('/api/project/demo/git/repos'),[200,{ok:true,data:{root,rootIsRepo:false,repos:[]}}]);

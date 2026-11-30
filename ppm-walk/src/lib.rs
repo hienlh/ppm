@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-const MAX_INDEX_ENTRIES: usize = 300_000;
+pub const MAX_INDEX_ENTRIES: usize = 300_000;
 const REMOTE_FILE_SEARCH_FROM_ENTRIES: usize = 50_000;
 const INDEX_SAMPLE_ENTRIES: usize = 20_000;
 
@@ -61,6 +61,18 @@ pub fn walk(
     gi: Option<&Gitignore>,
     cap: usize,
 ) -> (Vec<Entry>, bool) {
+    walk_with(root, exclude, gi, cap, |p| fs::read_dir(p), |_| true)
+}
+
+/// A server can open each directory relative to its project descriptor.
+pub fn walk_with(
+    root: &Path,
+    exclude: &[Regex],
+    gi: Option<&Gitignore>,
+    cap: usize,
+    read_dir: impl Fn(&Path) -> std::io::Result<fs::ReadDir>,
+    visible: impl Fn(&Path) -> bool,
+) -> (Vec<Entry>, bool) {
     let mut results: Vec<(Entry, Vec<u32>)> = Vec::new();
     let mut queue: Vec<(std::path::PathBuf, String, Vec<u32>)> =
         vec![(root.to_path_buf(), String::new(), vec![])];
@@ -69,7 +81,7 @@ pub fn walk(
     'walk: while head < queue.len() {
         let (dir_path, rel_dir, order) = std::mem::take(&mut queue[head]);
         head += 1;
-        let Ok(rd) = fs::read_dir(&dir_path) else {
+        let Ok(rd) = read_dir(&dir_path) else {
             continue;
         };
         let mut index: u32 = 0;
@@ -80,6 +92,10 @@ pub fn walk(
                 break 'walk;
             }
             let name = de.file_name().to_string_lossy().into_owned();
+            let child = dir_path.join(de.file_name());
+            if !visible(&child) {
+                continue;
+            }
             let normalized_name = name.replace('\\', "/");
             let rel = if rel_dir.is_empty() {
                 normalized_name.clone()
@@ -98,7 +114,7 @@ pub fn walk(
             let mut child_order = order.clone();
             child_order.push(my_index);
             if is_dir {
-                queue.push((de.path(), rel.clone(), child_order.clone()));
+                queue.push((child, rel.clone(), child_order.clone()));
                 results.push((
                     Entry {
                         path: rel,
@@ -196,6 +212,10 @@ pub fn build(root: &Path, req: &serde_json::Value) -> Build {
         None
     };
     let (entries, truncated) = walk(root, &exclude, gi.as_ref(), MAX_INDEX_ENTRIES);
+    pack(&entries, truncated)
+}
+
+pub fn pack(entries: &[Entry], truncated: bool) -> Build {
     let large = entries.len() >= REMOTE_FILE_SEARCH_FROM_ENTRIES;
     let (json, compact_bytes) = if large {
         let c = compact(&entries);
