@@ -1,3 +1,4 @@
+mod recovery;
 mod definitions;
 pub mod slash;
 pub mod drafts;

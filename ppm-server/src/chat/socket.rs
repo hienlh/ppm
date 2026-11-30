@@ -156,7 +156,7 @@ impl Turn {
         };
         let id=self.id.clone();
         let project=self.project.clone();
-        let provider=api::db(self.server.clone(),move|db|{
+        let (provider,recovery_on)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT project FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
@@ -164,10 +164,36 @@ impl Turn {
             db.execute("DELETE FROM chat_turn_stops WHERE id=?",[id])?;
             let raw:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
-            Ok(ai["providers"]["claude"].clone())
+            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false))
         }).await.map_err(|e|io::Error::other(e.1))?;
         self.state.lock().unwrap()["turnStop"]=Value::Null;
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
+        let mut user_content=msg["content"].clone();
+        if self.started && super::history::transcript_path(&self.cwd.to_string_lossy(),&self.id)
+            .is_ok_and(|p|p.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound)) {
+            let id=self.id.clone();
+            let handoff=api::db(self.server.clone(),move|db|{
+                let tx=db.transaction()?;
+                let copy=super::recovery::handoff(&tx,&id)?;
+                tx.execute("DELETE FROM claude_started_sessions WHERE id=?",[id])?;
+                tx.commit()?;Ok(copy)
+            }).await.map_err(|e|io::Error::other(e.1))?;
+            self.started=false;
+            if let Some((text,event))=handoff.filter(|_|recovery_on){
+                user_content=json!(format!("<ppm-shared-context>\n{text}\n</ppm-shared-context>\n\n{}",msg["content"].as_str().unwrap_or("")));
+                self.emit(event);
+            }else{
+                let message=if recovery_on {"Claude Code no longer has this chat's history, and PPM kept no copy.\nYour next message starts a new session."}
+                    else{"Claude Code no longer has this chat's history.\nYour next message starts a new session. Recovery is off in Settings → AI Provider."};
+                let stop=json!({"message":message,"subtype":"error_session_missing","at":jiff::Timestamp::now().as_millisecond()});
+                let id=self.id.clone();let saved=stop.to_string();
+                api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_turn_stops VALUES (?,?)",[id,saved])?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
+                self.state.lock().unwrap()["turnStop"]=stop.clone();
+                self.emit(json!({"type":"error","message":message}));
+                self.emit(json!({"type":"turn_stop","stop":stop}));
+                self.emit(json!({"type":"done","sessionId":self.id,"resultSubtype":"error_session_missing"}));return Ok(());
+            }
+        }
         let mut args = vec![
             "--include-partial-messages",
             if self.started {
@@ -189,9 +215,10 @@ impl Turn {
             conn.initialize_with(json!({"subtype":"initialize","hooks":{"PreToolUse":[{"matcher":"Bash|Write|Edit|MultiEdit|NotebookEdit","hookCallbackIds":["approve-write"]}]}})).await?;
         }
         let turn = uuid::Uuid::new_v4().to_string();
-        conn.send(&json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":msg["content"]}})).await?;
+        conn.send(&json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}})).await?;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
+        let mut answer=String::new();let mut tools=Vec::new();
         let mut pending = HashMap::new();
 
         loop {
@@ -223,7 +250,8 @@ impl Turn {
                         }).await.map_err(|e|io::Error::other(e.1))?;
                         self.started=true;
                     }
-                    Some("stream_event") if f["event"]["delta"]["type"]=="text_delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":f["event"]["delta"]["text"]}));}
+                    Some("stream_event") if f["event"]["delta"]["type"]=="text_delta"=>{if let Some(delta)=f["event"]["delta"]["text"].as_str(){answer.push_str(delta);}
+                        self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":f["event"]["delta"]["text"]}));}
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
                         if f["request"]["subtype"]=="can_use_tool"{
@@ -236,10 +264,12 @@ impl Turn {
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
                     Some("assistant"|"user")=>for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
-                        Some("tool_use")=>self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]})),
+                        Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
                         Some("tool_result")=>self.emit(json!({"type":"tool_result","output":block["content"],"toolUseId":block["tool_use_id"]})),_=>{}
                     }},
                     Some("result")=>{
+                        let id=self.id.clone();let user=msg["content"].as_str().unwrap_or("").to_owned();
+                        api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
                         self.server.usage.add_cost(f["total_cost_usd"].as_f64());
                         if f["subtype"]!="success"{
                             let subtype=f["subtype"].as_str().unwrap_or("error_during_execution");
