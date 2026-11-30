@@ -502,6 +502,7 @@ JSON responses are wrapped: `{ "ok": true, "data": … }` or `{ "ok": false, "er
 - `POST   /api/project/:projectName/chat/sessions/:id/stop-children`
 - `POST   /api/project/:projectName/chat/sessions/:id/messages`
 - `POST   /api/project/:projectName/chat/sessions/:id/cancel`
+- `POST   /api/project/:projectName/chat/sessions/:id/permission-mode`
 
 ## /api/project/:projectName/chat/prepare
 
@@ -957,4 +958,4 @@ Authenticate with `?token=<token>` (see Authentication).
 - `/ws/android`
 - `/ws/project/<project>/<type>/<id>` — `<type>`: `terminal`, `chat`, `group`, `lsp` (for `chat`, `<id>` is the session id)
 
-<!-- Generated from src/server/routes/ for PPM v0.26.49 -->
+<!-- Generated from src/server/routes/ for PPM v0.26.50 -->

@@ -303,6 +303,16 @@ Delete a project's chats older than N days; pinned, manager, branched and runnin
 - `-p, --project <name>` — Project name or path (default: the current folder's project)
 - `--provider <id>` — Only this provider's chats (default: claude)
 
+### `ppm chat mode`
+
+Switch a chat's permission mode (plan, default, acceptEdits, bypassPermissions); more rights wait for the user's approval on a card
+
+**Options:**
+- `-p, --project <name>` — The chat's project (default: the one PPM recorded for it)
+- `--reason <text>` — Why, shown on the card when the chat gets more rights
+
+**Usage:** `ppm chat mode [options] <session-id> <mode>`
+
 ### `ppm chat changes`
 
 Review the files a chat changed, as its Review tab does
@@ -1817,7 +1827,7 @@ Clone a git repository into <dir>/<name> and register it as a project
 
 ### `ppm projects settings`
 
-Per-project settings (file filters)
+Per-project settings (file filters, the mode new chats start in)
 
 **Usage:** `ppm projects settings [options] [command]`
 
@@ -1832,7 +1842,7 @@ Print a project's settings as JSON
 
 #### `ppm projects settings set`
 
-Set one setting by its dotted key (e.g. files.useIgnoreFiles false, files.filesExclude '["dist"]')
+Set one setting by its dotted key (e.g. files.useIgnoreFiles false, files.filesExclude '["dist"]', defaultPermissionMode plan)
 
 **Usage:** `ppm projects settings set [options] <name> <key> <value>`
 
