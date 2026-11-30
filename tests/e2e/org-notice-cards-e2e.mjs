@@ -154,6 +154,8 @@ try {
   const toggle = approval.getByRole("switch");
   assert.equal(await toggle.getAttribute("aria-checked"), "true", "on by default");
   await approval.scrollIntoViewIfNeeded();
+  const deskEdit = page.getByRole("button", { name: "Edit template" });
+  assert.equal(Math.round((await deskEdit.boundingBox()).height), 28, "Edit template is a 28px text button on a desktop");
   await page.screenshot({ path: join(shotsDir, "desktop-1440-settings-rules-approval.png") });
   ok("Settings → PPM Assistant → Manager chats has the switch, on by default");
 
@@ -207,6 +209,9 @@ try {
   await page.setViewportSize({ width: 1440, height: 900 });
   const waiting = body.locator("[data-assistant-card=\"rules_change\"]", { hasText: "Never push to main" }).last();
   await waiting.waitFor({ timeout: 30000 });
+  const added = waiting.locator('[data-diff-op="add"]').first();
+  assert.equal(await added.locator("span[aria-hidden]").innerText(), "+", "the mark sits in its own gutter");
+  assert.match(await added.innerText(), /- Never push to main\./, "the rule's own dash stays part of its text");
   await cardShot(page, waiting, "desktop-1440-rule-change-waiting");
   ok("desktop: the Team changed note and the waiting rule change show in the Assistant's stream");
 
@@ -229,6 +234,10 @@ try {
   await mob.goto(`${web}/?openSettings=assistant:managers`);
   const mapproval = mob.locator('[data-testid="assistant-rules-approval"]');
   await mapproval.waitFor({ timeout: 30000 });
+  for (const name of ["Edit template", "Edit the alpha rules"]) {
+    const btn = mob.getByRole("button", { name, exact: true });
+    assert.equal(Math.round((await btn.boundingBox()).height), 26, `${name} is a 26px text button on a phone`);
+  }
   await mapproval.scrollIntoViewIfNeeded();
   await mob.screenshot({ path: join(shotsDir, "phone-390-settings-rules-approval.png") });
   ok("phone: the note, the waiting change and the Settings switch");

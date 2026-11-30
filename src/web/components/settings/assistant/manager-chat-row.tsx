@@ -8,6 +8,7 @@
 import { useRef } from "react";
 import { MoreHorizontal, Plus } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
+import { TEXT_BUTTON } from "@/lib/control-size";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
@@ -49,9 +50,9 @@ export function ManagerChatRow({ row, busy, actions }: { row: ManagerTableRow; b
       <div className={`flex items-center justify-between gap-3 px-3.5 py-2.5 ${MANAGER_GRID}`} data-manager-row={row.projectName}>
         {project}
         <span className="hidden text-sm text-text-subtle @[680px]:col-span-3 @[680px]:block">No manager chat</span>
-        <Button variant="outline" size="sm" className="min-h-11 shrink-0 gap-1 @[680px]:col-span-3 @[680px]:justify-self-end md:min-h-8"
+        <Button variant="outline" size="sm" className={`${TEXT_BUTTON} shrink-0 @[680px]:col-span-3 @[680px]:justify-self-end`}
           onClick={() => actions.onAssign(row.projectName)} aria-label={`Assign or create a manager chat for ${row.projectName}`}>
-          <Plus className="size-4" />Assign / create
+          <Plus className="size-3.5" />Assign / create
         </Button>
       </div>
     );
@@ -83,7 +84,7 @@ export function ManagerChatRow({ row, busy, actions }: { row: ManagerTableRow; b
           <Cell label="Mode"><span className="text-sm text-text-secondary">{managerModeLabel(m.permissionMode)}</span></Cell>
           <Cell label="Rules">
             <span className="shrink-0 font-mono text-xs text-text-secondary">.ppm/manager.md</span>
-            <Button variant="outline" size="sm" className="min-h-11 shrink-0 md:min-h-7" disabled={!row.registered}
+            <Button variant="outline" size="sm" className={`${TEXT_BUTTON} shrink-0`} disabled={!row.registered}
               onClick={() => actions.onEditRules(m)} aria-label={`Edit the ${row.projectName} rules`}>Edit</Button>
             {m.rulesPending && <span className="shrink-0 rounded bg-warning/15 px-1.5 text-[11px] font-medium leading-5 text-warning" data-rules-pending="">Change waiting</span>}
           </Cell>

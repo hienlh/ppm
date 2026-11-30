@@ -8,6 +8,7 @@
 import { Check, Layers, MessageCircle, ScrollText, Settings, Undo2, Users } from "@/lib/icons";
 import { openManagerChat } from "../open-manager-chat";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { decideRulesChange } from "@/lib/assistant-cards-api";
 import { decideRulesLayer } from "@/components/org-rules/org-rules-api";
@@ -32,12 +33,21 @@ const openOrgRulesFor = (project: string) => {
   void import("@/components/org-rules/open-org-rules").then(({ openOrgRules }) => openOrgRules({ project })).catch(() => {});
 };
 
-const DIFF_CLASS = "max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-panel-2 px-3 py-2 font-mono text-xs";
+const DIFF_CLASS = "max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-panel-2 py-1 font-mono text-xs";
 
+/**
+ * One line of a change, as a review shows it: a tinted row with the mark in its own coloured gutter
+ * and the rule's text in the ordinary colour, so a rule that starts with "- " never reads as removed.
+ */
 function ChangeLine({ change }: { change: Change }) {
-  return change.op === "remove"
-    ? <span className="block text-error" data-diff-op="remove">- {change.line}</span>
-    : <span className="block text-success" data-diff-op="add">+ {change.line}</span>;
+  const removed = change.op === "remove";
+  return (
+    <span className={cn("flex gap-2 px-3", removed ? "bg-error/10" : "bg-success/10")} data-diff-op={change.op}>
+      <span aria-hidden className={cn("w-3 shrink-0 select-none text-center font-semibold", removed ? "text-error" : "text-success")}>{removed ? "−" : "+"}</span>
+      <span className="sr-only">{removed ? "Removed: " : "Added: "}</span>
+      <span className={cn("min-w-0 text-text-primary", removed && "line-through decoration-error/60")}>{change.line}</span>
+    </span>
+  );
 }
 
 function Lines({ changes }: { changes: Change[] }) {

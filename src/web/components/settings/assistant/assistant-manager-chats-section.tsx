@@ -9,6 +9,7 @@ import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Loader2, Pencil, Users } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
+import { TEXT_BUTTON } from "@/lib/control-size";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { refreshManagerChats, useManagerChats } from "@/hooks/use-manager-chats";
@@ -134,7 +135,7 @@ export function AssistantManagerChatsSection() {
           label="Template for new manager rules"
           note="Copied into .ppm/manager.md when a project gets a manager chat. The manager may propose changes to its rules; the switch below decides whether they wait for you."
         >
-          <Button variant="outline" size="sm" className="min-h-11 gap-1 md:min-h-8" disabled={!defaults} onClick={() => setEditingTemplate(true)}>
+          <Button variant="outline" size="sm" className={TEXT_BUTTON} disabled={!defaults} onClick={() => setEditingTemplate(true)}>
             <Pencil className="size-3.5" />Edit template
           </Button>
         </SettingLine>
