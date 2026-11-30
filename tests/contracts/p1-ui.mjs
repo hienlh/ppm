@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE);
 const browser = await chromium.launch({executablePath:process.env.CHROME,headless:true,args:["--no-sandbox","--disable-dev-shm-usage"]});
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 const ownership=JSON.parse(readFileSync(process.env.PPM_BOOTSTRAP_ROUTES || new URL("../../ppm-server/src/bootstrap/routes.json",import.meta.url)));
 const phase=Number(process.env.PPM_RS_PHASE||1);
 const preLogin401=new Set();
 const firstLoad401=new Set(["/api/auth/check","/api/settings/theme","/api/settings/themes","/api/settings/ui-prefs"]);
 let enteringPassword=false;
 const errors=[];
+const absentProjects=new Set();
+const absentReads=new Set();
 const socketErrors=new Set();
 const socketPhases=new Map([
  ["/ws/project/{name}/terminal/{id}",3],
@@ -30,6 +32,11 @@ try{
      if(socketPhases.get(route)>phase)return;
    }
    const status=m.text().match(/status of (\d+)/)?.[1]||"console error";
+   const fileRoute=new URL(m.location().url||"http://localhost").pathname.match(/^\/api\/project\/([^/]+)\/files\/read$/);
+   if(status==="404" && fileRoute && absentProjects.has(decodeURIComponent(fileRoute[1]))){
+     absentReads.add(decodeURIComponent(fileRoute[1]));
+     return;
+   }
    if(!enteringPassword && status==="401" && firstLoad401.has(path))preLogin401.add(path);
    else errors.push([path,status]);});
  page.on("pageerror",()=>errors.push(["page","exception"]));
@@ -37,6 +44,14 @@ try{
  const base="http://127.0.0.1:8291";
  await page.goto(base);
  const token=execFileSync("ppm-server",["token"],{encoding:"utf8"}).trim();
+ const registry=await fetch(base+"/api/projects",{headers:{Authorization:"Bearer "+token}});
+ assert.equal(registry.status,200);
+ for(const project of (await registry.json()).data){
+   try {statSync(project.path);} catch(error){
+     if(error.code!=="ENOENT")throw error;
+     absentProjects.add(project.name);
+   }
+ }
  await page.locator('input[type=password]').fill(token);
  enteringPassword=true;
  await page.getByRole("button",{name:"Unlock",exact:true}).click();
@@ -57,6 +72,7 @@ try{
 } finally{
  await browser.close();
  console.log("Pre-login 401:",[...preLogin401].sort().join(", "));
+ console.log("Projects absent from fixture with files/read 404:",[...absentReads].sort().join(", ")||"none");
  console.log("Remaining HTTP 5xx:",[...failures].join(", ")||"none");
  console.log("Failed WebSocket upgrades:",[...socketErrors].join(", "));
  console.log("Console errors:",JSON.stringify([...new Set(errors.map(e=>e.join(" ")))]));
