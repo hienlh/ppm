@@ -116,7 +116,8 @@ export function startFakeAnthropicApi(opts: { firstToken: string; slowChunkDelay
         prompts.push(lastUserMessageText(body));
         note(200);
         const slow = /\bslow\b/i.test(prompt);
-        const reply = slow
+        const route = process.env.PPM_CONTRACT === "p8-group" && lastUserMessageText(body).includes("You route a group chat");
+        const reply = route ? (lastUserMessageText(body).includes("reply to the USER") ? "Reader" : "NONE") : slow
           ? "Working through it slowly, step one, step two, step three, step four, step five, step six, step seven, step eight, done."
           : `Reply to: ${prompt.slice(0, 60)}`;
         if (body?.stream === false || !body?.stream) {

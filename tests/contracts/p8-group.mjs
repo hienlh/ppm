@@ -122,6 +122,19 @@ for (const [port,home,file,query] of [
             }
         }
         assert.deepEqual(replies.sort(),["Lead","Reader"]);
+        await call(path,"PATCH",{maxTurns:3});
+        ws.send(JSON.stringify({type:"message",content:"Please choose a speaker"}));
+        const routed=[];
+        for (;;) {
+            const frame=await receive();
+            assert.notEqual(frame.type,"error",JSON.stringify(frame));
+            if(frame.type==="group_message" && frame.message.fromMember!=="user") routed.push(frame.message.fromMember);
+            if(frame.type==="group_done") {
+                assert.equal(frame.reason,"no_more_mentions");
+                break;
+            }
+        }
+        assert.deepEqual(routed,["Reader"]);
         assert.deepEqual(await call(path+"/stop","POST"),[200,{ok:true,data:{status:"paused"}}]);
         assert.equal((await call(path))[1].data.status,"paused");
         const before=(await call(path+"/feed"))[1];

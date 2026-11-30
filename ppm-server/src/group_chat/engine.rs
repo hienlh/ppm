@@ -242,25 +242,132 @@ async fn turn(
             }
         }
     }
-    if speakers.is_empty() {
-        speakers.push(leader);
-    }
-    speakers.truncate(cap);
-    let turns = speakers.len();
-    let costs = futures_util::future::try_join_all(
-        speakers
-            .into_iter()
-            .map(|speaker| member_reply(s, id, cwd, speaker)),
-    )
-    .await?;
-    let reason = if turns == cap {
-        "cap_reached"
-    } else {
-        "no_more_mentions"
+    let mut turns = 0;
+    let mut cost = 0.;
+    let reason = loop {
+        if turns >= cap {
+            break "cap_reached";
+        }
+        if speakers.is_empty() {
+            let selected = route(s, id, cwd, roster, turns == 0).await?;
+            speakers.extend(selected.into_iter().map(|i| &roster[i]));
+            if speakers.is_empty() {
+                if turns > 0 {
+                    break "no_more_mentions";
+                }
+                speakers.push(leader);
+            }
+        }
+        speakers.truncate(cap - turns);
+        turns += speakers.len();
+        let costs = futures_util::future::try_join_all(
+            speakers
+                .drain(..)
+                .map(|speaker| member_reply(s, id, cwd, speaker)),
+        )
+        .await?;
+        cost += costs.iter().sum::<f64>();
     };
-    Ok(
-        json!({"type":"group_done","reason":reason,"turns":turns,"costUsd":costs.iter().sum::<f64>()}),
-    )
+    Ok(json!({"type":"group_done","reason":reason,"turns":turns,"costUsd":cost}))
+}
+
+async fn route(
+    s: &Server,
+    id: &str,
+    cwd: &Path,
+    members: &[Value],
+    first: bool,
+) -> Result<Vec<usize>, api::Failure> {
+    let key = id.to_owned();
+    let recent = api::db(s.clone(), move |db| {
+        let mut recent = rows(
+            db,
+            &format!("{MESSAGE} WHERE group_id=? ORDER BY seq DESC LIMIT 8"),
+            [key],
+        )?;
+        recent.reverse();
+        Ok(recent)
+    })
+    .await?;
+    let roster = members
+        .iter()
+        .map(|m| {
+            format!(
+                "- {} ({}): {}",
+                m["name"].as_str().unwrap_or(""),
+                m["role"].as_str().unwrap_or(""),
+                m["persona"].as_str().unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    let history = recent
+        .iter()
+        .map(|m| {
+            format!(
+                "{} -> all: {}",
+                m["fromMember"].as_str().unwrap_or(""),
+                m["summary"].as_str().unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    let instruction = if first {
+        "This is a reply to the USER — you MUST pick at least one member."
+    } else {
+        "If no one has anything useful to add, output NONE to end the exchange."
+    };
+    let prompt=format!("You route a group chat: decide WHO should speak next. Output member names (or NONE).
+Members:
+{roster}
+RECENT MESSAGES:
+{history}
+Prefer continuity with the last speaker and the roles in the roster. Select independent responders together. Let the leader wrap up delegated work once. {instruction}");
+    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let options = json!({"model":"claude-haiku-4-5","system":"Choose the next speakers.","prompt":prompt,"timeoutMs":120000});
+    let answer =
+        crate::claude::extension_completion(cli.as_ref(), cwd, &CliLogin::default(), &options)
+            .await;
+    Ok(answer
+        .ok()
+        .and_then(|v| v["text"].as_str().map(|text| parse_names(text, members)))
+        .unwrap_or_default())
+}
+
+fn parse_names(text: &str, members: &[Value]) -> Vec<usize> {
+    let mut names: Vec<_> = members
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m["name"].as_str().filter(|n| !n.is_empty()).map(|n| (i, n)))
+        .collect();
+    names.sort_by_key(|(_, n)| std::cmp::Reverse(n.len()));
+    let mut claimed: Vec<(usize, usize, usize)> = Vec::new();
+    for (index, name) in names {
+        let Ok(re) = regex::Regex::new(&format!(
+            r"(?i)(?:^|[^\p{{L}}\p{{N}}_])({})(?:$|[^\p{{L}}\p{{N}}_])",
+            regex::escape(name)
+        )) else {
+            continue;
+        };
+        for capture in re.captures_iter(text) {
+            let span = capture.get(1).unwrap();
+            if !claimed
+                .iter()
+                .any(|&(start, end, _)| span.start() < end && start < span.end())
+            {
+                claimed.push((span.start(), span.end(), index));
+                break;
+            }
+        }
+    }
+    claimed.sort_by_key(|&(start, _, _)| start);
+    claimed.into_iter().map(|(_, _, i)| i).collect()
 }
 
 async fn member_reply(
