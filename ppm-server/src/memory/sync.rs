@@ -26,10 +26,13 @@ pub(super) async fn run(State(s): State<Server>) -> api::Reply {
         Ok(projects)
     })
     .await?;
-    let result = status::dispatch(&s, json!({"projects":projects})).await?;
-    for row in result.0["data"]["results"].as_array().into_iter().flatten() {
-        if row["written"].as_u64().unwrap_or(0) + row["archived"].as_u64().unwrap_or(0) > 0 {
-            let _=s.events.send(json!({"type":"memory:changed","projectPath":row["projectPath"],"scopes":["project"]}).to_string());
+    let mut result = status::dispatch(&s, json!({"projects":projects})).await?;
+    if let Some(events) = result.0["data"]
+        .as_object_mut()
+        .and_then(|v| v.remove("events"))
+    {
+        for event in events.as_array().into_iter().flatten() {
+            let _ = s.events.send(event.to_string());
         }
     }
     Ok(result)
@@ -292,6 +295,7 @@ pub(super) fn all(root: &Path, projects: &[Value]) -> Result<Value> {
         Err(e) => return Err(e.into()),
     };
     let mut results = Vec::new();
+    let mut events = Vec::new();
     for project in projects.iter().filter_map(Value::as_str) {
         let now = jiff::Timestamp::now().to_string();
         let key = status::project_key(project);
@@ -314,11 +318,18 @@ pub(super) fn all(root: &Path, projects: &[Value]) -> Result<Value> {
         file["projects"][&key]["providers"]["codex"] = pstatus.clone();
         written += w;
         archived += a;
+        let project_changes = written + archived;
+        let mut scopes = Vec::new();
+        if project_changes > 0 {
+            scopes.push("project");
+        }
         let global = results.is_empty();
         if global {
             let dir = root.join("global");
             let mut copies = Copies::new(&dir, "antigravity", &now);
-            let error = antigravity::import(&mut copies).err().map(|e| e.to_string());
+            let error = antigravity::import(&mut copies)
+                .err()
+                .map(|e| e.to_string());
             let (status, w, a) = copies.finish(error)?;
             file["global"]["providers"]["antigravity"] = status.clone();
             file["providers"]["antigravity"] = status;
@@ -334,9 +345,15 @@ pub(super) fn all(root: &Path, projects: &[Value]) -> Result<Value> {
         }
         file["providers"]["codex"] =
             status::merged(&pstatus, &file["global"]["providers"]["codex"]);
+        if written + archived > project_changes {
+            scopes.push("global");
+        }
+        if !scopes.is_empty() {
+            events.push(json!({"type":"memory:changed","projectPath":project,"scopes":scopes}));
+        }
         atomic(&path, &file.to_string())?;
         results.push(json!({"projectPath":project,"written":written,"archived":archived,"ran":{"project":true,"global":global}}));
     }
     index::reconcile(root)?;
-    Ok(json!({"results":results}))
+    Ok(json!({"results":results,"events":events}))
 }
