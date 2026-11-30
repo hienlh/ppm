@@ -35,34 +35,36 @@ pub async fn upgrade(
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
     let session = id.clone();
+    let project_name=project.clone();
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
         let path = api::project_path(db, &project)?;
-        let title = db
-            .query_row(
-                "SELECT title FROM chat_sessions WHERE project=? AND id=?",
-                rusqlite::params![project, session],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .ok_or(api::Failure(
-                StatusCode::NOT_FOUND,
-                "Session not found".into(),
-            ))?;
+        if uuid::Uuid::parse_str(&session).is_err(){
+            return Err(api::bad("Invalid session id"));
+        }
+        let row:Option<(String,String)>=db.query_row(
+            "SELECT project,title FROM chat_sessions WHERE id=?",[&session],
+            |r| Ok((r.get(0)?,r.get(1)?))
+        ).optional()?;
+        if row.as_ref().is_some_and(|(owner,_)|owner!=&project){
+            return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));
+        }
+        let title=row.map(|(_,t)|t);
         let started = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",[&session],|r| r.get::<_,bool>(0))?;
-        let stop:Option<String>=db.query_row("SELECT stop FROM chat_turn_stops WHERE id=?",[session],|r|r.get(0)).optional()?;
+        let stop:Option<String>=db.query_row("SELECT stop FROM chat_turn_stops WHERE id=?",[&session],|r|r.get(0)).optional()?;
         let stop:Option<Value>=stop.map(|v|serde_json::from_str(&v)).transpose()?;
-        Ok((path,title,started,stop))
+        let resume=started || super::history::transcript_path(&path,&session)?.symlink_metadata().is_ok_and(|m|m.is_file());
+        Ok((path,title,resume,stop))
     })
     .await;
     let (path,title,started,stop) = match info {
         Ok(x) => x,
         Err(e) => return e.into_response(),
     };
-    let handle=s.chats.0.lock().unwrap().entry(id.clone()).or_insert_with(||{
+    let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
         let h=Handle{commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":null,"boundPermissionMode":null})))};
-        tokio::spawn(run(s.clone(),started,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone())); h
+        tokio::spawn(run(s.clone(),project_name,started,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone())); h
     }).clone();
     ws.on_upgrade(move |socket| attach(socket, handle))
 }
@@ -87,6 +89,7 @@ async fn attach(mut ws: WebSocket, h: Handle) {
     }
 }
 struct Turn {
+    project:String,
     server: Server,
     id: String,
     cwd: PathBuf,
@@ -135,8 +138,12 @@ impl Turn {
             _ => "default",
         };
         let id=self.id.clone();
+        let project=self.project.clone();
         let provider=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
+            let owner:String=db.query_row("SELECT project FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
+            if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()))}
             db.execute("DELETE FROM chat_turn_stops WHERE id=?",[id])?;
             let raw:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
@@ -242,6 +249,7 @@ impl Turn {
 }
 async fn run(
     server:Server,
+    project:String,
     started:bool,
     id: String,
     cwd: PathBuf,
@@ -255,6 +263,7 @@ async fn run(
         events,
         state,
         server,
+        project,
         started,
         seen: Default::default(),
     };

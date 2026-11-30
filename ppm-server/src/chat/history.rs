@@ -16,10 +16,8 @@ use std::{
 pub fn routes() -> Router<Server> {
     Router::new().route("/api/project/{name}/chat/sessions/{id}/messages", get(read))
 }
-fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
-    if uuid::Uuid::parse_str(id).is_err() {
-        return Ok(Vec::new());
-    }
+pub(super) fn transcript_path(path:&str,id:&str)->Result<PathBuf,api::Failure>{
+    if uuid::Uuid::parse_str(id).is_err(){return Err(api::bad("Invalid session id"))}
     let base = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".claude")))
@@ -30,7 +28,13 @@ fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failu
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let path = base.join("projects").join(slug).join(format!("{id}.jsonl"));
+    Ok(base.join("projects").join(slug).join(format!("{id}.jsonl")))
+}
+fn transcript(s: &Server, path: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Ok(Vec::new());
+    }
+    let path=transcript_path(path,id)?;
     let file = match File::options()
         .read(true)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
