@@ -46,10 +46,12 @@ export function orgSessionToolDefinitions() {
       name: ORG_MEMBER_UPDATE_TOOL,
       title: "Change an agent in the team",
       description:
-        "Change an agent's title, icon, superior or department. It always asks the user first, on a card that shows the "
-        + "change, whatever their settings say. You may change agents that report to you (directly or through others), and "
-        + "your own title and icon; the PPM Assistant may change any agent. A superior must be an agent of the same "
-        + "project, its manager chat or the PPM Assistant, and never a chain that loops. Give only the fields to change.",
+        "Change an agent's title, icon, superior or department, or archive it (`archive: true`, alone). The change applies "
+        + "at once, without asking; the user is told afterwards on a card that names your chat and shows each field as it "
+        + "was and as it is, and they can change it back on the chart. You may change agents that report to you (directly "
+        + "or through others), and your own title and icon; the PPM Assistant may change any agent. An agent cannot move or "
+        + "archive itself. A superior must be an agent of the same project, its manager chat or the PPM Assistant, and "
+        + "never a chain that loops. Give only the fields to change.",
       inputSchema: {
         type: "object",
         properties: {
@@ -63,6 +65,10 @@ export function orgSessionToolDefinitions() {
           department: {
             type: ["string", "null"],
             description: "The name of one of the project's departments; null to take the agent out of its department.",
+          },
+          archive: {
+            type: "boolean", enum: [true],
+            description: "true to archive the agent: off the active team, its chat kept, those under it moved up to its superior. Give no other field with it.",
           },
         },
         required: ["session"],

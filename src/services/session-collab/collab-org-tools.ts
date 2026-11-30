@@ -5,20 +5,19 @@
  * - `org_rules_propose` never waits on the user: the change is in force at once and the user is told
  *   on a card; only new lines that order an action, in a layer other chats read, are held for the
  *   user (`org-rules-propose.ts`), and the call answers which.
- * - `org_member_update` always waits on a card in the asking chat, whatever Settings say, then
- *   applies exactly what the card showed — unless the agent changed while the card waited.
+ * - `org_member_update` never waits on the user either: the change (a title, an icon, a superior, a
+ *   department, or archiving the agent) applies at once and the user is told after on a note card
+ *   in PPM and on Telegram that names the chat that made it (`org-change-events.ts`).
  */
 import { textResult, type Json } from "../mcp-http-endpoint.ts";
 import { createLogger } from "../logger.ts";
-import { UNATTENDED_TURN_REFUSAL } from "../chat-control/chat-control.ts";
 import { ORG_OFF_MESSAGE } from "../../shared/org-tools.ts";
 import { ORG_DEFAULT_ICON } from "../../shared/org.ts";
 import { OrgError } from "../org/org-checks.ts";
 import type { UpdateMemberInput } from "../org/org.service.ts";
-import { updateMemberSummary, type MemberChange } from "../org/org-agent-cards.ts";
+import { orgChangeEvents, type OrgFieldChange } from "../org/org-change-events.ts";
 import { ProposeRefusal, type ProposeOutcome } from "../org-rules/org-rules-propose.ts";
 import type { CollabCaller, CollabEnv } from "./collab-context.ts";
-import type { CollabApprovalOutcome } from "./collab-approval-broker.ts";
 import type { OrgMemberFacts } from "./collab-org-hooks.ts";
 
 const log = createLogger("org");
@@ -60,10 +59,6 @@ export async function orgRulesProposeTool(env: CollabEnv, caller: CollabCaller, 
   }
 }
 
-function notAllowed(outcome: Exclude<CollabApprovalOutcome, { allowed: true }>): Json {
-  return json({ done: false, outcome: outcome.reason, note: `${outcome.message} The agent was not changed.` }, true);
-}
-
 /** Who a chat is, in words a card can show. */
 function nameOf(env: CollabEnv, sessionId: string | null, managerId: string | null): string {
   if (!sessionId) return managerId ? "The project's manager chat" : "PPM Assistant";
@@ -86,26 +81,50 @@ function departmentArg(env: CollabEnv, member: OrgMemberFacts, asked: unknown): 
     : `${member.projectName} has no departments yet; the user makes them.`;
 }
 
-/** Whether the agent is as it was when the card was built: two writes in one millisecond share a stamp, so the fields are compared too. */
-const sameMember = (a: OrgMemberFacts, b: OrgMemberFacts): boolean =>
-  a.updatedAt === b.updatedAt && a.title === b.title && a.icon === b.icon && a.superiorSessionId === b.superiorSessionId && a.departmentId === b.departmentId;
+/** The chat that made a change, in words for the note: its agent title, else its chat title. */
+function callerName(env: CollabEnv, caller: CollabCaller): string {
+  if (caller.kind === "assistant") return "PPM Assistant";
+  return env.org?.member(caller.sessionId)?.title ?? caller.title;
+}
 
-export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, args: Json, signal: AbortSignal): Promise<Json> {
+export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, args: Json): Promise<Json> {
   const org = env.org;
   if (!org || !org.enabled()) return fail(ORG_OFF_MESSAGE);
-  // Nobody can answer a card in a turn PPM started with nobody in it.
-  if (caller.unattended) return fail(UNATTENDED_TURN_REFUSAL);
   if (typeof args.session !== "string" || !args.session.trim()) return fail("`session` is required: the agent's session id.");
   const id = env.canonical(args.session.trim());
   const member = org.member(id);
   if (!member || member.archived) return fail("That chat is not an active agent of a team.");
   const memberId = env.canonical(member.sessionId);
+  if (args.archive !== undefined && args.archive !== true) return fail("`archive` takes only true: to archive the agent.");
+  const archive = args.archive === true;
   if (caller.kind === "session") {
     const self = memberId === caller.sessionId;
     if (!self && !org.oversees(caller.sessionId, memberId)) return fail("You may change only agents that report to you, directly or through others, and your own title and icon.");
-    if (self && (args.superior !== undefined || args.department !== undefined)) {
-      return fail("An agent cannot change its own place in the chart: ask the agent it reports to, or tell the user.");
+    if (self && (args.superior !== undefined || args.department !== undefined || archive)) {
+      return fail("An agent cannot change its own place in the chart or archive itself: ask the agent it reports to, or tell the user.");
     }
+  }
+  const managerId = (env.managers?.() ?? []).find((m) => m.projectName === member.projectName)?.sessionId ?? null;
+  const announce = (changes: OrgFieldChange[]) => orgChangeEvents.emit({
+    type: "agent_changed", projectName: member.projectName, projectKey: member.projectKey,
+    agentSessionId: memberId, agentProviderId: member.providerId, agentTitle: member.title, byChat: callerName(env, caller), changes,
+  });
+
+  if (archive) {
+    if (args.title !== undefined || args.icon !== undefined || args.superior !== undefined || args.department !== undefined) {
+      return fail("`archive` goes alone: archive the agent, or change its fields, in separate calls.");
+    }
+    try {
+      org.archiveMember(memberId);
+    } catch (e) {
+      return fail(e instanceof OrgError ? e.message : "The agent could not be archived.");
+    }
+    log.info(`chat ${caller.sessionId} archived agent ${memberId}`);
+    announce([{ label: "Status", from: "Active", to: "Archived" }]);
+    return json({
+      updated: true, agent: { session: memberId, title: member.title, changed: ["Archived"] },
+      note: "The agent is archived: off the active team, its chat kept. Those who reported to it now report to its superior. The user was told and can restore it on the chart.",
+    });
   }
 
   const input: UpdateMemberInput = {};
@@ -120,7 +139,7 @@ export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, 
     if (typeof dept === "string") return fail(dept);
     input.departmentId = dept.id;
   }
-  if (Object.keys(input).length === 0) return fail("Give at least one of title, icon, superior or department to change.");
+  if (Object.keys(input).length === 0) return fail("Give at least one of title, icon, superior or department to change, or archive: true.");
 
   let plan: ReturnType<typeof org.planMemberUpdate>;
   try {
@@ -128,9 +147,8 @@ export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, 
   } catch (e) {
     return fail(e instanceof OrgError ? e.message : "The agent could not be changed.");
   }
-  const managerId = (env.managers?.() ?? []).find((m) => m.projectName === member.projectName)?.sessionId ?? null;
   const deptName = (deptId: string | null) => (deptId ? org.departments(member.projectKey).find((d) => d.id === deptId)?.name ?? "a department" : "none");
-  const changes: MemberChange[] = [];
+  const changes: OrgFieldChange[] = [];
   const { patch } = plan;
   if (patch.title !== undefined && patch.title !== member.title) changes.push({ label: "Title", from: member.title, to: patch.title });
   if (patch.icon !== undefined && patch.icon !== member.icon) changes.push({ label: "Icon", from: member.icon || ORG_DEFAULT_ICON, to: patch.icon });
@@ -142,29 +160,16 @@ export async function orgMemberUpdateTool(env: CollabEnv, caller: CollabCaller, 
   }
   if (changes.length === 0) return json({ updated: false, note: "The agent already has exactly that; nothing to change." });
 
-  const outcome = await env.approve(caller.sessionId, {
-    kind: "org", action: "update_member",
-    summary: updateMemberSummary({
-      projectName: member.projectName, agent: member.title, changes,
-      askedBy: caller.kind === "assistant" ? "PPM Assistant" : caller.title,
-    }),
-  }, signal);
-  if (!outcome.allowed) return notAllowed(outcome);
-
-  // The card showed one state of the agent; a change made while it waited is not the one approved.
-  const now = org.member(memberId);
-  if (!now || now.archived || !sameMember(now, member)) {
-    return json({ done: false, outcome: "stale", note: "The agent changed (or went) while the card waited. Nothing was done; look at it again and ask again if it is still wanted." }, true);
-  }
   try {
     org.updateMember(memberId, input);
   } catch (e) {
     return fail(e instanceof OrgError ? e.message : "The agent could not be changed.");
   }
-  log.info(`chat ${caller.sessionId} changed agent ${memberId} (${changes.map((c) => c.label).join(", ")}) after the user allowed its card`);
+  log.info(`chat ${caller.sessionId} changed agent ${memberId} (${changes.map((c) => c.label).join(", ")})`);
+  announce(changes);
   return json({
     updated: true,
     agent: { session: memberId, title: patch.title ?? member.title, changed: changes.map((c) => c.label) },
-    note: "The user allowed it and the chart now shows the change.",
+    note: "The chart now shows the change. The user was told on a card and can change it back on the chart.",
   });
 }

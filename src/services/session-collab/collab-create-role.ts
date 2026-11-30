@@ -1,16 +1,16 @@
 import { cleanOrgLabel, isOrgIcon, ORG_DEFAULT_ICON, ORG_ICONS, ORG_TITLE_MAX } from "../../shared/org.ts";
 import { ORG_OFF_MESSAGE, ORG_ROLE_RULES_MAX_BYTES } from "../../shared/org-tools.ts";
-import type { SessionCollabOrgApproval } from "../../shared/session-collab.ts";
 import { OrgError } from "../org/org-checks.ts";
 import { projectKey as keyOfPath } from "../project-name-for-path.ts";
-import { createAgentSummary } from "../org/org-agent-cards.ts";
+import { orgChangeEvents, type OrgFieldChange } from "../org/org-change-events.ts";
 import type { CollabCaller, CollabEnv } from "./collab-context.ts";
 
 /**
  * `create_session`'s `role`: the new chat is an agent (a lasting role in the project's team), not a
- * one-off helper. Whatever Settings say about creating chats, the user is asked on a card that
- * states the whole role — title, department, whom it reports to and the rules it starts with — and
- * no "allow for this session" is offered: an agent is a standing change to the team.
+ * one-off helper. The user chose not to be asked: the agent and the rules it starts with are made
+ * at once, whatever Settings say about creating chats, and the user is told after on a note card
+ * (in PPM and on Telegram) that names the chat that did it and states the whole role — title,
+ * department, whom it reports to, what it runs on and its first rules (`announceAgentCreated`).
  *
  * The caller becomes the new agent's superior (an agent, or the project's manager; `orgService`
  * refuses any other chat). The PPM Assistant names the project and leaves the superior open, which
@@ -30,6 +30,10 @@ export interface RolePlan {
   createdBy: { kind: "session" | "assistant"; sessionId: string };
   /** Whom the chart will show it reporting to, in words. */
   reportsTo: string;
+  /** Who made it, as a rules history row names an AI: `manager`, `agent` or `assistant`. */
+  actor: string;
+  /** The creating chat, in words, for the note the user gets. */
+  byChat: string;
 }
 
 const ROLE_KEYS = new Set(["title", "icon", "department", "rules"]);
@@ -83,26 +87,15 @@ export function parseRole(env: CollabEnv, caller: CollabCaller, project: { name:
   const reportsTo = assistant
     ? (managerId ? "The project's manager chat" : "PPM Assistant")
     : managerId === caller.sessionId ? "The project's manager chat" : org.member(caller.sessionId)?.title ?? caller.title;
+  const actor = assistant ? "assistant" : managerId === caller.sessionId ? "manager" : "agent";
+  const byChat = assistant ? "PPM Assistant" : org.member(caller.sessionId)?.title ?? caller.title;
   return {
-    title, icon, departmentId, departmentName, rules, superiorSessionId, reportsTo,
+    title, icon, departmentId, departmentName, rules, superiorSessionId, reportsTo, actor, byChat,
     createdBy: { kind: assistant ? "assistant" : "session", sessionId: caller.sessionId },
   };
 }
 
-/** The card the user answers before the agent is created: the whole role and the task, in the asking chat. */
-export function roleCard(caller: CollabCaller, role: RolePlan, project: { name: string }, input: { providerId: string; permissionMode: string; task: string }): SessionCollabOrgApproval {
-  return {
-    kind: "org",
-    action: "create_agent",
-    summary: createAgentSummary({
-      projectName: project.name, title: role.title, icon: role.icon, department: role.departmentName, reportsTo: role.reportsTo,
-      askedBy: caller.kind === "assistant" ? "PPM Assistant" : caller.title, providerId: input.providerId,
-      permissionMode: input.permissionMode, task: input.task, rules: role.rules,
-    }),
-  };
-}
-
-/** Whether the role would still be accepted: the chart may have changed while the card waited. A message when not. */
+/** Whether the role would still be accepted, checked again right before the agent is made. A message when not. */
 export function roleStillFits(env: CollabEnv, project: { name: string }, role: RolePlan): string | null {
   const org = env.org;
   if (!org || !org.enabled()) return ORG_OFF_MESSAGE;
@@ -122,8 +115,7 @@ export interface BecameAgent {
 }
 
 /**
- * Makes the created chat an agent once the user allowed it, then gives it the rules the card
- * showed. A role the chart refuses now (the last place was taken meanwhile) leaves the chat as an
+ * Makes the created chat an agent, then gives it the rules it was asked to start with. A role the chart refuses now (the last place was taken meanwhile) leaves the chat as an
  * ordinary child and says so; rules that cannot be saved leave the agent without them and say so.
  * `rulesNow` is false for a chat whose id may still change (a new Codex chat is renamed during its
  * first turn), whose rules are saved by `saveRoleRules` once the id is settled.
@@ -143,13 +135,37 @@ export function becomeAgent(env: CollabEnv, plan: { role: RolePlan; project: { n
   return rulesNow ? saveRoleRules(env, role, childId) : { ok: true };
 }
 
-/** The rules the card showed, written as the agent's own layer as the user approved them. */
+/** The rules the agent starts with, written as its own layer by the AI that made it (the user is told on the note). */
 export function saveRoleRules(env: CollabEnv, role: RolePlan, childId: string): BecameAgent {
   if (!role.rules || !env.org) return { ok: true };
   try {
-    env.org.saveOwnRules(childId, role.rules);
+    env.org.saveOwnRules(childId, role.rules, role.actor);
     return { ok: true };
   } catch (e) {
     return { ok: true, problem: `the agent exists, but its rules were not saved: ${(e as Error).message} Tell the user; they can write them on the Rules screen.` };
   }
+}
+
+const PROVIDER_LABELS: Record<string, string> = { claude: "Claude", codex: "Codex" };
+const MODE_LABELS: Record<string, string> = {
+  plan: "Plan", default: "Ask", acceptEdits: "Accept edits", bypassPermissions: "Bypass permissions",
+};
+
+/** Tells the user, after the fact, that an AI made this agent: the note card in PPM and on Telegram. */
+export function announceAgentCreated(
+  role: RolePlan, project: { name: string; path: string }, agent: { sessionId: string; providerId: string; permissionMode: string },
+): void {
+  const changes: OrgFieldChange[] = [
+    { label: "Title", from: null, to: role.title },
+    { label: "Icon", from: null, to: role.icon },
+    ...(role.departmentName ? [{ label: "Department", from: null, to: role.departmentName }] : []),
+    { label: "Reports to", from: null, to: role.reportsTo },
+    { label: "Runs on", from: null, to: `${PROVIDER_LABELS[agent.providerId] ?? agent.providerId} · ${MODE_LABELS[agent.permissionMode] ?? agent.permissionMode}` },
+  ];
+  orgChangeEvents.emit({
+    type: "agent_created", projectName: project.name, projectKey: keyOfPath(project.path),
+    agentSessionId: agent.sessionId, agentProviderId: agent.providerId, agentTitle: role.title, byChat: role.byChat,
+    changes, rules: role.rules,
+    ...(agent.permissionMode === "bypassPermissions" ? { warning: "This agent runs every tool without asking." } : {}),
+  });
 }

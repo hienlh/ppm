@@ -5,7 +5,7 @@ import { textResult, type Json } from "../mcp-http-endpoint.ts";
 import { effectivePermissionMode, projectFor, sanitizeTitle, type CollabCaller, type CollabEnv } from "./collab-context.ts";
 import { deliverAndWait } from "./collab-deliver.ts";
 import { createManagerSessionTool } from "./collab-create-manager.ts";
-import { becomeAgent, parseRole, roleCard, roleStillFits, saveRoleRules, type BecameAgent, type RolePlan } from "./collab-create-role.ts";
+import { announceAgentCreated, becomeAgent, parseRole, roleStillFits, saveRoleRules, type BecameAgent, type RolePlan } from "./collab-create-role.ts";
 import { jsonResult, noteAiTextRead, statusOf } from "./collab-status.ts";
 import { collabTextTooLarge, MAX_COLLAB_TITLE_CHARS } from "./session-collab-tool.ts";
 
@@ -34,8 +34,8 @@ import { collabTextTooLarge, MAX_COLLAB_TITLE_CHARS } from "./session-collab-too
  * creator. It cannot call the session tools itself; its answer is what a wait hands back.
  *
  * With `role: { title, icon?, department?, rules? }` the chat becomes an agent of the project's team
- * (`collab-create-role.ts`). That always asks, whatever Settings say, on a card that states the whole
- * role and offers no "allow for this session".
+ * (`collab-create-role.ts`). That never asks, whatever Settings say: the agent is made at once and
+ * the user is told after, on a note card that states the whole role and names the chat that made it.
  */
 
 const isMode = (mode: string | null): mode is string =>
@@ -153,22 +153,23 @@ export async function createSessionTool(env: CollabEnv, caller: CollabCaller, ar
 async function createReserved(env: CollabEnv, caller: CollabCaller, plan: CreatePlan, releaseSlot: () => void, signal: AbortSignal): Promise<Json> {
   const { title, task, providerId, model, depth, permissionMode, project, design, role } = plan;
   const assistant = caller.kind === "assistant";
-  // An agent is a standing change to the team: asked whatever Settings say, and never for the whole session.
-  if (assistant || role || (env.settings().askBeforeCreate && !env.pairs.canCreateWithoutAsking(caller.sessionId))) {
-    const card: SessionCollabApprovalInput = role ? roleCard(caller, role, project, { providerId, permissionMode, task }) : {
+  // An agent is made without asking (the user chose to be told after instead): no card, whatever Settings say.
+  if (!role && (assistant || (env.settings().askBeforeCreate && !env.pairs.canCreateWithoutAsking(caller.sessionId)))) {
+    const card: SessionCollabApprovalInput = {
       kind: "create", title, providerId, model, task, depth,
       ...(assistant ? { askedBy: "assistant" as const, projectName: project.name, permissionMode, modeSource: "provider-default" as const } : {}),
       ...(design ? { design: { slug: design.slug, title: design.title }, ...(assistant ? {} : { permissionMode }) } : {}),
     };
     const answer = await env.approve(caller.sessionId, card, signal);
     if (!answer.allowed) return textResult(`The session was not created. ${answer.message}`, true);
-    if (answer.answer === "allow_session" && !assistant && !role) env.pairs.setAllowCreate(caller.sessionId);
+    if (answer.answer === "allow_session" && !assistant) env.pairs.setAllowCreate(caller.sessionId);
     // Time passed while the user read the card; this create's own slot is still held.
     const nowBusy = runningLimitHit(env, project.name, 1);
     if (nowBusy) return textResult(nowBusy, true);
-    const unfit = role ? roleStillFits(env, project, role) : null;
-    if (unfit) return textResult(unfit, true);
   }
+  // The chart may have changed since the role was checked (another create took the last place).
+  const unfit = role ? roleStillFits(env, project, role) : null;
+  if (unfit) return textResult(unfit, true);
   if (signal.aborted) return textResult("The call was cancelled, so no session was created.", true);
 
   let childId: string;
@@ -187,6 +188,7 @@ async function createReserved(env: CollabEnv, caller: CollabCaller, plan: Create
   // An agent from its first moment, so its first turn already carries the team's rules. A chat whose
   // id may still change (a new Codex chat is renamed during its first turn) gets its own rules after.
   const agent: BecameAgent | null = role ? becomeAgent(env, { role, project }, childId, providerId, providerId === "claude") : null;
+  if (role && agent?.ok) announceAgentCreated(role, project, { sessionId: childId, providerId, permissionMode });
   if (assistant) {
     // A chat the user allowed the Assistant to open is the user's chat, as if opened by hand: not
     // AI-created (so it notifies, and leaves the running limit once its first turn ends) and not

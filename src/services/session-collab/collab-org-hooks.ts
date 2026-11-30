@@ -21,6 +21,7 @@ import { writeOrgRules } from "../org-rules/org-rules-store.ts";
 /** An agent's row as the tools read it. */
 export interface OrgMemberFacts {
   sessionId: string;
+  providerId: string;
   title: string;
   icon: string;
   projectKey: string;
@@ -43,17 +44,22 @@ export interface OrgCollabHooks {
   /** The changes `updateMember` would make, every check run and nothing written. */
   planMemberUpdate(sessionId: string, input: UpdateMemberInput): { member: OrgMemberFacts; patch: OrgMemberPatch };
   updateMember(sessionId: string, input: UpdateMemberInput): void;
+  /** Takes the agent off the active team (its chat stays; the user restores it on the chart). */
+  archiveMember(sessionId: string): void;
   /** Whether `caller` stands above `target` in the chart (any superior, up to the PPM Assistant). */
   oversees(caller: string, target: string): boolean;
-  /** Writes `text` as the chat's own rules layer, as the user approved it on a card. Throws with the reason when it cannot. */
-  saveOwnRules(sessionId: string, text: string): void;
+  /**
+   * Writes `text` as a new agent's own rules layer, by the AI that made it (`actor`): in force at
+   * once, recorded in the layer's history as an AI's change. Throws with the reason when it cannot.
+   */
+  saveOwnRules(sessionId: string, text: string, actor: string): void;
   propose(caller: ProposeCaller, args: ProposeArgs): Promise<ProposeOutcome>;
 }
 
 export function createOrgCollabHooks(deps: { org: OrgService; rulesEnv: OrgRulesEnv; proposer: () => RulesProposer; enabled: () => boolean }): OrgCollabHooks {
   const { org, rulesEnv } = deps;
   const factsOf = (row: NonNullable<ReturnType<OrgService["member"]>>): OrgMemberFacts => ({
-    sessionId: row.sessionId, title: row.title, icon: row.icon, projectKey: row.projectKey, projectName: org.nameForKey(row.projectKey),
+    sessionId: row.sessionId, providerId: row.providerId, title: row.title, icon: row.icon, projectKey: row.projectKey, projectName: org.nameForKey(row.projectKey),
     superiorSessionId: row.superiorSessionId, departmentId: row.departmentId, updatedAt: row.updatedAt, archived: row.archivedAt !== null,
   });
   return {
@@ -71,21 +77,23 @@ export function createOrgCollabHooks(deps: { org: OrgService; rulesEnv: OrgRules
       return { member: factsOf(row), patch };
     },
     updateMember: (sessionId, input) => { org.updateMember(sessionId, input); },
+    archiveMember: (sessionId) => { org.archiveMember(sessionId); },
     oversees: (caller, target) => {
       const subject = subjectOf(rulesEnv, rulesEnv.resolve(target));
       return !!subject && subject.superiors.includes(rulesEnv.resolve(caller));
     },
-    saveOwnRules: (sessionId, text) => {
+    saveOwnRules: (sessionId, text, actor) => {
       const scope = { kind: "self" as const, id: rulesEnv.resolve(sessionId) };
       try {
         checkOrgRulesLimits(rulesEnv, scope, text);
       } catch (e) {
         throw e instanceof OrgRulesLimitError ? new OrgError(e.message) : e;
       }
-      const now = Date.now();
+      // The agent's own starting rules, read as its rules (not as unreviewed additions); the history
+      // says an AI wrote them, and the user, told on the note, edits or restores them on the Rules screen.
       writeOrgRules({
-        scope, change: "approved", actor: "user", now,
-        next: () => ({ approved: text, accepted: text, proposed: null, pendingHash: null, approvedAt: now }),
+        scope, change: "ai_added", actor,
+        next: () => ({ approved: text, accepted: text, proposed: null, pendingHash: null, approvedAt: null }),
       });
     },
     propose: (caller, args) => deps.proposer().propose(caller, args),

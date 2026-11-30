@@ -1088,24 +1088,28 @@ The sessions server is attached to every chat's turn while the chart is on (`cha
 these tools reach team chats even with every session tool switched off. A chat already running
 keeps the tools it started with.
 
-**Changes always ask.** `create_session` with `role`, and `org_member_update`, put an `org` card in
-the asking chat, which shows the whole change. Settings, "allow for this session", remembered
-approvals and Full mode cannot skip it, and the card offers only "allow once" or "deny". `org` cards are never remembered
-(`collabPattern` returns null for them). The cards also reach Telegram, and one answer there settles
-the card in PPM too.
+**Changes apply at once, and the user is told after.** `create_session` with `role`, and
+`org_member_update`, ask nobody: no card, whatever Settings say, in an unattended turn too. Each
+change emits an `OrgChangeEvent` (`org/org-change-events.ts`). `assistant-cards/org-change-cards.ts`
+turns it into a `rules_note` card carrying `payload.teamChange`. The card is shown as "Team changed"
+in PPM and on Telegram. It names the chat that made the change, lists each field as it was and as
+it is, quotes a new agent's first rules and opens the agent's chat. The undo is on the chart:
+archive an agent made by mistake, move one back, restore an archived one. The note and the server
+log are the record. The `org` approval card kind is no longer raised by these tools.
 
 - **`create_session { role: { title, icon?, department?, rules? } }`** (`collab-create-role.ts`).
   The chat becomes an agent of the caller's project, reporting to the caller. When the PPM Assistant
   is the caller, it reports to the project's manager, or to the Assistant when the project has none.
-  The chart's checks run before the card and again after
-  it. `rules` (at most 4 KB, one rule per line) become the agent's own layer once the user approves
-  the card; for a new Codex chat they are saved after its id settles. `role` is refused with
-  `manager` or `design`.
-- **`org_member_update { session, title?, icon?, superior?, department? }`**
+  A role create skips the create card even for the Assistant and even with "ask before creating"
+  on; a plain create still follows those settings. The chart's checks run before the chat is made
+  and again just before it becomes an agent. `rules` (at most 4 KB, one rule per line) become the
+  agent's own layer at once, recorded in its history as `ai_added` by the creating AI. For a new
+  Codex chat they are saved after its id settles. `role` is refused with `manager` or `design`.
+- **`org_member_update { session, title?, icon?, superior?, department?, archive? }`**
   (`collab-org-tools.ts`). The caller must oversee the agent (a chat above it, or the Assistant). An
-  agent may change only its own title and icon. `superior: null` reports to the project's manager.
-  The change is checked against the agent's current fields, not only its timestamp, so a change made
-  while the card waited is seen and the card fails as stale. Refused in an unattended turn.
+  agent may change only its own title and icon; it cannot move or archive itself. `superior: null`
+  reports to the project's manager. `archive: true` goes alone: the agent leaves the active team,
+  its chat stays, and those under it move up to its superior.
 - **`org_rules_propose { scope, text, reason, department?, mode? }`** (`org-rules-propose.ts`).
   `scope` is `project` (the project's manager layer), `dept` (its head's department), `reports` or
   `self` (the caller's own layers). `global` is refused by name, and so is any proposal from the
@@ -1126,8 +1130,8 @@ the card in PPM too.
   edit of `.ppm/manager.md` still goes through the guard's judgement (`org-rules-judge.ts`), and a
   newer held edit there withdraws the older card the same way.
 
-**Card kinds.** `org` for the two change tools and `rules_change` for a held proposal, with its
-scope. The tool cards read through `src/web/lib/ppm-tool-summaries-org.ts` (chip `org`), so a
+**Card kinds.** `rules_note` for what the tools did (with `teamChange` for an agent, with
+`added`/`removed` for rules) and `rules_change` for held duty lines, with their scope. The tool cards read through `src/web/lib/ppm-tool-summaries-org.ts` (chip `org`), so a
 created or changed agent is named in the chat rather than shown as a raw tool call.
 
 ### Session schedules

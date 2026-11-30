@@ -26,6 +26,18 @@ describe("org_rules_propose", () => {
     }
   });
 
+  it("says how many lines a change in force added and removed", () => {
+    const added = json({ applied: true, layer: "Own", added: 3, removed: 0, note: "In force." });
+    expect(summary(claude("org_rules_propose"), input, added)).toEqual({ label: "Added rules", detail: "Own", badge: "3 lines" });
+    const rewritten = json({ applied: true, layer: "Own", added: 1, removed: 2, note: "In force." });
+    expect(summary(claude("org_rules_propose"), input, rewritten)).toEqual({ label: "Changed rules", detail: "Own", badge: "+1 −2" });
+  });
+
+  it("says which new duty lines wait for the user when the rest is in force", () => {
+    const out = json({ applied: true, held: true, layer: "Project alpha", reason: "duty", waiting: ["- run x", "- post y"], added: 1, removed: 0 });
+    expect(summary(claude("org_rules_propose"), input, out)).toEqual({ label: "Changed rules", detail: "Project alpha", badge: "2 lines wait for the user" });
+  });
+
   it("says a held change waits for the user", () => {
     const out = json({ applied: false, held: true, layer: "Project alpha", reason: "relaxes_or_unclear", note: "Not in force." });
     expect(summary(claude("org_rules_propose"), input, out)).toEqual({ label: "Proposed a rule change", detail: "Project alpha", badge: "waits for the user" });
@@ -58,6 +70,13 @@ describe("org_member_update", () => {
         label: "Changed agent", detail: "“Release manager” · title, icon", session: { sessionId: "agent-1" },
       });
     }
+  });
+
+  it("says an agent was archived, while it runs and once it is done", () => {
+    const args = { session: "agent-1", archive: true };
+    expect(summary(claude("org_member_update"), args)).toMatchObject({ label: "Archive agent", session: { sessionId: "agent-1" } });
+    const out = json({ updated: true, agent: { session: "agent-1", title: "Reviewer", changed: ["Archived"] } });
+    expect(summary(claude("org_member_update"), args, out)).toEqual({ label: "Archived agent", detail: "“Reviewer”", session: { sessionId: "agent-1" } });
   });
 
   it("says what was asked while it waits on the card, and why it did not happen when it was declined", () => {

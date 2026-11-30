@@ -155,6 +155,17 @@ export interface AssistantCardPayload {
   items?: string[];
   /** Rules notes: a button opens the agent org chart's Rules screen for this project. */
   openRules?: { project: string };
+  /**
+   * Rules notes about the team, not the rules: an agent an AI created or changed without asking.
+   * Each field as it was (null for a new agent) and as it is; the card opens the agent's chat.
+   */
+  teamChange?: {
+    project: string;
+    agentSessionId: string;
+    agentTitle: string;
+    providerId: string | null;
+    facts: Array<{ label: string; from: string | null; to: string }>;
+  };
   /** Digest cards: the user's local date the digest belongs to ("YYYY-MM-DD"). */
   date?: string;
   /** Digest cards: one section per project that was asked, in the order they were asked. */

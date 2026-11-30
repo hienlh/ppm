@@ -110,7 +110,7 @@ export function createSessionCollabMcpHandler(deps: {
         if (caller.value.kind === "assistant") return textResult(NOT_A_MANAGER, true);
         return withdraw(caller.value.sessionId, rawArgs);
       }
-      // The agent org chart's tools: rules proposals answer at once, a member change waits on a card.
+      // The agent org chart's tools: both answer at once, and the user is told after on a card.
       if (isOrgSessionTool(name)) {
         const slot = limiter.acquire(caller.value.sessionId, {});
         if (!slot.ok) return textResult(slot.message, true);
@@ -118,7 +118,7 @@ export function createSessionCollabMcpHandler(deps: {
           const orgArgs = isObj(rawArgs) ? rawArgs : {};
           return name === ORG_RULES_PROPOSE_TOOL
             ? await orgRulesProposeTool(env, caller.value, orgArgs)
-            : await orgMemberUpdateTool(env, caller.value, orgArgs, signal);
+            : await orgMemberUpdateTool(env, caller.value, orgArgs);
         } finally {
           slot.release();
         }

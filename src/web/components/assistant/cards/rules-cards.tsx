@@ -5,7 +5,8 @@
  * server); otherwise the change is approved in Settings, which shows the full text. Revert is
  * always offered: it keeps the rules in force. The rules route decides; the card follows its event.
  */
-import { Check, Layers, ScrollText, Settings, Undo2 } from "@/lib/icons";
+import { Check, Layers, MessageCircle, ScrollText, Settings, Undo2, Users } from "@/lib/icons";
+import { openManagerChat } from "../open-manager-chat";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { decideRulesChange } from "@/lib/assistant-cards-api";
@@ -54,18 +55,46 @@ const noteChanges = (p: AssistantCard["payload"]): Change[] => [
   ...(p.added ?? []).map((line) => ({ op: "add" as const, line })),
 ];
 
+/** A note about the team (an agent an AI created or changed without asking): each field as it was and as it is. */
+function TeamFacts({ team }: { team: NonNullable<AssistantCard["payload"]["teamChange"]> }) {
+  return (
+    <ul className="pl-5" data-testid="team-note-facts">
+      {team.facts.map((f, i) => (
+        <li key={i}>
+          <span className="text-text-3">{f.label}:</span> {f.from === null ? f.to : <>{f.from} <span className="text-text-3">→</span> {f.to}</>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function RulesNoteCard({ card }: Props) {
   const changes = noteChanges(card.payload);
+  const team = card.payload.teamChange;
   return (
-    <div className="w-full px-1 text-xs text-text-subtle" data-assistant-card="rules_note" data-card-status={card.status}>
+    <div className="w-full px-1 text-xs text-text-subtle" data-assistant-card="rules_note" data-card-status={card.status} {...(team ? { "data-team-note": "" } : {})}>
       <p className="flex items-center gap-1.5">
-        <ScrollText className="size-3.5 shrink-0" />
-        <span className="font-medium">Rules updated</span>
+        {team ? <Users className="size-3.5 shrink-0" /> : <ScrollText className="size-3.5 shrink-0" />}
+        <span className="font-medium">{team ? "Team changed" : "Rules updated"}</span>
         {card.projectName && <span>· {card.projectName}</span>}
         <span className="min-w-0 truncate">· {card.title}</span>
         <time className="ml-auto shrink-0">{cardTime(card.createdAt)}</time>
       </p>
       {card.body && <p className="pl-5">{card.body}</p>}
+      {team && <TeamFacts team={team} />}
+      {team && (
+        <div className="pl-5 pt-1">
+          <Button
+            variant="outline" className={TEXT_BUTTON} data-testid="team-note-open-chat"
+            onClick={() => void openManagerChat({
+              projectName: team.project, sessionId: team.agentSessionId,
+              chat: { title: team.agentTitle, providerId: team.providerId ?? "claude" },
+            })}
+          >
+            <MessageCircle className="size-3.5" />Open chat
+          </Button>
+        </div>
+      )}
       {card.payload.openRules && (
         <div className="pl-5 pt-1">
           <Button variant="outline" className={TEXT_BUTTON} onClick={() => openOrgRulesFor(card.payload.openRules!.project)} data-testid="rules-note-open-rules">

@@ -1762,9 +1762,9 @@ Telegram.
 | Tool or command | What it does | Asks the user? |
 |---|---|---|
 | `org_overview` (optional `project`) | The team as text, per project, in chart order: who each agent is, its state, whom it reports to, its department and session id. | No (read only) |
-| `org_member_update` | Changes an agent's title, icon, superior or department. The caller must oversee the agent: a chat above it in the chart, or the Assistant. Refused in an unattended turn. | Always, on an `org` card |
-| `create_session` with `role` | Makes a new chat an agent of the project, reporting to the Assistant (or the project's manager). Refused together with `manager` or `design`. | Always, on an `org` card showing the whole role |
-| `/team [project]` on Telegram | A read-only deck of the team: a list in chart order with paging and project chips, and a card for each member with **Open in PPM**. | No |
+| `org_member_update` | Changes an agent's title, icon, superior or department, or archives it (`archive: true`). The caller must oversee the agent: a chat above it in the chart, or the Assistant. | No: applied at once, then a "Team changed" note |
+| `create_session` with `role` | Makes a new chat an agent of the project, reporting to the Assistant (or the project's manager), with its first rules. Refused together with `manager` or `design`. | No: made at once, then a "Team changed" note showing the whole role |
+| `/team [project]` on Telegram | A read-only deck of the team: a list in chart order with paging and project chips, each member's name linking to its chat in PPM (over a public https address), and a card for each member with **Open in PPM**. | No |
 
 **Privacy.** `org_overview` follows the project's Telegram detail in every Assistant turn, not only
 in turns that came from Telegram, because the model's answer is what Telegram relays. A project
@@ -1773,10 +1773,12 @@ titles, the current task and schedules stay hidden, while the role, state, super
 the number of rule lines show. Archived agents are left out of `/team`. Child chats appear as
 "+N chats" on their creator's row.
 
-**Cards.** An `org` card is never remembered (no "allow for this session" or rule), and the user
-answers it once or denies it. Full mode does not skip it, and Settings cannot turn it off. A held
-rules change raises a `rules_change` card with its scope (`rulesScope`), decided on PPM or
-Telegram. The Assistant itself cannot propose rules (`org_rules_propose` refuses it; `global` is
+**Cards.** A change to the team leaves a "Team changed" note (`rules_note` with
+`payload.teamChange`), in PPM and on Telegram. The note names the chat that made the change, shows
+each field before and after, and opens the agent's chat; the change is undone on the chart. A rules
+change by an AI leaves a "Rules updated" note with the lines added and removed, undone from the
+layer's History. Only new duty lines in a layer other chats read are held, on a `rules_change` card
+with its scope (`rulesScope`), decided on PPM or Telegram. The Assistant itself cannot propose rules (`org_rules_propose` refuses it; `global` is
 only the user's).
 
 **Rules from the Assistant.** The chain of superiors ends at the Assistant, so the Assistant's own
