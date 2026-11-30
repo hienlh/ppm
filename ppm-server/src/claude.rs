@@ -15,7 +15,11 @@ pub struct Connection {
 
 impl Connection {
     pub fn spawn(cli: &Path, cwd: &Path, login: &CliLogin, args: &[&str]) -> io::Result<Self> {
-        let mut child = Command::new(cli)
+        let mut command = Command::new(cli);
+        if let Some(dir) = &login.config_dir {
+            command.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        let mut child = command
             .args([
                 "-p",
                 "--verbose",
@@ -27,7 +31,6 @@ impl Connection {
                 "stdio",
             ])
             .args(args)
-            .env("CLAUDE_CONFIG_DIR", &login.config_dir)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -106,7 +109,9 @@ impl Connection {
 }
 
 pub async fn check(cli: &Path, cwd: &Path) -> io::Result<()> {
-    let login = CliLogin::for_claude()?;
+    let login = CliLogin {
+        config_dir: std::env::var_os("CLAUDE_CONFIG_DIR").map(Into::into),
+    };
     let mut connection = Connection::spawn(cli, cwd, &login, &[])?;
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         connection.initialize().await?;
@@ -114,4 +119,35 @@ pub async fn check(cli: &Path, cwd: &Path) -> io::Result<()> {
     })
     .await??;
     Ok(())
+}
+
+pub async fn complete_once(
+    cli: &Path,
+    cwd: &Path,
+    login: &CliLogin,
+    system: &str,
+    prompt: &str,
+) -> io::Result<String> {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let mut conn = Connection::spawn(cli, cwd, login, &["--model","haiku","--tools","","--strict-mcp-config","--setting-sources","","--no-session-persistence","--max-turns","1","--system-prompt",system])?;
+        conn.initialize().await?;
+        conn.send(&json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":prompt}})).await?;
+        loop {
+            let frame = conn.receive().await?;
+            match frame["type"].as_str() {
+                Some("control_request") => {
+                    conn.send(&json!({"type":"control_response","response":{"request_id":frame["request_id"],"subtype":"error","error":"Tools are disabled for this request"}})).await?;
+                }
+                Some("result") => {
+                    if frame["subtype"] != "success" || frame["is_error"] == true {
+                        return Err(io::Error::other("Claude did not complete the request"));
+                    }
+                    let result = frame["result"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(||io::Error::other("The AI returned an empty commit message"))?.trim().to_owned();
+                    conn.finish().await?;
+                    return Ok(result);
+                }
+                _ => {}
+            }
+        }
+    }).await?
 }

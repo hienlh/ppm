@@ -12,7 +12,7 @@ for port in 8291 8293; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p1|p2-files|p3-terminal|p4-git|p5-accounts) ;; *) exit 2;; esac
+case "$suite" in p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message) ;; *) exit 2;; esac
 test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
@@ -25,15 +25,23 @@ git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src package
   --bind "$scratch" /scratch --ro-bind "$scratch/source" /oracle \
   --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$repo/dist/web" /oracle/dist/web \
   --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
-  --ro-bind "$repo/scripts/converters" /oracle/scripts/converters --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
+  --ro-bind "$repo/tests/e2e" /fixtures --ro-bind "$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude" /tools/claude --ro-bind "$repo/scripts/converters" /oracle/scripts/converters --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
   --setenv SHELL /bin/bash --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
   --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
   /bin/sh -ec '
+    if [ "$PPM_CONTRACT" = p5-message ]; then
+      bun /fixtures/start-chat-fixture.ts &
+      fake=$!
+      trap "kill $fake 2>/dev/null || true" EXIT
+      for i in $(seq 1 100); do [ -s /scratch/fixture-url ] && break; sleep .05; done
+      export ANTHROPIC_BASE_URL=$(cat /scratch/fixture-url)
+      export ANTHROPIC_API_KEY=fixture-only-key CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+    fi
     bun src/server/index.ts __serve__ 8293 127.0.0.1 >/scratch/reference.log 2>&1 &
     old=$!
     ppm-server >/scratch/rust.log 2>&1 &
     new=$!
-    trap "kill $old $new 2>/dev/null || true" EXIT
+    trap "kill $old $new ${fake:-} 2>/dev/null || true" EXIT
     for i in $(seq 1 100); do
       if curl -fs http://127.0.0.1:8293/api/health >/dev/null && curl -fs http://127.0.0.1:8291/api/health >/dev/null; then break; fi
       sleep 0.1

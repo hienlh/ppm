@@ -48,20 +48,7 @@ pub fn routes() -> Router<Server> {
 
 /// A CLI login is selected by its configuration directory. The host passes
 /// this context to each child so concurrent logins never change process env.
+#[derive(Default)]
 pub struct CliLogin {
-    pub config_dir: std::path::PathBuf,
-}
-
-impl CliLogin {
-    pub fn for_claude() -> std::io::Result<Self> {
-        let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".claude"))
-            })
-            .ok_or_else(|| {
-                std::io::Error::other("Claude configuration directory is unavailable")
-            })?;
-        Ok(Self { config_dir: dir })
-    }
+    pub config_dir: Option<std::path::PathBuf>,
 }

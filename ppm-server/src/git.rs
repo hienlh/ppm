@@ -1,3 +1,4 @@
+mod message;
 mod blame;
 mod blob;
 mod branch;
@@ -24,6 +25,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/commit-message", post(message::generate))
         .route("/api/project/{name}/git/discards", get(discard::list))
         .route("/api/project/{name}/git/discard", post(discard::discard))
         .route(
