@@ -218,7 +218,8 @@ fn claude(copies: &mut Copies<'_>, project: &str) -> Result<()> {
     }
     Ok(())
 }
-fn codex_summary(copies: &mut Copies<'_>) -> Result<()> {
+mod codex;
+fn codex_homes() -> Result<Vec<PathBuf>> {
     let mut homes =
         vec![PathBuf::from(std::env::var_os("HOME").ok_or("HOME missing")?).join(".codex")];
     if let Some(path) = std::env::var_os("CODEX_HOME").map(PathBuf::from) {
@@ -226,6 +227,10 @@ fn codex_summary(copies: &mut Copies<'_>) -> Result<()> {
             homes.push(path)
         }
     }
+    Ok(homes)
+}
+fn codex_summary(copies: &mut Copies<'_>) -> Result<()> {
+    let homes = codex_homes()?;
     let mut texts = Vec::new();
     let mut paths = Vec::new();
     for home in homes {
@@ -300,6 +305,14 @@ pub(super) fn all(root: &Path, projects: &[Value]) -> Result<Value> {
         file["projects"][&key]["path"] = json!(project);
         file["projects"][&key]["providers"]["claude"] = status.clone();
         file["providers"]["claude"] = status;
+        let mut copies = Copies::new(&dest, "codex", &now);
+        let error = codex::project(&mut copies, project)
+            .err()
+            .map(|e| e.to_string());
+        let (pstatus, w, a) = copies.finish(error)?;
+        file["projects"][&key]["providers"]["codex"] = pstatus.clone();
+        written += w;
+        archived += a;
         let global = results.is_empty();
         if global {
             let dir = root.join("global");
@@ -311,6 +324,8 @@ pub(super) fn all(root: &Path, projects: &[Value]) -> Result<Value> {
             written += w;
             archived += a;
         }
+        file["providers"]["codex"] =
+            status::merged(&pstatus, &file["global"]["providers"]["codex"]);
         atomic(&path, &file.to_string())?;
         results.push(json!({"projectPath":project,"written":written,"archived":archived,"ran":{"project":true,"global":global}}));
     }

@@ -18,7 +18,7 @@ fn unavailable(e: impl std::fmt::Display) -> api::Failure {
         format!("PPM memory is unavailable right now: {e}"),
     )
 }
-fn merged(a: &Value, b: &Value) -> Value {
+pub(super) fn merged(a: &Value, b: &Value) -> Value {
     let entries = [a, b];
     let total = |k: &str| entries.iter().filter_map(|v| v[k].as_u64()).sum::<u64>();
     let skipped: Vec<_> = entries
