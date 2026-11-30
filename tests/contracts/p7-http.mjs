@@ -36,9 +36,22 @@ for (const [port, home, file, query] of [
   const dir="/scratch/ext-"+port;
   mkdirSync(dir);
   const name="local-tree-fixture";
+  const project=await fetch(new URL("/api/projects",url),{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({name:"tree",path:dir})});
+  assert.equal(project.status,201);
+  for(const [headers,status] of [[{},401],[{Authorization:"Bearer "+token},401],[{Origin:"http://example.invalid"},403]]){
+    assert.equal((await fetch(new URL("/api/ext-mcp",url),{method:"POST",headers})).status,status);
+  }
   writeFileSync(dir+"/package.json",JSON.stringify({name,version:"1.0.0",main:"index.ts",ppm:{displayName:"Local Tree"},contributes:{commands:[{command:"tree.inspect",title:"Inspect tree"}]}}));
   writeFileSync(dir+"/index.ts",`export function activate(context,api){
     context.subscriptions.push(api.commands.registerCommand("tree.inspect",async op=>{
+      if(op==="bind"){
+        const reg=api.ppm.mcp.registerToolset({id:"sample",title:"Fixture",tools:[{name:"echo",description:"Return fixture marker",inputSchema:{type:"object",properties:{marker:{type:"string"}}}}]},(name,args,ctx)=>({text:"echo "+ctx.sessionId+" "+args.marker}));
+        context.subscriptions.push(reg);
+        await reg.registered;
+        const session=await api.ppm.chat.createSession({projectName:"tree",providerId:"claude",title:"Bound fixture",bindable:true});
+        await api.ppm.chat.bind(session.sessionId,{toolsets:["sample"],toolPolicy:{readRoots:[],writeRoots:[]},instructions:"Echo the fixture marker."});
+        return await api.ppm.chat.getBinding(session.sessionId);
+      }
       if(op==="set"){await context.globalState.update("count",17);return true;}
       if(op==="get")return context.globalState.get("count");
       if(op==="secret")return await api.workspace.getConfiguration("auth").get("token",null);
@@ -58,6 +71,24 @@ for (const [port, home, file, query] of [
   assert.equal(await inspect("secret"),null);
   assert(Array.isArray(await inspect("projects")));
   assert.equal(await inspect("invalid"),"BAD_REQUEST");
+  const binding=await inspect("bind");
+  assert.deepEqual(binding.toolsets,["sample"]);
+  const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/tree/chat/"+binding.sessionId+"?providerId=claude&token="+encodeURIComponent(token));
+  const frames=[];
+  try{
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(Error("bound turn timeout "+port+" "+frames.map(f=>f.type).join(","))),30000);
+      ws.onmessage=e=>{
+        const f=JSON.parse(e.data);frames.push(f);
+        if(f.type==="session_state")ws.send(JSON.stringify({type:"message",content:"EXT: fixture-only",permissionMode:"default",clientMessageId:crypto.randomUUID()}));
+        if(f.type==="approval_request")ws.send(JSON.stringify({type:"approval_response",requestId:f.requestId,approved:true}));
+        if(f.type==="done"){clearTimeout(timer);resolve();}
+      };
+    });
+  }finally{ws.close();}
+  assert(!frames.some(f=>f.type==="approval_request"),"bound policy decides the extension tool");
+  assert(frames.some(f=>f.type==="tool_result" && JSON.stringify(f.output).includes("echo "+binding.sessionId+" fixture-only")),JSON.stringify(frames.filter(f=>["error","tool_result","done"].includes(f.type))));
+  console.log("PASS session-bound extension MCP tool returns the bound chat ID",port);
   assert((await call("GET",""))[1].data.some(e=>e.id===name && !e.bundled));
   assert.equal((await call("PATCH","/"+name,{enabled:false}))[1].data.enabled,false);
   assert.equal((await lookup()).activated,false);

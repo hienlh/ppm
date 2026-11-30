@@ -44,6 +44,8 @@ pub fn call(ctx: &notify::Context, method: &str, p: &Value) -> crate::storage::R
     let mut db = crate::storage::open_known(&ctx.home, Some(ctx.db_id))?;
     let string = |i: usize| p[i].as_str().ok_or("Expected a string");
     match method {
+        "chat:createSession"|"chat:bind"|"chat:unbind"|"chat:getBinding"|
+        "mcp:registerToolset"|"mcp:unregisterToolset"=> super::binding::worker(&mut db,&ctx.generation,method,&p[0]),
         "chat:listProjects" => {
             let mut stmt = db.prepare("SELECT name,path FROM projects ORDER BY sort_order,name")?;
             let all = stmt

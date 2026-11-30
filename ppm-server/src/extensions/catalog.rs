@@ -159,13 +159,6 @@ async fn toggle(
         .find(|e| e.manifest["id"] == id)
         .ok_or_else(|| failure(format!("Extension {id} not found")))?;
     let h = super::ready(&s).await.map_err(failure)?;
-    if enabled {
-        activate(&s, &h, &e).await.map_err(failure)?;
-    } else {
-        h.call("ext:deactivate", json!([id]))
-            .await
-            .map_err(failure)?;
-    }
     let key = id.clone();
     api::db(s.clone(), move |db| {
         db.execute(
@@ -175,6 +168,13 @@ async fn toggle(
         Ok(())
     })
     .await?;
+    if enabled {
+        activate(&s, &h, &e).await.map_err(failure)?;
+    } else {
+        h.call("ext:deactivate", json!([id]))
+            .await
+            .map_err(failure)?;
+    }
     publish(&s, &h).await?;
     detail(State(s.clone()), Path(id)).await
 }
@@ -306,7 +306,10 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
     }
     let key = id.clone();
     api::db(s.clone(), move |db| {
-        db.execute("DELETE FROM extension_catalog WHERE id=?", [key])?;
+        let tx=db.transaction()?;
+        tx.execute("UPDATE extension_sessions SET closed=1 WHERE bindable AND owner=?",[&key])?;
+        tx.execute("DELETE FROM extension_catalog WHERE id=?", [key])?;
+        tx.commit()?;
         Ok(())
     })
     .await?;

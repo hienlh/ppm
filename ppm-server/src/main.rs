@@ -22,6 +22,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 #[derive(Clone)]
 pub struct Server {
     extension_changes:std::sync::Arc<tokio::sync::Mutex<()>>,
+    ext_tokens:extensions::mcp::Tokens,
     extensions:extensions::Runtime,
     notify_budget:extensions::notify::Budget,
     protected: std::sync::Arc<protected::Protected>,
@@ -84,6 +85,7 @@ async fn main() -> storage::Result<()> {
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let state = Server {
         extension_changes:Default::default(),
+        ext_tokens:Default::default(),
         extensions:Default::default(),
         notify_budget:Default::default(),
         protected,
@@ -145,6 +147,7 @@ async fn main() -> storage::Result<()> {
             api::protect,
         ));
     let app=protected
+        .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
         .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))

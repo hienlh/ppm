@@ -25,6 +25,7 @@ impl Host {
         let mut child = Command::new("bun")
             .arg(root.join("scripts/extension-host/main.ts"))
             .current_dir(root)
+            .env("PPM_RS_HOME", server.home.as_path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

@@ -2,6 +2,10 @@
 import { stdin, stdout } from "node:process";
 import { once } from "node:events";
 
+import {extensionToolDecision} from "../../src/providers/extension-tool-policy.ts";
+import {validateToolset} from "../../src/shared/extension-mcp.ts";
+import {validateBindingInput} from "../../src/shared/extension-session-binding.ts";
+
 const maxBytes = 64 * 1024 * 1024;
 const worker = new Worker(new URL("../../src/services/extension-host-worker.ts", import.meta.url).href);
 worker.onerror = () => process.exit(1);
@@ -46,6 +50,15 @@ function decode(bytes: Buffer): unknown {
 
 worker.onmessage = ({data}) => {
   if (stdout.writableLength > maxBytes) process.exit(1);
+  if(data?.type==="request"){
+    try{
+      if(data.method==="mcp:registerToolset") data.params[0].toolset=validateToolset(data.params[0].toolset);
+      if(data.method==="chat:bind") data.params[0].binding=validateBindingInput(data.params[0].binding);
+    }catch(error){
+      worker.postMessage({type:"response",id:data.id,error:error instanceof Error?error.message:String(error)});
+      return;
+    }
+  }
   stdout.write(encode(data));
 };
 let header=Buffer.alloc(4), headerSize=0, body: Buffer | null=null, offset=0;
@@ -65,7 +78,13 @@ for await (const chunk of stdin) {
     chunk.copy(body,offset,at,at+n);
     offset+=n; at+=n;
     if(offset===body.length) {
-      worker.postMessage(decode(body));
+      const message=decode(body) as {type:string; id:number; method:string; params:any[]};
+      if(message.type==="request" && message.method==="ppm:toolDecision"){
+        try{
+          const [tool,input,policy,cwd]=message.params;
+          stdout.write(encode({type:"response",id:message.id,result:extensionToolDecision(tool,input,policy,cwd)}));
+        }catch{stdout.write(encode({type:"response",id:message.id,error:"Extension tool policy failed"}));}
+      }else worker.postMessage(message);
       body=null;
     }
   }

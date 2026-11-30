@@ -1,6 +1,8 @@
 pub mod catalog;
 mod command;
 mod worker_api;
+pub mod binding;
+pub mod mcp;
 pub mod host;
 pub mod notify;
 use crate::{api, Server};
@@ -69,7 +71,7 @@ async fn contributions(s:&Server)->Result<Value,api::Failure>{
 }
 pub async fn http_contributions(State(s):State<Server>)->api::Reply{Ok(api::ok(contributions(&s).await?))}
 
-async fn ready(s: &Server) -> io::Result<host::Host> {
+pub(crate) async fn ready(s: &Server) -> io::Result<host::Host> {
     let mut slot = s.extensions.lock().await;
     if let Some(host) = slot.as_ref().filter(|h| !h.stopped()) {
         return Ok(host.clone());

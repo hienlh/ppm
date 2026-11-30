@@ -7,6 +7,7 @@ use std::{
 };
 
 pub struct Context {
+    pub(super) generation:String,
     pub(super) home: Arc<std::path::PathBuf>,
     pub(super) db_id: (u64, u64),
     notify_budget: Budget,
@@ -14,6 +15,7 @@ pub struct Context {
 impl From<&Server> for Context {
     fn from(server: &Server) -> Self {
         Self {
+            generation:uuid::Uuid::new_v4().to_string(),
             home: server.home.clone(),
             db_id: server.db_id,
             notify_budget: server.notify_budget.clone(),
@@ -197,6 +199,7 @@ mod tests {
     #[test]
     fn invalid_calls_do_not_charge_the_extension() {
         let ctx = Context {
+            generation:"fixture".into(),
             home: Arc::new("/unused".into()),
             db_id: (0, 0),
             notify_budget: Budget::default(),

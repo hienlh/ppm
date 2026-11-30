@@ -187,16 +187,20 @@ impl Turn {
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let id=self.id.clone();
         let project=self.project.clone();
-        let (provider,recovery_on,design)=api::db(self.server.clone(),move|db|{
+        let (provider,recovery_on,design,binding)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT project FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
             if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()))}
+            let blocked=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=? AND closed)",[&id],|r|r.get::<_,bool>(0))?;
+            if blocked{return Err(api::bad("Extension binding is unavailable for this turn"));}
             db.execute("DELETE FROM chat_turn_stops WHERE id=?",[&id])?;
             let raw:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design))
+            let raw:Option<String>=db.query_row("SELECT binding FROM extension_sessions WHERE id=? AND bindable AND NOT closed",[&id],|r|r.get(0)).optional()?;
+            let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
+            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
@@ -209,7 +213,8 @@ impl Turn {
         self.store_mode(&msg).await?;
         let selected_mode=mode;
         let restricted = self.project == "__assistant__";
-        let mode = if restricted { "plan" } else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
+        let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
+        let mode = if restricted { "plan" } else if policy.is_some() && mode!="default" {"acceptEdits"} else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
         self.state.lock().unwrap()["turnStop"]=Value::Null;
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
         let mut user_content=msg["content"].clone();
@@ -251,6 +256,11 @@ impl Turn {
             "--model",
             msg["model"].as_str().or(provider["model"].as_str()).unwrap_or("claude-opus-5-5"),
         ];
+        let extension_access=if binding["toolsets"].as_array().is_some_and(|v|!v.is_empty()){
+            Some(crate::extensions::mcp::Access::new(&self.server,&self.id,binding["extensionId"].as_str().ok_or_else(||io::Error::other("Invalid extension binding"))?)?)
+        }else{None};
+        if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
+        if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
         if limit!="0"{args.extend(["--max-turns",&limit]);}
         let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &CliLogin::default(), &args)?;
         if mode == "bypassPermissions" {
@@ -372,6 +382,20 @@ impl Turn {
                         self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":f["event"]["delta"]["text"]}));}
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
+                        let hook=f["request"]["subtype"]=="hook_callback" && f["request"]["input"]["hook_event_name"]=="PreToolUse";
+                        if let Some(policy)=policy.filter(|_|hook || f["request"]["subtype"]=="can_use_tool"){
+                            let (name,input)=if hook{(&f["request"]["input"]["tool_name"],&f["request"]["input"]["tool_input"])}else{(&f["request"]["tool_name"],&f["request"]["input"])};
+                            let decision=match crate::extensions::ready(&self.server).await{
+                                Ok(host)=>host.call("ppm:toolDecision",json!([name,input,policy,self.cwd])).await.ok(),
+                                Err(_)=>None
+                            }.unwrap_or(Value::Null);
+                            let allow=decision["decision"]=="allow";
+                            let reason=decision["reason"].as_str().unwrap_or("Extension tool policy");
+                            let response=if hook{json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if allow{"allow"}else{"deny"},"permissionDecisionReason":reason}})}
+                                else if allow{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":reason})};
+                            conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}})).await?;
+                            continue;
+                        }
                         if f["request"]["subtype"]=="can_use_tool"{
                             if !restricted && f["request"]["tool_name"]!="AskUserQuestion" {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
