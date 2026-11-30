@@ -2,7 +2,8 @@
  * A manager chat always gets the session-tools server attached — it is how it will report to PPM
  * Assistant — even with every session tool switched off in Settings → Tools, while an ordinary
  * chat gets it only when a tool is on. The tools themselves follow the switches for every chat,
- * the manager included; `report_to_assistant` alone is listed for the manager whatever they say.
+ * the manager included; `report_to_assistant` alone is listed for the manager whatever they say,
+ * and `report_withdraw` (its own switch, on by default) for the manager alone.
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import "../../test-setup.ts";
@@ -16,6 +17,7 @@ import { managerChats } from "../../../src/services/assistant-managers/manager-c
 import { createSessionCollabMcpHandler, sessionToolOnFor } from "../../../src/services/session-collab/session-collab-endpoint.ts";
 import { SESSION_TOOLS } from "../../../src/shared/ppm-tools.ts";
 import { REPORT_TO_ASSISTANT_TOOL } from "../../../src/shared/session-collab.ts";
+import { REPORT_WITHDRAW_TOOL } from "../../../src/shared/card-withdraw.ts";
 import { PPM_TASK_TOOLS } from "../../../src/shared/ppm-task-tools.ts";
 import type { AIProvider } from "../../../src/types/chat.ts";
 
@@ -88,12 +90,12 @@ it("lists the tools by the switches for the manager as for any chat, plus the re
     });
     return ((await res.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
   };
-  expect(await list(manager)).toEqual([REPORT_TO_ASSISTANT_TOOL]);
+  expect((await list(manager)).sort()).toEqual([REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL].sort());
   expect(await list(ordinary)).toEqual([]);
   configService.get("ai").ppm_tools = { ...configService.get("ai").ppm_tools, ...Object.fromEntries(SESSION_TOOLS.map((tool) => [tool, true])) };
-  expect((await list(manager)).sort()).toEqual([...SESSION_TOOLS, REPORT_TO_ASSISTANT_TOOL].sort());
+  expect((await list(manager)).sort()).toEqual([...SESSION_TOOLS, REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL].sort());
   expect((await list(ordinary)).sort()).toEqual([...SESSION_TOOLS].sort());
-  // Unassigned, the chat loses the report tool at its next listing.
+  // Unassigned, the chat loses the report and withdraw tools at its next listing.
   managerChats.unassign(project.name);
   expect((await list(manager)).sort()).toEqual([...SESSION_TOOLS].sort());
 });
