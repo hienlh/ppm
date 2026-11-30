@@ -1,6 +1,10 @@
 #!/bin/sh
 # Run after building ppm-server and dist/web. Both listeners share only a private loopback.
 set -eu
+if [ "${1:-}" != --inside-scope ]; then
+    exec systemd-run --user --scope --slice=app.slice -p CPUQuota=800% -p MemoryMax=8G -p MemorySwapMax=0 -- "$0" --inside-scope "$@"
+fi
+shift
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 reference=${PPM_REFERENCE:-"$repo/../ppm"}
 binary=${PPM_RS_BINARY:-"$repo/target/debug/ppm-server"}
@@ -15,7 +19,6 @@ scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
 mkdir -p "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/reference"
 git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages package.json | tar -x -C "$scratch/source"
-systemd-run --user --scope --slice=app.slice -p CPUWeight=20 -p MemoryMax=8G \
   bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
   --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp \
