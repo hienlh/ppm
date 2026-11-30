@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync,writeFileSync } from "node:fs";
+import { mkdirSync,writeFileSync,readFileSync,existsSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port, home, file, query] of [
@@ -70,6 +70,18 @@ for (const [port, home, file, query] of [
         assert.deepEqual(await settings({}),expected);
     } finally {endpoint.stop(true);}
     console.log("PASS embedding API dimensions, E5 input and masked errors",port);
+    const remove = () => request("memory/embedding/install","DELETE");
+    assert.deepEqual(await remove(),[200,{ok:true,data:{state:"not-installed"}}]);
+    assert.equal(existsSync(localDir),false);
+    if(port===8303){
+        const started=await request("memory/embedding/install","POST");
+        assert.equal(started[1].data.state,"installing");
+        const deadline=Date.now()+10000;
+        while(!existsSync(localDir+"/installed.json") && Date.now()<deadline) await Bun.sleep(20);
+        assert.equal(JSON.parse(readFileSync(localDir+"/installed.json","utf8")).package,"@huggingface/transformers@4.3.2");
+        assert.equal(readFileSync("/scratch/memory-install-steps","utf8"),"packages\nwarm\n");
+        assert.deepEqual(await remove(),[200,{ok:true,data:{state:"not-installed"}}]);
+    }
     db.close();
     console.log("PASS memory settings validation, secret preservation and public shape",port);
 }

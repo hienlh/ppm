@@ -27,6 +27,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 #[derive(Clone)]
 pub struct Server {
     group_runs:group_chat::engine::Runs,
+    memory_install:memory::install::Installer,
     team_outbound:teams::OutboundCache,
     journal_schedule:tokio::sync::watch::Sender<()>,
     journal_runs: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -100,6 +101,7 @@ async fn main() -> storage::Result<()> {
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
         group_runs:Default::default(),
+        memory_install:Default::default(),
         team_outbound:Default::default(),
         weak:weak.clone(),
         journal_schedule:tokio::sync::watch::channel(()).0,

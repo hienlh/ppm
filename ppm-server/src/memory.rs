@@ -1,10 +1,12 @@
 mod embedding;
+pub mod install;
 use crate::{api, chat::prepare, Server};
 use axum::{body::Bytes, extract::State, routing::put, Router};
 use serde_json::{json, Value};
 
 pub fn routes() -> Router<Server> {
     Router::new().route("/api/memory/settings", put(update))
+        .route("/api/memory/embedding/install", axum::routing::post(install::start).delete(install::remove))
         .route("/api/memory/embedding/test", axum::routing::post(embedding::test))
 }
 fn public(ai: &Value) -> Value {

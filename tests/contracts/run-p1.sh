@@ -66,6 +66,12 @@ fi
       export ANTHROPIC_BASE_URL=$(cat /scratch/fixture-url)
       export ANTHROPIC_API_KEY=fixture-only-key CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
     fi
+    if [ "$PPM_CONTRACT" = p8-memory ]; then
+      mkdir -p /scratch/bin
+      cp /contracts/memory-fixture-bun.sh /scratch/bin/bun
+      chmod +x /scratch/bin/bun
+      export PATH=/scratch/bin:$PATH
+    fi
     if [ "$PPM_CONTRACT" = p5-stop ]; then bun /fixtures/turn-limit.ts; fi
     if [ "$PPM_CONTRACT" = p7-http ]; then
       mkdir -p /scratch/bin
