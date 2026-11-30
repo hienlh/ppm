@@ -168,6 +168,15 @@ for (const [port,home,dbFile,sql] of [
     assert.equal(readFileSync(target, "utf8"), "edited");
     assert(lstatSync(join(root, alias)).isSymbolicLink());
   }
+  async function ticketDownload(prefix, path) {
+    const [status, issued] = await api(prefix+"download/token","POST");
+    assert.equal(status,200);
+    return fetch(base+prefix+"raw?download=true&path="+encodeURIComponent(path)+"&dl_token="+encodeURIComponent(issued.data.token));
+  }
+  const linkedDownload = await ticketDownload(f, "outside-link.txt");
+  assert.equal(linkedDownload.status, 200);
+  assert.equal(await linkedDownload.text(), "edited");
+  console.log("PASS port", port, "project ticket downloaded the external source symlink");
   console.log("PASS port", port, "editor follows in-project, registered-peer and external symlinks on read and save");
   if(port===8291){
     const secretDir=join(home,"secrets");
@@ -182,6 +191,9 @@ for (const [port,home,dbFile,sql] of [
     assert.equal((await api(protectedRoute+"read?path=fixture-alias.txt"))[0],403);
     assert.equal((await api(protectedRoute+"write","PUT",{path:"fixture-alias.txt",content:"changed"}))[0],403);
     assert.equal(readFileSync(secret,"utf8"),"synthetic fixture");
+    unlinkSync(alias);
+    symlinkSync(secret, alias);
+    assert.equal((await ticketDownload(protectedRoute, "fixture-alias.txt")).status,403);
     unlinkSync(alias);
     console.log("PASS port", port, "protected symlink refused on read and save");
     for(let version=0;version<2;version++){

@@ -429,15 +429,7 @@ async fn raw(
         .ok_or_else(|| bad("Missing query parameter: path"))?
         .clone();
     let source = path.clone();
-    let ticket = q.contains_key("dl_token");
-    let file = in_project(s, name, path.clone(), move |root, _| {
-        let file = root.file(&source)?;
-        if ticket {
-            root.check_download_root(&file)?;
-        }
-        Ok(file)
-    })
-    .await?;
+    let file = in_project(s, name, path.clone(), move |root, _| root.file(&source)).await?;
     let download = q.get("download").is_some_and(|v| v == "true");
     raw_response(file, &path, download, req).await
 }
