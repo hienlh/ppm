@@ -16,13 +16,14 @@
  * `matchesRule` decides again, for every request, everything `approvalPatternFor` decided when the
  * rule was made: a rule for `git status` never approves `git status && rm -rf x`.
  */
+import { HARD_LIMIT_LABELS, isWaivableHardLimit, type HardLimitCategory } from "./hard-limit-category.ts";
 import {
   COMMAND_JOINERS, DENIED_COMMANDS, DENIED_FLAGS, DENIED_GIT_FLAGS, DENIED_GIT_SUBCOMMANDS, DENIED_MCP_WORDS,
   DENIED_COMMAND_NAME_WORDS, DENIED_PACKAGE_SUBCOMMANDS, DENIED_PATH_PARTS, DENIED_TOOLS, IN_PLACE_EDITORS, IN_PLACE_FLAG,
   INLINE_CODE_FLAGS, INTERPRETERS, PACKAGE_MANAGERS, REMEMBERABLE_TOOLS, SUBCOMMAND_TOOLS,
 } from "./remembered-approval-denylist.ts";
 
-export const APPROVAL_RULE_KINDS = ["collab:create", "collab:pair_limit", "command", "file_edit", "tool", "mcp_tool"] as const;
+export const APPROVAL_RULE_KINDS = ["collab:create", "collab:pair_limit", "command", "file_edit", "tool", "mcp_tool", "hard_limit"] as const;
 export type ApprovalRuleKind = (typeof APPROVAL_RULE_KINDS)[number];
 
 /** A request as rememberable: what is stored and compared, and how it is named to the user. */
@@ -40,6 +41,12 @@ export interface ApprovalRequestShape {
   input: unknown;
   /** The project's folder: a file edit is remembered by its folder inside it. */
   projectPath: string;
+  /**
+   * The hard limits the request hits (Smart approvals). Such a request is remembered only as a
+   * `hard_limit` waiver for exactly these categories and this command or tool, never as an ordinary
+   * rule, and not at all when one of them is a message to other people.
+   */
+  hardLimits?: ReadonlyArray<{ category: HardLimitCategory }>;
 }
 
 /** The session tools' card (`ppm:session_collab`), named here to keep this module free of server code. */
@@ -52,6 +59,7 @@ const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 
 
 /** The pattern a card's request can be remembered as; null when it can never be remembered. */
 export function approvalPatternFor(req: ApprovalRequestShape): ApprovalPattern | null {
+  if (req.hardLimits?.length) return hardLimitPattern(req);
   if (DENIED_TOOLS.has(req.tool)) return null;
   if (req.tool === SESSION_COLLAB_TOOL) return collabPattern(req.input);
   if (SHELL_TOOLS.has(req.tool)) return commandPattern(isObj(req.input) ? req.input.command : undefined);
@@ -71,6 +79,30 @@ export function matchesRule(rule: { kind: string; pattern: string }, req: Approv
   if (rule.kind === "command") return commandStartsWith(now.pattern, rule.pattern, req.input);
   if (rule.kind === "file_edit") return isInside(now.pattern, rule.pattern);
   return now.pattern === rule.pattern;
+}
+
+/**
+ * A hard-limit waiver: these categories, for this command (its first word and a subcommand) or this
+ * tool, in one project. Compared exactly, so a waiver for `production|kubectl apply` never covers a
+ * call that also deletes, and nothing waives a message to other people.
+ */
+function hardLimitPattern(req: ApprovalRequestShape): ApprovalPattern | null {
+  const categories = [...new Set((req.hardLimits ?? []).map((h) => h.category))].sort();
+  if (categories.length === 0 || categories.some((c) => !isWaivableHardLimit(c))) return null;
+  let base: string;
+  if (SHELL_TOOLS.has(req.tool)) {
+    const words = commandWords(isObj(req.input) ? req.input.command : undefined);
+    if (!words) return null;
+    const next = words[1] && !words[1].startsWith("-") ? words[1] : null;
+    base = next ? `${commandName(words[0]!)} ${next}` : commandName(words[0]!);
+  } else {
+    if (req.tool === SESSION_COLLAB_TOOL || !req.tool) return null;
+    base = req.tool;
+  }
+  const pattern = `${categories.join("+")}|${base}`;
+  if (pattern.length > MAX_PATTERN) return null;
+  const what = categories.map((c) => HARD_LIMIT_LABELS[c].toLowerCase()).join(" and ");
+  return { kind: "hard_limit", pattern, label: `Allow \`${base}\` here even though it counts as ${what}` };
 }
 
 function collabPattern(input: unknown): ApprovalPattern | null {

@@ -90,7 +90,8 @@ import { splitVoiceMessage } from "../../shared/voice-message.ts";
 import { collabCardForListeners, settleCollabApprovalFromServer } from "./chat-collab-approval-relay.ts";
 import { createApprovalOverdueTimers } from "./chat-approval-overdue.ts";
 import { rememberedApprovals, type RememberRequest } from "../../services/remembered-approvals/remembered-approvals.service.ts";
-import type { AutoApprovedEvent } from "../../shared/remembered-approvals.ts";
+import type { AutoApprovedEvent, SmartApprovalSource } from "../../shared/remembered-approvals.ts";
+import { smartDecisionFor } from "./chat-smart-approval.ts";
 import type { ApprovalRuleRow } from "../../services/remembered-approvals/remembered-approvals-db.ts";
 import { APPROVAL_OVERDUE_MS } from "../../shared/assistant-limits.ts";
 import { assistantProviderDefaults, onAssistantSettingsSaved, startupPermissionsChanged } from "../../services/assistant/assistant-settings.service.ts";
@@ -1146,9 +1147,23 @@ function liveApprovalCard(ev: PendingApprovalEvent): LiveApprovalCard {
  * A card's request as remembered approvals see it; null for a chat with no project folder, and for
  * the PPM Assistant's own sessions, whose requests are answered one at a time by design.
  */
-function rememberRequest(entry: SessionEntry, tool: string, input: unknown): RememberRequest | null {
+function rememberRequest(entry: SessionEntry, tool: string, input: unknown, sessionId?: string): RememberRequest | null {
   if (!entry.projectPath || isAssistantProject(entry.projectName)) return null;
-  return { tool, input, projectPath: entry.projectPath, projectName: entry.projectName ?? "" };
+  // A request that hits a Smart hard limit is remembered only as a waiver of exactly those limits.
+  const smart = sessionId ? smartDecisionFor(sessionId, entry, tool, input, { boundByExtension: boundPermissionModeFor(sessionId, undefined) !== null }) : null;
+  const hardLimits = smart?.action === "ask" && smart.hardLimits.length > 0 ? smart.hardLimits : undefined;
+  return { tool, input, projectPath: entry.projectPath, projectName: entry.projectName ?? "", ...(hardLimits ? { hardLimits } : {}) };
+}
+
+/**
+ * Smart approvals ran a call without a card (`chat-smart-approval.ts`): logged, and — for a call
+ * the judge allowed — one line in the chat, which the tool card shows as its "AI-approved" mark.
+ */
+function noteSmartApproved(sessionId: string, requestId: string, tool: string, source: SmartApprovalSource, reason: string): void {
+  log.info(`session=${sessionId} ${tool.slice(0, 60)} approved by Smart (${source}): ${reason.slice(0, 200)}`);
+  if (source !== "judge") return;
+  const event: AutoApprovedEvent = { type: "auto_approved", requestId, tool, source, label: reason, reason };
+  bufferAndBroadcast(sessionId, event);
 }
 
 /**
@@ -1157,7 +1172,7 @@ function rememberRequest(entry: SessionEntry, tool: string, input: unknown): Rem
  */
 function noteAutoApproved(sessionId: string, requestId: string, tool: string, rule: ApprovalRuleRow): void {
   log.info(`session=${sessionId} ${tool.slice(0, 60)} approved by remembered rule ${rule.id} (${rule.kind} "${rule.pattern.slice(0, 80)}")`);
-  const event: AutoApprovedEvent = { type: "auto_approved", requestId, tool, ruleId: rule.id, label: rule.label };
+  const event: AutoApprovedEvent = { type: "auto_approved", requestId, tool, source: "rule", ruleId: rule.id, label: rule.label };
   bufferAndBroadcast(sessionId, event);
 }
 
@@ -1166,7 +1181,7 @@ function noteAutoApproved(sessionId: string, requestId: string, tool: string, ru
  * press of "approve this kind next time" makes the rule. Never for an AI's answer (`origin`).
  */
 function recordPersonAnswer(sessionId: string, entry: SessionEntry, tool: string, input: unknown, approved: boolean, remember: boolean | undefined, origin: ChatMessageOrigin): void {
-  const req = rememberRequest(entry, tool, input);
+  const req = rememberRequest(entry, tool, input, sessionId);
   if (!req) return;
   try {
     rememberedApprovals.recordAnswer(req, { approved, ...(remember ? { remember } : {}), origin });
@@ -2195,7 +2210,7 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
         // Shown (buffered, broadcast and notified) now, or queued behind the card already
         // shown — e.g. an Assistant endpoint request — and shown once that one is answered.
         // Never anything the provider says: the card's `origin` is the endpoint's alone.
-        const { origin: _origin, summary: _summary, questions: rawQuestions, remember: _remember, ...providerEvent } = ev;
+        const { origin: _origin, summary: _summary, questions: rawQuestions, remember: _remember, hardLimits: _hardLimits, ...providerEvent } = ev;
         // A turn PPM started to report on a watched chat asks the user nothing: it carries that
         // chat's words, and a card here would be one tap away from acting on them. The provider
         // hears a plain denial; the turn's context already told the model why.
@@ -2216,8 +2231,19 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
           bufferAndBroadcast(sessionId, { type: "approval_resolved", requestId: ev.requestId, approved: false, answers: null });
           continue;
         }
-        // A kind of request the user chose to have approved without a card: no card at all.
-        const rememberReq = ev.tool === "AskUserQuestion" ? null : rememberRequest(entry, String(ev.tool), ev.input);
+        // Smart approvals: what the fixed rules and the chat's mode say before any card. A hard
+        // limit asks in every mode; a read-only call or (in Smart) an edit inside the project runs.
+        const smart = smartDecisionFor(sessionId, entry, String(ev.tool), ev.input, {
+          boundByExtension: boundPermissionModeFor(sessionId, entry.permissionMode) !== null,
+        });
+        if (smart?.action === "allow") {
+          chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: `smart:${smart.source}` });
+          noteSmartApproved(sessionId, ev.requestId, String(ev.tool), smart.source, smart.reason);
+          continue;
+        }
+        // A kind of request the user chose to have approved without a card: no card at all. A
+        // hard-limited request matches only a waiver of exactly its limits.
+        const rememberReq = ev.tool === "AskUserQuestion" ? null : rememberRequest(entry, String(ev.tool), ev.input, sessionId);
         const rule = rememberReq ? rememberedApprovals.ruleFor(rememberReq, entry.turnOrigin) : null;
         if (rule) {
           chatService.resolveApproval(entry.providerId, sessionId, ev.requestId, true, undefined, { reason: `remembered_rule:${rule.id}` });
@@ -2229,8 +2255,9 @@ async function startSessionConsumer(sessionId: string, providerId: string, conte
         // Codex sends them so (read from its own request); Claude's are read off the tool input.
         const questions = questionsFromWire(rawQuestions)
           ?? (ev.tool === "AskUserQuestion" ? normalizeClaudeQuestions(ev.input) : undefined);
+        const hardLimits = smart?.action === "ask" && smart.hardLimits.length > 0 ? smart.hardLimits : undefined;
         approvals.offer(sessionId, entry, {
-          ...providerEvent, ...(questions ? { questions } : {}), ...(remember ? { remember } : {}),
+          ...providerEvent, ...(questions ? { questions } : {}), ...(remember ? { remember } : {}), ...(hardLimits ? { hardLimits } : {}),
         } as PendingApprovalEvent);
         armExtensionApprovalDeadline(sessionId, entry, ev.requestId);
         continue;

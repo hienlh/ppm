@@ -8,6 +8,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import { readSessionMessages } from "./claude-transcript-tail.ts";
 import { query } from "./claude-cli-process-group.ts";
+import { claudeHardLimits } from "../services/smart-approval/smart-approval-context.ts";
 import { allowedToolsFor, assistantDisallowedTools, assistantMcpServers, buildModelQueryOptions, CLAUDE_SETTING_SOURCES, buildSystemPromptOption, buildToolHooks, CLAUDE_DB_TOOLS, CLAUDE_SESSION_COLLAB_TOOLS, CLAUDE_TAB_TOOLS, dbToolsMcpServers, designMcpServers, extensionMcpServers, fileWriteTarget, moveMcpServersToConfigFile, preToolUseDecision, READ_ONLY_TOOLS, sessionCollabMcpServers, shellHookCall, tabToolsMcpServers, withSessionTokenMasked } from "./claude-agent-sdk-query-options.ts";
 import { SESSION_COLLAB_MCP_PATH, sessionCollabMcpAccessFor } from "../services/session-collab/session-collab-tokens.ts";
 import { localServerBaseUrl } from "../services/server-listen-address.ts";
@@ -1143,7 +1144,10 @@ export class ClaudeAgentSdkProvider implements AIProvider {
           }),
           sessionId,
           stderr: callbacks.stderr,
-          hooks: buildToolHooks({ isBypass, preToolUse: callbacks.preToolUse, fileWrite: callbacks.fileWrite, shellCommand: callbacks.shellCommand, userPromptSubmit: callbacks.userPromptSubmit, heavyGate: callbacks.heavyGate }),
+          hooks: buildToolHooks({
+            isBypass, preToolUse: callbacks.preToolUse, fileWrite: callbacks.fileWrite, shellCommand: callbacks.shellCommand,
+            userPromptSubmit: callbacks.userPromptSubmit, heavyGate: callbacks.heavyGate, ...(isBypass ? { hardLimit: callbacks.hardLimit } : {}),
+          }),
           canUseTool: callbacks.canUseTool,
         } as any,
       });
@@ -1438,12 +1442,14 @@ export class ClaudeAgentSdkProvider implements AIProvider {
         if (designToolDecision(toolName, hookInput?.tool_input, designRoot) === "allow") {
           return preToolUseDecision("allow");
         }
-      } else if (READ_ONLY_TOOLS.includes(toolName)) {
-        // Read-only tools: always allow
+      } else if (READ_ONLY_TOOLS.includes(toolName) && claudeHardLimits(toolName, hookInput?.tool_input, meta.projectPath, hookInput?.cwd).length === 0) {
+        // Read-only tools: always allow, unless what they read is a hard limit (a credential file).
         return {};
       }
 
-      // Non-bypass mode: ask FE for approval on write/execute tools
+      // Everything else goes to PPM's approval pipeline (`ws/chat.ts`), which runs what Smart
+      // approvals allow for the chat's mode — read-only calls, edits inside the project, the
+      // judge's verdict, a remembered rule — and shows a card for the rest.
       const result = await waitForApproval(toolName, hookInput?.tool_input);
       if (result.approved) return preToolUseDecision("allow");
       return preToolUseDecision("deny", "User denied tool execution");
@@ -1522,7 +1528,22 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       return {};
     };
 
-    const queryHooks = buildToolHooks({ isBypass, preToolUse: preToolUseHook, fileWrite: fileWriteHook, shellCommand: shellCommandHook, userPromptSubmit: userPromptSubmitHook, heavyGate: heavyCommandGateHook });
+    /**
+     * Bypass mode's one check: a call that hits a hard limit asks (through the same pipeline, where
+     * a remembered waiver may still allow it); everything else runs as Bypass always has. An
+     * extension's or the Assistant's policy never runs in Bypass, so neither reaches here.
+     */
+    const hardLimitHook = async (hookInput: any) => {
+      const toolName = hookInput?.tool_name as string | undefined;
+      if (!toolName || toolName === "AskUserQuestion") return {};
+      if (claudeHardLimits(toolName, hookInput?.tool_input, meta.projectPath, hookInput?.cwd).length === 0) return {};
+      const result = await waitForApproval(toolName, hookInput?.tool_input);
+      return result.approved ? preToolUseDecision("allow") : preToolUseDecision("deny", "User denied tool execution");
+    };
+    const queryHooks = buildToolHooks({
+      isBypass, preToolUse: preToolUseHook, fileWrite: fileWriteHook, shellCommand: shellCommandHook,
+      userPromptSubmit: userPromptSubmitHook, heavyGate: heavyCommandGateHook, ...(isBypass ? { hardLimit: hardLimitHook } : {}),
+    });
 
     let assistantContent = "";
     let resultSubtype: string | undefined;
@@ -1792,7 +1813,7 @@ export class ClaudeAgentSdkProvider implements AIProvider {
       // is exactly the process it would have spawned; otherwise it spawns one as always.
       // Never for an Assistant session: a spare was started for an ordinary chat.
       const spare = crashRetryCount === 0 && isFirstMessage && !shouldFork && !assistantPolicy
-        ? this.warmSpares.adopt(sessionId, spawnFingerprint(withSessionTokenMasked(queryOptions)), { canUseTool, preToolUse: preToolUseHook, fileWrite: fileWriteHook, shellCommand: shellCommandHook, heavyGate: heavyCommandGateHook, userPromptSubmit: userPromptSubmitHook, stderr: stderrCallback })
+        ? this.warmSpares.adopt(sessionId, spawnFingerprint(withSessionTokenMasked(queryOptions)), { canUseTool, preToolUse: preToolUseHook, fileWrite: fileWriteHook, shellCommand: shellCommandHook, heavyGate: heavyCommandGateHook, hardLimit: hardLimitHook, userPromptSubmit: userPromptSubmitHook, stderr: stderrCallback })
         : undefined;
       const channel = spare ? undefined : createMessageChannel();
       const initialCtrl = spare?.controller ?? channel!.controller;

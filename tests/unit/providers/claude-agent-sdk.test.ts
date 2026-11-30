@@ -506,8 +506,9 @@ describe("ClaudeAgentSdkProvider", () => {
         sessionId = session.id;
         for await (const _ of provider.sendMessage(session.id, "hi", { permissionMode: "bypassPermissions" })) { /* consume */ }
         const opts = mockQueryFn.mock.calls[0]![0].options;
-        // Bypass mode spawns no permission hook: the file-write hook comes first, then the shell one.
-        expect(opts.hooks.PreToolUse.map((m: { matcher: string }) => m.matcher)).toEqual(["Write|Edit|MultiEdit|NotebookEdit", "Bash|PowerShell"]);
+        // Bypass mode spawns no permission hook: the file-write hook comes first, then the shell one,
+        // then the check that asks only about Smart's hard limits.
+        expect(opts.hooks.PreToolUse.map((m: { matcher: string }) => m.matcher)).toEqual(["Write|Edit|MultiEdit|NotebookEdit", "Bash|PowerShell", ".*"]);
         const fileWrite = opts.hooks.PreToolUse[0].hooks[0];
         expect(await fileWrite({ tool_name: "Edit", tool_input: { file_path: `${dir}/a.ts` }, cwd: dir })).toEqual({});
         await Bun.write(`${dir}/a.ts`, "after\n");

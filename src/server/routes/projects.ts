@@ -12,6 +12,7 @@ import { ok, err } from "../../types/api.ts";
 import type { ProjectConfig } from "../../types/config.ts";
 import type { ProjectSettings } from "../../types/project.ts";
 import { announceProjectChanges } from "./projects-broadcast.ts";
+import { approvalSettingsPatchError, cleanMarkers, PROJECT_PROD_HOSTS_KEY, PROJECT_PROD_KEYWORDS_KEY } from "../../shared/project-approval-settings.ts";
 import { CHAT_PERMISSION_MODES, isChatPermissionMode, PROJECT_BYPASS_APPROVAL_KEY, PROJECT_DEFAULT_MODE_KEY } from "../../shared/chat-permission-mode.ts";
 
 export const projectRoutes = new Hono();
@@ -264,6 +265,13 @@ projectRoutes.patch("/:name/settings", async (c) => {
       if (mode !== null && !isChatPermissionMode(mode)) {
         return c.json(err(`${PROJECT_DEFAULT_MODE_KEY} must be one of ${CHAT_PERMISSION_MODES.join(", ")}, or null`), 400);
       }
+    }
+
+    // Smart approvals: strictness and the project's production keywords and hosts.
+    const approvalError = approvalSettingsPatchError(body as Record<string, unknown>);
+    if (approvalError) return c.json(err(approvalError), 400);
+    for (const key of [PROJECT_PROD_KEYWORDS_KEY, PROJECT_PROD_HOSTS_KEY]) {
+      if (Array.isArray(body[key])) body[key] = cleanMarkers(body[key]);
     }
 
     // Bypass allowed for the project's chats is recorded by the server when the user allows a mode

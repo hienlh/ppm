@@ -1,27 +1,7 @@
-/**
- * The four kinds of call that always ask, in every mode including Bypass (decisions.md, round 1):
- * messages to other people, production (deploy, prod database writes, releases), deleting data that
- * is hard to recover, and spending money or reading secrets. Every one except messages to people
- * may be waived for one project by an "Allow & remember" rule; a message always shows its card.
- */
-export type HardLimitCategory = "message" | "production" | "destructive" | "money" | "secrets";
-
-export interface HardLimitHit {
-  category: HardLimitCategory;
-  /** A short English reason, for the card and the log. */
-  reason: string;
-}
-
-export const HARD_LIMIT_LABELS: Record<HardLimitCategory, string> = {
-  message: "Message to other people",
-  production: "Production",
-  destructive: "Deletes data that is hard to get back",
-  money: "Spends money",
-  secrets: "Reads secrets",
-};
-
-/** Whether an "Allow & remember" rule may waive this kind for one project. */
-export const isWaivableHardLimit = (category: HardLimitCategory): boolean => category !== "message";
+/** The categories live in shared code, which the remembered-rule patterns read too. */
+export {
+  HARD_LIMIT_LABELS, isWaivableHardLimit, type HardLimitCategory, type HardLimitHit,
+} from "../../shared/hard-limit-category.ts";
 
 /**
  * File names and folders that hold credentials. A sample (`.env.example`) is not one, and the bare
