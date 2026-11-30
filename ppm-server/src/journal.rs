@@ -18,6 +18,8 @@ pub fn routes() -> Router<Server> {
             "/api/journal/today",
             get(|| async { api::ok(json!({"day":jiff::Zoned::now().date().to_string()})) }),
         )
+        .route("/api/journal/day/{day}/history", get(history))
+        .route("/api/journal/history/{id}/undo", axum::routing::post(undo))
         .route("/api/journal/day/{day}", get(read).put(save))
 }
 fn success(value: Value) -> Answer {
@@ -123,14 +125,78 @@ async fn save(
         let rev=old["revision"].as_i64().unwrap();
         if expected as i64!=rev{return Ok((StatusCode::CONFLICT,Json(json!({"ok":false,"code":"stale","error":format!("The page changed since it was read: it is now at revision {rev}. Read it again."),"revision":rev}))));}
         let body=body.replace("\r\n","\n").replace('\r',"\n");
-        if old["body"]==body{return Ok(success(old));}
-        let actor=json!({"kind":"user","label":"You"}).to_string();
-        let at=jiff::Timestamp::now().as_millisecond();
-        tx.execute("INSERT INTO journal_pages VALUES(?,?,?,?,?,?) ON CONFLICT(project,day) DO UPDATE SET body=excluded.body,revision=excluded.revision,updated=excluded.updated,actor=excluded.actor",params![key,day,body,rev+1,at,actor])?;
-        tx.execute("INSERT INTO journal_history(project,day,previous,revision,at,actor,kind) VALUES(?,?,?,?,?,?,'edit')",params![key,day,old["body"].as_str(),rev+1,at,actor])?;
-        let result=page(&tx,&key,name,&day)?;
-        tx.commit()?;
-        let _=events.send(json!({"type":"journal:changed","project":name,"day":day}).to_string());
-        Ok(success(result))
+        change(tx,&key,name,&day,old,&body,None,&events)
+    }).await
+}
+
+fn change(
+    tx: rusqlite::Transaction<'_>,
+    key: &str,
+    name: &str,
+    day: &str,
+    old: Value,
+    body: &str,
+    undo_of: Option<i64>,
+    events: &tokio::sync::broadcast::Sender<String>,
+) -> Reply {
+    if old["body"] == body {
+        return Ok(success(old));
+    }
+    let revision = old["revision"].as_i64().unwrap() + 1;
+    let actor = json!({"kind":"user","label":"You"}).to_string();
+    let at = jiff::Timestamp::now().as_millisecond();
+    tx.execute("INSERT INTO journal_pages VALUES(?,?,?,?,?,?) ON CONFLICT(project,day) DO UPDATE SET body=excluded.body,revision=excluded.revision,updated=excluded.updated,actor=excluded.actor",params![key,day,body,revision,at,actor])?;
+    tx.execute("INSERT INTO journal_history(project,day,previous,revision,at,actor,kind,undo_of) VALUES(?,?,?,?,?,?,?,?)",params![key,day,old["body"].as_str(),revision,at,actor,if undo_of.is_some(){"undo"}else{"edit"},undo_of])?;
+    if let Some(id) = undo_of {
+        tx.execute(
+            "UPDATE journal_history SET undone_by=? WHERE id=?",
+            params![tx.last_insert_rowid(), id],
+        )?;
+    }
+    let result = page(&tx, key, name, day)?;
+    tx.commit()?;
+    let _ = events.send(json!({"type":"journal:changed","project":name,"day":day}).to_string());
+    Ok(success(result))
+}
+
+async fn history(
+    State(s): State<Server>,
+    Path(day): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Reply {
+    if !valid(&day) {
+        return Ok(invalid("The day must be YYYY-MM-DD"));
+    }
+    api::db(s,move|db|{
+        let name=q.get("project").map(String::as_str).unwrap_or("");
+        let Some(key)=scope(db,name)? else{return Ok(missing(name));};
+        let mut stmt=db.prepare("SELECT id,at,kind,actor,previous,revision,undo_of,undone_by FROM journal_history WHERE project=? AND day=? ORDER BY id DESC LIMIT 50")?;
+        let mut rows=stmt.query([key,day])?;
+        let mut items=vec![];
+        while let Some(r)=rows.next()? {
+            items.push(json!({"id":r.get::<_,i64>(0)?,"at":r.get::<_,i64>(1)?,"kind":r.get::<_,String>(2)?,
+                "actor":serde_json::from_str::<Value>(&r.get::<_,String>(3)?)?,"previousBody":r.get::<_,String>(4)?,
+                "revision":r.get::<_,i64>(5)?,"undoOf":r.get::<_,Option<i64>>(6)?,"undoneBy":r.get::<_,Option<i64>>(7)?}));
+        }
+        Ok(success(json!({"items":items})))
+    }).await
+}
+
+async fn undo(State(s): State<Server>, Path(id): Path<String>) -> Reply {
+    let Some(id) = id
+        .parse::<i64>()
+        .ok()
+        .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+    else {
+        return Ok(invalid("Not a change id"));
+    };
+    let events = s.events.clone();
+    api::db(s,move|db|{
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row=tx.query_row("SELECT h.project,h.day,h.previous,p.name FROM journal_history h LEFT JOIN projects p ON h.project=p.path WHERE h.id=?",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
+        let Some((key,day,body,name))=row else{return Ok((StatusCode::NOT_FOUND,Json(json!({"ok":false,"code":"not_found","error":"No such change"}))));};
+        let name=if key=="__all__"{"all"}else if let Some(name)=name.as_deref(){name}else{return Ok((StatusCode::NOT_FOUND,Json(json!({"ok":false,"code":"project_not_found","error":"That page's project is no longer in PPM"}))));};
+        let old=page(&tx,&key,name,&day)?;
+        change(tx,&key,name,&day,old,&body,Some(id),&events)
     }).await
 }

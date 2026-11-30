@@ -31,6 +31,14 @@ for (const [port,home,file,query] of [
     const [stale,e]=await call("PUT",path,{body:"stale",revision:0});
     assert.equal(stale,409);assert.equal(e.code,"stale");assert.equal(e.revision,1);
     assert.equal((await call("GET","journal/day/2026-11-30?project=all"))[1].data.pages[0].body,"one\ntwo");
+    const history="journal/day/2026-11-30/history?project=journal";
+    const first=(await call("GET",history))[1].data.items[0];
+    assert.equal(first.previousBody,"");assert.equal(first.kind,"edit");
+    const undo=await call("POST","journal/history/"+first.id+"/undo");
+    assert.equal(undo[1].data.body,"");assert.equal(undo[1].data.revision,2);
+    const [undone,original]=(await call("GET",history))[1].data.items;
+    assert.equal(undone.undoOf,first.id);assert.equal(original.undoneBy,undone.id);
+    assert.equal((await call("POST","journal/history/"+undone.id+"/undo"))[1].data.body,"one\ntwo");
   }finally{ws.close();}
   console.log("PASS journal edit, second-device event, stale revision and all-projects page",port);
 }
