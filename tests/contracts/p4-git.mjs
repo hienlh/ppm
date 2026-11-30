@@ -39,5 +39,17 @@ for (const [port, home, file, sql] of [
   assert.equal(git("show",":tracked"), "two\n");
   assert.deepEqual(await action("unstage",{files:["tracked"]}), [200,{ok:true,data:{unstaged:["tracked"]}}]);
   assert.equal(git("show",":tracked"), "one\n");
+  git("mv", "tracked", "renamed");
+  writeFileSync(repo + "/.gitignore","ignored\n");
+  writeFileSync(repo + "/ignored","ignore me");
+  const status=(await action("status"))[1].data;
+  assert.deepEqual(status,{current:"main",ahead:0,behind:0,tracking:null,staged:[{path:"renamed",oldPath:"tracked",status:"R"}],unstaged:[{path:"renamed",status:"M"}],untracked:[".gitignore"]});
+  git("worktree","add","--quiet","--detach",root + "/linked");
+  const trees=(await action("worktrees"))[1].data;
+  assert.equal(trees.length,2);
+  assert.equal(trees[0].isMain,true);
+  assert.equal(trees[1].path,root + "/linked");
+  assert.equal(trees[1].isDetached,true);
+  console.log("PASS port",port,"ignored and renamed status plus detached worktree");
   console.log("PASS port", port, "nested repo diff, diff-stat, stage and unstage with index readback");
 }

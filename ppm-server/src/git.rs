@@ -13,6 +13,8 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/status", get(status))
+        .route("/api/project/{name}/git/worktrees", get(worktrees))
         .route("/api/project/{name}/git/diff", get(diff))
         .route("/api/project/{name}/git/diff-stat", get(diff))
         .route("/api/project/{name}/git/stage", post(stage))
@@ -131,4 +133,89 @@ async fn stage(
         .events
         .send(json!({"type":"git:changed","projectName":name,"repo":path}).to_string());
     result
+}
+
+async fn worktrees(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    Query(q): Query<Params>,
+) -> Reply {
+    let repo = repo(s, name, &q).await?;
+    let raw = git(&repo, &["worktree", "list", "--porcelain"]).await?;
+    let mut rows = Vec::new();
+    for (index, block) in raw.trim_end().split("\n\n").enumerate() {
+        let mut row = json!({"path":"","branch":"","head":"","isMain":index==0,"isBare":false,"isDetached":false,"locked":false,"prunable":false});
+        for line in block.lines() {
+            let (key, v) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "worktree" => row["path"] = json!(v),
+                "branch" => row["branch"] = json!(v.strip_prefix("refs/heads/").unwrap_or(v)),
+                "HEAD" => row["head"] = json!(v),
+                "bare" => row["isBare"] = json!(true),
+                "detached" => row["isDetached"] = json!(true),
+                "prunable" => row["prunable"] = json!(true),
+                "locked" => {
+                    row["locked"] = json!(true);
+                    if !v.is_empty() {
+                        row["lockReason"] = json!(v)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if row["path"] != "" {
+            rows.push(row)
+        }
+    }
+    Ok(api::ok(json!(rows)))
+}
+
+fn changed_paths(raw: &str) -> Vec<Value> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let status = parts.next()?.chars().next()?;
+            let path = parts.next()?;
+            Some(if status == 'R' {
+                json!({"status":"R","oldPath":path,"path":parts.next().unwrap_or(path)})
+            } else {
+                json!({"status":status,"path":path})
+            })
+        })
+        .collect()
+}
+
+async fn status(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    Query(q): Query<Params>,
+) -> Reply {
+    let repo = repo(s, name, &q).await?;
+    let porcelain = git(&repo, &["status", "--porcelain=v2", "--branch", "-z"]).await?;
+    let mut current = None;
+    let mut tracking = None;
+    let (mut ahead, mut behind) = (0u64, 0u64);
+    let mut untracked = Vec::new();
+    let mut records = porcelain.split('\0');
+    while let Some(record) = records.next() {
+        if let Some(v) = record.strip_prefix("# branch.head ") {
+            current = Some(if v == "(detached)" { "HEAD" } else { v })
+        } else if let Some(v) = record.strip_prefix("# branch.upstream ") {
+            tracking = Some(v)
+        } else if let Some(v) = record.strip_prefix("# branch.ab +") {
+            if let Some((a, b)) = v.split_once(" -") {
+                ahead = a.parse().unwrap_or(0);
+                behind = b.parse().unwrap_or(0)
+            }
+        } else if let Some(path) = record.strip_prefix("? ") {
+            untracked.push(path)
+        } else if record.starts_with("2 ") {
+            records.next();
+        }
+    }
+    let staged = changed_paths(&git(&repo, &["diff", "--cached", "--name-status"]).await?);
+    let unstaged = changed_paths(&git(&repo, &["diff", "--name-status"]).await?);
+    Ok(api::ok(
+        json!({ "current":current,"tracking":tracking,"ahead":ahead,"behind":behind,"staged":staged,"unstaged":unstaged,"untracked":untracked }),
+    ))
 }
