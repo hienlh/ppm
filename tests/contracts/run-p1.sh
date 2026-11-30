@@ -101,7 +101,7 @@ fi
       exit
     fi
     bun "/contracts/$PPM_CONTRACT.mjs"
-    if [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
+    if [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
       kill "$old" "$new"
       wait "$old" || true
       wait "$new" || true

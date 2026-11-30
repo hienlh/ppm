@@ -13,6 +13,17 @@ for (const [port,home,file,query] of [
     const response=await fetch("http://127.0.0.1:"+port+"/api/"+path,{method,headers,body:body&&JSON.stringify(body)});
     return [response.status,await response.json()];
   };
+  if(process.env.RESTARTED){
+    const settings=(await call("GET","journal/settings"))[1].data;
+    assert.equal(settings.summaryTime,"20:47");assert.equal(settings.dailySummary,false);
+    const saved=(await call("GET","journal/day/2026-11-30?project=journal"))[1].data.page;
+    assert.equal(saved.body,"one\ntwo");assert.equal(saved.revision,3);
+    console.log("PASS journal settings and page survived restart",port);
+    continue;
+  }
+  assert.equal((await call("PUT","journal/settings",{summaryTime:"24:00"}))[0],400);
+  const settings=(await call("PUT","journal/settings",{dailySummary:false,summaryTime:"20:47"}))[1].data;
+  assert.equal(settings.dailySummary,false);assert.equal(settings.summaryTime,"20:47");
   assert.equal((await call("POST","projects",{name:"journal",path:"/scratch"}))[0],201);
   const path="journal/day/2026-11-30?project=journal";
   assert.equal((await call("GET",path))[1].data.page.revision,0);

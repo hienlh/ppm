@@ -14,6 +14,7 @@ type Answer = (StatusCode, Json<Value>);
 type Reply = Result<Answer, api::Failure>;
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/journal/settings", get(settings).put(update_settings))
         .route("/api/journal/days", get(days))
         .route(
             "/api/journal/today",
@@ -228,5 +229,69 @@ async fn days(State(s): State<Server>, Query(q): Query<HashMap<String, String>>)
             }
         }
         Ok(success(json!({"days":days,"nextBefore":next})))
+    }).await
+}
+
+fn valid_time(value: &str) -> bool {
+    matches!(value.as_bytes(),[h1,h2,b':',b'0'..=b'5',b'0'..=b'9'] if matches!((h1,h2),(b'0'..=b'1',b'0'..=b'9')|(b'2',b'0'..=b'3')))
+}
+fn load_settings(db: &Connection) -> Result<Value, api::Failure> {
+    let raw: Option<String> = db
+        .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let config: Value = raw
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or(Value::Null);
+    let journal = &config["journal"];
+    Ok(
+        json!({"dailySummary":journal["daily_summary"].as_bool().unwrap_or(true),
+        "summaryTime":journal["summary_time"].as_str().filter(|s|valid_time(s)).unwrap_or("23:00")}),
+    )
+}
+fn last_run(db: &Connection) -> rusqlite::Result<Option<Value>> {
+    db.query_row("SELECT day,ran_at,projects,error FROM journal_runs ORDER BY day DESC LIMIT 1",[],|r|Ok(
+        json!({"day":r.get::<_,String>(0)?,"at":r.get::<_,i64>(1)?,"projects":r.get::<_,i64>(2)?,"error":r.get::<_,Option<String>>(3)?})
+    )).optional()
+}
+async fn settings(State(s): State<Server>) -> Reply {
+    api::db(s, |db| {
+        let mut value = load_settings(db)?;
+        value["lastRun"] = json!(last_run(db)?);
+        Ok(success(value))
+    })
+    .await
+}
+async fn update_settings(State(s): State<Server>, raw: Bytes) -> Reply {
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    if !body.is_object() {
+        return Ok(invalid("Expected a JSON object"));
+    }
+    let mut patch = json!({});
+    if let Some(v) = body.get("dailySummary") {
+        if !v.is_boolean() {
+            return Ok(invalid("dailySummary must be true or false"));
+        }
+        patch["daily_summary"] = v.clone();
+    }
+    if let Some(v) = body.get("summaryTime") {
+        if !v.as_str().is_some_and(valid_time) {
+            return Ok(invalid("summaryTime must be HH:MM"));
+        }
+        patch["summary_time"] = v.clone();
+    }
+    let events = s.events.clone();
+    api::db(s,move|db|{
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO settings(key,value) VALUES('ai',?1) ON CONFLICT(key) DO UPDATE SET value=json_patch(value,?1)",[json!({"journal":patch}).to_string()])?;
+        let mut result=load_settings(&tx)?;
+        let run=last_run(&tx)?;
+        tx.commit()?;
+        let _=events.send(json!({"type":"journal:settings_changed","settings":result}).to_string());
+        result["lastRun"]=json!(run);
+        Ok(success(result))
     }).await
 }
