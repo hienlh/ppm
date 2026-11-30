@@ -1,3 +1,4 @@
+pub mod change_count;
 pub mod usage;
 pub mod effort;
 pub mod history;

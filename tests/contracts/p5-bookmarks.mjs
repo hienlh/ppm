@@ -82,4 +82,25 @@ for (const client of clients) {
   assert.equal(status,200);
   assert.deepEqual(body.data,{slug:"chat-review",taskId:"2",providerId:null});
 }
+const changes=id=>"/api/project/fixture/chat/sessions/"+id+"/file-changes/count";
+await compare(changes("invalid!"));
+await compare(changes("no-baselines"));
+for(const [port,home,file] of listeners) {
+  const dirPath=join(home,"session-baselines","changed-session");
+  mkdirSync(dirPath,{recursive:true});
+  writeFileSync(join(dirPath,"file.json"),"{}");
+}
+await compare(changes("changed-session"));
+for(const [port,home,file] of listeners) {
+  const db=new Database(join(home,file));
+  if (port===8291) db.query("INSERT INTO chat_sessions VALUES (?,?,?,?)").run("changed-session","fixture","fixture","now");
+  else db.query("INSERT INTO session_metadata(session_id,project_name,project_path) VALUES (?,?,?)").run("changed-session","fixture",dir);
+  db.close();
+}
+await compare(changes("changed-session"));
+for (const client of clients) {
+  const [status,body]=await client(changes("changed-session"),"GET",undefined,true);
+  assert.equal(status,200);
+  assert.equal(body.data.count,1);
+}
 assert.deepEqual(failures,[]);

@@ -97,6 +97,7 @@ async fn main() -> storage::Result<()> {
         .merge(accounts::routes())
         .merge(chat::bookmarks::routes())
         .merge(chat::sessions::routes())
+        .merge(chat::change_count::routes())
         .merge(chat::history::routes())
         .merge(chat::usage::routes())
         .merge(chat::effort::routes())
