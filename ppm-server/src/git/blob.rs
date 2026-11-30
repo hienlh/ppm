@@ -168,3 +168,94 @@ pub(super) async fn full(
         json!({"original":decode(&orig),"modified":decode(&modified),"binary":binary,"originalSize":orig.as_ref().map(Vec::len),"modifiedSize":modified.as_ref().map(Vec::len)}),
     ))
 }
+
+pub(super) async fn index_base(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    Query(q): Query<Params>,
+) -> Reply {
+    let path = repo(s, name, &q).await?;
+    let file = q
+        .get("path")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("Missing: path"))?;
+    if file.starts_with(['-', '/']) || file.bytes().any(|b| b.is_ascii_control()) {
+        return Err(bad(format!("Invalid file path: \"{file}\"")));
+    }
+    let mut normalized = Vec::new();
+    for part in file.split(['/', '\\']) {
+        match part {
+            "." | "" => {}
+            ".." => {
+                if normalized.pop().is_none() {
+                    return Err(bad(format!("File path escapes the repository: \"{file}\"")));
+                }
+            }
+            v => normalized.push(v),
+        }
+    }
+    let normalized = normalized.join("/");
+    let raw = git(
+        &path,
+        &[
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "ls-files",
+            "-z",
+            "--stage",
+            "--",
+            file,
+        ],
+    )
+    .await?;
+    let entries = raw
+        .split_terminator('\0')
+        .filter_map(|r| r.split_once('\t'))
+        .filter(|(_, name)| *name == normalized)
+        .map(|(info, _)| info.split_whitespace().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let none = |reason: &str| Ok(api::ok(json!({"state":"none","reason":reason})));
+    if entries.is_empty() {
+        return none("untracked");
+    }
+    if entries.len() != 1 || entries[0].get(2) != Some(&"0") {
+        return none("conflict");
+    }
+    if !matches!(entries[0][0], "100644" | "100755") {
+        return none("not-a-file");
+    }
+    let oid = entries[0][1];
+    if q.get("known").is_some_and(|k| k == oid) {
+        return Ok(api::ok(json!({"state":"same","oid":oid})));
+    }
+    let filtered = read_git(
+        &path,
+        &[
+            "cat-file",
+            "--filters",
+            &format!("--path={normalized}"),
+            oid,
+        ],
+    )
+    .await;
+    let data = match filtered {
+        Ok(None) => read_git(&path, &["cat-file", "blob", oid]).await,
+        v => v,
+    };
+    match data {
+        Err(e) if e.0 == StatusCode::PAYLOAD_TOO_LARGE => Ok(api::ok(
+            json!({"state":"none","reason":"too-large","oid":oid}),
+        )),
+        Err(e) => Err(e),
+        Ok(None) => Err(Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not read Git index blob".into(),
+        )),
+        Ok(Some(bytes)) if bytes.iter().take(8000).any(|b| *b == 0) => {
+            Ok(api::ok(json!({"state":"none","reason":"binary","oid":oid})))
+        }
+        Ok(Some(bytes)) => Ok(api::ok(
+            json!({"state":"ok","oid":oid,"content":String::from_utf8_lossy(&bytes)}),
+        )),
+    }
+}

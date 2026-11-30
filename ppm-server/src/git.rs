@@ -19,6 +19,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/git/index-base", get(blob::index_base))
         .route("/api/project/{name}/git/branches", get(refs::branches))
         .route("/api/project/{name}/git/refs", get(refs::refs))
         .route("/api/project/{name}/git/file-blob", get(blob::raw))

@@ -33,6 +33,11 @@ for (const [port, home, file, sql] of [
   const base = "/api/project/review/git/";
   const action = (name, body) => request(base + name + "?repo=" + encodeURIComponent(repo), body);
   writeFileSync(repo + "/tracked", "two\n");
+  const indexPath=base+"index-base?path=tracked&repo="+encodeURIComponent(repo);
+  const indexed=(await request(indexPath))[1].data;
+  assert.deepEqual(indexed,{state:"ok",oid:git("rev-parse",":tracked").trim(),content:"one\n"});
+  assert.deepEqual((await request(indexPath+"&known="+indexed.oid))[1].data,{state:"same",oid:indexed.oid});
+  console.log("PASS port",port,"editor index baseline and unchanged object ID");
   const full=await request(base+"file-full-diff?file=tracked&repo="+encodeURIComponent(repo));
   assert.deepEqual(full,[200,{ok:true,data:{original:"one\n",modified:"two\n",binary:false,originalSize:4,modifiedSize:4}}]);
   assert.deepEqual(await action("diff"), [200, {ok:true,data:{diff:git("diff")}}]);
