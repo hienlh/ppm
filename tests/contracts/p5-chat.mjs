@@ -29,6 +29,29 @@ for (const [port, home, file, sql] of [
   assert.equal(status,201);
   id=body.data.id; writeFileSync(record,id);
   }
+  for(const now of restarting?[]:[false,true]){
+    const [,other]=await request("/api/project/review/chat/sessions",{providerId:"claude",title:"Queued follow-up"});
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/review/chat/"+other.data.id+"?providerId=claude&token="+encodeURIComponent(token));
+    await new Promise((resolve,reject)=>{
+      const frames=[]; let sent=false;
+      const timer=setTimeout(()=>reject(Error("Claude queue timeout "+port+" "+frames.map(x=>x.type).join(","))),20000);
+      const send=(content,following=false)=>ws.send(JSON.stringify({type:"message",content,queued:following,sendNow:following&&now,permissionMode:"default",clientMessageId:crypto.randomUUID()}));
+      ws.onmessage=e=>{
+        const f=JSON.parse(e.data);frames.push(f);
+        if(f.type==="session_state")send("slow fixture answer");
+        if(f.type==="text" && !sent){sent=true;send("queued followup",true);}
+        if(f.type==="done" && frames.filter(x=>x.type==="done").length===2){
+          try{
+            assert(frames.some(x=>x.type==="queue_state" && x.queue.some(y=>y.content==="queued followup")));
+            const after=frames.slice(frames.findIndex(x=>x.type==="done")+1);
+            assert(after.filter(x=>x.type==="text").map(x=>x.content).join("").includes("queued followup"));
+            clearTimeout(timer);resolve();
+          }catch(error){clearTimeout(timer);reject(error);}
+        }
+      };
+    }).finally(()=>ws.close());
+    console.log("PASS port",port,now?"Claude explicit Send now delivers the follow-up":"Claude plain send runs after the active turn");
+  }
   const url="ws://127.0.0.1:"+port+"/ws/project/review/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token);
   for(const [content,cancel] of restarting?[["fixture after restart",false]]:[["fixture hello",false],["slow fixture answer",true],["fixture followup",false]]) {
     const frames=[];

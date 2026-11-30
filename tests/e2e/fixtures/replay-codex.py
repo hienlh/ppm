@@ -39,7 +39,15 @@ for line in sys.stdin:
         scenario=" ".join(part.get("text","") for part in p["input"]).strip()
         reply({"turn":{"id":turn,"status":"inProgress","items":[]}})
         notice("turn/started",{"turn":{"id":turn,"status":"inProgress","items":[]}})
-        if scenario.endswith("death fixture"):
+        if scenario.endswith("queue fixture"):
+            notice("item/agentMessage/delta",{"delta":"queue open","itemId":"a","turnId":turn})
+            import time
+            time.sleep(0.4)
+            done()
+        elif scenario.endswith("queued followup"):
+            notice("item/agentMessage/delta",{"delta":"queued answer","itemId":"b","turnId":turn})
+            done()
+        elif scenario.endswith("death fixture"):
             # The real CLI persists session_meta before streaming. TS verifies its cwd on resume.
             folder=Path(os.environ["CODEX_HOME"])/"sessions/2026/01/01"
             folder.mkdir(parents=True,exist_ok=True)

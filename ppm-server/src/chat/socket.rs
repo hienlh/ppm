@@ -102,8 +102,26 @@ struct Turn {
     state: Arc<Mutex<Value>>,
 
     started: bool,
+    queue: std::collections::VecDeque<(Value, Value)>,
+    queue_paused: bool,
 }
 impl Turn {
+    fn announce_queue(&self) {
+        let entries: Vec<_> = self.queue.iter().map(|(_, entry)| entry).collect();
+        self.emit(json!({"type":"queue_state","queue":entries}));
+    }
+    fn enqueue(&mut self, msg: Value) {
+        let entry=json!({"id":uuid::Uuid::new_v4().to_string(),"queuedAt":jiff::Timestamp::now().to_string(),
+            "imageCount":msg["images"].as_array().map_or(0,Vec::len),"content":msg["content"],"clientMessageId":msg["clientMessageId"]});
+        self.queue.push_back((msg,entry));
+        self.announce_queue();
+    }
+    fn take_queued(&mut self) -> Option<Value> {
+        let (msg,entry) = self.queue.pop_front()?;
+        self.announce_queue();
+        self.emit(json!({"type":"user_message","content":msg["content"],"imageCount":entry["imageCount"],"clientMessageId":msg["clientMessageId"],"timestamp":jiff::Timestamp::now().to_string()}));
+        Some(msg)
+    }
     fn emit(&self, mut event: Value) {
         let mut s = self.state.lock().unwrap();
         match event["type"].as_str() {
@@ -111,6 +129,7 @@ impl Turn {
                 if s["phase"] == event["phase"] { return; }
                 s["phase"] = event["phase"].clone();
             }
+            Some("queue_state") => s["queue"] = event["queue"].clone(),
             Some("approval_request") => s["pendingApproval"] = event.clone(),
             Some("done") => {
                 s["phase"] = json!("idle");
@@ -145,9 +164,9 @@ impl Turn {
         self.emit(json!({"type":"message_accepted","clientMessageId":client,"content":accepted}));
         Ok(fresh)
     }
-    async fn execute(&mut self, msg: Value, rx: &mut mpsc::Receiver<Value>) -> io::Result<()> {
+    async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut mpsc::Receiver<Value>) -> io::Result<()> {
         let client = msg["clientMessageId"].as_str().unwrap_or("");
-        if !self.accept(&msg).await? {return Ok(());}
+        if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let mode = match msg["permissionMode"].as_str() {
@@ -214,7 +233,9 @@ impl Turn {
         } else {
             conn.initialize_with(json!({"subtype":"initialize","hooks":{"PreToolUse":[{"matcher":"Bash|Write|Edit|MultiEdit|NotebookEdit","hookCallbackIds":["approve-write"]}]}})).await?;
         }
-        let turn = uuid::Uuid::new_v4().to_string();
+        let mut turn = uuid::Uuid::new_v4().to_string();
+        let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
+        let mut steered=std::collections::VecDeque::new();
         conn.send(&json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}})).await?;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
@@ -224,7 +245,7 @@ impl Turn {
         loop {
             tokio::select! {
                 input=rx.recv()=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
-                    Some("cancel")=>{conn.cancel().await?;
+                    Some("cancel")=>{self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
                         self.state.lock().unwrap()["pendingApproval"]=Value::Null;
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
@@ -233,7 +254,19 @@ impl Turn {
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
                         self.state.lock().unwrap()["pendingApproval"]=Value::Null;
                     }}}
-                    Some("message")=>self.emit(json!({"type":"error","message":"Another turn is running"})),_=>{}
+                    Some("message"|"queue_send_now")=>{
+                        if v["type"]=="message" {
+                            if !self.accept(&v).await? {continue;}
+                            let now=v["queued"]==true && v["sendNow"]==true;
+                            self.enqueue(v);
+                            if !now {continue;}
+                        }
+                        while let Some(next)=self.take_queued(){
+                            let steer_id=uuid::Uuid::new_v4().to_string();
+                            steered.push_back((steer_id.clone(),next.clone()));
+                            conn.send(&json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":next["content"]}})).await?;
+                        }
+                    },_=>{}
                 }},
                 frame=conn.receive()=>{let f=frame?;match f["type"].as_str(){
                     Some("system") if f["subtype"]=="init"=>{
@@ -268,8 +301,9 @@ impl Turn {
                         Some("tool_result")=>self.emit(json!({"type":"tool_result","output":block["content"],"toolUseId":block["tool_use_id"]})),_=>{}
                     }},
                     Some("result")=>{
-                        let id=self.id.clone();let user=msg["content"].as_str().unwrap_or("").to_owned();
-                        api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
+                        let id=self.id.clone();let user=std::mem::take(&mut active_content);
+                        let recorded_turn=turn.clone();let answer=std::mem::take(&mut answer);let tools=std::mem::take(&mut tools);
+                        api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&recorded_turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
                         self.server.usage.add_cost(f["total_cost_usd"].as_f64());
                         if f["subtype"]!="success"{
                             let subtype=f["subtype"].as_str().unwrap_or("error_during_execution");
@@ -288,7 +322,13 @@ impl Turn {
                             self.emit(json!({"type":"error","message":message}));
                             self.emit(json!({"type":"turn_stop","stop":stop}));
                         }
-                        self.emit(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));let _=conn.finish().await;return Ok(())},
+                        self.emit(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));
+                        if let Some((next_id,next))=steered.pop_front(){
+                            turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();
+                            self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
+                            continue;
+                        }
+                        let _=conn.finish().await;return Ok(())},
                     _=>{}
                 }}
             }
@@ -314,11 +354,17 @@ async fn run(
         server,
         project,
         started,
-
+        queue: Default::default(),
+        queue_paused:false,
     };
-    while let Some(msg) = rx.recv().await {
+    loop {
+        let queued=if turn.queue_paused {None} else {turn.take_queued()};
+        let accepted=queued.is_some();
+        let msg=match queued {Some(msg)=>msg,None=>match rx.recv().await {Some(msg)=>msg,None=>break}};
+        if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
+
         if msg["type"] == "message" {
-            let result=if codex {turn.execute_codex(msg,&mut rx).await} else {turn.execute(msg,&mut rx).await};
+            let result=if codex {turn.execute_codex(msg,accepted,&mut rx).await} else {turn.execute(msg,accepted,&mut rx).await};
             if let Err(e) = result {
                 // The init event can precede the first transcript write. A killed first turn
                 // then has nothing for --resume to load on the next send.
@@ -340,7 +386,7 @@ async fn run(
 }
 
 impl Turn {
-    async fn execute_codex(&mut self,msg:Value,rx:&mut mpsc::Receiver<Value>)->io::Result<()> {
+    async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut mpsc::Receiver<Value>)->io::Result<()> {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
         let (mode,thread,design)=api::db(self.server.clone(),move|db|{
@@ -354,7 +400,7 @@ impl Turn {
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };
         let client=msg["clientMessageId"].as_str().unwrap_or("");
-        if !self.accept(&msg).await? {return Ok(());}
+        if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let mut rpc=crate::codex::Client::open(&self.cwd).await?;
         params["cwd"]=json!(self.cwd);
@@ -384,14 +430,21 @@ impl Turn {
         loop {
             tokio::select!{
                 command=rx.recv()=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
-                    Some("cancel")=>{rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
-                    Some("message")=>{
+                    Some("cancel")=>{self.queue_paused=!self.queue.is_empty();rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
+                    Some("message"|"queue_send_now")=>{
+                        if cmd["type"]=="message" {
                         if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), design, self.project=="__assistant__") {
                             self.emit(json!({"type":"error","message":error.1}));
                             continue;
                         }
                         if !self.accept(&cmd).await? { continue; }
-                        rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&cmd)})).await?;}
+                        let now=cmd["queued"]==true && cmd["sendNow"]==true;
+                        self.enqueue(cmd);
+                        if !now {continue;}
+                        }
+                        while let Some(next)=self.take_queued(){
+                            rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
+                        }}
                     Some("approval_response")=>if let Some((key,method))=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
                         let approved=cmd["approved"]==true;
                         let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};

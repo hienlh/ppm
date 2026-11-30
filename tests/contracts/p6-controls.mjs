@@ -11,7 +11,7 @@ for(const [port,home,file,sql] of [
   const root=mkdtempSync("/tmp/paired-controls-");
   async function post(path,body){const r=await fetch("http://127.0.0.1:"+port+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});assert(r.ok);return (await r.json()).data;}
   await post("/api/projects",{name:"controls",path:root});
-  for(const scenario of ["decline","allow","routing","steer","cancel","death"]){
+  for(const scenario of ["decline","allow","routing","steer","cancel","queue","death"]){
     const {id}=await post("/api/project/controls/chat/sessions",{providerId:"codex",title:scenario});
     const addr="ws://127.0.0.1:"+port+"/ws/project/controls/chat/"+id+"?providerId=codex&token="+encodeURIComponent(token);
     const sockets=[new WebSocket(addr),new WebSocket(addr)];
@@ -33,6 +33,19 @@ for(const [port,home,file,sql] of [
             acted=true;
             if(scenario==="steer")send("message",{content:"follow up",queued:true,sendNow:true,permissionMode:"default",clientMessageId:crypto.randomUUID()});
             if(scenario==="cancel")send("cancel",{});
+          }
+          if(scenario==="queue"){
+            if(!i && f.content==="queue open" && !acted){
+              acted=true;
+              send("message",{content:"queued followup",permissionMode:"default",clientMessageId:crypto.randomUUID()});
+            }
+            if(!i && f.type==="done" && seen[0].some(x=>x.content==="queued answer")){
+              const frames=seen[0];
+              assert(frames.some(x=>x.type==="queue_state" && x.queue.some(y=>y.content==="queued followup")));
+              assert(frames.findIndex(x=>x.type==="done")<frames.findIndex(x=>x.content==="queued answer"));
+              clearTimeout(timer);resolve();
+            }
+            return;
           }
           if(scenario==="death"){
             if(!i && f.content==="waiting for kill" && !acted){
