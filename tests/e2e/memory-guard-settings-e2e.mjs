@@ -11,7 +11,7 @@ import { createHtmlPreviewHarness } from "./fixtures/html-preview-harness.mjs";
 
 const PROJECT = "memory-guard-e2e";
 const VIEWPORTS = [
-  { width: 1366, height: 900, mobile: false },
+  { width: 1440, height: 900, mobile: false },
   { width: 390, height: 844, mobile: true },
 ];
 const FIELDS = {
@@ -22,6 +22,7 @@ const FIELDS = {
 
 const harness = await createHtmlPreviewHarness({ serverScript: "tests/e2e/fixtures/new-chat-instant-server.ts" });
 const apiPort = new URL(harness.api).port;
+console.log(`scratch servers: api pid ${harness.pids().api}, web pid ${harness.pids().web}`);
 const results = [], diagnostics = [];
 const getAi = async () => (await (await fetch(`${harness.api}/api/settings/ai`)).json()).data;
 const putAi = (body) => fetch(`${harness.api}/api/settings/ai`, {
@@ -87,6 +88,20 @@ try {
       await warn.evaluate((el) => el.closest("div")?.scrollIntoView({ block: "start" }));
       await page.waitForTimeout(300);
       await page.screenshot({ path: join(harness.artifacts, `memory-guard-settings-page-${width}.png`) });
+      // Button heights in the pane, against docs/design-guidelines.md rule 3: a button with text is
+      // 28px (26px on a phone), an icon button 24px (22px). Reported, not asserted: the pane holds
+      // controls this change did not touch.
+      const buttons = await warn.evaluate((el) => {
+        let pane = el.parentElement;
+        while (pane && !/(auto|scroll)/.test(getComputedStyle(pane).overflowY)) pane = pane.parentElement;
+        return [...(pane ?? document.body).querySelectorAll("button, [role=button], [role=switch]")]
+          .filter((b) => b.getClientRects().length && getComputedStyle(b).visibility !== "hidden")
+          .map((b) => ({ label: (b.textContent ?? "").trim().slice(0, 40) || b.getAttribute("aria-label") || "(icon)", text: !!(b.textContent ?? "").trim(), h: Math.round(b.getBoundingClientRect().height) }));
+      });
+      const want = (b) => (b.text ? (mobile ? 26 : 28) : (mobile ? 22 : 24));
+      const off = buttons.filter((b) => b.h !== want(b));
+      console.log(`${width}px buttons in the AI Provider pane: ${buttons.length} measured, ${buttons.length - off.length} at the rule-3 height`);
+      for (const b of off) console.log(`  ${width}px off rule 3: ${b.text ? "text" : "icon"} "${b.label}" is ${b.h}px, rule says ${want(b)}px`);
       // And each field with its explanation, on its own.
       for (const [key, id] of Object.entries(FIELDS)) {
         await page.locator(`div:has(> #${id}):visible`).first().screenshot({ path: join(harness.artifacts, `memory-guard-field-${key}-${width}.png`) });
