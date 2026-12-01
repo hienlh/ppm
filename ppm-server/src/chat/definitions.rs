@@ -265,3 +265,33 @@ pub fn discover(project: &Path, data: &Path, protected: &Protected) -> Vec<Value
     }
     out.into_iter().map(|(_, v)| v).collect()
 }
+
+pub(crate) fn managed_paths(project: &Path, data: &Path, protected: &Protected) -> Vec<PathBuf> {
+    let mut candidates = roots(project, data, protected);
+    for parent in project.ancestors().take_while(|p| p.parent().is_some()) {
+        add(&mut candidates, &parent.join(".agents"), "project", 4, None);
+        if parent.join(".git").is_dir() {
+            break;
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        for dir in [
+            ".gemini/antigravity",
+            ".gemini/antigravity/builtin",
+            ".gemini/config",
+        ] {
+            add(
+                &mut candidates,
+                &Path::new(&home).join(dir),
+                "user",
+                10,
+                None,
+            );
+        }
+    }
+    candidates
+        .into_iter()
+        .map(|r| r.path)
+        .filter(|p| p.is_dir())
+        .collect()
+}

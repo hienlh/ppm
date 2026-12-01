@@ -5,7 +5,7 @@ mod codex_events;
 mod rollout;
 pub mod codex_catalog;
 mod recovery;
-mod definitions;
+pub(crate) mod definitions;
 pub mod slash;
 pub mod drafts;
 pub mod links;
