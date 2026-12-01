@@ -102,6 +102,14 @@ describe("Console Host settings", () => {
     expect(text()).toContain("through PPM after too many failed attempts");
   });
 
+  it("the service's own address is shown with its rights, read-only", async () => {
+    statusBody = { ...RUNNING, tunnel: { hostname: "pc.example.com", rights: "full" }, lockout: { direct: false, relay: false, tunnel: true } };
+    view = await mount(<ConsoleHostSettingsSection />);
+    await settle();
+    expect(document.querySelector('[data-testid="console-host-tunnel"]')?.textContent).toBe("https://pc.example.com · full rights");
+    expect(text()).toContain("own address after too many failed attempts");
+  });
+
   it("relay switched off at install is shown, read-only", async () => {
     statusBody = { ...RUNNING, relayEnabled: false };
     view = await mount(<ConsoleHostSettingsSection />);

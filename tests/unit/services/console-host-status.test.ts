@@ -94,6 +94,16 @@ describe("status", () => {
     expect(s.service).toBe("error");
     expect(s.error).not.toContain("anything");
   });
+  test("the service's own address and its lockout are passed on, read-only", () => {
+    const s = reduceStatus({}, { tunnel: { hostname: "PC.Example.com", rights: "user" }, lockout: { direct: false, relay: false, tunnel: true } });
+    expect(s.tunnel).toEqual({ hostname: "pc.example.com", rights: "user" });
+    expect(s.lockout).toEqual({ direct: false, relay: false, tunnel: true });
+    expect(reduceStatus({}, { tunnel: null }).tunnel).toBeUndefined();
+    expect(reduceStatus({}, { tunnel: { hostname: "evil.com/x", rights: "user" } }).tunnel).toBeUndefined();
+    expect(reduceStatus({}, { tunnel: { hostname: "pc.example.com", rights: "admin" } }).tunnel).toBeUndefined();
+    // An older service has no tunnel door: its lockout carries two doors only.
+    expect(reduceStatus({}, { lockout: { direct: true, relay: false } }).lockout).toEqual({ direct: true, relay: false });
+  });
   test("a null uiVersion and no session are simply absent", () => {
     const s = reduceStatus({ ok: true, coreVersion: "1.0.0", uiVersion: null }, { ok: true, session: null, direct: { listening: false, url: null } });
     expect(s.uiVersion).toBeUndefined();

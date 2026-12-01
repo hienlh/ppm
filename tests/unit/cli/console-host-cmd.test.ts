@@ -9,7 +9,8 @@ describe("ppm console-host status", () => {
     const out = formatConsoleHostStatus({
       supported: true, service: "on", coreVersion: "1.0.0", uiVersion: "1.0.3", relayEnabled: true,
       directOrigin: "https://hien-pc.tail1.ts.net:8444", directListening: true, mode: "test", expiresAt: Date.parse("2026-12-02T00:00:00Z"),
-      session: { path: "relay", since: Date.parse("2026-12-01T07:00:00Z") }, lockout: { direct: false, relay: true }, paths,
+      session: { path: "relay", since: Date.parse("2026-12-01T07:00:00Z") }, lockout: { direct: false, relay: true, tunnel: true },
+      tunnel: { hostname: "pc.example.com", rights: "user" }, paths,
     } satisfies ConsoleHostOverview);
     expect(out).toContain("Service:        running");
     expect(out).toContain("core 1.0.0, viewer 1.0.3");
@@ -17,7 +18,8 @@ describe("ppm console-host status", () => {
     expect(out).toContain("https://hien-pc.tail1.ts.net:8444");
     expect(out).toContain("Session now:    through PPM, since 2026-12-01T07:00:00.000Z");
     expect(out).toContain("Mode:           test, stops working 2026-12-02T00:00:00.000Z");
-    expect(out).toContain("Locked out:     through PPM");
+    expect(out).toContain("Locked out:     through PPM and own address");
+    expect(out).toContain("Own address:    https://pc.example.com (your account's rights)");
     expect(out).toContain("Tailscale 4, through PPM 2, old path 1, blocked 0");
     expect(out).toContain("Old path used:  1 time(s)");
   });

@@ -163,11 +163,19 @@ export function ConsoleHostSettingsSection() {
             <dd>{status.session.path === "direct" ? "Tailscale" : "Through PPM"}, since {when(status.session.since)}</dd>
           </>
         )}
-        {(status.lockout?.direct || status.lockout?.relay) && (
+        {status.tunnel && (
+          <>
+            <dt className="text-muted-foreground">Own address</dt>
+            <dd className="break-all" data-testid="console-host-tunnel">
+              https://{status.tunnel.hostname} · {status.tunnel.rights === "full" ? "full rights" : "your account's rights"}
+            </dd>
+          </>
+        )}
+        {(status.lockout?.direct || status.lockout?.relay || status.lockout?.tunnel) && (
           <>
             <dt className="text-muted-foreground">Locked out</dt>
             <dd className="text-destructive">
-              {[status.lockout.direct && "Tailscale", status.lockout.relay && "through PPM"].filter(Boolean).join(" and ")} after too many failed attempts
+              {[status.lockout.direct && "Tailscale", status.lockout.relay && "through PPM", status.lockout.tunnel && "own address"].filter(Boolean).join(" and ")} after too many failed attempts
             </dd>
           </>
         )}

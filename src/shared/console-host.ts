@@ -78,8 +78,13 @@ export interface ConsoleHostStatus {
   expiresAt?: number;
   /** The session open right now, if any. */
   session?: { path: ConsoleHostTransportPath; since: number };
-  /** A door locked after too many failed attempts. */
-  lockout?: { direct: boolean; relay: boolean };
+  /**
+   * The service's own address on the owner's Cloudflare hostname, when an administrator set one
+   * up. `user`: it acts with the signed-in user's rights, like the relay; `full`: like Tailscale.
+   */
+  tunnel?: { hostname: string; rights: "user" | "full" };
+  /** A door locked after too many failed attempts (`tunnel` only from services that have one). */
+  lockout?: { direct: boolean; relay: boolean; tunnel?: boolean };
   /** Why `service` is `error`, in words; never contains anything the service sent verbatim. */
   error?: string;
 }

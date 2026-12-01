@@ -30,8 +30,9 @@ export function formatConsoleHostStatus(s: ConsoleHostOverview): string {
   if (s.mode) lines.push(`Mode:           ${s.mode === "test" ? `test${s.expiresAt ? `, stops working ${new Date(s.expiresAt).toISOString()}` : ""}` : "permanent"}`);
   if (s.directOrigin) lines.push(`Tailscale page: ${s.directOrigin}${s.directListening === false ? " (not listening)" : ""}`);
   if (s.session) lines.push(`Session now:    ${s.session.path === "direct" ? "Tailscale" : "through PPM"}, since ${new Date(s.session.since).toISOString()}`);
-  if (s.lockout?.direct || s.lockout?.relay) {
-    const locked = [s.lockout.direct && "Tailscale", s.lockout.relay && "through PPM"].filter(Boolean).join(" and ");
+  if (s.tunnel) lines.push(`Own address:    https://${s.tunnel.hostname} (${s.tunnel.rights === "full" ? "full rights" : "your account's rights"})`);
+  if (s.lockout?.direct || s.lockout?.relay || s.lockout?.tunnel) {
+    const locked = [s.lockout.direct && "Tailscale", s.lockout.relay && "through PPM", s.lockout.tunnel && "own address"].filter(Boolean).join(" and ");
     lines.push(`Locked out:     ${locked} (too many failed attempts)`);
   }
   const c = s.paths.counts;

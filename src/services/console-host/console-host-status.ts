@@ -32,6 +32,12 @@ export function safeDirectOrigin(v: unknown): string | undefined {
   }
 }
 
+/** A DNS name only (letters, digits, dots, hyphens), so it can be shown and linked safely. */
+export function safeHostname(v: unknown): string | undefined {
+  const s = str(v, 253)?.toLowerCase();
+  return s && /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(s) ? s : undefined;
+}
+
 /** Turns the two answers into what the UI shows. Exported for tests. */
 export function reduceStatus(hello: Obj, status: Obj): ConsoleHostStatus {
   const direct = obj(status.direct);
@@ -42,6 +48,10 @@ export function reduceStatus(hello: Obj, status: Obj): ConsoleHostStatus {
   const sessionSince = int(session?.since);
   const lockDirect = bool(lockout?.direct);
   const lockRelay = bool(lockout?.relay);
+  const lockTunnel = bool(lockout?.tunnel);
+  const tunnel = obj(status.tunnel);
+  const tunnelHost = safeHostname(tunnel?.hostname);
+  const tunnelRights = tunnel?.rights === "user" || tunnel?.rights === "full" ? tunnel.rights : undefined;
   return {
     supported: true,
     service: "on",
@@ -54,7 +64,10 @@ export function reduceStatus(hello: Obj, status: Obj): ConsoleHostStatus {
     mode: status.mode === "test" || status.mode === "real" ? status.mode : undefined,
     expiresAt: int(status.expiresAt),
     session: sessionPath && sessionSince !== undefined ? { path: sessionPath, since: sessionSince } : undefined,
-    lockout: lockDirect !== undefined && lockRelay !== undefined ? { direct: lockDirect, relay: lockRelay } : undefined,
+    tunnel: tunnelHost && tunnelRights ? { hostname: tunnelHost, rights: tunnelRights } : undefined,
+    lockout: lockDirect !== undefined && lockRelay !== undefined
+      ? { direct: lockDirect, relay: lockRelay, ...(lockTunnel !== undefined ? { tunnel: lockTunnel } : {}) }
+      : undefined,
   };
 }
 
