@@ -77,7 +77,9 @@ viewer                                                 service
    `<meta name="ppm-console-door" content="tunnel">`, written by the service: the viewer reads its door there, never
    from the address. The page may be framed only by the PPM origins given to `set-tunnel` (`frame-ancestors`), the
    WebSocket `Origin` must be `https://<hostname>`, and each visitor address gets 20 connections a minute and a 15-minute
-   hold after 5 failed sign-ins. Junk before a valid `hello` never counts toward the door's own lockout.
+   hold after 5 failed sign-ins (IPv6 counted per /64). A failure before sign-in on the tunnel door never locks or turns
+   off the door itself, since anyone on the Internet can fail there; 20 of them from anywhere withdraw its open
+   enrollment codes.
 4. **Static signature**: ECDSA P-256/SHA-256 over `"ppm-console-host/1 static-sig" || 0x00 || th`, sent as the
    64-byte `r || s` (WebCrypto `verify({name:"ECDSA", hash:"SHA-256"}, …)`). The viewer **must** compare
    `serviceStatic` with the key it pinned at enrollment for this machine and path, and verify `staticSig`,

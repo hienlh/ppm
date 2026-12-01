@@ -52,8 +52,9 @@ pub fn with_door_name(html: &[u8], door: &str) -> Vec<u8> {
     }
 }
 
-/// Connection attempts and failed sign-ins per address, before anything counts against the door
-/// as a whole: probing from the Internet only ever blocks the prober (D19.3, T6).
+/// Connection attempts and failed sign-ins per address (IPv6 per /64). On the tunnel door these
+/// are the only limits failures before sign-in reach: probing from the Internet only ever blocks
+/// the prober, never the door (D19.3, T6).
 pub struct IpLimiter {
     seen: HashMap<IpAddr, Entry>,
 }
@@ -81,9 +82,22 @@ impl Default for IpLimiter {
     }
 }
 
+/// Whom a limit applies to: an IPv4 address, or an IPv6 address's /64, since one machine commonly
+/// holds a whole /64 and could otherwise step around any per-address limit.
+pub fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
+
 impl IpLimiter {
     /// Whether `ip` may open one more connection now.
     pub fn allow(&mut self, ip: IpAddr, now_ms: u64) -> bool {
+        let ip = limit_key(ip);
         if !self.seen.contains_key(&ip) && self.seen.len() >= MAX_TRACKED {
             if let Some(oldest) = self.seen.iter().min_by_key(|(_, e)| e.last).map(|(k, _)| *k) {
                 self.seen.remove(&oldest);
@@ -104,6 +118,7 @@ impl IpLimiter {
 
     /// A sign-in from `ip` failed.
     pub fn failed(&mut self, ip: IpAddr, now_ms: u64) {
+        let ip = limit_key(ip);
         if let Some(e) = self.seen.get_mut(&ip) {
             e.failures += 1;
             if e.failures >= FAILURES_BEFORE_BLOCK {
@@ -115,6 +130,7 @@ impl IpLimiter {
 
     /// A sign-in from `ip` worked: its count of failures starts over.
     pub fn succeeded(&mut self, ip: IpAddr) {
+        let ip = limit_key(ip);
         if let Some(e) = self.seen.get_mut(&ip) {
             e.failures = 0;
         }
@@ -186,5 +202,20 @@ mod tests {
             l.failed(b, 70_000);
         }
         assert!(l.allow(b, 71_000), "a success started the count over");
+    }
+
+    #[test]
+    fn an_ipv6_slash_64_counts_as_one_address() {
+        let mut l = IpLimiter::default();
+        let base: std::net::Ipv6Addr = "2001:db8:1:2::1".parse().unwrap();
+        for i in 0..FAILURES_BEFORE_BLOCK as u16 {
+            let s = base.segments();
+            let ip = IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], i, i, i, i + 1));
+            l.allow(ip, 1_000);
+            l.failed(ip, 1_000);
+        }
+        assert!(!l.allow("2001:db8:1:2:ffff::9".parse().unwrap(), 2_000), "another address in the same /64 is held off too");
+        assert!(l.allow("2001:db8:1:3::1".parse().unwrap(), 2_000), "the next /64 is not");
+        assert_eq!(limit_key("203.0.113.7".parse().unwrap()), "203.0.113.7".parse::<IpAddr>().unwrap());
     }
 }

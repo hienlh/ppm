@@ -48,6 +48,13 @@ impl EnrollCodes {
         entry
     }
 
+    /// Withdraws every live code for `path`; returns how many there were.
+    pub fn revoke(&mut self, path: Path) -> usize {
+        let before = self.codes.len();
+        self.codes.retain(|c| c.path != path);
+        before - self.codes.len()
+    }
+
     /// Finds the live code for `path` whose proof matches, comparing every candidate in constant
     /// time, and removes it: a code works once, whatever happens next.
     pub fn redeem(&mut self, path: Path, proof: &[u8], th: &Hash, now_ms: u64) -> Option<Hash> {

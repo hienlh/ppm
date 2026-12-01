@@ -757,3 +757,34 @@ fn privacy_mode_does_not_outlive_a_replaced_session_whose_successor_drops_at_onc
     assert_eq!(a_svc.join().unwrap(), Some(ByeReason::Replaced));
     assert!(!w.screen.privacy.lock().unwrap().0, "no session is left, and neither is privacy mode");
 }
+/// Strangers failing to sign in on the tunnel door, from anywhere, never close it: after enough
+/// failures its open enrollment codes are withdrawn, and a fresh code still works.
+#[test]
+fn failed_sign_ins_on_the_tunnel_door_withdraw_its_codes_but_never_close_it() {
+    use ppm_console_host::gatekeeper::TUNNEL_FAILURES_BEFORE_CODE_REVOKE;
+    let w = World::new(SurfaceKind::None);
+    let old_code = w.gate.issue_code(Path::Tunnel, w.now());
+    for i in 0..TUNNEL_FAILURES_BEFORE_CODE_REVOKE {
+        let (mut l, theirs) = memory_pair();
+        let svc = w.serve(theirs, Path::Tunnel, None);
+        let mut v = Viewer::new(Path::Tunnel, 50 + (i % 100) as u8);
+        handshake(&mut l, &mut v);
+        // A passkey nobody enrolled here.
+        let mut stranger = Authenticator::new(200 + (i % 50) as u8);
+        l.send(&v.seal(&stranger.assert(&v.th(), TUNNEL_RP, TUNNEL_ORIGIN))).unwrap();
+        assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-failed");
+        assert!(svc.join().unwrap().is_none());
+    }
+    // The code given out before the failures is gone.
+    let (mut l, theirs) = memory_pair();
+    let svc = w.serve(theirs, Path::Tunnel, None);
+    let mut v = Viewer::new(Path::Tunnel, 199);
+    handshake(&mut l, &mut v);
+    let th = v.th();
+    l.send(&v.seal(&json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&old_code.code, &th), &th))}))).unwrap();
+    assert_eq!(next(&mut l, &mut v, "bye")["reason"], "auth-failed", "the old code was withdrawn");
+    assert!(svc.join().unwrap().is_none());
+    // The door itself is open: a fresh code enrolls and opens a session.
+    let (_link, _v, session, _svc) = enroll(&w, Path::Tunnel, None, 198, &Authenticator::new(198));
+    assert_eq!(session["path"], "tunnel");
+}

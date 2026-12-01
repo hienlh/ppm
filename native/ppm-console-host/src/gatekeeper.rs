@@ -61,7 +61,13 @@ struct State {
     lockouts: Lockouts,
     current: Option<Current>,
     next_holder: u64,
+    /// Failed sign-ins on the tunnel door since its last success or code withdrawal (see below).
+    tunnel_failures: u32,
 }
+
+/// Failed sign-ins on the tunnel door, from anywhere, after which its open enrollment codes are
+/// withdrawn. The door itself never closes for them: anyone on the Internet can fail there.
+pub const TUNNEL_FAILURES_BEFORE_CODE_REVOKE: u32 = 20;
 
 /// Refusals before a session are logged at most this often per minute; the rest are counted.
 const REFUSALS_LOGGED_PER_MINUTE: u32 = 20;
@@ -108,7 +114,7 @@ pub struct Grant {
 
 impl Gatekeeper {
     pub fn new(identity: ServiceIdentity, credentials: CredentialStore, lockouts: Lockouts, files: Option<StateFiles>, random: Random) -> Self {
-        let state = State { credentials, codes: EnrollCodes::default(), tickets: vec![], lockouts, current: None, next_holder: 1 };
+        let state = State { credentials, codes: EnrollCodes::default(), tickets: vec![], lockouts, current: None, next_holder: 1, tunnel_failures: 0 };
         Self { identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)], privacy_owner: Mutex::new(None), refusal_log: Mutex::new((0, 0, 0)) }
     }
 
@@ -238,7 +244,19 @@ impl Gatekeeper {
                 Outcome::Opened(o) => break o,
                 Outcome::Rejected { reason, count, detail, short } => {
                     self.log_refusal(now, log, &format!("{path:?} viewer refused ({reason:?}): {}", clip(&detail)));
-                    if count {
+                    if count && path == Path::Tunnel {
+                        // On the tunnel door a failure before sign-in costs only the sender's own
+                        // address (the listener's per-address limit, IPv6 by /64): a stranger can
+                        // never close the door. Many failures from anywhere withdraw its open
+                        // enrollment codes, the one thing guessing from many places could win.
+                        let mut st = self.lock();
+                        st.tunnel_failures += 1;
+                        if st.tunnel_failures >= TUNNEL_FAILURES_BEFORE_CODE_REVOKE {
+                            st.tunnel_failures = 0;
+                            let n = st.codes.revoke(Path::Tunnel);
+                            log(&format!("{TUNNEL_FAILURES_BEFORE_CODE_REVOKE} failed sign-ins on the tunnel door: {n} open tunnel enrollment code(s) withdrawn"));
+                        }
+                    } else if count {
                         let mut st = self.lock();
                         let lock = st.lockouts.path(path);
                         let after = if short { lock.record_short_failure(now / 1000) } else { lock.record_failure(now / 1000) };
@@ -303,6 +321,9 @@ impl Gatekeeper {
         let mut st = self.lock();
         // Only now is a session really handed over; a refused resume above clears nothing.
         st.lockouts.path(path).record_success();
+        if path == Path::Tunnel {
+            st.tunnel_failures = 0;
+        }
         st.tickets.retain(|t| t.session_id != session_id);
         st.tickets.push(ticket.clone());
         self.save(&st, log);
