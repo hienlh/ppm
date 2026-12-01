@@ -83,6 +83,12 @@ impl Waits {
             })
             .count()
     }
+    pub(crate) fn user_message(&self, caller: &str) {
+        self.settle(caller, None, json!({
+            "replied":false, "reason":"interrupted", "by":{"kind":"user","queued":true},
+            "note":"The user sent you a message, so this wait ended. It goes in once this turn ends: finish the step you are on and end your turn. The other session was not stopped and keeps working. If it replies with send_to_session, that arrives as a new message; if it only finishes its turn, its answer shows in session_status. Look there rather than sending the request again or waiting again."
+        }));
+    }
     pub(crate) fn turn_ended(&self, target: &str, message: &str) {
         let mut waits = self.0.lock().unwrap();
         let keys: Vec<_> = waits

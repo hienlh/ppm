@@ -199,7 +199,7 @@ async fn attach(mut ws: WebSocket, h: Handle) {
     loop {
         tokio::select! {
             input=ws.recv()=>match input{
-                Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){if let Some(obj)=v.as_object_mut(){obj.remove("_extension");}if h.commands.send(v).await.is_err(){return}},
+                Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.insert("_fromUserSocket".into(),Value::Bool(true));}if h.commands.send(v).await.is_err(){return}},
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return,_=>{}
             },
             output=rx.recv()=>match output{Ok(v)=>if ws.send(Message::Text(v.to_string().into())).await.is_err(){return},Err(_)=>return}
@@ -241,6 +241,9 @@ impl Turn {
         self.emit(json!({"type":"queue_state","queue":entries}));
     }
     fn enqueue(&mut self, msg: Value) {
+        if msg["_fromUserSocket"] == true {
+            self.server.collab_waits.user_message(&self.id);
+        }
         let entry=json!({"id":uuid::Uuid::new_v4().to_string(),"queuedAt":jiff::Timestamp::now().to_string(),
             "imageCount":msg["images"].as_array().map_or(0,Vec::len),"content":msg["content"],"clientMessageId":msg["clientMessageId"]});
         self.queue.push_back((msg,entry));
