@@ -818,6 +818,12 @@ impl Turn {
             s["streamSeq"] = json!(seq);
             event["streamSeq"] = json!(seq);
         }
+        if event["type"].as_str() == Some("session_migrated") {
+            if let (Some(old), Some(new)) = (event["oldSessionId"].as_str(), event["newSessionId"].as_str()) {
+                self.server.vault.scrubber.rekey(old, new);
+                self.server.vault.redactor.rekey(old, new);
+            }
+        }
         if let Some(ports)=ports::get(){
             let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
             match event["type"].as_str(){
@@ -838,6 +844,11 @@ impl Turn {
         self.emit(event);
         // emit(done) already updates the reconnect snapshot. Live clients also need the transition.
         let _=self.events.send(json!({"type":"phase_changed","phase":"idle"}));
+        if let Ok(main_file) = super::history::transcript_path(&self.cwd.to_string_lossy(), &self.id) {
+            self.server.vault.redactor.schedule_turn_ended(self.id.clone(), move || {
+                crate::vault::redactor::TranscriptRedactor::claude_files(&main_file)
+            });
+        }
     }
     async fn record_provider_stop(&self,message:&str,subtype:Option<&str>)->io::Result<()> {
         let mut stop=json!({"message":message,"at":jiff::Timestamp::now().as_millisecond()});
@@ -1744,7 +1755,16 @@ impl Turn {
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
-                            self.emit(done);break;}
+                            self.emit(done);
+                            let codex_canonical = canonical.clone();
+                            let codex_self_id = self.id.clone();
+                            self.server.vault.redactor.schedule_turn_ended(canonical.clone(), move || {
+                                super::rollout::find(&codex_canonical)
+                                    .or_else(|| super::rollout::find(&codex_self_id))
+                                    .into_iter()
+                                    .collect()
+                            });
+                            break;}
                         "error"=>refusal=Some((p.clone(),false)),
                         // A steered message joins the running turn once Codex takes it: the turn is named
                         // for it, as for a message of its own. A replay's steer names nothing.

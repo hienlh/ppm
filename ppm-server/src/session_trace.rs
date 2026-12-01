@@ -156,8 +156,9 @@ struct Row {
 }
 
 /// `browserRows`: timestamps are moved onto this server's clock by the offset the batch itself reveals.
-fn browser_rows(batch: &Batch, now: i64) -> Vec<Row> {
+fn browser_rows(batch: &Batch, now: i64, scrubber: Option<&crate::vault::scrubber::TurnSecretScrubber>) -> Vec<Row> {
     let offset = now as f64 - batch.sent_at;
+    let scrub_on = scrubber.is_some_and(|s| s.any());
     batch
         .entries
         .iter()
@@ -168,7 +169,13 @@ fn browser_rows(batch: &Batch, now: i64) -> Vec<Row> {
             // `{ type, ...payload }`: a payload key of the same name replaces the value, not the position.
             let mut object = Map::new();
             object.insert("type".into(), json!(entry.kind));
-            if let Value::Object(redacted) = redact_deep(&Value::Object(entry.payload.clone()), 0) {
+            let base = Value::Object(entry.payload.clone());
+            let filtered = if scrub_on {
+                scrubber.unwrap().scrub_in(&base, entry.ref_id.as_deref())
+            } else {
+                base
+            };
+            if let Value::Object(redacted) = redact_deep(&filtered, 0) {
                 for (k, v) in redacted {
                     object.insert(k, v);
                 }
@@ -176,6 +183,61 @@ fn browser_rows(batch: &Batch, now: i64) -> Vec<Row> {
             Row { trace_id: format!("browser:{}", batch.device_id), ts, ref_id: entry.ref_id.clone(), kind: entry.kind.clone(), payload_json: Value::Object(object).to_string() }
         })
         .collect()
+}
+
+/// Records one server/agent event into `session-trace.db`, filtering held vault values and
+/// withholding locked `vault_read` / `vault_propose` payloads before writing. Best-effort.
+pub fn record_server_event(
+    s: &Server,
+    session_id: &str,
+    turn_id: Option<&str>,
+    source: &str,
+    origin: &str,
+    provider_id: Option<&str>,
+    kind: &str,
+    payload: &Value,
+) {
+    let vault_names: Vec<String> = crate::storage::open_known(&s.home, Some(s.db_id))
+        .ok()
+        .and_then(|db| {
+            let mut stmt = db.prepare("SELECT name FROM vault_items").ok()?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .ok()?
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            Some(rows)
+        })
+        .unwrap_or_default();
+    let filtered = crate::vault::scrubber::filter_vault_trace_record(
+        Some(session_id),
+        payload,
+        &s.vault.scrubber,
+        &vault_names,
+    );
+    let redacted = redact_deep(&filtered, 0);
+    let payload_json = redacted.to_string();
+    let home = s.home.clone();
+    let session = session_id.to_owned();
+    let turn = turn_id.map(str::to_owned);
+    let source = source.to_owned();
+    let origin = origin.to_owned();
+    let provider = provider_id.map(str::to_owned);
+    let kind = kind.to_owned();
+    let ts = now_ms();
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(mut db) = open(&home) else { return };
+        let Ok(tx) = db.transaction_with_behavior(TransactionBehavior::Immediate) else { return };
+        let trace_id: String = tx
+            .query_row("SELECT trace_id FROM trace_aliases WHERE alias_id = ?", [&session], |r| r.get(0))
+            .unwrap_or(session);
+        let _ = tx.execute(
+            "INSERT INTO session_events (trace_id, seq, turn_id, ts, source, origin, provider_id, ref_id, type, payload_json)
+             SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8 FROM session_events WHERE trace_id = ?1",
+            params![trace_id, turn, ts, source, origin, provider, kind, payload_json],
+        );
+        let _ = tx.commit();
+    });
 }
 
 // ---- rate limit: a fixed window per device id, never per address
@@ -258,7 +320,7 @@ async fn ingest(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Res
         reply.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_str(&((wait + 999) / 1000).to_string()).expect("digits"));
         return Ok(reply);
     }
-    let rows = browser_rows(&batch, now);
+    let rows = browser_rows(&batch, now, Some(&s.vault.scrubber));
     let user_agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()).map(str::to_owned);
     let home = s.home.clone();
     let device = batch.device_id.clone();
@@ -430,7 +492,7 @@ mod tests {
             {"ts": -1.0e12, "type": "console_error", "payload": {}},
         ])))
         .unwrap();
-        let rows = browser_rows(&b, 10_000_000_000);
+        let rows = browser_rows(&b, 10_000_000_000, None);
         assert_eq!(rows[0].ts, 10_000_000_000 - 100);
         assert_eq!(rows[1].ts, 10_000_000_000, "a future stamp is held at now");
         assert_eq!(rows[2].ts, 10_000_000_000 - MAX_BACKDATE_MS);
@@ -440,7 +502,7 @@ mod tests {
     #[test]
     fn strings_are_redacted_one_by_one_and_a_payload_type_keeps_the_first_position() {
         let (b, _) = parse_batch(&batch(json!([{"ts": 1, "type": "console_log", "payload": {"msg": "Bearer abc123", "type": "mine", "n": ["token=zzz"]}}]))).unwrap();
-        let rows = browser_rows(&b, 1000);
+        let rows = browser_rows(&b, 1000, None);
         assert_eq!(rows[0].payload_json, r#"{"type":"mine","msg":"Bearer [REDACTED]","n":["token=[REDACTED]"]}"#);
     }
 

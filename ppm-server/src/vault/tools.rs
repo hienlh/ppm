@@ -224,6 +224,21 @@ pub async fn call(
     }
 }
 
+fn hold_locked_items(s: &Server, session: &str, items: &[Value]) {
+    let pairs: Vec<(String, String)> = items
+        .iter()
+        .filter_map(|i| {
+            let name = i["name"].as_str()?;
+            let value = i["value"].as_str()?;
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect();
+    if !pairs.is_empty() {
+        s.vault.scrubber.hold(session, &pairs);
+        s.vault.redactor.note(session, &pairs);
+    }
+}
+
 async fn call_read(
     s: Server,
     project: String,
@@ -360,19 +375,23 @@ async fn call_read(
             if let Some(mut key) = s.vault.grants.key_for(LockedTier::Secure, &session, Some(&ids)) {
                 let s3 = s.clone();
                 let ids2 = ids.clone();
-                let out = tokio::task::spawn_blocking(move || -> Result<String, VaultError> {
+                let out = tokio::task::spawn_blocking(move || -> Result<(String, Vec<Value>), VaultError> {
                     let db = open_db(&s3)?;
                     let mut items = Vec::with_capacity(ids2.len());
                     for id in &ids2 {
                         items.push(read_locked(&db, LockedTier::Secure, id, &key)?);
                     }
                     zero_bytes(&mut key);
-                    Ok(values_text("secure", &items))
+                    let text = values_text("secure", &items);
+                    Ok((text, items))
                 })
                 .await
                 .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                 return match out {
-                    Ok(text) => Ok(text_result(&text, false)),
+                    Ok((text, items)) => {
+                        hold_locked_items(&s, &session, &items);
+                        Ok(text_result(&text, false))
+                    }
                     Err(e) => Ok(text_result(
                         &format!("The vault could not do that: {}", e.message),
                         true,
@@ -385,7 +404,7 @@ async fn call_read(
             .broker
             .request_secure(&s, &project, &session, ids, purpose, ctx)
             .await;
-        return Ok(render_read_outcome(outcome));
+        return Ok(render_read_outcome(&s, &session, outcome));
     }
 
     if ids.len() != 1 {
@@ -399,12 +418,15 @@ async fn call_read(
         .broker
         .request_sealed(&s, &project, &session, ids[0].clone(), purpose, ctx)
         .await;
-    Ok(render_read_outcome(outcome))
+    Ok(render_read_outcome(&s, &session, outcome))
 }
 
-fn render_read_outcome(outcome: CardOutcome) -> Value {
+fn render_read_outcome(s: &Server, session: &str, outcome: CardOutcome) -> Value {
     match outcome {
-        CardOutcome::ReadItems { tier, items } => text_result(&values_text(tier.as_str(), &items), false),
+        CardOutcome::ReadItems { tier, items } => {
+            hold_locked_items(s, session, &items);
+            text_result(&values_text(tier.as_str(), &items), false)
+        }
         CardOutcome::ShownToUser { name, .. } => text_result(
             &format!(
                 "The user unlocked \"{name}\" and it was shown to them only, not to you. Ask them to type what you need, if anything."

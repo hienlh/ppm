@@ -383,6 +383,8 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
             .vault
             .broker
             .revoke_session(&events.vault.grants, sid, "The chat was deleted.");
+        events.vault.scrubber.release(sid);
+        events.vault.redactor.forget(sid);
     }
     announce_list(&events, &project, None);
     Ok(reply)
@@ -441,6 +443,8 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
             .vault
             .broker
             .revoke_session(&events.vault.grants, sid, "The chat was deleted.");
+        events.vault.scrubber.release(sid);
+        events.vault.redactor.forget(sid);
     }
     announce_list(&events, &project, None);
     Ok(reply)
