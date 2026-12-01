@@ -43,7 +43,12 @@ fn strip_list_marker(line: &str) -> &str {
     }
 }
 
-/// Whole value, then each distinctive line of a multi-line secret (longest first, capped at MAX_LINE_FRAGMENTS).
+pub(crate) fn js_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Whole value, then each distinctive line of a multi-line secret (longest first by UTF-16 code units,
+/// matching JS `.length`, capped at MAX_LINE_FRAGMENTS).
 pub fn secret_fragments(value: &str) -> Vec<String> {
     if !value.contains(['\r', '\n']) {
         return vec![value.to_owned()];
@@ -56,13 +61,13 @@ pub fn secret_fragments(value: &str) -> Vec<String> {
             continue;
         }
         let loose: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-        let char_count = loose.chars().count();
+        let len = js_len(&loose);
         let has_digit = loose.chars().any(|c| c.is_ascii_digit());
-        if (char_count >= 12 || (char_count >= 8 && has_digit)) && seen.insert(line.to_owned()) {
+        if (len >= 12 || (len >= 8 && has_digit)) && seen.insert(line.to_owned()) {
             lines.push(line.to_owned());
         }
     }
-    lines.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    lines.sort_by(|a, b| js_len(b).cmp(&js_len(a)));
     lines.truncate(MAX_LINE_FRAGMENTS);
     let mut out = Vec::with_capacity(1 + lines.len());
     out.push(value.to_owned());
@@ -118,34 +123,57 @@ struct Entry {
     until: i64,
 }
 
+#[derive(Default)]
+struct ScrubberState {
+    held: HashMap<String, Entry>,
+    aliases: HashMap<String, String>,
+}
+
+impl ScrubberState {
+    fn canonical(&self, id: &str) -> String {
+        let mut cur = id;
+        for _ in 0..16 {
+            match self.aliases.get(cur) {
+                Some(next) if next != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        cur.to_owned()
+    }
+
+    fn prune(&mut self, now: i64) {
+        self.held.retain(|_, e| e.until > now);
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct TurnSecretScrubber {
-    held: Arc<Mutex<HashMap<String, Entry>>>,
+    state: Arc<Mutex<ScrubberState>>,
 }
 
 impl TurnSecretScrubber {
-    fn prune_locked(map: &mut HashMap<String, Entry>, now: i64) {
-        map.retain(|_, e| e.until > now);
-    }
-
     fn entries_for(&self, session_id: Option<&str>) -> Vec<Held> {
         let now = now_ms();
-        let mut map = self.held.lock().unwrap();
-        Self::prune_locked(&mut map, now);
+        let mut st = self.state.lock().unwrap();
+        st.prune(now);
         match session_id {
-            None => map.values().flat_map(|e| e.items.iter().cloned()).collect(),
-            Some(sid) => map
-                .get(sid)
-                .map(|e| e.items.clone())
-                .unwrap_or_default(),
+            None => st.held.values().flat_map(|e| e.items.iter().cloned()).collect(),
+            Some(sid) => {
+                let canon = st.canonical(sid);
+                st.held
+                    .get(&canon)
+                    .map(|e| e.items.clone())
+                    .unwrap_or_default()
+            }
         }
     }
 
     pub fn hold(&self, session_id: &str, items: &[(String, String)]) {
         let now = now_ms();
-        let mut map = self.held.lock().unwrap();
-        Self::prune_locked(&mut map, now);
-        let entry = map.entry(session_id.to_owned()).or_insert(Entry {
+        let mut st = self.state.lock().unwrap();
+        st.prune(now);
+        let canon = st.canonical(session_id);
+        let entry = st.held.entry(canon.clone()).or_insert(Entry {
             items: Vec::new(),
             until: 0,
         });
@@ -153,7 +181,7 @@ impl TurnSecretScrubber {
             for frag in secret_fragments(value) {
                 for form in forms_of(&frag) {
                     let loose = loosen(&form);
-                    if loose.chars().count() < MIN_VALUE_CHARS {
+                    if js_len(&loose) < MIN_VALUE_CHARS {
                         continue;
                     }
                     if !entry.items.iter().any(|h| h.loose == loose) {
@@ -170,15 +198,15 @@ impl TurnSecretScrubber {
         }
         entry.until = now + HOLD_MS;
         if entry.items.is_empty() {
-            map.remove(session_id);
+            st.held.remove(&canon);
         }
     }
 
     pub fn any(&self) -> bool {
         let now = now_ms();
-        let mut map = self.held.lock().unwrap();
-        Self::prune_locked(&mut map, now);
-        !map.is_empty()
+        let mut st = self.state.lock().unwrap();
+        st.prune(now);
+        !st.held.is_empty()
     }
 
     pub fn scrub(&self, text: &str, session_id: Option<&str>) -> String {
@@ -232,18 +260,36 @@ impl TurnSecretScrubber {
     }
 
     pub fn release(&self, session_id: &str) {
-        self.held.lock().unwrap().remove(session_id);
+        let mut st = self.state.lock().unwrap();
+        let canon = st.canonical(session_id);
+        st.held.remove(session_id);
+        st.held.remove(&canon);
+        st.aliases
+            .retain(|k, v| k != session_id && k != &canon && v != session_id && v != &canon);
     }
 
     pub fn rekey(&self, old_id: &str, new_id: &str) {
         if old_id == new_id {
             return;
         }
-        let mut map = self.held.lock().unwrap();
-        let Some(old) = map.remove(old_id) else {
+        let mut st = self.state.lock().unwrap();
+        let old_canon = st.canonical(old_id);
+        if old_canon == new_id {
+            return;
+        }
+        for target in st.aliases.values_mut() {
+            if *target == old_id || *target == old_canon {
+                *target = new_id.to_owned();
+            }
+        }
+        st.aliases.insert(old_id.to_owned(), new_id.to_owned());
+        if old_canon != old_id {
+            st.aliases.insert(old_canon.clone(), new_id.to_owned());
+        }
+        let Some(old) = st.held.remove(&old_canon).or_else(|| st.held.remove(old_id)) else {
             return;
         };
-        let entry = map.entry(new_id.to_owned()).or_insert(Entry {
+        let entry = st.held.entry(new_id.to_owned()).or_insert(Entry {
             items: Vec::new(),
             until: 0,
         });
@@ -280,14 +326,13 @@ impl TurnSecretScrubber {
 
     #[cfg(test)]
     pub fn clear(&self) {
-        self.held.lock().unwrap().clear();
+        let mut st = self.state.lock().unwrap();
+        st.held.clear();
+        st.aliases.clear();
     }
 }
 
 fn scrub_walk(v: &Value, items: &[Held], depth: usize) -> Value {
-    if depth > 20 {
-        return v.clone();
-    }
     match v {
         Value::String(s) => {
             let mut out = s.clone();
@@ -302,6 +347,7 @@ fn scrub_walk(v: &Value, items: &[Held], depth: usize) -> Value {
             }
             Value::String(out)
         }
+        _ if depth > 20 => v.clone(),
         Value::Array(arr) => Value::Array(arr.iter().map(|c| scrub_walk(c, items, depth + 1)).collect()),
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
@@ -315,9 +361,6 @@ fn scrub_walk(v: &Value, items: &[Held], depth: usize) -> Value {
 }
 
 fn find_walk(v: &Value, items: &[Held], depth: usize) -> Option<String> {
-    if depth > 20 {
-        return None;
-    }
     match v {
         Value::String(s) => {
             for item in items {
@@ -327,6 +370,7 @@ fn find_walk(v: &Value, items: &[Held], depth: usize) -> Option<String> {
             }
             None
         }
+        _ if depth > 20 => None,
         Value::Array(arr) => {
             for c in arr {
                 if let Some(hit) = find_walk(c, items, depth + 1) {
@@ -473,5 +517,79 @@ mod tests {
             &known,
         );
         assert_eq!(text["content"], json!("Your passport is [vault:Passport]"));
+    }
+
+    #[test]
+    fn depth_20_and_21_string_leaves_are_found_and_scrubbed_and_depth_22_stops() {
+        let sc = TurnSecretScrubber::default();
+        sc.hold("s1", &[("NI".into(), "QQ 12 34 56 C".into())]);
+        let nest = |depth: usize| {
+            let mut v = json!("id QQ 12 34 56 C");
+            for _ in 0..depth {
+                v = json!({ "n": v });
+            }
+            v
+        };
+        for depth in [20usize, 21usize] {
+            let v = nest(depth);
+            assert_eq!(sc.find_in(&v, Some("s1")).as_deref(), Some("NI"), "depth {depth}");
+            let scrubbed = sc.scrub_in(&v, Some("s1")).to_string();
+            assert!(scrubbed.contains("[vault:NI]") && !scrubbed.contains("QQ 12 34 56 C"), "depth {depth}");
+        }
+        let v22 = nest(22);
+        assert_eq!(sc.find_in(&v22, Some("s1")), None);
+        assert!(sc.scrub_in(&v22, Some("s1")).to_string().contains("QQ 12 34 56 C"));
+    }
+
+    #[test]
+    fn non_bmp_utf16_fragment_length_and_sort_order() {
+        // 3 non-BMP emojis (6 UTF-16 units) + "ab7" (3 UTF-16 units) = 9 UTF-16 units (>= 8 with digit),
+        // even though scalar chars().count() is only 6 (< 8).
+        // 6 non-BMP emojis = 12 UTF-16 units (>= 12 without digit), scalar count is only 6.
+        let multiline = "short\n🔑🔐🔒ab7\n🔑🔐🔒🔓🗝🧲\n1234567890";
+        let frags = secret_fragments(multiline);
+        assert!(frags.contains(&"🔑🔐🔒ab7".to_owned()), "9 UTF-16 units + digit must be kept: {frags:?}");
+        assert!(frags.contains(&"🔑🔐🔒🔓🗝🧲".to_owned()), "12 UTF-16 units must be kept: {frags:?}");
+        assert!(!frags.contains(&"short".to_owned()));
+        // Sort order after full value must be descending by UTF-16 length:
+        // "🔑🔐🔒🔓🗝🧲" (12) > "1234567890" (10) > "🔑🔐🔒ab7" (9)
+        assert_eq!(frags[1], "🔑🔐🔒🔓🗝🧲");
+        assert_eq!(frags[2], "1234567890");
+        assert_eq!(frags[3], "🔑🔐🔒ab7");
+
+        // 2 non-BMP emojis = 4 UTF-16 units (>= MIN_VALUE_CHARS=4) must be held & scrubbed.
+        let sc = TurnSecretScrubber::default();
+        sc.hold(
+            "s-emoji",
+            &[
+                ("Emoji Pair".into(), "🎲🎯".into()),
+                ("Multi Emoji".into(), multiline.to_owned()),
+            ],
+        );
+        assert_eq!(sc.scrub("pair 🎲🎯 ok", None), "pair [vault:Emoji Pair] ok");
+        assert_eq!(sc.scrub("code 🔑🔐🔒ab7 ok", None), "code [vault:Multi Emoji] ok");
+        assert_eq!(sc.scrub("six 🔑🔐🔒🔓🗝🧲 ok", None), "six [vault:Multi Emoji] ok");
+    }
+
+    #[test]
+    fn release_clears_migrated_session_by_old_or_new_id_without_affecting_other_sessions() {
+        let sc = TurnSecretScrubber::default();
+        sc.hold("old-1", &[("Secret A".into(), "SYNTH-AAA-1111".into())]);
+        sc.rekey("old-1", "migrated-1");
+        sc.hold("active-2", &[("Secret B".into(), "SYNTH-BBB-2222".into())]);
+
+        // Releasing by pre-migration id clears the migrated hold while active-2 stays scrubbed.
+        sc.release("old-1");
+        assert_eq!(sc.find("SYNTH-AAA-1111", None), None);
+        assert_eq!(sc.find("SYNTH-BBB-2222", None).as_deref(), Some("Secret B"));
+
+        // Releasing by migrated id also clears a chained migration (old-3 -> mid-3 -> new-3).
+        sc.hold("old-3", &[("Secret C".into(), "SYNTH-CCC-3333".into())]);
+        sc.rekey("old-3", "mid-3");
+        sc.rekey("mid-3", "new-3");
+        assert_eq!(sc.find("SYNTH-CCC-3333", Some("old-3")).as_deref(), Some("Secret C"));
+        sc.release("new-3");
+        assert_eq!(sc.find("SYNTH-CCC-3333", None), None);
+        assert_eq!(sc.find("SYNTH-BBB-2222", None).as_deref(), Some("Secret B"));
     }
 }

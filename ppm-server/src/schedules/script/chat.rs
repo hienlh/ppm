@@ -223,6 +223,8 @@ async fn settle(s: Server, p: Settle, outcome: Outcome) -> Value {
     let id = outcome.session_id.clone();
     let empty = p.is_new && !crate::chat::socket::transcript_exists(&p.project.path, &id);
     let (schedule, key) = (p.schedule, p.key.clone());
+    let server_cleanup = s.clone();
+    let cleanup_id = id.clone();
     let kept = api::db(s, move |db| {
         if empty {
             db.execute("DELETE FROM chat_sessions WHERE id=?", [&id])?;
@@ -251,6 +253,10 @@ async fn settle(s: Server, p: Settle, outcome: Outcome) -> Value {
     })
     .await
     .unwrap_or(true);
+    if !kept {
+        server_cleanup.vault.scrubber.release(&cleanup_id);
+        server_cleanup.vault.redactor.forget(&cleanup_id);
+    }
     result_json(&outcome, kept.then_some(outcome.session_id.as_str()))
 }
 

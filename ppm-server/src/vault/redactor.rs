@@ -3,13 +3,16 @@
 //! After a turn in which an AI was handed secure or sealed vault values, rewrites the
 //! provider's JSONL transcript/rollout files atomically (private 0o600 temp + rename,
 //! verifying size/mtime unchanged before replacing) so those values become `[vault:<name>]`.
-use super::scrubber::{loose_pattern, secret_fragments, HOLD_MS};
+//! Each line read is bounded by `MAX_REDACT_LINE_BYTES` (50 MiB); an oversized line aborts
+//! the rewrite without touching the original file and returns `RedactOutcome::Oversized`
+//! rather than a silent `Clean`.
+use super::scrubber::{js_len, loose_pattern, secret_fragments, HOLD_MS};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
@@ -22,6 +25,11 @@ use std::{
 const SETTLE_MS: u64 = 3_000;
 const STABLE_MS: u64 = 1_000;
 const MAX_TRIES: usize = 8;
+
+/// Maximum bytes buffered for a single JSONL line during post-turn redaction (matches ppm-rs's 50 MiB transcript cap).
+pub const MAX_REDACT_LINE_BYTES: usize = 50 * 1024 * 1024;
+const BUF_SHRINK_THRESHOLD: usize = 1024 * 1024;
+const BUF_BASE_CAPACITY: usize = 64 * 1024;
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -41,8 +49,8 @@ struct RedactItem {
 fn compile_items(values: &[(String, String)]) -> Vec<RedactItem> {
     let mut out = Vec::new();
     for (name, value) in values {
-        let non_ws_len = value.chars().filter(|c| !c.is_whitespace()).count();
-        if non_ws_len < 4 {
+        let non_ws: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+        if js_len(&non_ws) < 4 {
             continue;
         }
         let mut patterns = Vec::new();
@@ -75,10 +83,9 @@ fn mentions(line: &str, items: &[RedactItem]) -> bool {
         .any(|it| it.patterns.iter().any(|p| p.is_match(line)))
 }
 
+/// Rewrites every string value up to and including string leaves at depth 65 (matching TS
+/// `transcript-redactor.ts`: strings are checked before the `depth > 64` container cutoff).
 fn rewrite_strings(v: Value, items: &[RedactItem], depth: usize) -> Value {
-    if depth > 64 {
-        return v;
-    }
     match v {
         Value::String(mut s) => {
             for it in items {
@@ -92,6 +99,7 @@ fn rewrite_strings(v: Value, items: &[RedactItem], depth: usize) -> Value {
             }
             Value::String(s)
         }
+        other if depth > 64 => other,
         Value::Array(arr) => Value::Array(
             arr.into_iter()
                 .map(|c| rewrite_strings(c, items, depth + 1))
@@ -114,11 +122,68 @@ pub enum RedactOutcome {
     Clean,
     Busy,
     Missing,
+    /// A single line exceeded `MAX_REDACT_LINE_BYTES`; the temp file was removed and the original preserved untouched.
+    Oversized,
+    /// An issued vault value was seen in a line that could not be fully redacted (e.g., invalid JSON or past depth 65);
+    /// never reported as `Clean`.
+    Incomplete,
+}
+
+enum LineRead {
+    Eof,
+    Line { has_nl: bool },
+    Oversized,
+}
+
+/// Reads at most `max_line_bytes` bytes (excluding trailing `\n`) into `buf` without ever
+/// allocating past `max_line_bytes + 1` bytes.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> io::Result<LineRead> {
+    buf.clear();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(if buf.is_empty() {
+                LineRead::Eof
+            } else {
+                LineRead::Line { has_nl: false }
+            });
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos) > max_line_bytes {
+                reader.consume(pos + 1);
+                return Ok(LineRead::Oversized);
+            }
+            buf.extend_from_slice(&avail[..pos]);
+            reader.consume(pos + 1);
+            return Ok(LineRead::Line { has_nl: true });
+        }
+        let chunk_len = avail.len();
+        if buf.len().saturating_add(chunk_len) > max_line_bytes {
+            reader.consume(chunk_len);
+            return Ok(LineRead::Oversized);
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(chunk_len);
+    }
 }
 
 /// Rewrites one JSONL file in place via a 0o600 temp file + atomic rename, touching only lines
-/// that contain a held vault value. Returns `Busy` if the file changed size or mtime while read.
+/// that contain a held vault value. Returns `Busy` if the file changed size or mtime while read,
+/// `Oversized` if a line exceeds `MAX_REDACT_LINE_BYTES` (preserving the original untouched),
+/// or `Incomplete` if an issued value remained unredacted in a line.
 pub fn redact_jsonl_file(path: &Path, values: &[(String, String)]) -> RedactOutcome {
+    redact_jsonl_file_with_limit(path, values, MAX_REDACT_LINE_BYTES)
+}
+
+pub(crate) fn redact_jsonl_file_with_limit(
+    path: &Path,
+    values: &[(String, String)],
+    max_line_bytes: usize,
+) -> RedactOutcome {
     let items = compile_items(values);
     if items.is_empty() {
         return RedactOutcome::Clean;
@@ -146,41 +211,68 @@ pub fn redact_jsonl_file(path: &Path, values: &[(String, String)]) -> RedactOutc
     };
 
     let mut changed_lines = 0usize;
-    let mut reader = BufReader::new(src);
-    let mut line_buf = String::new();
+    let mut unredacted_mentions = 0usize;
+    let mut reader = BufReader::with_capacity(BUF_BASE_CAPACITY, src.take(before_len));
+    let mut line_buf: Vec<u8> = Vec::with_capacity(BUF_BASE_CAPACITY.min(max_line_bytes + 1));
+
     loop {
-        line_buf.clear();
-        match reader.read_line(&mut line_buf) {
-            Ok(0) => break,
-            Ok(_) => {
-                let has_nl = line_buf.ends_with('\n');
-                let trimmed_nl = if has_nl {
+        match read_bounded_line(&mut reader, &mut line_buf, max_line_bytes) {
+            Ok(LineRead::Eof) => break,
+            Ok(LineRead::Oversized) => {
+                drop(dst);
+                let _ = fs::remove_file(&tmp);
+                eprintln!(
+                    "[vault] redact {fname}: line exceeds {max_line_bytes} bytes; original preserved untouched"
+                );
+                return RedactOutcome::Oversized;
+            }
+            Ok(LineRead::Line { has_nl }) => {
+                let has_cr = line_buf.last() == Some(&b'\r');
+                let core_bytes = if has_cr {
                     &line_buf[..line_buf.len() - 1]
                 } else {
                     &line_buf[..]
                 };
-                let (core, cr) = if let Some(stripped) = trimmed_nl.strip_suffix('\r') {
-                    (stripped, "\r")
-                } else {
-                    (trimmed_nl, "")
-                };
-                let mut out_line = core.to_owned();
-                if !core.is_empty() && mentions(core, &items) {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(core) {
-                        let rewritten = rewrite_strings(parsed, &items, 0).to_string();
-                        if rewritten != core {
-                            out_line = rewritten;
-                            changed_lines += 1;
+                let mut rewritten_line: Option<String> = None;
+                if !core_bytes.is_empty() {
+                    let text = std::str::from_utf8(core_bytes)
+                        .map(std::borrow::Cow::Borrowed)
+                        .unwrap_or_else(|_| String::from_utf8_lossy(core_bytes));
+                    if mentions(&text, &items) {
+                        match serde_json::from_str::<Value>(&text) {
+                            Ok(parsed) => {
+                                let rewritten = rewrite_strings(parsed, &items, 0).to_string();
+                                if rewritten != text.as_ref() {
+                                    changed_lines += 1;
+                                    if mentions(&rewritten, &items) {
+                                        unredacted_mentions += 1;
+                                    }
+                                    rewritten_line = Some(rewritten);
+                                } else {
+                                    unredacted_mentions += 1;
+                                }
+                            }
+                            Err(_) => {
+                                unredacted_mentions += 1;
+                            }
                         }
                     }
                 }
-                if dst.write_all(out_line.as_bytes()).is_err()
-                    || dst.write_all(cr.as_bytes()).is_err()
+                let out_bytes = rewritten_line
+                    .as_deref()
+                    .map(str::as_bytes)
+                    .unwrap_or(core_bytes);
+                if dst.write_all(out_bytes).is_err()
+                    || (has_cr && dst.write_all(b"\r").is_err())
                     || (has_nl && dst.write_all(b"\n").is_err())
                 {
                     drop(dst);
                     let _ = fs::remove_file(&tmp);
                     return RedactOutcome::Busy;
+                }
+                if line_buf.capacity() > BUF_SHRINK_THRESHOLD {
+                    line_buf.clear();
+                    line_buf.shrink_to(BUF_BASE_CAPACITY);
                 }
             }
             Err(_) => {
@@ -192,9 +284,19 @@ pub fn redact_jsonl_file(path: &Path, values: &[(String, String)]) -> RedactOutc
     }
     drop(dst);
 
+    if unredacted_mentions > 0 {
+        eprintln!(
+            "[vault] redact {fname}: {unredacted_mentions} line(s) still held an issued vault value after rewrite"
+        );
+    }
+
     if changed_lines == 0 {
         let _ = fs::remove_file(&tmp);
-        return RedactOutcome::Clean;
+        return if unredacted_mentions > 0 {
+            RedactOutcome::Incomplete
+        } else {
+            RedactOutcome::Clean
+        };
     }
 
     let Ok(after) = fs::metadata(path) else {
@@ -209,7 +311,11 @@ pub fn redact_jsonl_file(path: &Path, values: &[(String, String)]) -> RedactOutc
         let _ = fs::remove_file(&tmp);
         return RedactOutcome::Busy;
     }
-    RedactOutcome::Changed
+    if unredacted_mentions > 0 {
+        RedactOutcome::Incomplete
+    } else {
+        RedactOutcome::Changed
+    }
 }
 
 #[derive(Clone)]
@@ -218,9 +324,28 @@ struct Noted {
     until: i64,
 }
 
+#[derive(Default)]
+struct RedactorState {
+    noted: HashMap<String, Noted>,
+    aliases: HashMap<String, String>,
+}
+
+impl RedactorState {
+    fn canonical(&self, id: &str) -> String {
+        let mut cur = id;
+        for _ in 0..16 {
+            match self.aliases.get(cur) {
+                Some(next) if next != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        cur.to_owned()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct TranscriptRedactor {
-    noted: Arc<Mutex<HashMap<String, Noted>>>,
+    state: Arc<Mutex<RedactorState>>,
     working: Arc<Mutex<HashSet<String>>>,
     again: Arc<Mutex<HashSet<String>>>,
 }
@@ -228,14 +353,16 @@ pub struct TranscriptRedactor {
 impl TranscriptRedactor {
     pub fn note(&self, session_id: &str, items: &[(String, String)]) {
         let now = now_ms();
-        let mut map = self.noted.lock().unwrap();
-        map.retain(|_, n| n.until > now);
-        let entry = map.entry(session_id.to_owned()).or_insert(Noted {
+        let mut st = self.state.lock().unwrap();
+        st.noted.retain(|_, n| n.until > now);
+        let canon = st.canonical(session_id);
+        let entry = st.noted.entry(canon.clone()).or_insert(Noted {
             values: Vec::new(),
             until: 0,
         });
         for (name, val) in items {
-            if val.chars().filter(|c| !c.is_whitespace()).count() < 4 {
+            let non_ws: String = val.chars().filter(|c| !c.is_whitespace()).collect();
+            if js_len(&non_ws) < 4 {
                 continue;
             }
             if !entry.values.iter().any(|(n, v)| n == name && v == val) {
@@ -244,32 +371,52 @@ impl TranscriptRedactor {
         }
         entry.until = now + HOLD_MS;
         if entry.values.is_empty() {
-            map.remove(session_id);
+            st.noted.remove(&canon);
         }
     }
 
     pub fn values_for(&self, session_id: &str) -> Vec<(String, String)> {
         let now = now_ms();
-        let mut map = self.noted.lock().unwrap();
-        map.retain(|_, n| n.until > now);
-        map.get(session_id)
+        let mut st = self.state.lock().unwrap();
+        st.noted.retain(|_, n| n.until > now);
+        let canon = st.canonical(session_id);
+        st.noted
+            .get(&canon)
             .map(|n| n.values.clone())
             .unwrap_or_default()
     }
 
     pub fn forget(&self, session_id: &str) {
-        self.noted.lock().unwrap().remove(session_id);
+        let mut st = self.state.lock().unwrap();
+        let canon = st.canonical(session_id);
+        st.noted.remove(session_id);
+        st.noted.remove(&canon);
+        st.aliases
+            .retain(|k, v| k != session_id && k != &canon && v != session_id && v != &canon);
     }
 
     pub fn rekey(&self, old_id: &str, new_id: &str) {
         if old_id == new_id {
             return;
         }
-        let mut map = self.noted.lock().unwrap();
-        let Some(old) = map.remove(old_id) else {
+        let mut st = self.state.lock().unwrap();
+        let old_canon = st.canonical(old_id);
+        if old_canon == new_id {
+            return;
+        }
+        for target in st.aliases.values_mut() {
+            if *target == old_id || *target == old_canon {
+                *target = new_id.to_owned();
+            }
+        }
+        st.aliases.insert(old_id.to_owned(), new_id.to_owned());
+        if old_canon != old_id {
+            st.aliases.insert(old_canon.clone(), new_id.to_owned());
+        }
+        let Some(old) = st.noted.remove(&old_canon).or_else(|| st.noted.remove(old_id)) else {
             return;
         };
-        let entry = map.entry(new_id.to_owned()).or_insert(Noted {
+        let entry = st.noted.entry(new_id.to_owned()).or_insert(Noted {
             values: Vec::new(),
             until: 0,
         });
@@ -370,6 +517,16 @@ impl TranscriptRedactor {
 mod tests {
     use super::*;
 
+    fn nested_json(depth: usize, leaf: &str) -> String {
+        let mut v = Value::String(leaf.to_owned());
+        for _ in 0..depth {
+            let mut map = Map::new();
+            map.insert("n".into(), v);
+            v = Value::Object(map);
+        }
+        v.to_string()
+    }
+
     #[test]
     fn redacts_matching_jsonl_lines_and_preserves_unmatched_lines_verbatim() {
         let dir = tempfile::tempdir().unwrap();
@@ -387,5 +544,114 @@ mod tests {
         assert_eq!(lines[0], untouched, "untouched lines are copied byte-for-byte");
         let parsed: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(parsed["text"], Value::String("NI is [vault:NI]".into()));
+    }
+
+    #[test]
+    fn depth_64_and_65_string_leaves_are_redacted_and_depth_66_is_preserved_not_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let vals = vec![("NI".into(), "QQ 12 34 56 C".into())];
+
+        // Depth 64 and 65 string leaves MUST both be redacted in persisted bytes (matching TS transcript-redactor.ts:59-65).
+        for depth in [64usize, 65usize] {
+            let p = dir.path().join(format!("d{depth}.jsonl"));
+            let line = nested_json(depth, "leaf QQ 12 34 56 C");
+            fs::write(&p, format!("{line}\n")).unwrap();
+            let out = redact_jsonl_file(&p, &vals);
+            assert_eq!(out, RedactOutcome::Changed, "depth {depth} must redact");
+            let persisted = fs::read_to_string(&p).unwrap();
+            assert!(!persisted.contains("QQ 12 34 56 C"), "depth {depth} raw value survived");
+            assert!(persisted.contains("leaf [vault:NI]"), "depth {depth} missing vault tag");
+        }
+
+        // Depth 66 stops at container depth 65 (matching TS) and must NOT silently report Clean while the issued value remains.
+        let p66 = dir.path().join("d66.jsonl");
+        let line66 = nested_json(66, "leaf QQ 12 34 56 C");
+        fs::write(&p66, format!("{line66}\n")).unwrap();
+        let out66 = redact_jsonl_file(&p66, &vals);
+        assert_eq!(out66, RedactOutcome::Incomplete);
+        let persisted66 = fs::read_to_string(&p66).unwrap();
+        assert_eq!(persisted66, format!("{line66}\n"));
+    }
+
+    #[test]
+    fn oversized_line_aborts_preserves_original_and_never_returns_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("oversized.jsonl");
+        let vals = vec![("NI".into(), "QQ 12 34 56 C".into())];
+
+        let line1 = "{\"text\":\"first QQ 12 34 56 C\"}";
+        let big = format!("{{\"pad\":\"{}\",\"tail\":\"QQ 12 34 56 C\"}}", "x".repeat(4096));
+        let original = format!("{line1}\n{big}\n");
+        fs::write(&p, &original).unwrap();
+
+        let out = redact_jsonl_file_with_limit(&p, &vals, 1024);
+        assert_eq!(out, RedactOutcome::Oversized);
+        assert_eq!(fs::read_to_string(&p).unwrap(), original, "original must remain intact");
+        let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "no leftover temp file");
+    }
+
+    #[test]
+    fn unparsable_line_with_issued_value_never_returns_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bad.jsonl");
+        let raw = "not-json QQ 12 34 56 C\n";
+        fs::write(&p, raw).unwrap();
+        let out = redact_jsonl_file(&p, &[("NI".into(), "QQ 12 34 56 C".into())]);
+        assert_eq!(out, RedactOutcome::Incomplete);
+        assert_eq!(fs::read_to_string(&p).unwrap(), raw);
+    }
+
+    #[test]
+    fn large_scratch_transcript_streams_multi_line_and_rejects_single_line_over_50mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let vals = vec![("NI".into(), "QQ 12 34 56 C".into())];
+
+        // 1. A >50 MiB transcript made of normal-sized lines redacts cleanly without hitting the per-line cap.
+        let multi = dir.path().join("multi-52mib.jsonl");
+        {
+            let mut f = fs::File::create(&multi).unwrap();
+            let filler = format!("{{\"type\":\"filler\",\"pad\":\"{}\"}}\n", "a".repeat(64 * 1024));
+            for _ in 0..820 {
+                f.write_all(filler.as_bytes()).unwrap();
+            }
+            f.write_all(b"{\"type\":\"assistant\",\"text\":\"tail QQ 12 34 56 C\"}\n").unwrap();
+        }
+        assert!(fs::metadata(&multi).unwrap().len() > MAX_REDACT_LINE_BYTES as u64);
+        let out_multi = redact_jsonl_file(&multi, &vals);
+        assert_eq!(out_multi, RedactOutcome::Changed);
+        // Check tail line was redacted without reading whole file into RAM.
+        let mut tail_file = fs::File::open(&multi).unwrap();
+        let len = tail_file.metadata().unwrap().len();
+        std::io::Seek::seek(&mut tail_file, io::SeekFrom::Start(len - 200)).unwrap();
+        let mut tail = String::new();
+        tail_file.read_to_string(&mut tail).unwrap();
+        assert!(tail.contains("tail [vault:NI]"));
+        assert!(!tail.contains("QQ 12 34 56 C"));
+
+        // 2. A single line >50 MiB aborts without touching the original file and never reports Clean.
+        let single = dir.path().join("single-51mib.jsonl");
+        {
+            let mut f = fs::File::create(&single).unwrap();
+            f.write_all(b"{\"pad\":\"").unwrap();
+            let chunk = vec![b'b'; 1024 * 1024];
+            for _ in 0..51 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.write_all(b"\",\"secret\":\"QQ 12 34 56 C\"}\n").unwrap();
+        }
+        let before_meta = fs::metadata(&single).unwrap();
+        let out_single = redact_jsonl_file(&single, &vals);
+        assert_eq!(out_single, RedactOutcome::Oversized);
+        let after_meta = fs::metadata(&single).unwrap();
+        assert_eq!(after_meta.len(), before_meta.len());
+        assert_eq!(after_meta.modified().ok(), before_meta.modified().ok());
+        // No leftover temp files beside `single`.
+        let temps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".vault-"))
+            .collect();
+        assert!(temps.is_empty(), "leftover temp files: {temps:?}");
     }
 }
