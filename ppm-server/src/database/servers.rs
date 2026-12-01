@@ -67,7 +67,7 @@ fn fail500(e: impl ToString) -> Failure {
 pub(super) fn key(s: &Server) -> Result<[u8; 32], Failure> {
     secret_box::load_key(&s.home, &s.protected).map_err(|e| fail500(format!("The saved connections' key cannot be used: {e}")))
 }
-fn open(key: &[u8; 32], r: &Row) -> Result<Cfg, Failure> {
+pub(super) fn open(key: &[u8; 32], r: &Row) -> Result<Cfg, Failure> {
     let plain = secret_box::open(key, &r.config).map_err(|e| fail500(format!("A saved connection's config could not be decrypted: {e}")))?;
     Cfg::parse(&plain).map_err(fail500)
 }

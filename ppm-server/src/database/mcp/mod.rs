@@ -30,14 +30,14 @@ impl Access {
         session: &str,
     ) -> io::Result<Option<Self>> {
         let enabled = api::db(s.clone(), |db| {
-            saved::schema(db)?;
+            servers::schema(db)?;
             let ai = settings(db)?;
             let any = ["db_query", "db_execute", "open_query"]
                 .iter()
                 .any(|name| ai["ppm_tools"][*name] != false);
             Ok(any
                 && db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM saved_sqlite WHERE ai_access != 0)",
+                    "SELECT EXISTS(SELECT 1 FROM saved_sqlite WHERE ai_access != 0) OR EXISTS(SELECT 1 FROM saved_servers WHERE ai_access != 0)",
                     [],
                     |r| r.get::<_, bool>(0),
                 )?)
@@ -197,27 +197,27 @@ fn hint(execute: bool, open: bool) -> &'static str {
         _=>"You cannot change data: the user turned PPM's tools for that off. Give them the SQL to run themselves."
     }
 }
+const CONNECTIONS: &str = "SELECT id,name,'SQLite' AS engine,group_name,readonly,ai_access,sort_order FROM saved_sqlite
+    UNION ALL SELECT id,name,CASE type WHEN 'postgres' THEN 'PostgreSQL' WHEN 'mysql' THEN 'MySQL' ELSE 'MariaDB' END,group_name,readonly,ai_access,sort_order FROM saved_servers";
+
 fn describe(db: &Connection) -> Result<String, Failure> {
-    saved::schema(db)?;
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM saved_sqlite WHERE ai_access!=0",
-        [],
-        |r| r.get(0),
-    )?;
+    servers::schema(db)?;
+    let count: i64 = db.query_row(&format!("SELECT count(*) FROM ({CONNECTIONS}) WHERE ai_access!=0"), [], |r| r.get(0))?;
     if count == 0 {
         return Ok("No connection is available to the AI chat: the user has none saved in PPM, or turned \"Available to the AI chat\" off on each.".into());
     }
-    let mut stmt=db.prepare("SELECT name,group_name,readonly FROM saved_sqlite WHERE ai_access!=0 ORDER BY sort_order,id LIMIT 50")?;
+    let mut stmt=db.prepare(&format!("SELECT name,group_name,readonly,engine FROM ({CONNECTIONS}) WHERE ai_access!=0 ORDER BY sort_order,id LIMIT 50"))?;
     let mut lines = vec!["Connections saved in PPM that you may use:".to_owned()];
     for row in stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, Option<String>>(1)?,
             r.get::<_, bool>(2)?,
+            r.get::<_, String>(3)?,
         ))
     })? {
-        let (name, group, readonly) = row?;
-        let mut notes = vec!["SQLite".to_owned()];
+        let (name, group, readonly, engine) = row?;
+        let mut notes = vec![engine];
         if let Some(g) = group.filter(|g| !g.is_empty()) {
             notes.push(format!("folder {g}"));
         }
@@ -245,22 +245,33 @@ async fn call(
     args: Value,
 ) -> Result<Value, Failure> {
     let name = args["connection"].as_str().unwrap_or("").trim().to_owned();
-    let (conn,ai)=api::db(s.clone(),move|db|{
+    let state = s.clone();
+    let database_arg = args["database"].clone();
+    let (conn,ai,database)=api::db(s.clone(),move|db|{
         let desc=describe(db)?;
         if name.is_empty(){return Err(bad(format!("`connection` is required: the name of a connection saved in PPM.\n{desc}")));}
-        let id=db.query_row("SELECT id FROM saved_sqlite WHERE name=? COLLATE NOCASE ORDER BY (name=? COLLATE BINARY) DESC,id LIMIT 1",[&name,&name],|r|r.get::<_,i64>(0)).optional()?
+        let mut stmt = db.prepare(&format!("SELECT id,name FROM ({CONNECTIONS}) ORDER BY sort_order,id"))?;
+        let names = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let folded=name.to_lowercase();
+        let (id,_)=names.iter().find(|(_,n)| n==&name)
+            .or_else(||names.iter().find(|(_,n)| n.to_lowercase()==folded))
             .ok_or_else(||bad(format!("No connection named \"{name}\" is saved in PPM.\n{desc}")))?;
-        let row=saved::one(db,&id.to_string())?;
+        let id=id.to_string();
+        let server=servers::find(db,&id)?.filter(|r|r.id.to_string()==id);
+        let row=if let Some(r)=&server {
+            json!({"id":r.id,"name":r.name,"type":r.kind,"ai_access":r.ai_access,"readonly":r.readonly,"group_name":r.group_name,"color":r.color})
+        } else { saved::one(db,&id)? };
         if row["ai_access"]==0{return Err(bad(format!("Connection \"{}\" is not available to the AI chat: \"Available to the AI chat\" is off in its settings in PPM. Ask the user to turn it on, or to run the SQL themselves.",row["name"].as_str().unwrap())));}
-        Ok((row,settings(db)?))
+        let raw=if database_arg.is_null(){None}else{Some(database_arg.as_str().ok_or_else(||bad("`database` must be a database name."))?)};
+        let database=config::read_database_param(raw).map_err(bad)?;
+        if let Some(d)=&database {
+            let r=server.as_ref().ok_or_else(||bad("A database file holds no other databases"))?;
+            let cfg=servers::open(&servers::key(&state)?,r)?;
+            config::with_database(&cfg,d).map_err(bad)?;
+        }
+        Ok((row,settings(db)?,database))
     }).await?;
-    if !args["database"].is_null() && args["database"] != "" {
-        return Err(bad(if args["database"].is_string() {
-            "A database file holds no other databases"
-        } else {
-            "`database` must be a database name."
-        }));
-    }
     let sql = args["sql"].as_str().unwrap_or("");
     if sql.trim().is_empty() {
         return Err(bad("`sql` is required."));
@@ -278,8 +289,9 @@ async fn call(
     }
     let name = conn["name"].as_str().unwrap();
     if tool == "open_query" {
-        return approval::open_tab(&s, &project, &session, &conn, sql).await;
+        return approval::open_tab(&s, &project, &session, &conn, database.as_deref(), sql).await;
     }
+    if conn["type"] != "sqlite" { return Err(bad("Feature unavailable in this build")); }
     let write = tool == "db_execute";
     let limit = if write {
         100

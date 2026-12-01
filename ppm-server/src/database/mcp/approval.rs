@@ -135,12 +135,15 @@ pub(super) async fn open_tab(
     p: &str,
     session: &str,
     conn: &Value,
+    database: Option<&str>,
     sql: &str,
 ) -> Result<Value, Failure> {
     let id = uuid::Uuid::new_v4().to_string();
     let name = conn["name"].as_str().unwrap_or("");
-    let event = json!({"type":"tab_open","requestId":id,"tool":"open_query","query":{"connectionId":conn["id"],"connectionName":name,"dbType":conn["type"],"connectionColor":conn["color"],"sql":sql}});
-    let mut rx=s.chats.open_query_tab(p,session,event).ok_or_else(||bad(format!("No PPM window has this chat open, so nothing was shown. Give the user the SQL to run in a Query tab on {name} themselves.")))?;
+    let target = database.map(|d|format!("{name} (database {d})")).unwrap_or_else(|| name.to_owned());
+    let mut event = json!({"type":"tab_open","requestId":id,"tool":"open_query","query":{"connectionId":conn["id"],"connectionName":name,"dbType":conn["type"],"connectionColor":conn["color"],"sql":sql}});
+    if let Some(d) = database { event["query"]["database"]=json!(d); }
+    let mut rx=s.chats.open_query_tab(p,session,event).ok_or_else(||bad(format!("No PPM window has this chat open, so nothing was shown. Give the user the SQL to run in a Query tab on {target} themselves.")))?;
     let wait = async {
         while let Ok(result) = rx.recv().await {
             if result["requestId"] == id {
@@ -162,5 +165,5 @@ pub(super) async fn open_tab(
             result["error"].as_str().unwrap_or("it gave no reason")
         )));
     }
-    Ok(text_result(&format!("Opened a Query tab on {name} on the user's device, holding the SQL. Nothing ran: the user runs it from the tab."),false))
+    Ok(text_result(&format!("Opened a Query tab on {target} on the user's device, holding the SQL. Nothing ran: the user runs it from the tab."),false))
 }

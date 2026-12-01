@@ -24,11 +24,20 @@ async function exercise(port,home,file,lookup){
   db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT); INSERT INTO items VALUES(1,'seed')");
   assert((await (await post("projects",{name:"demo",path:dir})).json()).ok);
   assert((await (await post("db/connections",{name:"scratch",type:"sqlite",connectionConfig:{path:dir+"/fixture.db"},aiAccess:true,readonly:true})).json()).ok);
+  for (const [name,type,aiAccess] of [["Équipe","postgres",true],["Warehouse","mysql",true],["Hidden","postgres",false]]) {
+    const connectionConfig={connectionString:type+"://user@127.0.0.1:1/own",singleDatabase:false,allowedDatabases:["approved"]};
+    assert.equal((await post("db/connections",{name,type,connectionConfig,aiAccess})).status,201);
+  }
   const id=(await (await post("project/demo/chat/sessions",{providerId:"claude",title:"DB tools fixture"})).json()).data.id;
   const ws=new WebSocket(base.replace("http","ws")+"/ws/project/demo/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token));
   const steps=[
     ["db_query",{sql:"SELECT label FROM items"}],
     ["open_query",{sql:"SELECT 42"}],
+    ["open_query",{connection:"éQUIPE",database:"approved",sql:"SELECT 42"}],
+    ["open_query",{connection:"Warehouse",database:"approved",sql:"SELECT 42"}],
+    ["open_query",{connection:"Warehouse",database:"other",sql:"SELECT 42"}],
+    ["open_query",{connection:"Hidden",sql:"SELECT 42"}],
+    ["open_query",{connection:"unknown",sql:"SELECT 42"}],
     ["db_execute",{sql:"UPDATE items SET label='rollback'",reason:"Verify rollback",expected_rows:2}],
     ["db_query",{sql:"SELECT label FROM items WHERE label='seed'"}],
     ["db_execute",{sql:"UPDATE items SET label='done' WHERE id=1",reason:"Verify an approved update",expected_rows:1}],
@@ -43,7 +52,7 @@ async function exercise(port,home,file,lookup){
         try{
           const f=JSON.parse(e.data);
           if(f.type==="session_state"&&!started){started=true;ws.send(JSON.stringify({type:"message",content,permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));}
-          if(f.type==="tab_open"){tabs++;assert.equal(f.query.sql,"SELECT 42");ws.send(JSON.stringify({type:"tab_open_result",requestId:f.requestId,opened:true}));}
+          if(f.type==="tab_open"){tabs++;if(tabs>1) {assert.equal(f.query.database,"approved");assert.equal(f.query.dbType,tabs===2?"postgres":"mysql");}assert.equal(f.query.sql,"SELECT 42");ws.send(JSON.stringify({type:"tab_open_result",requestId:f.requestId,opened:true}));}
           if(f.type==="approval_request"&&f.tool==="ppm:db_execute"){
             assert([1,2].includes(f.input.expectedRows));
             const path="db/ai-approvals/"+f.requestId;
@@ -67,7 +76,7 @@ async function exercise(port,home,file,lookup){
         }catch(e){clearTimeout(timer);reject(e);}
       };
     });
-    assert.equal(approved,2,JSON.stringify(outputs));assert.equal(tabs,1);
+    assert.equal(approved,2,JSON.stringify(outputs));assert.equal(tabs,3);
     assert.equal(db.query("SELECT label FROM items").get().label,"done");
     const audit=new Database(home+"/query-audit.db",{readonly:true});
     try {
