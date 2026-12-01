@@ -3,7 +3,7 @@
 mod connect;
 mod dispatcher;
 mod feed;
-mod format;
+pub(crate) mod format;
 pub(crate) mod http;
 mod ntfy;
 mod push;

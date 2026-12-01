@@ -7,6 +7,7 @@ pub mod binding;
 pub mod bots;
 pub mod bridge;
 pub mod buttons;
+pub mod card_format;
 pub mod client;
 pub mod commands;
 pub mod connect;

@@ -65,10 +65,7 @@ fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
         "answer":answer,"outbound":string("outbound")?,"provenance":provenance,"createdAt":row.get::<_,i64>("created_at")?,
         "updatedAt":row.get::<_,i64>("updated_at")?});
     if let Some(f)=follow.filter(|v|v["text"].is_string() && v["truncated"].is_boolean() && v["at"].is_number()){result["followUp"]=f;}
-    if matches!(kind.as_str(),"needs_decision"|"urgent") && payload.as_object().is_some_and(|p|p.is_empty())
-        && title.len()+body.len()+name.len()<1000 && [title,body].iter().all(|s|telegram::redact::redact_for_telegram(s)==*s){
-        result["okOffered"]=json!(true);
-    }
+    if super::card_ok::card_ok_offered(&result){result["okOffered"]=json!(true);}
     Ok(result)
 }
 

@@ -1,0 +1,581 @@
+//! What a PPM Assistant card says on Telegram, per kind and per project detail level, and which of its buttons may be
+//! offered (TS `assistant-telegram-card-kinds.ts`). Allow/OK is a promise that the person saw what they agree to: a
+//! button is offered only when the whole decision is shown, nothing in it was hidden as a secret, and it fits one
+//! message. `cardOkOffered` (`assistant/card_ok.rs`) asks this module what the Telegram copy would carry, so PPM and
+//! Telegram never disagree. Every manager-written string is redacted, escaped and has its hidden characters made
+//! visible. The card is the JSON the card routes answer with, so the same value drives both.
+use super::markdown::{markdown_to_telegram_html, split_telegram_html};
+use super::redact::redact_secrets;
+use crate::notifications::format::{escape_html, truncate_text};
+use regex::Regex;
+use serde_json::Value;
+use std::sync::LazyLock;
+
+/// The most a card's own text may take as Telegram counts it, leaving room under 4096 for the link and the end line.
+pub const TELEGRAM_CARD_ROOM: usize = 3800;
+/// The most the deciding part may take, in visible characters, for a button to be offered.
+pub const REVIEW_FIT_MAX: usize = 3500;
+pub const TOO_LONG_NOTE: &str = "Too long to review here — open it in PPM to decide.";
+pub const CHOICES_IN_PPM_NOTE: &str = "Too long to choose from with a button, or a part was hidden — reply with your choice in your own words.";
+pub const REPLY_HINT: &str = "Reply to this message to answer in your own words.";
+pub const DESCRIPTIONS_CUT_NOTE: &str = "Some descriptions are cut to fit Telegram; the whole text is on the card in PPM.";
+const RULES_IN_PPM_NOTE: &str = "Not the whole change, or too long to review here — open it in PPM to see it whole and approve it.";
+const RULES_IN_PPM_LINK: &str = "Open the whole change in PPM";
+const PREVIEW_MAX: usize = 1200;
+const BODY_MAX: usize = 1500;
+const DIGEST_TELEGRAM_MAX: usize = 3200;
+const TELEGRAM_UPLOAD_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// How long each choice's description may be, tried in turn when a card with choices would not fit in one message.
+const DESCRIPTION_CAPS: [usize; 4] = [200, 120, 60, 0];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Detail {
+    Full,
+    Title,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    Ok,
+    Choose,
+    Approve,
+    Revert,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Button {
+    pub text: String,
+    pub op: Op,
+    pub option_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Formatted {
+    pub html: String,
+    pub buttons: Vec<Button>,
+}
+
+/// The card as the formatter reads it: the card routes' JSON, with the `okOffered` it should be judged under and the
+/// address a file's link starts from (`notificationLink`; none when it is not known).
+#[derive(Clone, Copy)]
+pub struct CardView<'a> {
+    pub card: &'a Value,
+    pub ok_offered: bool,
+    pub file_link_base: Option<&'a str>,
+}
+
+fn look(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "needs_decision" => ("🔔", "Needs your decision"),
+        "urgent" => ("⚠️", "Urgent"),
+        "approval" => ("🔐", "Needs your approval"),
+        "question" => ("❓", "Needs your answer"),
+        "done" => ("✅", "Done"),
+        "failed" => ("❌", "Failed"),
+        "digest" => ("☕", "Morning digest"),
+        "rules_note" => ("📝", "Rules updated"),
+        "rules_change" => ("📝", "Rules change waiting"),
+        "budget" => ("⏸", "Assistant paused messaging"),
+        _ => ("🔔", ""),
+    }
+}
+
+/// The icon a card of this kind leads with, as its line on the pinned card desk shows it too.
+pub fn card_icon(kind: &str) -> &'static str {
+    look(kind).0
+}
+
+pub(crate) fn units(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// JavaScript's whitespace (`\s`, `trim`): wider than `char::is_whitespace` (it holds U+FEFF).
+pub(crate) fn js_space(c: char) -> bool {
+    matches!(c, '\u{9}'..='\u{d}' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+}
+
+/// The longest prefix of `s` that is at most `n` UTF-16 units.
+pub(crate) fn prefix(s: &str, n: usize) -> &str {
+    let mut used = 0;
+    for (at, c) in s.char_indices() {
+        used += c.len_utf16();
+        if used > n {
+            return &s[..at];
+        }
+    }
+    s
+}
+
+pub(crate) fn one_line(s: &str) -> String {
+    s.split(js_space).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+static HIDDEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\x{2028}\x{2029}]--[\t\n]]").unwrap());
+
+/// `text` with every character that draws nothing, or reorders what does, shown as `⟨U+XXXX⟩`.
+pub fn escape_hidden_characters(text: &str) -> String {
+    HIDDEN.replace_all(text, |c: &regex::Captures| format!("⟨U+{:04X}⟩", c[0].chars().next().map_or(0, |c| c as u32))).into_owned()
+}
+
+/// What Telegram counts of `html`: tags gone, an entity one character.
+pub fn visible_length(html: &str) -> usize {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
+    static ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(?:amp|lt|gt|quot|#39|#x27);").unwrap());
+    units(&ENTITY.replace_all(&TAG.replace_all(html, ""), "x"))
+}
+
+/// A manager-written line: hidden characters revealed, secrets hidden (counted), then escaped.
+pub fn clean(text: &str, hidden: &mut usize) -> String {
+    let (redacted, n) = redact_secrets(&escape_hidden_characters(text));
+    *hidden += n;
+    escape_html(&redacted)
+}
+
+fn body_html(text: &str, hidden: &mut usize) -> String {
+    let (redacted, n) = redact_secrets(&truncate_text(&escape_hidden_characters(text), BODY_MAX));
+    *hidden += n;
+    let html = markdown_to_telegram_html(&redacted);
+    if visible_length(&html) <= BODY_MAX {
+        return html;
+    }
+    format!("{}\n…", split_telegram_html(&html, BODY_MAX).first().cloned().unwrap_or_default())
+}
+
+/// The start of a text too long to show whole, measured as it will be shown (hidden characters revealed first).
+fn preview(text: &str) -> String {
+    let shown = escape_hidden_characters(text);
+    if units(&shown) > PREVIEW_MAX {
+        format!("{}\n…", prefix(&shown, PREVIEW_MAX).trim_end_matches(js_space))
+    } else {
+        shown
+    }
+}
+
+/// `27.4 MB`, `812 KB`, `90 B`: sizes as a card shows them (a tie rounds up, as JavaScript's `toFixed` does).
+pub fn format_file_size(bytes: u64) -> String {
+    let fixed = |x: f64, digits: i32| {
+        let scale = 10f64.powi(digits);
+        format!("{:.*}", digits as usize, (x * scale + 0.5).floor() / scale)
+    };
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes as f64 / 1024.0 + 0.5).floor())
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{} MB", fixed(bytes as f64 / (1024.0 * 1024.0), 1))
+    } else {
+        format!("{} GB", fixed(bytes as f64 / (1024.0 * 1024.0 * 1024.0), 2))
+    }
+}
+
+fn s<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// "3 tasks waiting, 1 on you".
+fn waiting_summary(p: &Value) -> String {
+    let list = p["waiting"].as_array().map_or(&[][..], |a| a.as_slice());
+    let total = list.len() + p["waitingMore"].as_u64().unwrap_or(0) as usize;
+    let mine = p["waitingMine"].as_u64().map_or_else(|| list.iter().filter(|w| w["mine"] == true).count(), |n| n as usize);
+    format!("{} waiting{}", plural(total, "task"), if mine > 0 { format!(", {mine} on you") } else { String::new() })
+}
+
+fn digest_waiting_lines(p: &Value, hidden: &mut usize, count_only: bool) -> Vec<String> {
+    let Some(waiting) = p["waiting"].as_array().filter(|w| !w.is_empty()) else { return vec![] };
+    let title_only = p["titleOnly"] == true;
+    if count_only && !title_only {
+        return vec![format!("<i>⏳ {}; the list is on the card in PPM.</i>", waiting_summary(p))];
+    }
+    let head = format!("<i>⏳ {}{}</i>", waiting_summary(p), if title_only { "; the details stay in PPM." } else { ":" });
+    if title_only {
+        return vec![head];
+    }
+    let mut lines = vec![head];
+    for w in waiting {
+        let label = if w["mine"] == true { format!("<b>{}</b>", clean(&one_line(s(w, "label")), hidden)) } else { clean(&one_line(s(w, "label")), hidden) };
+        let until = match w["until"].as_str().filter(|u| !u.is_empty()) {
+            Some(u) => format!(" · {}", clean(&one_line(u), hidden)),
+            None => String::new(),
+        };
+        lines.push(format!(
+            "{} <code>{}</code> {} — {}{}",
+            if w["mine"] == true { "✋" } else { "•" },
+            clean(&one_line(s(w, "ref")), hidden),
+            clean(&truncate_text(&one_line(s(w, "title")), 80), hidden),
+            label,
+            until
+        ));
+    }
+    if let Some(more) = p["waitingMore"].as_u64().filter(|n| *n > 0) {
+        lines.push(format!("<i>…and {more} more in PPM.</i>"));
+    }
+    lines
+}
+
+fn size_of(lines: &[String]) -> usize {
+    lines.iter().map(|l| units(l) + 1).sum()
+}
+
+fn digest_voice_lines(words: &[Value], hidden: &mut usize) -> Vec<String> {
+    if words.is_empty() {
+        return vec![];
+    }
+    let shown = words.iter().take(20).map(|w| format!("{} ({})", clean(&one_line(s(w, "word")), hidden), clean(&one_line(s(w, "from")), hidden))).collect::<Vec<_>>().join(" · ");
+    let more = if words.len() > 20 { format!(" <i>…and {} more in PPM.</i>", words.len() - 20) } else { String::new() };
+    vec![format!("\n<b>🎙 {}</b>", voice_heading(words.len())), format!("{shown}{more}"), "<i>They are already in use. Undo any of them in PPM → Settings → Voice.</i>".into()]
+}
+
+fn voice_heading(count: usize) -> String {
+    format!("Voice learned {count} word{} this week", if count == 1 { "" } else { "s" })
+}
+
+const JOURNAL_HEADING: &str = "Suggestions in yesterday's journal";
+
+fn digest_journal_lines(items: &[Value], hidden: &mut usize) -> Vec<String> {
+    if items.is_empty() {
+        return vec![];
+    }
+    let mut lines = vec![format!("\n<b>📓 {JOURNAL_HEADING}</b>")];
+    for item in items.iter().take(12) {
+        let count = item["count"].as_u64().filter(|n| *n > 0).map_or(String::new(), |n| format!(" · {n} suggestion{}", if n == 1 { "" } else { "s" }));
+        let preview = match item["preview"].as_str().filter(|p| !p.is_empty()) {
+            Some(p) => format!(" · {}", clean(prefix(&one_line(p), 140), hidden)),
+            None => String::new(),
+        };
+        lines.push(format!("• <b>{}</b>{count}{preview}", clean(&one_line(s(item, "project")), hidden)));
+    }
+    if items.len() > 12 {
+        lines.push(format!("<i>…and {} more in PPM.</i>", items.len() - 12));
+    }
+    lines.push("<i>Open the Journal in PPM to read them.</i>".into());
+    lines
+}
+
+fn digest_lines(payload: &Value, hidden: &mut usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut used = 0;
+    let empty = vec![];
+    let resurfaced = payload["resurfaced"].as_array().unwrap_or(&empty);
+    if !resurfaced.is_empty() {
+        let mut section = vec!["\n<b>💤 Back from snooze today</b>".to_owned()];
+        for t in resurfaced.iter().take(12) {
+            section.push(format!("• <code>{}</code> {}", clean(&one_line(s(t, "ref")), hidden), clean(prefix(&one_line(s(t, "title")), 120), hidden)));
+        }
+        if resurfaced.len() > 12 {
+            section.push(format!("<i>…and {} more in PPM.</i>", resurfaced.len() - 12));
+        }
+        used += size_of(&section);
+        out.extend(section);
+    }
+    for p in payload["projects"].as_array().unwrap_or(&empty) {
+        let mut section = vec![format!("\n<b>{}</b>", clean(&one_line(s(p, "name")), hidden))];
+        let items = p["items"].as_array().unwrap_or(&empty);
+        if p["state"] == "no_answer" {
+            section.push("<i>No answer yet (busy)</i>".into());
+        } else if items.is_empty() {
+            section.push("<i>Nothing new</i>".into());
+        } else if p["titleOnly"] == true {
+            section.push(format!("<i>{} item{}; the details stay in PPM for this project.</i>", items.len(), if items.len() == 1 { "" } else { "s" }));
+        } else {
+            for (i, item) in items.iter().take(12).enumerate() {
+                section.push(format!("{}. {}", i + 1, clean(&one_line(item.as_str().unwrap_or("")), hidden)));
+            }
+        }
+        let mut lines = section.clone();
+        lines.extend(digest_waiting_lines(p, hidden, false));
+        if used + size_of(&lines) > DIGEST_TELEGRAM_MAX {
+            lines = section;
+            lines.extend(digest_waiting_lines(p, &mut 0, true));
+        }
+        let size = size_of(&lines);
+        if used + size > DIGEST_TELEGRAM_MAX {
+            out.push("\n<i>The rest is on the card in PPM.</i>".into());
+            break;
+        }
+        used += size;
+        out.extend(lines);
+    }
+    let words = payload["voiceLearned"].as_array().unwrap_or(&empty);
+    let voice = digest_voice_lines(words, hidden);
+    let voice_size = size_of(&voice);
+    if !voice.is_empty() && used + voice_size > DIGEST_TELEGRAM_MAX {
+        out.push(format!("\n<b>🎙 {}</b> <i>— the list is on the card in PPM.</i>", voice_heading(words.len())));
+    } else {
+        out.extend(voice.clone());
+    }
+    if !voice.is_empty() {
+        used += voice_size;
+    }
+    let suggestions = payload["journalSuggestions"].as_array().unwrap_or(&empty);
+    let journal = digest_journal_lines(suggestions, hidden);
+    if !journal.is_empty() && used + size_of(&journal) > DIGEST_TELEGRAM_MAX {
+        out.push(format!("\n<b>📓 {JOURNAL_HEADING}</b> <i>— {} project{}; open the Journal in PPM.</i>", suggestions.len(), if suggestions.len() == 1 { "" } else { "s" }));
+    } else {
+        out.extend(journal);
+    }
+    out
+}
+
+fn file_lines(files: &[Value], hidden: &mut usize, base: Option<&str>) -> Vec<String> {
+    let lines: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let label = clean(&one_line(s(f, "name")), hidden);
+            let size = f["size"].as_u64().unwrap_or(0);
+            let name = match base {
+                Some(base) => format!("<a href=\"{}\">{label}</a> · {}", escape_html(&format!("{}/card-file/{}", base.trim_end_matches('/'), s(f, "id"))), format_file_size(size)),
+                None => format!("{label} · {}", format_file_size(size)),
+            };
+            if size <= TELEGRAM_UPLOAD_MAX_BYTES {
+                format!("📎 {name}")
+            } else if f["kind"] == "video" {
+                format!("📎 {name} <i>(over Telegram's 50 MB limit: a compressed copy follows if PPM can make one; the original is in PPM)</i>")
+            } else {
+                format!("📎 {name} <i>(over Telegram's 50 MB limit: open it in PPM)</i>")
+            }
+        })
+        .collect();
+    let count = if files.len() == 1 { "1 file".to_owned() } else { format!("{} files", files.len()) };
+    let head = if base.is_some() { format!("{count}: tap a name to watch the original in PPM. Copies follow this card.") } else { format!("{count} follow this card.") };
+    let mut out = vec![format!("<i>{head}</i>")];
+    out.extend(lines);
+    out
+}
+
+fn choice_lines(options: &[Value], hidden: &mut usize, cap: Option<usize>) -> Vec<String> {
+    let mut cut = false;
+    let mut lines: Vec<String> = options
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let label = format!("<b>{}. {}</b>", i + 1, clean(&one_line(s(o, "label")), hidden));
+            let Some(description) = o["description"].as_str().filter(|d| !d.is_empty()) else { return label };
+            let whole = one_line(description);
+            match cap {
+                Some(cap) if units(&whole) > cap => {
+                    cut = true;
+                    if cap == 0 { label } else { format!("{label}: {}", clean(&truncate_text(&whole, cap), hidden)) }
+                }
+                _ => format!("{label}: {}", clean(&whole, hidden)),
+            }
+        })
+        .collect();
+    if cut {
+        lines.push(format!("<i>{}</i>", escape_html(DESCRIPTIONS_CUT_NOTE)));
+    }
+    lines
+}
+
+fn render(view: CardView, detail: Detail, offer_whole: bool, description_cap: Option<usize>) -> Formatted {
+    let card = view.card;
+    let kind = s(card, "kind");
+    let payload = &card["payload"];
+    let (icon, label) = if kind == "rules_note" && payload["teamChange"].is_object() { ("👥", "Team changed") } else { look(kind) };
+    let mut hidden = 0usize;
+    let project = match card["projectName"].as_str() {
+        Some(name) if !name.is_empty() => format!(" · {}", clean(&one_line(name), &mut hidden)),
+        _ => String::new(),
+    };
+    let mut lines = vec![format!("{icon} <b>{label}</b>{project}")];
+    if let Some(provenance) = card["provenance"].as_str().filter(|p| !p.is_empty()) {
+        lines.push(format!("<i>{}</i>", escape_html(provenance)));
+    }
+    lines.push(format!("<b>{}</b>", clean(&one_line(s(card, "title")), &mut hidden)));
+    let mut buttons: Vec<Button> = Vec::new();
+    let full = detail == Detail::Full;
+    let empty = vec![];
+    if full && !s(card, "body").is_empty() {
+        lines.push(body_html(s(card, "body"), &mut hidden));
+    }
+    let decision = kind == "needs_decision" || kind == "urgent";
+    let options: &[Value] = if decision { payload["options"].as_array().unwrap_or(&empty) } else { &[] };
+    if full && !options.is_empty() {
+        lines.push(String::new());
+        lines.extend(choice_lines(options, &mut hidden, description_cap));
+    }
+    let pictures = payload["images"].as_array().map_or(0, |a| a.len());
+    if full && pictures > 0 {
+        lines.push(format!("<i>🖼 {pictures} picture{} above, numbered as listed.</i>", if pictures == 1 { "" } else { "s" }));
+    }
+    if full {
+        if let Some(files) = payload["files"].as_array().filter(|f| !f.is_empty()) {
+            lines.extend(file_lines(files, &mut hidden, view.file_link_base));
+        }
+    }
+    if decision {
+        let draft = &payload["draft"];
+        if full && draft.is_object() {
+            let text = if view.ok_offered { s(draft, "text").to_owned() } else { preview(s(draft, "text")) };
+            lines.push(format!("<b>To:</b> {}", clean(&one_line(s(draft, "to")), &mut hidden)));
+            lines.push(format!("<pre>{}</pre>", clean(&text, &mut hidden)));
+            if !view.ok_offered {
+                lines.push(format!("⚠️ {}", escape_html(TOO_LONG_NOTE)));
+            }
+        }
+        if full && !options.is_empty() {
+            if view.ok_offered {
+                for (i, o) in options.iter().enumerate() {
+                    buttons.push(Button { text: format!("{}. {}", i + 1, escape_hidden_characters(&one_line(s(o, "label")))), op: Op::Choose, option_id: Some(s(o, "id").to_owned()) });
+                }
+            } else {
+                lines.push(format!("⚠️ {}", escape_html(CHOICES_IN_PPM_NOTE)));
+            }
+        }
+        if payload["urgentCapped"] == true {
+            lines.push("<i>Held for the morning: this manager already raised its urgent reports tonight.</i>".into());
+        }
+        if full && view.ok_offered && options.is_empty() {
+            buttons.push(Button { text: if draft.is_object() { "OK, send" } else { "OK" }.into(), op: Op::Ok, option_id: None });
+        }
+        if full {
+            lines.push(format!("<i>{REPLY_HINT}</i>"));
+        }
+    } else if kind == "digest" && full {
+        if payload["projects"].is_array() {
+            lines.extend(digest_lines(payload, &mut hidden));
+        } else {
+            for item in payload["items"].as_array().unwrap_or(&empty).iter().take(12) {
+                lines.push(format!("• {}", clean(&one_line(item.as_str().unwrap_or("")), &mut hidden)));
+            }
+        }
+    } else if kind == "rules_note" && full {
+        for f in payload["teamChange"]["facts"].as_array().unwrap_or(&empty) {
+            let value = match f["from"].as_str() {
+                None => clean(&one_line(s(f, "to")), &mut hidden),
+                Some(from) => format!("{} → {}", clean(&one_line(from), &mut hidden), clean(&one_line(s(f, "to")), &mut hidden)),
+            };
+            lines.push(format!("{}: {value}", escape_html(s(f, "label"))));
+        }
+        let lines_of = |key: &str| payload[key].as_array().unwrap_or(&empty).iter().map(|l| l.as_str().unwrap_or("").to_owned()).collect::<Vec<_>>();
+        let (added, removed) = (lines_of("added"), lines_of("removed"));
+        if !removed.is_empty() {
+            let diff = removed.iter().map(|l| format!("- {l}")).chain(added.iter().map(|l| format!("+ {l}"))).collect::<Vec<_>>().join("\n");
+            lines.push(format!("<pre>{}</pre>", clean(&diff, &mut hidden)));
+        } else if !added.is_empty() {
+            lines.push(format!("<blockquote>{}</blockquote>", clean(&added.join("\n"), &mut hidden)));
+        }
+    } else if kind == "rules_change" {
+        let diff = payload["changes"].as_array().unwrap_or(&empty).iter().map(|c| format!("{} {}", if c["op"] == "remove" { "-" } else { "+" }, s(c, "line"))).collect::<Vec<_>>().join("\n");
+        let before = hidden;
+        let whole = offer_whole && payload["rulesComplete"] == true && units(&diff) <= REVIEW_FIT_MAX;
+        if full && !diff.is_empty() {
+            lines.push(format!("<pre>{}</pre>", clean(&if whole { diff.clone() } else { preview(&diff) }, &mut hidden)));
+        }
+        if full && !whole {
+            lines.push(format!("⚠️ {}", escape_html(RULES_IN_PPM_NOTE)));
+            if let (Some(base), Some(id)) = (view.file_link_base.map(|b| b.trim_end_matches('/')), card["id"].as_str()) {
+                lines.push(format!("<a href=\"{}\">{}</a>", escape_html(&format!("{base}/rules-change/{id}")), escape_html(RULES_IN_PPM_LINK)));
+            }
+        }
+        if full && whole && hidden == before && payload["rulesHash"].as_str().is_some_and(|h| !h.is_empty()) {
+            buttons.push(Button { text: "Approve change".into(), op: Op::Approve, option_id: None });
+        }
+        if payload["rulesHash"].as_str().is_some_and(|h| !h.is_empty()) {
+            buttons.push(Button { text: "Revert".into(), op: Op::Revert, option_id: None });
+        }
+    }
+    if hidden > 0 {
+        lines.push(format!("<i>🔒 {hidden} secret-looking value{} hidden.</i>", if hidden == 1 { "" } else { "s" }));
+    }
+    if s(card, "status") == "open" {
+        if let Some(note) = card["answer"]["note"].as_str().filter(|n| !n.is_empty()) {
+            lines.push(format!("⚠️ <i>{}</i>", escape_html(note)));
+        }
+    }
+    Formatted { html: lines.join("\n"), buttons }
+}
+
+/// A card's Telegram copy. A card with choices that would not fit in one message has its choices' descriptions cut,
+/// keeping every label and button. Any other decision shown whole that would not fit is sent as the preview instead,
+/// without the button that stood for the whole of it.
+pub fn format_manager_card(view: CardView, detail: Detail) -> Formatted {
+    let whole = render(view, detail, true, None);
+    let decides = whole.buttons.iter().any(|b| b.op != Op::Revert);
+    if !decides || visible_length(&whole.html) <= TELEGRAM_CARD_ROOM {
+        return whole;
+    }
+    if whole.buttons.iter().any(|b| b.op == Op::Choose) {
+        for cap in DESCRIPTION_CAPS {
+            let cut = render(view, detail, true, Some(cap));
+            if visible_length(&cut.html) <= TELEGRAM_CARD_ROOM {
+                return cut;
+            }
+        }
+    }
+    render(CardView { ok_offered: false, ..view }, detail, false, None)
+}
+
+/// The line under a card's Telegram copy once it no longer waits.
+pub fn card_end_line(card: &Value) -> String {
+    let note = card["answer"]["note"].as_str();
+    let withdrawn = (s(card, "status") == "dismissed").then(|| &card["answer"]["withdrawn"]).filter(|w| w.is_object());
+    if let Some(w) = withdrawn {
+        if w["supersededBy"].is_object() {
+            return format!("↪️ <i>Replaced by: {}</i>", escape_html(s(&w["supersededBy"], "title")));
+        }
+        let who = if card["answer"]["by"] == "assistant" { "the Assistant" } else { "the manager" };
+        return format!("<i>Withdrawn by {who}: {}</i>", escape_html(s(w, "reason")));
+    }
+    match s(card, "status") {
+        "dismissed" => match note {
+            Some(n) if card["answer"]["by"] == "ppm" => format!("<i>{}.</i>", escape_html(n)),
+            _ => "<i>Dismissed.</i>".into(),
+        },
+        "gone" => "<i>No longer waiting.</i>".into(),
+        status => format!("<i>{}</i>", escape_html(note.unwrap_or(if status == "answered" { "Answered." } else { "No longer waiting." }))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn view(card: &Value, ok: bool) -> CardView<'_> {
+        CardView { card, ok_offered: ok, file_link_base: None }
+    }
+
+    #[test]
+    fn hidden_characters_are_shown_and_tab_and_newline_are_left() {
+        assert_eq!(escape_hidden_characters("a\u{202e}b\tc\nd\u{200b}"), "a⟨U+202E⟩b\tc\nd⟨U+200B⟩");
+    }
+
+    #[test]
+    fn file_sizes_round_ties_up_like_to_fixed() {
+        assert_eq!(format_file_size(90), "90 B");
+        assert_eq!(format_file_size(812 * 1024), "812 KB");
+        assert_eq!(format_file_size(1310720), "1.3 MB");
+        assert_eq!(format_file_size(28_728_000), "27.4 MB");
+    }
+
+    #[test]
+    fn a_decision_card_offers_ok_and_a_hidden_secret_is_counted() {
+        let card = json!({"kind":"needs_decision","projectName":"ppm","provenance":"Written by the ppm manager AI","title":"Ship it?","body":"ready","payload":{}});
+        let out = format_manager_card(view(&card, true), Detail::Full);
+        assert_eq!(out.buttons.len(), 1);
+        assert_eq!(out.buttons[0].op, Op::Ok);
+        assert!(out.html.contains("🔔 <b>Needs your decision</b> · ppm"));
+        let secret = json!({"kind":"needs_decision","title":"x","body":"key sk-ant-api03-abcdefghijklmnopqrstuvwx","payload":{}});
+        assert!(format_manager_card(view(&secret, true), Detail::Full).html.contains("1 secret-looking value hidden"));
+    }
+
+    #[test]
+    fn a_card_too_long_for_one_message_loses_its_ok() {
+        let card = json!({"kind":"needs_decision","title":"x","body":"","payload":{"draft":{"to":"a","text":"w ".repeat(2500),"sha256":"0"}}});
+        let out = format_manager_card(view(&card, true), Detail::Full);
+        assert!(out.buttons.is_empty());
+        assert!(out.html.contains(TOO_LONG_NOTE));
+    }
+
+    #[test]
+    fn title_detail_keeps_the_body_and_the_buttons_off_the_phone() {
+        let card = json!({"kind":"needs_decision","title":"x","body":"secret plan","payload":{}});
+        let out = format_manager_card(view(&card, true), Detail::Title);
+        assert!(!out.html.contains("secret plan") && out.buttons.is_empty());
+    }
+}
