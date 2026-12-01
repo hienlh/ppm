@@ -13,9 +13,20 @@ fn lines(text: &str) -> Vec<(&str, String)> {
 }
 
 pub(super) fn changes(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
+    let (added, removed, _) = annotated(before, after);
+    (added, removed)
+}
+
+pub(super) fn annotated(before: &str, after: &str) -> (Vec<String>, Vec<String>, Vec<Option<String>>) {
     let a = lines(before);
     let b = lines(after);
     let prefix = a.iter().zip(&b).take_while(|(x, y)| x.1 == y.1).count();
+    let heading = |key: &str| {
+        let rest = key.trim_start_matches('#');
+        (1..=6).contains(&(key.len()-rest.len())) && rest.starts_with(' ') && rest.len()>1
+    };
+    let mut under=b[..prefix].iter().rev().find(|(_,key)|heading(key)).map(|(_,key)|key.clone());
+    let mut headings=Vec::new();
     let a = &a[prefix..];
     let b = &b[prefix..];
     let suffix = a
@@ -46,19 +57,22 @@ pub(super) fn changes(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
         if i < a.len() && j < b.len() && a[i].1 == b[j].1 {
+            if heading(&b[j].1) {under=Some(b[j].1.clone());}
             i += 1;
             j += 1;
         } else if j < b.len()
             && (i == a.len() || lengths[i * width + j + 1] >= lengths[(i + 1) * width + j])
         {
             added.push(b[j].0.to_owned());
+            headings.push(under.clone());
+            if heading(&b[j].1) {under=Some(b[j].1.clone());}
             j += 1;
         } else {
             removed.push(a[i].0.to_owned());
             i += 1;
         }
     }
-    (added, removed)
+    (added, removed, headings)
 }
 
 #[cfg(test)]

@@ -6,7 +6,14 @@ pub(super) fn routes() -> Router<Server> {
     Router::new().route("/api/assistant/managers/{project}/check", get(check))
         .route("/api/assistant/managers", get(list))
         .route("/api/assistant/managers/{project}", patch(update).delete(remove))
+        .route("/api/assistant/managers/{project}/rules",get(read_rules))
         .route("/api/assistant/managers/{project}/spec-actions",get(actions))
+}
+async fn read_rules(State(s):State<Server>,Path(project):Path<String>)->Reply{
+    api::db(s,move|db|{
+        let key=current_or_retired_project(db,&project)?;
+        Ok(api::ok(json!({"rules":crate::org::manager_rules_view(db,&key)?})))
+    }).await
 }
 async fn list(State(s): State<Server>) -> Reply {
     api::db(s.clone(), move |db| Ok(api::ok(json!({"managers":summaries(db,&s)?})))).await

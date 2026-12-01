@@ -7,6 +7,23 @@ mod layer;
 mod subjects;
 use super::*;
 
+pub(crate) fn manager_rules_view(db:&Connection,key:&str)->Result<Value,Failure>{
+    let sql="SELECT approved,accepted,proposed,pending_hash,approved_at FROM org_rules
+             WHERE ?2 AND scope_kind='project' AND scope_id=?1 AND EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?1)
+             UNION ALL SELECT rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at
+             FROM manager_chats WHERE project_key=?1 LIMIT 1";
+    let (approved,accepted,proposed,hash,at)=db.query_row(sql,params![key,enabled(db)?],|r|Ok((
+        r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,
+        r.get::<_,Option<String>>(3)?,r.get::<_,Option<i64>>(4)?))).optional()?.ok_or_else(||missing("That project has no manager chat"))?;
+    let (added,_,under)=approved.as_deref().zip(accepted.as_deref()).map(|(a,b)|diff::annotated(a,b)).unwrap_or_default();
+    let proposed_diff=proposed.as_deref().map(|text|{
+        let (added,removed)=diff::changes(accepted.as_deref().or(approved.as_deref()).unwrap_or(""),text);
+        json!({"added":added,"removed":removed})
+    });
+    Ok(json!({"approved":approved,"accepted":accepted,"proposed":proposed,"pendingHash":hash,"approvedAt":at,
+        "addedSince":added,"addedSinceUnder":under,"proposedDiff":proposed_diff}))
+}
+
 fn checked_id(db: &Connection, kind: &str, id: &str) -> Result<String, Failure> {
     if !matches!(kind, "global" | "project" | "dept" | "reports" | "self") {
         return Err(api::bad("Unknown rules layer"));

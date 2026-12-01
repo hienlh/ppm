@@ -157,6 +157,13 @@ for (const [port,home,file,query] of [
   transcript.at(-1)[3].data.managers[0].sessionId="<manager>";
   transcript.at(-1)[3].data.managers[0].projectPath="<folder>";
   const managerRoute="managers/managed";
+  const rulesDb=new Database(home+"/"+file);
+  rulesDb.query("UPDATE manager_chats SET rules_approved=?,rules_accepted=?,rules_proposed=?,rules_pending_hash='held',rules_approved_at=10 WHERE project_key=?")
+    .run("# Review\nVerify", "# Review\nVerify\nAsk", "# Review\nAsk",folder);
+  rulesDb.close();
+  const rules=(await request("GET",managerRoute+"/rules")).data.rules;
+  assert.deepEqual(rules.addedSinceUnder,["# Review"]);
+  assert.deepEqual(rules.proposedDiff,{added:[],removed:["Verify"]});
   for(const invalid of [null,{approves:true},{digest:1},{telegramDetail:"restricted"}])
     assert.equal((await request("PATCH",managerRoute,invalid)).ok,false);
   for(const valid of [{},{digest:false,telegramDetail:"title"},{approves:false}])

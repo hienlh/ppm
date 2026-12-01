@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 mod members;
 mod rules;
+pub(crate) use rules::manager_rules_view;
 pub(crate) mod role;
 mod view;
 pub fn routes() -> Router<Server> {
