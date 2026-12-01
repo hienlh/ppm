@@ -95,6 +95,11 @@ fi
       export PATH=/scratch/bin:$PATH
     fi
     if [ "$PPM_CONTRACT" = p5-stop ]; then bun /fixtures/turn-limit.ts; fi
+    if [ "$PPM_CONTRACT" = p5-accounts ]; then
+      mkdir -p /scratch/bin
+      install -m 700 /contracts/account-fixture-claude.sh /scratch/bin/claude
+      export PATH=/scratch/bin:$PATH
+    fi
     if [ "$PPM_CONTRACT" = p7-http ]; then
       mkdir -p /scratch/bin
       cp /contracts/local-package-bun.sh /scratch/bin/bun

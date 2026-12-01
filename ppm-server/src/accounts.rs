@@ -1,23 +1,38 @@
 // With CLI-owned logins, the default account has no managed account ID.
+use crate::basic::settings_store;
 use crate::{api, Server};
+use axum::extract::State;
 use axum::{
     routing::{get, post},
     Json, Router,
 };
 use serde_json::{json, Value};
-use axum::extract::State;
-use crate::basic::settings_store;
+mod claude_accounts;
+mod store;
 
 fn valid_strategy(value: &Value) -> bool {
-    matches!(value.as_str(), Some("round-robin" | "fill-first" | "lowest-usage"))
+    matches!(
+        value.as_str(),
+        Some("round-robin" | "fill-first" | "lowest-usage")
+    )
 }
 
 fn rotation_settings(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
+    let cooldown = settings_store::get(db, "account_cooldown_enabled")?.unwrap_or(json!(false));
+    let now = chrono::Utc::now().timestamp();
+    let active = store::all(db, "claude")?
+        .iter()
+        .filter(|a| {
+            a["status"] == "active"
+                || (a["status"] == "cooldown"
+                    && (cooldown != true || a["cooldownUntil"].as_i64().unwrap_or(0) <= now))
+        })
+        .count();
     Ok(json!({
         "strategy": settings_store::get(db, "account_strategy")?.unwrap_or(json!("round-robin")),
         "maxRetry": settings_store::get(db, "account_max_retry")?.unwrap_or(json!(0)),
-        "cooldownEnabled": settings_store::get(db, "account_cooldown_enabled")?.unwrap_or(json!(false)),
-        "activeCount": 0
+        "cooldownEnabled": cooldown,
+        "activeCount": active
     }))
 }
 
@@ -29,7 +44,9 @@ async fn update_settings(State(s): State<Server>, Json(body): Json<Value>) -> ap
     api::db(s, move |db| {
         if let Some(v) = body.get("strategy") {
             if !valid_strategy(v) {
-                return Err(api::bad("strategy must be round-robin, fill-first, or lowest-usage"));
+                return Err(api::bad(
+                    "strategy must be round-robin, fill-first, or lowest-usage",
+                ));
             }
             settings_store::put(db, "account_strategy", v)?;
         }
@@ -46,26 +63,31 @@ async fn update_settings(State(s): State<Server>, Json(body): Json<Value>) -> ap
             settings_store::put(db, "account_cooldown_enabled", v)?;
         }
         Ok(api::ok(rotation_settings(db)?))
-    }).await
+    })
+    .await
 }
 
 async fn codex_list(State(s): State<Server>) -> api::Reply {
     api::db(s, |db| {
         let strategy = settings_store::get(db, "codex_strategy")?.unwrap_or(json!("round-robin"));
         Ok(api::ok(json!({"accounts":[],"strategy":strategy})))
-    }).await
+    })
+    .await
 }
 
 async fn codex_strategy(State(s): State<Server>, raw: axum::body::Bytes) -> api::Reply {
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let strategy = body["strategy"].clone();
     if !valid_strategy(&strategy) {
-        return Err(api::bad("strategy must be one of: round-robin, fill-first, lowest-usage"));
+        return Err(api::bad(
+            "strategy must be one of: round-robin, fill-first, lowest-usage",
+        ));
     }
     api::db(s, move |db| {
         settings_store::put(db, "codex_strategy", &strategy)?;
         Ok(api::ok(json!({"strategy":strategy})))
-    }).await
+    })
+    .await
 }
 
 async fn list() -> Json<Value> {
@@ -86,20 +108,22 @@ async fn unavailable() -> api::Reply {
 
 pub fn routes() -> Router<Server> {
     let claude = Router::new()
-        .route("/", get(list))
-        .route("/active", get(no_binding))
+        .route("/", get(claude_accounts::list).post(claude_accounts::add))
+        .route("/active", get(claude_accounts::active))
         .route("/settings", get(settings).put(update_settings))
-        .route("/pick", post(no_binding))
+        .route("/pick", post(claude_accounts::pick))
+        .route(
+            "/{id}",
+            axum::routing::patch(claude_accounts::patch).delete(claude_accounts::delete),
+        )
+        .route("/{id}/verify", post(claude_accounts::verify_saved))
         .route("/usage", get(list))
         .route("/{id}/usage", get(no_snapshot))
         .route("/{id}/usage-history", get(list))
         .fallback(unavailable)
         .method_not_allowed_fallback(unavailable);
     let codex = Router::new()
-        .route(
-            "/",
-            get(codex_list),
-        )
+        .route("/", get(codex_list))
         .route("/strategy", axum::routing::put(codex_strategy))
         .route("/usage", get(no_snapshot))
         .route("/pick", post(no_binding))

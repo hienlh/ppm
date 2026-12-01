@@ -15,7 +15,7 @@ pub(crate) use run_block::neutralize_ppm_tags;
 mod scheduler;
 mod script;
 mod script_routes;
-mod secrets;
+pub(crate) mod secrets;
 mod session;
 mod store;
 mod task_reminder;

@@ -39,7 +39,37 @@ for (const strategy of ["bad","fill-first","lowest-usage","round-robin"]) {
   await compare("/api/codex-accounts");
 }
 assert.deepEqual(failures,[]);
-for (const route of ["/api/accounts","/api/accounts/import","/api/accounts/export","/api/accounts/test-export","/api/codex-accounts/import"]) {
+async function lifecycle(call) {
+  const request = (path,method="GET",body) => call("/api/accounts"+path,method,body,true);
+  const transcript=[];
+  const names=new Map();
+  function normal(value) {
+    if(Array.isArray(value)) return value.map(normal);
+    if(value && typeof value==="object") return Object.fromEntries(Object.entries(value).map(([key,v]) => [key,key==="createdAt" && Number.isInteger(v) ? "timestamp" : normal(v)]));
+    return names.get(value) ?? value;
+  }
+  for(const name of ["alice","bob"]){
+    const response=await request("","POST",{apiKey:"fixture-"+name,label:name});
+    assert.equal(response[0],200);
+    const id=response[1].data.id;
+    assert.match(id,/^[0-9a-f-]{36}$/);
+    names.set(id,name);
+    transcript.push(normal(response));
+  }
+  const [a,b]=names.keys();
+  for(const [path,method,body] of [
+    ["","GET"],["/active","GET"],["/pick","POST",{}],["/pick","POST",{}],
+    ["/"+a+"/verify","POST",{}],["/"+a,"PATCH",{label:"  renamed  "}],
+    ["/"+b,"PATCH",{status:"disabled"}],["/settings","GET"],["/pick","POST",{}],
+    ["","POST",{apiKey:"fixture-bob"}],["/"+b,"PATCH",{status:"active"}],
+    ["/"+a,"DELETE"],["/"+b,"DELETE"],["","GET"]
+  ]) transcript.push(normal(await request(path,method,body)));
+  return transcript;
+}
+const [expected,actual]=await Promise.all(clients.map(lifecycle));
+assert.deepEqual(actual,expected);
+console.log("PASS manual Claude enrollment, rotation, park, re-add, rename, verify and deletion");
+for (const route of ["/api/accounts/import","/api/accounts/export","/api/accounts/test-export","/api/codex-accounts/import"]) {
   assert.equal((await clients[1](route,"POST",{},true))[0],501);
 }
 console.log("PASS credential management fails explicitly on Rust");

@@ -1,0 +1,230 @@
+use super::store;
+use crate::{api, basic::settings_store, notifications::http, Server};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
+use serde_json::{json, Value};
+
+pub(super) async fn list(State(s): State<Server>) -> api::Reply {
+    let home = s.home.clone();
+    api::db(s, move |db| {
+        let mut records = store::all(db, "claude")?;
+        for a in &mut records {
+            let id = a["id"].as_str().unwrap_or_default();
+            let token = store::tokens(db, &home, "claude", id)?.unwrap_or_default();
+            a["hasRefreshToken"] = json!(token["refreshToken"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()));
+            a["grantExpiresAt"] = a["refreshExpiresAt"]
+                .as_i64()
+                .or_else(|| a["grantedAt"].as_i64().map(|v| v + 28 * 86_400))
+                .into();
+        }
+        Ok(api::ok(json!(records)))
+    })
+    .await
+}
+
+async fn choose(s: Server, consume: bool) -> api::Reply {
+    api::db(s,move |db| {
+        let now=chrono::Utc::now().timestamp();
+        let cooldown=settings_store::get(db,"account_cooldown_enabled")?==Some(json!(true));
+        let mut rows=store::all(db,"claude")?;
+        rows.retain(|a| a["status"]=="active" || (a["status"]=="cooldown" && (!cooldown || a["cooldownUntil"].as_i64().unwrap_or(0)<=now)));
+        let cursor=settings_store::get(db,"account_round_robin_last")?;
+        let strategy=settings_store::get(db,"account_strategy")?.unwrap_or(json!("round-robin"));
+        let index=if strategy=="round-robin" && !rows.is_empty() {
+            rows.iter().position(|a| Some(&a["id"])==cursor.as_ref()).map_or(0,|i|(i+1)%rows.len())
+        } else {0};
+        let Some(a)=rows.get(index) else{return Ok(api::ok(Value::Null))};
+        if consume {
+            settings_store::put(db,"account_round_robin_last",&a["id"])?;
+            return Ok(api::ok(json!({"id":a["id"],"label":a.get("label").filter(|v|!v.is_null()).unwrap_or(&a["email"])})))
+        }
+        Ok(api::ok(a.clone()))
+    }).await
+}
+pub(super) async fn active(State(s): State<Server>) -> api::Reply {
+    choose(s, false).await
+}
+pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
+    choose(s, true).await
+}
+
+async fn verify(token: &str) -> Value {
+    if token.starts_with("sk-ant-oat") {
+        let bearer = format!("Bearer {token}");
+        let headers = [
+            ("Authorization", bearer.as_str()),
+            ("anthropic-beta", "oauth-2025-04-20"),
+            ("Accept", "application/json"),
+            ("User-Agent", "ppm/1.0"),
+        ];
+        if let Ok(r) = http::send(
+            "GET",
+            "https://api.anthropic.com/api/oauth/profile",
+            &headers,
+            None,
+            10,
+            false,
+        )
+        .await
+        {
+            if r.status == 429 {
+                return json!({"valid":true,"authMethod":"oauth_token"});
+            }
+            if r.status == 200 {
+                if let Ok(p) = serde_json::from_slice::<Value>(&r.body) {
+                    let mut result =
+                        json!({"valid":true,"authMethod":"oauth_token","profileData":p});
+                    for (k, field) in [
+                        ("email", "/account/email"),
+                        ("orgName", "/organization/name"),
+                        ("subscriptionType", "/organization/organization_type"),
+                    ] {
+                        if let Some(v) = p.pointer(field) {
+                            result[k] = v.clone()
+                        }
+                    }
+                    return result;
+                }
+            }
+        }
+    } else if let Ok(out) = tokio::process::Command::new("claude")
+        .args(["auth", "status"])
+        .env("ANTHROPIC_API_KEY", token)
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "")
+        .kill_on_drop(true)
+        .output()
+        .await
+    {
+        if let Ok(info) = serde_json::from_slice::<Value>(&out.stdout) {
+            if info["loggedIn"] == true {
+                let mut result = json!({"valid":true,"authMethod":info["authMethod"].as_str().unwrap_or("api_key")});
+                for k in ["email", "orgName", "subscriptionType"] {
+                    if let Some(v) = info.get(k) {
+                        result[k] = v.clone()
+                    }
+                }
+                return result;
+            }
+        }
+    }
+    json!({"valid":false})
+}
+
+pub(super) async fn verify_saved(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
+    let home = s.home.clone();
+    let lookup = id.clone();
+    let tokens = api::db(s.clone(), move |db| {
+        store::tokens(db, &home, "claude", &lookup)
+    })
+    .await?
+    .ok_or_else(|| api::Failure(StatusCode::NOT_FOUND, "Account not found".into()))?;
+    let info = verify(tokens["accessToken"].as_str().unwrap_or_default()).await;
+    api::db(s, move |db| {
+        if let (Some(p), Some(mut a)) =
+            (info.get("profileData"), store::account(db, "claude", &id)?)
+        {
+            a["profileData"] = p.clone();
+            if let Some(email) = info.get("email") {
+                a["email"] = email.clone()
+            }
+            store::update(db, "claude", &a)?;
+        }
+        Ok(api::ok(info))
+    })
+    .await
+}
+
+pub(super) async fn add(
+    State(s): State<Server>,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), api::Failure> {
+    let key = body["apiKey"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| api::bad("apiKey is required"))?
+        .trim()
+        .to_owned();
+    let info = verify(&key).await;
+    if info["valid"] != true {
+        return Err(api::bad("Invalid token — could not authenticate"));
+    }
+    let home = s.home.clone();
+    api::db(s,move |db| {
+        let rows=store::all(db,"claude")?;
+        let email=&info["email"];
+        let profile=&info["profileData"];
+        let duplicate=rows.iter().find(|a| (email.is_string() && a["email"]==*email) || profile.pointer("/account/uuid").is_some_and(|uuid|a.pointer("/profileData/account/uuid")==Some(uuid)));
+        let mut a=duplicate.cloned().unwrap_or_else(|| {
+            let name=profile.pointer("/account/display_name").or_else(||profile.pointer("/account/full_name")).and_then(Value::as_str);
+            let label=body["label"].as_str().map(str::trim).filter(|v|!v.is_empty()).map(String::from)
+                .or_else(||name.map(|v|profile.pointer("/organization/name").and_then(Value::as_str).map_or_else(||v.into(),|o|format!("{v} ({o})"))))
+                .or_else(||info["orgName"].as_str().map(|o|info["subscriptionType"].as_str().map_or_else(||o.into(),|v|format!("{o} ({v})"))))
+                .unwrap_or_else(||if info["authMethod"]=="api_key" {"API Key".into()} else if info["authMethod"]=="oauth_token" {"Claude Pro/Max".into()} else {format!("Account {}",rows.len()+1)});
+            json!({"id":uuid::Uuid::new_v4().to_string(),"label":label,"email":email,"expiresAt":null,"status":"active","cooldownUntil":null,"priority":0,"totalRequests":0,"lastUsedAt":null,"profileData":profile,"createdAt":chrono::Utc::now().timestamp(),"grantedAt":null,"refreshExpiresAt":null,"reauthRequired":false})
+        });
+        if !email.is_null(){a["email"]=email.clone()}
+        if !profile.is_null(){a["profileData"]=profile.clone()}
+        if a["status"]!="disabled" {a["status"]=json!("active")}
+        a["cooldownUntil"]=Value::Null;
+        let mut tokens=store::tokens(db,&home,"claude",a["id"].as_str().unwrap_or_default())?.unwrap_or(json!({"refreshToken":""}));
+        tokens["accessToken"]=json!(key);
+        store::save(db,&home,"claude",&a,&tokens)?;
+        Ok((StatusCode::OK,api::ok(a)))
+    }).await
+}
+
+pub(super) async fn delete(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
+    api::db(s, move |db| {
+        db.execute(
+            "DELETE FROM managed_accounts WHERE provider='claude' AND id=?",
+            [id],
+        )?;
+        Ok(api::ok(json!({"deleted":true})))
+    })
+    .await
+}
+pub(super) async fn patch(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> api::Reply {
+    api::db(s, move |db| {
+        let mut record = store::account(db, "claude", &id)?;
+        if body.get("label").is_none() && body.get("status").is_none() {
+            return Err(api::bad("label or status required"));
+        }
+        if let Some(v) = body.get("label") {
+            let name = v
+                .as_str()
+                .ok_or_else(|| api::bad("label must be a string"))?
+                .trim();
+            if name.is_empty() {
+                return Err(api::bad("Name cannot be empty"));
+            }
+            if name.encode_utf16().count() > 80 {
+                return Err(api::bad("Name is too long (at most 80 characters)"));
+            }
+            let a = record
+                .as_mut()
+                .ok_or_else(|| api::bad("Account not found"))?;
+            a["label"] = json!(name);
+            store::update(db, "claude", a)?;
+        }
+        if let Some(status) = body.get("status") {
+            if !matches!(status.as_str(), Some("active" | "disabled")) {
+                return Err(api::bad("status must be active or disabled"));
+            }
+            if let Some(a) = record.as_mut() {
+                a["status"] = status.clone();
+                store::update(db, "claude", a)?;
+            }
+        }
+        Ok(api::ok(record.unwrap_or_default()))
+    })
+    .await
+}
