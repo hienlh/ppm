@@ -1,19 +1,21 @@
 //! Only the visible card goes in the reconnect snapshot. Provider requests take priority,
 //! while PPM requests can still be settled by their HTTP brokers while waiting.
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use tokio::sync::broadcast;
 
 #[derive(Default)]
 pub(super) struct Cards {
     provider: VecDeque<Value>,
     ppm: VecDeque<Value>,
+    /// Provider approval requests already accepted by `answer_approval` and queued for the actor loop.
+    claimed: HashSet<String>,
 }
 
 fn is_ppm(card: &Value) -> bool {
     matches!(
         card["tool"].as_str(),
-        Some("ppm:session_collab" | "ppm:db_execute")
+        Some("ppm:session_collab" | "ppm:db_execute" | "ppm:vault")
     )
 }
 
@@ -58,6 +60,34 @@ impl Cards {
         Self::publish(state,events,card,true);
     }
 
+    pub(super) fn find(&self, state: &Value, id: &str) -> Option<Value> {
+        if state["pendingApproval"]["requestId"] == id {
+            return Some(state["pendingApproval"].clone());
+        }
+        self.provider
+            .iter()
+            .chain(self.ppm.iter())
+            .find(|card| card["requestId"] == id)
+            .cloned()
+    }
+
+    pub(super) fn claim_provider(&mut self, state: &Value, id: &str) -> bool {
+        if self.claimed.contains(id) {
+            return false;
+        }
+        let Some(card) = self.find(state, id) else {
+            return false;
+        };
+        if is_ppm(&card) {
+            return false;
+        }
+        self.claimed.insert(id.to_owned())
+    }
+
+    pub(super) fn unclaim(&mut self, id: &str) {
+        self.claimed.remove(id);
+    }
+
     pub(super) fn finish(
         &mut self,
         state: &mut Value,
@@ -65,6 +95,7 @@ impl Cards {
         id: &str,
         resolved: Option<Value>,
     ) {
+        self.claimed.remove(id);
         if state["pendingApproval"]["requestId"] != id {
             self.ppm.retain(|card| card["requestId"] != id);
             self.provider.retain(|card| card["requestId"] != id);

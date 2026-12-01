@@ -122,6 +122,9 @@ impl Broker {
     fn forget(&self, id: &str) {
         self.0.lock().unwrap().pending.remove(id);
     }
+    pub(crate) fn owns(&self, request_id: &str) -> bool {
+        self.0.lock().unwrap().pending.contains_key(request_id)
+    }
     /// A device's answer; false when nothing with that id waits in that session (the first answer wins).
     pub(crate) fn settle(&self, session: &str, request_id: &str, approved: bool) -> bool {
         let mut inner = self.0.lock().unwrap();

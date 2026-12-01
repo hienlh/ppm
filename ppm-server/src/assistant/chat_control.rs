@@ -117,6 +117,60 @@ impl ChatControl for Control {
             .live("__assistant__", id)
             .is_some_and(|c| c.running)
     }
+    fn answer_approval(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        answer: &Value,
+        by: &'static str,
+    ) -> Option<String> {
+        if by == "ppm_ui" || request_id.is_empty() {
+            return Some("stale".into());
+        }
+        let approved = answer["approved"] == true;
+        // Vault cards always require the tier's password typed into PPM.
+        if self.0.vault.broker.has(request_id) {
+            return Some("stale".into());
+        }
+        let Some((canonical, card)) = self.0.chats.find_pending_card(session_id, request_id) else {
+            return Some("stale".into());
+        };
+        if let Some(card) = &card {
+            if matches!(card["tool"].as_str(), Some("ppm:vault" | "ppm:db_execute")) {
+                return Some("stale".into());
+            }
+            // Mirrors TS `chat.ts:3111`: away from PPM's own chat, an incomplete approval card may be
+            // denied but never allowed.
+            if approved
+                && card["questions"].is_null()
+                && card["tool"].is_string()
+                && !super::telegram::deciding_input::deciding_input(card).complete
+            {
+                return Some("stale".into());
+            }
+        }
+        if self.0.collab_approvals.has(request_id) {
+            let settled = self
+                .0
+                .collab_approvals
+                .settle_for_session(session_id, &canonical, request_id, approved);
+            return Some(if settled { "answered" } else { "stale" }.into());
+        }
+        if self.0.assistant_approvals.owns(request_id) {
+            let settled = self.0.assistant_approvals.settle(&canonical, request_id, approved)
+                || (canonical != session_id
+                    && self.0.assistant_approvals.settle(session_id, request_id, approved));
+            return Some(if settled { "answered" } else { "stale" }.into());
+        }
+        if self
+            .0
+            .chats
+            .answer_provider_approval(session_id, request_id, approved)
+        {
+            return Some("answered".into());
+        }
+        Some("stale".into())
+    }
     fn deliver_user_words(&self, request: DeliverWords) -> BoxFut<Result<Delivered, String>> {
         let server = self.0.clone();
         Box::pin(async move {

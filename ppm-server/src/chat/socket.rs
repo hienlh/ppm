@@ -86,6 +86,52 @@ impl Chats {
         }
         None
     }
+    /// Finds an active chat matching `session_id` (original or canonical thread id) and returns its
+    /// canonical id along with any matching pending/queued approval card for `request_id`.
+    pub(crate) fn find_pending_card(&self, session_id: &str, request_id: &str) -> Option<(String, Option<Value>)> {
+        let handles: Vec<Handle> = self.0.lock().unwrap().values().cloned().collect();
+        for handle in handles {
+            let state = handle.state.lock().unwrap();
+            let canonical = handle.preview.lock().unwrap().canonical.clone();
+            let sid = state["sessionId"].as_str().unwrap_or("");
+            if sid != session_id && canonical.as_deref() != Some(session_id) {
+                continue;
+            }
+            let card = handle.cards.lock().unwrap().find(&state, request_id);
+            let resolved_id = canonical.unwrap_or_else(|| sid.to_owned());
+            return Some((resolved_id, card));
+        }
+        None
+    }
+    /// Atomically claims a live provider approval card on `session_id` and dispatches the user's
+    /// decision to the session's actor loop so connected devices also receive `approval_resolved`.
+    pub(crate) fn answer_provider_approval(&self, session_id: &str, request_id: &str, approved: bool) -> bool {
+        let handles: Vec<Handle> = self.0.lock().unwrap().values().cloned().collect();
+        for handle in handles {
+            let claimed = {
+                let state = handle.state.lock().unwrap();
+                let canonical = handle.preview.lock().unwrap().canonical.clone();
+                let sid = state["sessionId"].as_str().unwrap_or("");
+                if sid != session_id && canonical.as_deref() != Some(session_id) {
+                    continue;
+                }
+                handle.cards.lock().unwrap().claim_provider(&state, request_id)
+            };
+            if !claimed {
+                return false;
+            }
+            if handle
+                .commands
+                .try_send(json!({"type":"approval_response","requestId":request_id,"approved":approved,"_emitResolved":true}))
+                .is_ok()
+            {
+                return true;
+            }
+            handle.cards.lock().unwrap().unclaim(request_id);
+            return false;
+        }
+        false
+    }
     pub(crate) fn stream_predates(&self, project: &str, id: &str, assigned_at: i64) -> bool {
         self.0.lock().unwrap().get(&format!("{project}/{id}")).is_some_and(|handle| {
             handle.preview.lock().unwrap().stream_start.is_some_and(|at| at < assigned_at)
@@ -887,7 +933,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                         }
                         let _=h.tab_results.send(v);continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.remove("_emitResolved");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
                     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
@@ -1429,7 +1475,7 @@ impl Turn {
                     Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if self.answer_held_card(id,v["approved"]==true){continue;} if let Some((hook,input))=pending.remove(id){
                         let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
-                        let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));
+                        let resolved=(msg["_extension"].is_string() || v["_emitResolved"]==true).then(||json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));
                         self.finish_provider_card(id,resolved);
                     }}}
                     Some("message"|"queue_send_now")=>{
@@ -2149,7 +2195,7 @@ impl Turn {
                         let approved=cmd["approved"]==true;
                         let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
                         rpc.send(&json!({"id":key,"result":{"decision":decision}})).await?;
-                        let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":cmd["requestId"].as_str().unwrap(),"approved":approved,"answers":null}));
+                        let resolved=(msg["_extension"].is_string() || cmd["_emitResolved"]==true).then(||json!({"type":"approval_resolved","requestId":cmd["requestId"].as_str().unwrap(),"approved":approved,"answers":null}));
                         self.finish_provider_card(cmd["requestId"].as_str().unwrap(),resolved);
                     },_=>{}
                 }},
@@ -3017,7 +3063,8 @@ impl Turn {
                                         .rpc
                                         .respond(rpc_id, permission_outcome(&options, approved))
                                         .await;
-                                    self.finish_provider_card(req_id, None);
+                                    let resolved = (v["_emitResolved"] == true).then(|| json!({"type":"approval_resolved","requestId":req_id,"approved":approved,"answers":null}));
+                                    self.finish_provider_card(req_id, resolved);
                                 }
                             }
                         }

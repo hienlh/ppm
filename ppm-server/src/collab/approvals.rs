@@ -21,6 +21,19 @@ impl Approvals {
     pub(crate) fn cancel(&self,session:&str){
         self.0.lock().unwrap().retain(|_,entry|entry.session!=session);
     }
+    pub(crate) fn has(&self, id: &str) -> bool {
+        self.0.lock().unwrap().contains_key(id)
+    }
+    /// Settles a pending session-collab approval for `session`/`canonical` as `allow_once` or `deny`.
+    pub(crate) fn settle_for_session(&self, session: &str, canonical: &str, id: &str, approved: bool) -> bool {
+        let mut store = self.0.lock().unwrap();
+        let matches = store.get(id).is_some_and(|entry| entry.session == session || entry.session == canonical);
+        if !matches {
+            return false;
+        }
+        let decision = if approved { "allow_once" } else { "deny" };
+        store.remove(id).is_some_and(|entry| entry.answer.send(decision.into()).is_ok())
+    }
 }
 struct Card {
     server: Server,

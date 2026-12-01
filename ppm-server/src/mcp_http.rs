@@ -25,13 +25,19 @@ pub(crate) fn bearer(req: &Request) -> Result<Option<&str>, Response> {
         )
             .into_response());
     }
+    // Match pinned TS `mcp-http-endpoint.ts:95`: `/^Bearer\s+(\S+)$/i`.
     let token = req
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(k, _)| k.eq_ignore_ascii_case("bearer"))
-        .map(|(_, v)| v);
+        .and_then(|value| {
+            let (scheme, rest) = value.split_at_checked(6)?;
+            if !scheme.eq_ignore_ascii_case("bearer") || !rest.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let token = rest.trim_start();
+            (!token.is_empty() && !token.contains(char::is_whitespace)).then_some(token)
+        });
     Ok(token)
 }
 
