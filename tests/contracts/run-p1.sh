@@ -32,6 +32,11 @@ if [ "$suite" = p1-p7-route-coverage ]; then
     grep -q route-inventory "$scratch/source/src/server/index.ts"
 fi
 set --
+if [ "$suite" = basic-antigravity-accounts ]; then
+    install -m 700 "$repo/tests/contracts/fixture-agy.py" "$scratch/fixture-agy"
+    install -m 700 "$repo/tests/contracts/fixture-antigravity-ls.py" "$scratch/fixture-antigravity-ls"
+    set -- --setenv ANTIGRAVITY_AGY_EXE /scratch/fixture-agy --setenv ANTIGRAVITY_LS_BIN /scratch/fixture-antigravity-ls
+fi
 if [ "$suite" = basic-provider-file-capture ]; then
     install -m 700 "$repo/tests/contracts/file-capture-provider.py" "$scratch/fake-write-provider"
     set -- --ro-bind "$scratch/fake-write-provider" /tools/claude --ro-bind "$scratch/fake-write-provider" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
@@ -222,7 +227,7 @@ fi
       restart_both KILL
       RESTARTED=2 bun "/contracts/$PPM_CONTRACT.mjs"
     fi
-    if [ "$PPM_CONTRACT" = p8-card-files ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
+    if [ "$PPM_CONTRACT" = basic-antigravity-accounts ] || [ "$PPM_CONTRACT" = p8-card-files ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
       kill "$old" "$new"
       wait "$old" || true
       wait "$new" || true
