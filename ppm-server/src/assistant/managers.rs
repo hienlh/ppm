@@ -5,7 +5,7 @@ use std::collections::HashMap;
 pub(super) fn routes() -> Router<Server> {
     Router::new().route("/api/assistant/managers/{project}/check", get(check))
         .route("/api/assistant/managers", get(list))
-        .route("/api/assistant/managers/{project}", patch(update).delete(remove))
+        .route("/api/assistant/managers/{project}", patch(update).put(assign).delete(remove))
         .route("/api/assistant/managers/{project}/rules",get(read_rules).put(save_rules))
         .route("/api/assistant/managers/{project}/rules/decision",axum::routing::post(decide_rules))
         .route("/api/assistant/managers/{project}/spec-actions",get(actions))
@@ -135,6 +135,43 @@ pub(crate) fn current_or_retired_project(db: &Connection, project: &str) -> Resu
             }
             Err(e)=>return Err(e),
         })
+}
+
+async fn assign(State(s): State<Server>, Path(project): Path<String>, raw: Bytes) -> Reply {
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let id = valid_id(body["sessionId"].as_str())?.to_owned();
+    api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let key = project_path(&tx, &project)?;
+        validate_chat(&tx, &project, &id)?;
+        let previous: Option<String> = tx.query_row(
+            "SELECT session_id FROM manager_chats WHERE project_key=?", [&key], |r| r.get(0)
+        ).optional()?;
+        let now = jiff::Timestamp::now().as_millisecond();
+        tx.execute("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
+            VALUES(?1,?1,?2,'claude','user',?3) ON CONFLICT(project_key) DO UPDATE SET
+            project_path=excluded.project_path,session_id=excluded.session_id,provider_id=excluded.provider_id,
+            assigned_by=excluded.assigned_by,assigned_at=excluded.assigned_at", params![key,id,now])?;
+        let restored=tx.execute("UPDATE manager_chats SET
+            (digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)=
+            (SELECT digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at
+             FROM manager_project_settings WHERE project_key=?1)
+            WHERE project_key=?1 AND EXISTS(SELECT 1 FROM manager_project_settings WHERE project_key=?1)", [&key])?;
+        if restored>0 {
+            tx.execute("DELETE FROM manager_project_settings WHERE project_key=?", [&key])?;
+        } else {
+            tx.execute("UPDATE manager_chats SET (rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)=
+                (SELECT approved,accepted,proposed,pending_hash,approved_at FROM org_rules WHERE scope_kind='project' AND scope_id=?1)
+                WHERE project_key=?1 AND EXISTS(SELECT 1 FROM org_rules WHERE scope_kind='project' AND scope_id=?1)", [&key])?;
+        }
+        if previous.as_deref()!=Some(&id) {
+            crate::tasks::manager_assigned(&tx,&key,now)?;
+        }
+        let managers=summaries(&tx,&s)?;
+        tx.commit()?;
+        announce(&s,&project,managers);
+        Ok(api::ok(json!({"sessionId":id,"replaced":previous.filter(|old|old!=&id)})))
+    }).await
 }
 
 fn announce(s: &Server, project: &str, managers: Vec<Value>) {

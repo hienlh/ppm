@@ -16,6 +16,16 @@ use axum::{
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
+pub(crate) fn manager_assigned(db: &Connection, key: &str, now: i64) -> Result<(), api::Failure> {
+    db.execute("INSERT OR IGNORE INTO task_projects(project_key,project_path) VALUES(?1,?1)", [key])?;
+    config::seed(db,key)?;
+    db.execute("UPDATE task_projects SET manager_news_history_id=(SELECT coalesce(max(id),0) FROM task_history),
+        manager_news_at=?2,enabled=1,enabled_by=CASE WHEN enabled=0 THEN 'manager_assign' ELSE enabled_by END,
+        enabled_changed_at=CASE WHEN enabled=0 THEN ?2 ELSE enabled_changed_at END WHERE project_key=?1",
+        rusqlite::params![key,now])?;
+    Ok(())
+}
+
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/tasks", get(list::list).post(write::create))

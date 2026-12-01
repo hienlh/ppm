@@ -142,13 +142,14 @@ for (const [port,home,file,query] of [
     for(const server of transcript.at(-1)[3].data.settings.mcp_servers)server.id="<generated>";
   }
   const manager=(await post("project/managed/chat/sessions",{providerId:"claude",title:"List fixture"})).id;
-  if(port===8305){
-    const assigned=await fetch(base+"assistant/managers/managed",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({sessionId:manager})});
-    assert.equal(assigned.status,200);
-  }else{
-    const seedManager=new Database(home+"/"+file);
-    seedManager.query("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?,?,?,'claude','user',1)").run(folder,folder,manager);
-    seedManager.close();
+  for(let attempt=0;attempt<2;attempt++){
+    const assigned=await request("PUT","managers/managed",{sessionId:manager});
+    assert.deepEqual(assigned.data,{sessionId:manager,replaced:null});
+    transcript.at(-1)[3].data.sessionId="<manager>";
+    const taskDb=new Database(home+"/"+file);
+    assert.equal(taskDb.query("SELECT enabled FROM task_projects WHERE project_key=?").get(folder).enabled,attempt===0?1:0);
+    if(attempt===0)taskDb.query("UPDATE task_projects SET enabled=0 WHERE project_key=?").run(folder);
+    taskDb.close();
   }
   const list=(await request("GET","managers")).data.managers;
   assert.equal(list.length,1);
