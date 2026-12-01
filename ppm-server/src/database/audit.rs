@@ -161,12 +161,18 @@ pub(super) fn record(home: &Path, subject: &Subject, headers: &HeaderMap, e: Ent
     }
 }
 
-pub(super) async fn history(State(s): State<Server>, Query(q): Query<Params>) -> Reply {
+pub(super) async fn history(s: Server, t: super::sqlite_target::Target, q: Params) -> Reply {
     let home = s.home.clone();
     let limits = api::db(s.clone(), |db| audit_retention::limits(db)).await?;
-    with_connection(s,q,OpenFlags::SQLITE_OPEN_READ_ONLY,move|conn,q|{
-        history_page(&home, q, None, conn.path(), limits)
-    }).await
+    // A file is logged by the path SQLite reports for it; a saved connection by its id.
+    let (id, path) = match &t.saved {
+        Some((id, _)) => (Some(*id), None),
+        None => {
+            let name = super::sqlite_target::with_file(t, true, |conn, t| Ok(t.file_name(conn).to_owned())).await?;
+            (None, Some(name))
+        }
+    };
+    history_page(&home, &q, id, path.as_deref(), limits)
 }
 
 pub(super) async fn saved_history(

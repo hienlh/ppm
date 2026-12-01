@@ -19,12 +19,23 @@ fn found(db: &Connection, id: &str) -> Result<Result<Row, Response>, Failure> {
         return Ok(Ok(r));
     }
     // A saved SQLite file has no server session: what is not built for it stays unavailable, as before.
-    let file: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM saved_sqlite WHERE id=?1 OR name=?1)", [id], |r| r.get(0))?;
+    let file: bool = match super::sqlite_target::leading_integer(id) {
+        Some(n) => db.query_row("SELECT EXISTS(SELECT 1 FROM saved_sqlite WHERE id=?1)", [n], |r| r.get(0))?,
+        None => false,
+    };
     Ok(Err(if file {
         refuse(StatusCode::NOT_IMPLEMENTED, "Feature unavailable in this build")
     } else {
         refuse(StatusCode::NOT_FOUND, "Connection not found")
     }))
+}
+
+/// The saved SQLite connection `id` names, for the routes that know saved connections only: `file` is none of them.
+async fn saved_sqlite(s: &Server, id: &str, q: &Params) -> Result<Option<super::sqlite_target::Target>, Response> {
+    if id == "file" {
+        return Ok(None);
+    }
+    super::sqlite_target::resolve(s, id, q, false).await
 }
 
 type Pre = Result<Opened, Response>;
@@ -125,6 +136,17 @@ pub(super) async fn duplicate(State(s): State<Server>, Param(id): Param<String>)
 }
 
 pub(super) async fn test_saved(State(s): State<Server>, Param(id): Param<String>, Query(q): Query<Params>) -> Result<Response, Failure> {
+    let sqlite = match saved_sqlite(&s, &id, &q).await {
+        Ok(t) => t,
+        Err(r) => return Ok(r),
+    };
+    if let Some(t) = sqlite {
+        let failure = tokio::task::spawn_blocking(move || t.test_failure()).await.map_err(|e| bad(e.to_string()))?;
+        return Ok(match failure {
+            None => (StatusCode::OK, Json(json!({"ok":true,"data":{"ok":true}}))).into_response(),
+            Some(error) => (StatusCode::OK, Json(json!({"ok":true,"data":{"ok":false,"error":error}}))).into_response(),
+        });
+    }
     match opened(&s, id, q.get("database").cloned(), false).await? {
         Err(r) => Ok(r),
         Ok(o) => match &o.cfg {
@@ -136,6 +158,18 @@ pub(super) async fn test_saved(State(s): State<Server>, Param(id): Param<String>
 
 pub(super) async fn login(State(s): State<Server>, Param(id): Param<String>, Query(q): Query<Params>, body: Option<Json<Value>>) -> Result<Response, Failure> {
     let body = body.map(|b| b.0).unwrap_or(Value::Object(Default::default()));
+    let sqlite = match saved_sqlite(&s, &id, &Params::new()).await {
+        Ok(t) => t,
+        Err(r) => return Ok(r),
+    };
+    if sqlite.is_some() {
+        // A file has no password to ask for, so only the request's own mistakes are answered.
+        return Ok(if !body.as_object().is_some_and(|o| ["user", "password"].iter().all(|k| o.get(*k).is_none_or(Value::is_string))) {
+            refuse(StatusCode::BAD_REQUEST, "user and password must be text")
+        } else {
+            refuse(StatusCode::BAD_REQUEST, "This connection saves its password: there is no login to give it")
+        });
+    }
     match opened(&s, id, q.get("database").cloned(), true).await? {
         Err(r) => Ok(r),
         Ok(o) => match o.saved {
@@ -147,6 +181,14 @@ pub(super) async fn login(State(s): State<Server>, Param(id): Param<String>, Que
 
 pub(super) async fn disconnect(State(s): State<Server>, Param(id): Param<String>, body: Option<Json<Value>>) -> Result<Response, Failure> {
     let body = body.map(|b| b.0).unwrap_or(Value::Null);
+    let sqlite = match saved_sqlite(&s, &id, &Params::new()).await {
+        Ok(t) => t,
+        Err(r) => return Ok(r),
+    };
+    if sqlite.is_some() {
+        // A file has no pool to close and no login to forget.
+        return Ok((StatusCode::OK, Json(json!({"ok":true,"data":{"disconnected":true}}))).into_response());
+    }
     api::db(s, move |db| {
         servers::schema(db)?;
         Ok(match found(db, &id)? {

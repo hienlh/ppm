@@ -19,7 +19,12 @@ impl IntoResponse for Failure {
 }
 impl From<rusqlite::Error> for Failure {
     fn from(e: rusqlite::Error) -> Self {
-        Self(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        // SQLite's own words, as bun:sqlite gives them, without the statement and offset rusqlite appends.
+        let message = match &e {
+            rusqlite::Error::SqlInputError { msg, .. } => msg.clone(),
+            other => other.to_string(),
+        };
+        Self(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 }
 impl From<serde_json::Error> for Failure {

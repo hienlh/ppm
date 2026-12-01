@@ -10,7 +10,7 @@ if [ "${1:-}" != --inside-scope ]; then
     exec systemd-run --user --scope --slice=app.slice -p CPUQuota=800% -p MemoryMax=8G -p MemorySwapMax=0 -q -- "$0" --inside-scope "$@"
 fi
 shift
-engine=${1:?postgres|mysql}; want=${2:-all}; mode=${3:-oracle}
+engine=${1:?postgres|mysql|sqlite}; want=${2:-all}; mode=${3:-oracle}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 here=$repo/tests/contracts/db-driver
 reference=${PPM_REFERENCE:-"$repo/../ppm"}
@@ -18,6 +18,7 @@ binary=${PPM_RS_BINARY:?set PPM_RS_BINARY}
 rust_port=${PPM_RS_PORT:-8363}
 ts_port=${PPM_TS_PORT:-8365}
 all_suites="connections introspection query-edit rollback exports audit mcp"
+[ "$engine" = sqlite ] && all_suites="sqlite-saved"
 [ "$want" = all ] && want=$all_suites
 [ -x "$binary" ] || { echo "no binary" >&2; exit 1; }
 "$here/preflight.sh"
@@ -33,6 +34,7 @@ cleanup() {
     python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"
 }
 trap cleanup EXIT
+if [ "$engine" != sqlite ]; then
 "$here/containers.sh" start "$engine" "$scratch/state"
 . "$scratch/state/$engine.env"
 printf '{"engine":"%s","port":%s,"password":"%s","image":"%s"}\n' "$engine" "$PORT" "$PASSWORD" "$IMAGE" > "$scratch/db.json"
@@ -40,13 +42,17 @@ chmod 600 "$scratch/db.json"
 python3 "$here/relay.py" unix2tcp "$scratch/sock/db.sock" "$PORT" &
 relay_pid=$!
 for i in $(seq 1 50); do [ -S "$scratch/sock/db.sock" ] && break; sleep 0.1; done
+fi
 git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages package.json | tar -x -C "$scratch/source"
 mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web"
 echo '<!doctype html>' > "$scratch/web/index.html"
 # The MySQL driver is installed the way PPM would, from the pinned package, but without the network: bundled once here.
+sha=; bytes=
+if [ "$engine" = mysql ]; then
 (cd "$reference" && bun build node_modules/mysql2/promise.js --target bun --format esm --outfile "$scratch/mysql-driver.js" >/dev/null)
 sha=$(sha256sum "$scratch/mysql-driver.js" | cut -d' ' -f1)
 bytes=$(stat -c %s "$scratch/mysql-driver.js")
+fi
 status=0
 for suite in $want; do
     echo "=== $engine/$suite ($mode)"
@@ -74,8 +80,8 @@ for suite in $want; do
         --setenv PPM_RS_PORT "$rust_port" --setenv PPM_TS_PORT "$ts_port" --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
         --setenv DB_RELAY_PORT 15432 \
         "$@" /bin/sh -ec '
-        python3 /contracts/db-driver/relay.py tcp2unix $DB_RELAY_PORT /scratch/sock/db.sock &
-        relay=$!
+        relay=
+        if [ -S /scratch/sock/db.sock ]; then python3 /contracts/db-driver/relay.py tcp2unix $DB_RELAY_PORT /scratch/sock/db.sock & relay=$!; fi
         if [ "${PPM_CONTRACT:-}" = p9-db-mcp ]; then
             bun /fixtures/start-chat-fixture.ts &
             fake=$!

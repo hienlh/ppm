@@ -39,11 +39,9 @@ fn csv(s: &str) -> String {
     }
 }
 
-pub(super) async fn download(
-    State(s): State<Server>,
-    Query(q): Query<Params>,
-) -> Result<Response, Failure> {
-    with_connection(s, q, OpenFlags::SQLITE_OPEN_READ_ONLY, |db, q| {
+pub(super) async fn download(t: super::sqlite_target::Target, q: Params) -> Result<Response, Failure> {
+    super::sqlite_target::with_file(t, true, move |db, _| {
+        let q = &q;
         let table = q
             .get("table")
             .filter(|s| !s.is_empty())

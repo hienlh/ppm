@@ -139,7 +139,7 @@ pub(super) async fn query(State(s): State<Server>, Param(id): Param<String>, Que
     }
 }
 
-fn json_error(body: &[u8], e: &serde_json::Error) -> String {
+pub(super) fn json_error(body: &[u8], e: &serde_json::Error) -> String {
     if body.iter().all(u8::is_ascii_whitespace) {
         "Unexpected end of JSON input".into()
     } else {

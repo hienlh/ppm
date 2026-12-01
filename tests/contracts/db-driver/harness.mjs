@@ -13,16 +13,17 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const [engine, suiteName, mode = "oracle"] = process.argv.slice(2);
-assert(["postgres", "mysql"].includes(engine), "engine must be postgres or mysql");
+assert(["postgres", "mysql", "sqlite"].includes(engine), "engine must be postgres, mysql or sqlite");
 assert(["oracle", "paired", "check"].includes(mode), "mode must be oracle, paired or check");
-const db = JSON.parse(readFileSync("/scratch/db.json", "utf8")); // { port, password, image }
+const sqlite = engine === "sqlite"; // a file on each side: no container, no relay
+const db = sqlite ? { port: 0, password: "unused-sqlite-password", image: "none" } : JSON.parse(readFileSync("/scratch/db.json", "utf8")); // { port, password, image }
 const outDir = "/scratch/out";
 mkdirSync(outDir, { recursive: true });
 
 const sides = [
-  { name: "ts", port: process.env.PPM_TS_PORT, home: process.env.PPM_HOME, file: "ppm.db", database: "ppm_ts",
+  { name: "ts", port: process.env.PPM_TS_PORT, home: process.env.PPM_HOME, file: "ppm.db", database: "ppm_ts", data: "/scratch/data-ts",
     lookup: "SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'" },
-  { name: "rs", port: process.env.PPM_RS_PORT, home: process.env.PPM_RS_HOME, file: "ppm-rs.db", database: "ppm_rs",
+  { name: "rs", port: process.env.PPM_RS_PORT, home: process.env.PPM_RS_HOME, file: "ppm-rs.db", database: "ppm_rs", data: "/scratch/data-rs",
     lookup: "SELECT token FROM auth" },
 ];
 for (const side of sides) {
@@ -33,6 +34,8 @@ for (const side of sides) {
   side.ids = {};
 }
 const user = engine === "postgres" ? "postgres" : "root";
+/** The SQLite fixture of one side: a file of its own, outside the PPM folder (which a SQLite connection may not open). */
+const fileOf = (side) => side.data + "/library.sqlite";
 const dbPort = process.env.DB_RELAY_PORT;
 const urlFor = (side, { password = true, credentials = true, database = side.database } = {}) => {
   const login = !credentials ? "" : password ? `${user}:${db.password}@` : `${user}@`;
@@ -52,6 +55,15 @@ async function adminClient() {
 }
 
 async function reseedSide(side) {
+  if (sqlite) {
+    const { rmSync } = await import("node:fs");
+    rmSync(side.data, { recursive: true, force: true });
+    mkdirSync(side.data, { recursive: true });
+    const file = new Database(fileOf(side), { create: true });
+    file.exec(readFileSync("/contracts/db-driver/seed-sqlite.sql", "utf8"));
+    file.close();
+    return;
+  }
   const admin = await adminClient();
   const seed = readFileSync(`/contracts/db-driver/seed-${engine}.sql`, "utf8");
   try {
@@ -78,6 +90,10 @@ async function reseedSide(side) {
 
 /** Run SQL straight on one side's own database, bypassing PPM: the truth a transcript is checked against. */
 async function directQuery(side, text) {
+  if (sqlite) {
+    const file = new Database(fileOf(side), { readonly: true });
+    try { return JSON.parse(JSON.stringify(file.query(text).all())); } finally { file.close(); }
+  }
   if (engine === "postgres") {
     const postgres = (await import("postgres")).default;
     const sql = postgres({ host: "127.0.0.1", port: Number(dbPort), user, password: db.password, database: side.database, max: 1, onnotice: () => {} });
@@ -99,6 +115,9 @@ function normText(text) {
     .replace(/ppm_(ts|rs)/g, "<db>")
     .replace(new RegExp(`127\\.0\\.0\\.1:${dbPort}`, "g"), "<host>")
     .replace(/\/scratch\/(reference|rust)/g, "<home>")
+    .replace(/\/scratch\/data-(ts|rs)/g, "<data>")
+    .replace(/<home>\/ppm(-rs)?\.db/g, "<home>/<store>")
+    .replace(/SQLite \d+\.\d+\.\d+/g, "SQLite <version>")
     // The machine's own name and the Docker bridge address say nothing about the driver and must not enter a committed golden.
     .replace(/Checked from the PPM host \([^)]*\)/g, "Checked from the PPM host (<hostname>)")
     .replace(/\b172\.\d+\.\d+\.\d+\b/g, "<docker-gateway>")
@@ -124,6 +143,10 @@ function bind(side, value) {
       .replaceAll("%URLNOPW%", urlFor(side, { password: false }))
       .replaceAll("%URL%", urlFor(side))
       .replaceAll("%DB%", side.database)
+      .replaceAll("%FILE%", fileOf(side))
+      .replaceAll("%STORE%", side.home + "/" + side.file)
+      .replaceAll("%HOME%", process.env.HOME)
+      .replaceAll("%DATA%", side.data)
       .replaceAll("%PW%", db.password)
       .replaceAll("%TOKEN%", side.token)
       .replace(/\{(\w+)\}/g, (all, alias) => (alias in side.ids ? String(side.ids[alias]) : all));
@@ -211,7 +234,7 @@ function record(label, request, ts, rs) {
 }
 
 const ctx = {
-  engine, mode, sides, user, record,
+  engine, mode, sides, user, record, fileOf,
   urlFor,
   /** One request on both servers. `expect` is the status the TS oracle must answer; anything else fails the suite. */
   async step(label, method, path, body, { expect, rs = true, binary = false, timeoutMs } = {}) {
@@ -244,7 +267,7 @@ const ctx = {
   /** Save a connection on both servers under `alias`, so later paths can say {alias}. */
   async connect(alias, { name = alias, type = engine, readonly = false, extra = {}, url = "%URL%", expect = 201, ...rest } = {}) {
     const { ts, rs } = await ctx.step(`connect ${alias}`, "POST", "/api/db/connections", {
-      type, name, connectionConfig: { connectionString: url, ...extra }, readonly: readonly ? 1 : 0, ...rest,
+      type, name, connectionConfig: sqlite ? { path: url === "%URL%" ? "%FILE%" : url, ...extra } : { connectionString: url, ...extra }, readonly: readonly ? 1 : 0, ...rest,
     }, { expect });
     for (const [side, answer] of [[sides[0], ts], [sides[1], rs]]) side.ids[alias] = answer?.body?.data?.id ?? "missing";
     return { ts, rs };

@@ -1,5 +1,5 @@
 mod cascade;
-use super::*;
+use super::{audit::Subject, server_routes::refuse, sqlite_target::Target, *};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -211,27 +211,34 @@ fn build(db: &Connection, body: &Value) -> Result<Vec<Change>, Failure> {
 }
 
 pub(super) async fn apply(
-    State(s): State<Server>,
-    Query(q): Query<Params>,
+    s: Server,
+    t: Target,
     headers: axum::http::HeaderMap,
-    Json(body): Json<Value>,
+    body: Value,
 ) -> Result<Response, Failure> {
     let home = s.home.clone();
-    with_connection(s,q,OpenFlags::SQLITE_OPEN_READ_WRITE,move|db,_|{
+    let readonly = t.readonly;
+    super::sqlite_target::with_file(t,false,move|db,t|{
         db.execute_batch("PRAGMA foreign_keys=ON")?;
         let started=Instant::now();
         let tx=db.transaction()?;
         let (changes,_)=cascade::prepare(&tx,&body,build(&tx,&body)?)?;
         let total=changes.len();
         let mut result=json!({"inserted":0,"updated":0,"deleted":0,"cascaded":0,"executionTimeMs":0});
-        let path=tx.path().unwrap_or("").to_owned();
+        let path=t.file_name(&tx).to_owned();
+        let subject=Subject{id:t.subject().id,name:&path,db_type:"sqlite"};
         let script=changes.iter().map(|c|display(&tx,c).map(|s|format!("{s};"))).collect::<Result<Vec<_>,_>>()?.join("\n");
         let mut audit_params=json!({"table":body["table"],"schema":body.get("schema"),"inserts":list(&body,"inserts")?.len(),"updates":list(&body,"updates")?.len(),"deletes":list(&body,"deletes")?.len()});
         if list(&body,"cascade")?.len()>0 {audit_params["cascade"]=body["cascade"].clone();}
         let ops:Vec<_>=["insert","update","delete"].into_iter().filter(|op|audit_params[format!("{op}s")].as_u64().unwrap_or(0)>0).collect();
         let op=if ops.len()==1{ops[0]}else{"script"};
+        if readonly {
+            let mut response=refuse(StatusCode::FORBIDDEN,super::changeset_routes::READONLY_SAVE);
+            audit::record(&home,&subject,&headers,audit::Entry{sql:&script,source:"grid",operation:op,params:Some(audit_params.clone()),status:"blocked",error:Some(super::changeset_routes::READONLY_SAVE),count:None,duration:started.elapsed().as_millis(),result:None},&mut response);
+            return Ok(response);
+        }
         let log=|error:Option<&str>,count:Option<u64>,mut response:Response|{
-            if total>0 { audit::record(&home,&audit::Subject::file(&path),&headers,audit::Entry{sql:&script,source:"grid",operation:op,params:Some(audit_params.clone()),status:if error.is_some(){"error"}else{"ok"},error,count,duration:started.elapsed().as_millis(),result:None},&mut response); }
+            if total>0 { audit::record(&home,&subject,&headers,audit::Entry{sql:&script,source:"grid",operation:op,params:Some(audit_params.clone()),status:if error.is_some(){"error"}else{"ok"},error,count,duration:started.elapsed().as_millis(),result:None},&mut response); }
             response
         };
         for(index,change) in changes.into_iter().enumerate(){
@@ -265,12 +272,8 @@ fn display(db: &Connection, c: &Change) -> Result<String, Failure> {
     Ok(stmt.expanded_sql().unwrap_or_else(|| c.sql.clone()))
 }
 
-pub(super) async fn preview(
-    State(s): State<Server>,
-    Query(q): Query<Params>,
-    Json(body): Json<Value>,
-) -> Reply {
-    with_connection(s, q, OpenFlags::SQLITE_OPEN_READ_ONLY, move |db, _| {
+pub(super) async fn preview(t: Target, body: Value) -> Reply {
+    super::sqlite_target::with_file(t, true, move |db, _| {
         let (changes, refs) = cascade::prepare(db, &body, build(db, &body)?)?;
         let mut lines = vec![];
         for change in changes.iter().filter(|c| c.kind != "cascaded") {

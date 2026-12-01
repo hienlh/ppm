@@ -365,29 +365,19 @@ async fn call(
         ai["ppm_tools"]["db_execute"] != false,
         ai["ppm_tools"]["open_query"] != false,
     );
-    let flags = if write {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    };
-    with_connection(
-        s,
-        HashMap::from([("path".into(), source)]),
-        flags,
-        move |db, _| {
-            run::script(
-                db,
-                &home,
-                id,
-                &name,
-                &sql,
-                write,
-                limit as usize,
-                expected,
-                audit_params,
-                hint,
-            )
-        },
-    )
+    super::sqlite_target::with_path(s, source, write, move |db| {
+        run::script(
+            db,
+            &home,
+            id,
+            &name,
+            &sql,
+            write,
+            limit as usize,
+            expected,
+            audit_params,
+            hint,
+        )
+    })
     .await
 }

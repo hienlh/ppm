@@ -109,6 +109,7 @@ pub(super) async fn remove(State(s): State<Server>, Param(id): Param<String>) ->
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let saved = one(&tx, &id)?;
+        tx.execute("DELETE FROM saved_server_tables WHERE connection_id=?", [saved["id"].as_i64()])?;
         tx.execute(
             "DELETE FROM saved_sqlite WHERE id=?",
             [saved["id"].as_i64()],
@@ -136,16 +137,8 @@ pub(super) fn checked_path<'a>(s: &Server, config: &'a Value) -> Result<&'a str,
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| field(StatusCode::BAD_REQUEST, "path", "Choose the database file"))?;
-    let full = system::resolve(path).map_err(IntoResponse::into_response)?;
-    if full.starts_with(&*s.home)
-        || std::fs::canonicalize(&full).is_ok_and(|p| p.starts_with(&*s.home))
-        || std::fs::metadata(&full).is_ok_and(|m| s.protected.refuses(&m).unwrap_or(true))
-    {
-        return Err(field(
-            StatusCode::FORBIDDEN,
-            "path",
-            "Refusing to open a protected file",
-        ));
+    if let Some(message) = super::sqlite_target::refusal(&s.home, &s.protected, path) {
+        return Err(field(StatusCode::FORBIDDEN, "path", &message));
     }
     Ok(path)
 }

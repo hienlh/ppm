@@ -7,6 +7,7 @@
 pub(crate) enum Dialect {
     Postgres,
     Mysql,
+    Sqlite,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -210,6 +211,8 @@ fn lex(sql: &str, dialect: Dialect, opts: LexOptions) -> Vec<Piece> {
             end = Some(end_of_quoted(s, i, b'"', my && backslash));
         } else if !pg && c == b'`' {
             end = Some(end_of_quoted(s, i, b'`', false));
+        } else if dialect == Dialect::Sqlite && c == b'[' {
+            end = Some(end_of_quoted(s, i, b']', false));
         } else if pg && c == b'$' && !(i > 0 && ident_byte(prev)) {
             if let Some(n) = dollar_tag(&s[i..]) {
                 let tag = &s[i..i + n];

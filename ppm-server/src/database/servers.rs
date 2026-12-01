@@ -653,10 +653,10 @@ pub(super) async fn test_unsaved(State(s): State<Server>, body: Option<Json<Valu
         let (Some(kind), Some(input)) = (kind, config_in) else {
             return Ok(Prep::Done(refuse(StatusCode::BAD_REQUEST, "type and connectionConfig required")));
         };
+        if kind == "sqlite" {
+            return Ok(Prep::Done(sqlite_test(&s, db, &body, config_in)));
+        }
         let Some(engine) = Engine::from_type(kind) else {
-            if kind == "sqlite" {
-                return Ok(Prep::Done(refuse(StatusCode::NOT_IMPLEMENTED, "Feature unavailable in this build")));
-            }
             return Ok(Prep::Done(refuse(StatusCode::BAD_REQUEST, &format!("type must be one of {DB_TYPES}"))));
         };
         let key = key(&s)?;
@@ -697,6 +697,48 @@ pub(super) async fn test_unsaved(State(s): State<Server>, body: Option<Json<Valu
         Prep::Done(r) => r,
         Prep::Test(cfg) => out(StatusCode::OK, json!({"ok":true,"data":run_test(&cfg).await})),
     })
+}
+
+/// `POST /test` for a SQLite file: the path is the whole configuration, and the probe judges it.
+fn sqlite_test(s: &Server, db: &Connection, body: &Value, input: Option<&Value>) -> Response {
+    if let Some(id) = body.get("connectionId").filter(|v| !v.is_null()) {
+        let id = js_string(id);
+        let known = match db.query_row("SELECT 1 FROM saved_sqlite WHERE id=?1 OR name=?1", [&id], |_| Ok(())).optional() {
+            Ok(k) => k.is_some(),
+            Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        };
+        if !known {
+            return match find(db, &id) {
+                Ok(Some(_)) => field(StatusCode::BAD_REQUEST, "type", "A saved connection keeps its type"),
+                _ => refuse(StatusCode::NOT_FOUND, "Connection not found"),
+            };
+        }
+    }
+    let Some(object) = input.and_then(Value::as_object) else {
+        return field(StatusCode::BAD_REQUEST, "type", "connectionConfig must be an object");
+    };
+    if let Some(t) = object.get("type").filter(|t| !t.is_null()) {
+        if t != "sqlite" {
+            return field(StatusCode::BAD_REQUEST, "type", &format!("connectionConfig.type is \"{}\" but the connection is \"sqlite\"", js_string(t)));
+        }
+    }
+    let Some(path) = object.get("path").and_then(Value::as_str).filter(|p| !p.trim().is_empty()) else {
+        return field(StatusCode::BAD_REQUEST, "path", "Choose the database file");
+    };
+    let started = Instant::now();
+    let result = match sqlite_target::probe(&s.home, &s.protected, path, true) {
+        Ok(version) => json!({"ok":true,"version":version,"databases":[],"target":path,"elapsedMs":started.elapsed().as_millis() as u64}),
+        Err(e) => {
+            let mut lines: Vec<String> = Vec::new();
+            if let Some(code) = e.code {
+                lines.push(format!("Code: {code}"));
+            }
+            lines.push(format!("File: {path}"));
+            lines.push(format!("Checked from the PPM host ({}).", hostname()));
+            json!({"ok":false,"error":e.message,"details":lines.join("\n"),"elapsedMs":started.elapsed().as_millis() as u64})
+        }
+    };
+    out(StatusCode::OK, json!({"ok":true,"data":result}))
 }
 
 pub(super) async fn login(s: Server, db_row: Row, body: Value, cfg_saved: Cfg) -> Response {
@@ -769,7 +811,16 @@ pub(super) async fn live_tables(s: &Server, id: i64, cfg: Cfg, readonly: bool) -
         .map(|t| json!({"name":t.name,"schema":if t.schema.is_empty() {"main"} else {&t.schema},"rowCount":t.row_count}))
         .collect();
     let rows: Vec<(String, String, i64)> = tables.into_iter().map(|t| (t.name, if t.schema.is_empty() { "main".into() } else { t.schema }, t.row_count)).collect();
-    let stored = api::db(s.clone(), move |db| {
+    let stored = store_tables(s, id, rows).await;
+    match stored {
+        Ok(()) => out(StatusCode::OK, json!({"ok":true,"data":list})),
+        Err(Failure(status, m)) => refuse(status, &m),
+    }
+}
+
+/// Replaces what the table cache holds for connection `id` (the sidebar and the table search read it).
+pub(super) async fn store_tables(s: &Server, id: i64, rows: Vec<(String, String, i64)>) -> Result<(), Failure> {
+    api::db(s.clone(), move |db| {
         let tx = db.transaction()?;
         tx.execute("DELETE FROM saved_server_tables WHERE connection_id=?", [id])?;
         for (name, schema, n) in rows {
@@ -781,11 +832,7 @@ pub(super) async fn live_tables(s: &Server, id: i64, cfg: Cfg, readonly: bool) -
         tx.commit()?;
         Ok(())
     })
-    .await;
-    match stored {
-        Ok(()) => out(StatusCode::OK, json!({"ok":true,"data":list})),
-        Err(Failure(status, m)) => refuse(status, &m),
-    }
+    .await
 }
 
 pub(super) fn search(db: &Connection, q: &str) -> Result<Value, Failure> {
@@ -802,7 +849,7 @@ pub(super) fn search(db: &Connection, q: &str) -> Result<Value, Failure> {
     let exact = words.join("_").to_lowercase();
     let prefix = format!("{}%", escaped[0]);
     let sql = format!(
-        "SELECT tc.connection_id,c.name,c.type,c.color,tc.table_name,tc.schema_name FROM saved_server_tables tc JOIN saved_servers c ON tc.connection_id=c.id \
+        "SELECT tc.connection_id,c.name,c.type,c.color,tc.table_name,tc.schema_name FROM saved_server_tables tc JOIN (SELECT id,name,type,color FROM saved_servers UNION ALL SELECT id,name,'sqlite',color FROM saved_sqlite) c ON tc.connection_id=c.id \
          WHERE {wheres} ORDER BY (CASE WHEN LOWER(tc.table_name)=? THEN 0 WHEN LOWER(tc.table_name) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END),LENGTH(tc.table_name),tc.table_name,c.name LIMIT 50"
     );
     let mut args: Vec<String> = like;
