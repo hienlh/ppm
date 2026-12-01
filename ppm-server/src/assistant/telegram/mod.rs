@@ -5,8 +5,13 @@ pub mod access;
 pub mod binding;
 pub mod bots;
 pub mod bridge;
+pub mod client;
 pub mod connect;
+pub mod poller;
+pub mod ports;
+pub mod send_queue;
 pub mod settings;
+pub mod state;
 
 use crate::{
     api::{self, Failure, Reply},
