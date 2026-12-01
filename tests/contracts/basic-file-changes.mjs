@@ -216,4 +216,36 @@ await ask("malformed undo journal",gapIds,"/undo","POST",{undoId:"00000000-0000-
     check(side + " returns both Git versions", r.status === 200 && r.body.data.original === "before\r\n" && r.body.data.modified === "after\r\n",r);
   }
 }
+const turnIds = await make("p","Recorded turn");
+for (const side of ["ts","rs"]) {
+  const path=roots[side]+"/turn.txt";
+  const folder=home(side)+"/"+turnIds[side]+"/history";
+  mkdirSync(folder,{recursive:true});
+  const before="left\nold\nright\n", after="left\nnew\nright\n";
+  const log=[{path},{c:"edit",p:"b",t:1,h:sha(before),f:before},
+    {c:"edit",p:"a",t:2,h:sha(after),d:[1,-1,"new\n",1]}];
+  writeFileSync(folder+"/"+sha(path)+".jsonl",log.map(x=>JSON.stringify(x)).join("\n")+"\n");
+  writeFileSync(path,after+"extra\n");
+  utimesSync(path,1700000000,1700000000);
+}
+await ask("preview recorded turn with unrelated later edit",turnIds,"/revert-turn","POST",{calls:["edit"]});
+await ask("stale apply writes nothing",turnIds,"/revert-turn","POST",{calls:["edit"],apply:[]});
+for (const side of ["ts","rs"]) {
+  const path=roots[side]+"/turn.txt";
+  const url=P+turnIds[side]+"/file-changes";
+  const post=(route,body)=>call(side,url+route,"POST",body);
+  const preview=(await post("/revert-turn",{calls:["edit"]})).body.data.files;
+  check(side+" preview identifies the selected write",preview.length===1 && preview[0].action==="edit" && preview[0].changes===1 && preview[0].added===1 && preview[0].removed===1,preview);
+  const applied=await post("/revert-turn",{calls:["edit"],apply:preview});
+  check(side+" turn revert preserves later edit",typeof applied.body.data?.undoId==="string" && readFileSync(path,"utf8")==="left\nold\nright\nextra\n",applied);
+  const undo=await post("/undo",{undoId:applied.body.data.undoId});
+  check(side+" undo restores pre-revert bytes",undo.status===200 && !undo.body.data.stale && readFileSync(path,"utf8")==="left\nnew\nright\nextra\n",undo);
+  const log=home(side)+"/"+turnIds[side]+"/history/"+sha(path)+".jsonl";
+  const next="left\nlater edit\nright\n";
+  const prior="left\nnew\nright\n";
+  writeFileSync(log,[{c:"later",p:"b",t:3,h:sha(prior)},{c:"later",p:"a",t:4,h:sha(next),f:next}].map(x=>JSON.stringify(x)).join("\n")+"\n",{flag:"a"});
+  writeFileSync(path,next);
+  utimesSync(path,1700000001,1700000001);
+}
+await ask("later tool gets credit for the overlapping line",turnIds,"/revert-turn","POST",{calls:["edit"]});
 finish("basic-file-changes");

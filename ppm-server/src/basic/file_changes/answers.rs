@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, path::{Path, PathBuf}};
 
-fn dir(s: &Session) -> PathBuf {
+pub(super) fn dir(s: &Session) -> PathBuf {
     s.home.join("session-baselines").join(&s.id)
 }
 
@@ -27,11 +27,11 @@ pub(super) fn kept(s: &Session, path: &str, base: &str) -> BTreeSet<String> {
     BTreeSet::new()
 }
 
-fn records(s: &Session, path: &str) -> Value {
+pub(super) fn records(s: &Session, path: &str) -> Value {
     json!(files(s,path).map(|p|fs::read_to_string(p).ok()))
 }
 
-fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(super) fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let parent = path.parent().unwrap();
     fs::create_dir_all(parent)?;
@@ -84,7 +84,7 @@ pub(super) fn journal(s: &Session,entries: &[Value]) -> Option<String> {
     Some(id)
 }
 
-fn state(reader:&Project,path:&str) -> Result<Option<Vec<u8>>,Failure> {
+pub(super) fn state(reader:&Project,path:&str) -> Result<Option<Vec<u8>>,Failure> {
     use std::io::Read;
     let f = match reader.file(path) {
         Ok(f)=>f,

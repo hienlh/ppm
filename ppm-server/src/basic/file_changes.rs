@@ -25,6 +25,7 @@ const ANSWER_ERROR: &str = "answer must be keep, open or revert, and files must 
 mod turn_calls;
 mod comparison;
 mod answers;
+mod turn_revert;
 
 pub fn routes() -> Router<Server> {
     const B: &str = "/api/project/{name}/chat/sessions/{id}/file-changes";
@@ -38,9 +39,6 @@ pub fn routes() -> Router<Server> {
         .route(&format!("{B}/turns"), get(turns))
 }
 
-fn unsupported() -> Failure {
-    Failure(StatusCode::NOT_IMPLEMENTED, "Feature unavailable in this build".into())
-}
 
 /// Hono's answer to a handler that threw: a bare 500.
 fn crash() -> Failure {
@@ -332,26 +330,22 @@ async fn undo(State(server): State<Server>, Path((name, id)): Path<(String, Stri
 
 async fn revert_turn(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
             let body = body_of(&body)?;
-            let calls = strings(body.get("calls")).into_iter().filter(|c| !c.is_empty()).count();
+            let calls = body.get("calls").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|c| !c.is_empty()).take(2000).collect::<std::collections::HashSet<_>>();
             let apply_ok = match body.get("apply") {
                 None => true,
                 Some(Value::Array(files)) => files.iter().take(MAX_PATHS).all(|f| f.get("path").and_then(Value::as_str).is_some_and(|p| !p.is_empty()) && f.get("version").is_some_and(Value::is_string)),
                 Some(_) => false,
             };
-            if calls == 0 || !apply_ok {
+            if calls.is_empty() || !apply_ok {
                 return Err(bad("calls must name the turn's calls, and apply each file's path and version"));
             }
-            let history = home.join("session-baselines").join(&s.id).join("history");
-            if history.read_dir().is_ok_and(|mut entries| entries.any(|entry| {
-                entry.is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
-            })) {
-                return Err(unsupported());
-            }
-            Ok(json!({"files":[]}))
+            let reader = crate::files::project::Project::system(&home,guard)?;
+            turn_revert::run(&s,&reader,&calls,body.get("apply").and_then(Value::as_array))
         })
         .await,
     )

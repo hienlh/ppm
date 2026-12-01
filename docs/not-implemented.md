@@ -5,7 +5,7 @@ This inventory was taken at `66502256`. Reference paths and line numbers refer t
 | Rust location in ppm-server/src | Condition | Evidence or work remaining |
 | --- | --- | --- |
 | bootstrap/mod.rs:46 | Method other than GET on a bootstrap route | Open. Compare every active route's methods with the reference router. |
-| files/media.rs:191 | Transcode requested with no working H.264 encoder | `basic-media-unavailable` opens a fixture WAV and checks the 501 status and error body on both servers. Missing ffmpeg or encoder throws at `src/services/media-transcode/transcode-stream.ts:99`. The HTTP handler returns 501 at `src/server/helpers/media-route-handlers.ts:73`. |
+| files/media.rs:191 | Transcode requested with no working H.264 encoder | TS parity, not a gap. `basic-media-unavailable` opens a fixture WAV and checks the 501 status and error body on both servers. Missing ffmpeg or encoder throws at `src/services/media-transcode/transcode-stream.ts:99`. The HTTP handler returns 501 at `src/server/helpers/media-route-handlers.ts:73`. |
 | accounts.rs:20 | Account route served by the placeholder | Open pending P10 integration and valid account fixtures. |
 | chat/sessions.rs:52 | Session create with a provider other than Claude or Codex | `basic-provider-create` pairs mock creation, unavailable Cursor and Antigravity, an unknown provider, and design and Assistant capability errors. See `src/providers/registry.ts`, `src/server/routes/chat.ts:347` and `src/services/chat.service.ts:230`. |
 | chat/sessions.rs:68 | Session create with a non-null spec | Implemented through the spec store. Paired `p8-specs` verifies the returned slug, session binding, kind and checks for a new bugfix spec. An unknown kind creates an ordinary chat on both servers. |
