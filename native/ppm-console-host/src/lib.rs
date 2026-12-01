@@ -13,8 +13,12 @@
 
 pub mod auth;
 pub mod config;
+pub mod credential_store;
+pub mod enroll_codes;
 pub mod expiry;
 pub mod handshake;
+pub mod handshake_checks;
+pub mod handshake_server;
 pub mod http;
 pub mod limits;
 pub mod media_header;
