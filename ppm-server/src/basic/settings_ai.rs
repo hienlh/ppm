@@ -152,27 +152,32 @@ async fn probe(Path(id): Path<String>) -> Reply {
     Ok(ok(codex_status(!codex_registered())))
 }
 
-/// Registered here: Claude and the test provider always, Codex once it was found.
-fn registered(id: &str) -> bool {
-    matches!(id, "claude" | "mock") || (id == "codex" && codex_registered())
+/// Registered here: Claude and the test provider always, Codex/Antigravity once found.
+fn registered(s: &Server, id: &str) -> bool {
+    matches!(id, "claude" | "mock")
+        || (id == "codex" && codex_registered())
+        || (id == "antigravity" && crate::antigravity::connection::is_available(Some(&s.home)))
 }
 
 fn unknown(id: &str) -> Failure {
     Failure(StatusCode::NOT_FOUND, format!("Provider \"{id}\" not found"))
 }
 
-async fn models(Path(id): Path<String>) -> Reply {
-    if !registered(&id) {
+async fn models(State(s): State<Server>, Path(id): Path<String>) -> Reply {
+    if !registered(&s, &id) {
         return Err(unknown(&id));
     }
     if id == "claude" {
         return Ok(ok(serde_json::from_str(include_str!("claude-models.json")).unwrap_or(Value::Null)));
     }
+    if id == "antigravity" {
+        return Ok(ok(json!(crate::antigravity::models::fetch_models_live(&s, None).await)));
+    }
     Ok(ok(json!([])))
 }
 
 async fn effort(State(s): State<Server>, Path(id): Path<String>, RawQuery(query): RawQuery) -> Reply {
-    if !registered(&id) {
+    if !registered(&s, &id) {
         return Err(unknown(&id));
     }
     if id != "claude" {

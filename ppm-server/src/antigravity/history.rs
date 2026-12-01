@@ -1,0 +1,997 @@
+use super::connection::resolve_paths;
+use crate::api;
+use axum::http::StatusCode;
+use regex::Regex;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+/// Upper bound on total bytes read when loading an Antigravity transcript (including full-line
+/// expansions and subagent children), matching Claude transcripts (`chat/history.rs`).
+pub const MAX_TRANSCRIPT_BYTES: u64 = 50 * 1024 * 1024;
+/// Upper bound per transcript scanned during session listing (title + workspace match).
+const LIST_SCAN_BYTES: u64 = 256 * 1024;
+
+fn open_regular_nofollow(path: &Path) -> std::io::Result<(File, u64)> {
+    let file = File::options()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, meta.len()))
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscriptLocation {
+    pub transcript_path: PathBuf,
+    pub full_transcript_path: Option<PathBuf>,
+    pub brain_dir: PathBuf,
+}
+
+pub fn is_safe_session_id(id: &str) -> bool {
+    (8..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn all_brain_dirs(db: &Connection, ppm_home: &Path) -> Vec<PathBuf> {
+    let mut dirs = resolve_paths(None, Some(ppm_home)).brain_dirs;
+    if let Ok(accts) = super::accounts(db) {
+        for acct in accts {
+            if let Some(home) = acct["home"].as_str().filter(|h| !h.is_empty()) {
+                for d in resolve_paths(Some(Path::new(home)), None).brain_dirs {
+                    if !dirs.contains(&d) {
+                        dirs.push(d);
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+pub fn find_transcript_path(
+    session_id: &str,
+    brain_dirs: &[PathBuf],
+) -> Option<TranscriptLocation> {
+    if !is_safe_session_id(session_id) {
+        return None;
+    }
+    for brain_dir in brain_dirs {
+        let logs_dir = brain_dir
+            .join(session_id)
+            .join(".system_generated")
+            .join("logs");
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        if transcript_path.is_file() {
+            let full_candidate = logs_dir.join("transcript_full.jsonl");
+            return Some(TranscriptLocation {
+                transcript_path,
+                full_transcript_path: full_candidate.is_file().then_some(full_candidate),
+                brain_dir: brain_dir.clone(),
+            });
+        }
+    }
+    None
+}
+
+pub fn normalize_tool_args(raw: Option<&Value>) -> serde_json::Map<String, Value> {
+    let Some(obj) = raw.and_then(Value::as_object) else {
+        return serde_json::Map::new();
+    };
+    static NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-?\d+(\.\d+)?$").unwrap());
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        if let Some(s) = v.as_str() {
+            let t = s.trim();
+            let maybe_json = (t.starts_with('"') && t.ends_with('"'))
+                || (t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']'))
+                || t == "true"
+                || t == "false"
+                || NUM_RE.is_match(t);
+            if maybe_json {
+                if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                    out.insert(k.clone(), parsed);
+                    continue;
+                }
+            }
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
+pub struct MappedToolCall {
+    pub tool: String,
+    pub input: Value,
+    pub tool_use_id: String,
+    pub is_subagent: bool,
+}
+
+pub fn map_tool_call(call: &Value, step_index: usize, call_index: usize) -> MappedToolCall {
+    let args = normalize_tool_args(call.get("args"));
+    let name = call
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown_tool");
+    let tool_use_id = call
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("agy-step-{step_index}-call-{call_index}"));
+
+    let mut input = serde_json::Map::new();
+    match name {
+        "read_file" => {
+            if let Some(fp) = args.get("Path").or_else(|| args.get("file_path")) {
+                input.insert("file_path".into(), fp.clone());
+            }
+            for (k, v) in args {
+                input.insert(k, v);
+            }
+            MappedToolCall {
+                tool: "Read".into(),
+                input: Value::Object(input),
+                tool_use_id,
+                is_subagent: false,
+            }
+        }
+        "write_file" => {
+            if let Some(fp) = args.get("Path").or_else(|| args.get("file_path")) {
+                input.insert("file_path".into(), fp.clone());
+            }
+            if let Some(c) = args.get("Content").or_else(|| args.get("content")) {
+                input.insert("content".into(), c.clone());
+            }
+            for (k, v) in args {
+                input.insert(k, v);
+            }
+            MappedToolCall {
+                tool: "Write".into(),
+                input: Value::Object(input),
+                tool_use_id,
+                is_subagent: false,
+            }
+        }
+        "edit_file" => {
+            if let Some(fp) = args.get("Path").or_else(|| args.get("file_path")) {
+                input.insert("file_path".into(), fp.clone());
+            }
+            if let Some(o) = args.get("Target").or_else(|| args.get("old_string")) {
+                input.insert("old_string".into(), o.clone());
+            }
+            if let Some(n) = args.get("Replacement").or_else(|| args.get("new_string")) {
+                input.insert("new_string".into(), n.clone());
+            }
+            for (k, v) in args {
+                input.insert(k, v);
+            }
+            MappedToolCall {
+                tool: "Edit".into(),
+                input: Value::Object(input),
+                tool_use_id,
+                is_subagent: false,
+            }
+        }
+        "run_command" => {
+            if let Some(cmd) = args.get("CommandLine").or_else(|| args.get("command")) {
+                input.insert("command".into(), cmd.clone());
+            }
+            if let Some(desc) = args.get("toolSummary").or_else(|| args.get("description")) {
+                input.insert("description".into(), desc.clone());
+            }
+            for (k, v) in args {
+                input.insert(k, v);
+            }
+            MappedToolCall {
+                tool: "Bash".into(),
+                input: Value::Object(input),
+                tool_use_id,
+                is_subagent: false,
+            }
+        }
+        "invoke_subagent" => {
+            let desc = args
+                .get("Role")
+                .or_else(|| args.get("TypeName"))
+                .cloned()
+                .unwrap_or_else(|| json!("Subagent"));
+            input.insert("description".into(), desc);
+            if let Some(p) = args.get("Prompt") {
+                input.insert("prompt".into(), p.clone());
+            }
+            if let Some(t) = args.get("TypeName") {
+                input.insert("subagent_type".into(), t.clone());
+            }
+            for (k, v) in args {
+                input.insert(k, v);
+            }
+            MappedToolCall {
+                tool: "Agent".into(),
+                input: Value::Object(input),
+                tool_use_id,
+                is_subagent: true,
+            }
+        }
+        _ => MappedToolCall {
+            tool: name.to_owned(),
+            input: Value::Object(args),
+            tool_use_id,
+            is_subagent: false,
+        },
+    }
+}
+
+pub fn strip_shared_context(raw: &str) -> String {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)^<ppm-shared-context>[\s\S]*?</ppm-shared-context>\s*").unwrap()
+    });
+    RE.replace(raw.trim_start(), "").trim().to_owned()
+}
+
+pub fn clean_user_input(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    static SYS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?\ssender=system\s[^\n]*?\scontent=([\s\S]*?)\s*</SYSTEM_MESSAGE>").unwrap()
+    });
+    static REQ_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>").unwrap());
+    static META_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>").unwrap()
+    });
+    static SETTINGS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>").unwrap()
+    });
+
+    let unwrapped = SYS_RE
+        .captures(raw)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+        .unwrap_or(raw);
+    let extracted = if let Some(cap) = REQ_RE.captures(unwrapped).and_then(|c| c.get(1)) {
+        cap.as_str().to_owned()
+    } else {
+        let a = META_RE.replace_all(unwrapped, "");
+        SETTINGS_RE.replace_all(&a, "").trim().to_owned()
+    };
+    strip_shared_context(extracted.trim())
+}
+
+pub fn clean_tool_result_output(raw: &str) -> String {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^Created At:[^\n]*\nCompleted At:[^\n]*\n\n?").unwrap()
+    });
+    RE.replace(raw, "").into_owned()
+}
+
+pub fn extract_subagent_id(output: &str, parent_session_id: Option<&str>) -> Option<String> {
+    if output.is_empty() {
+        return None;
+    }
+    static EXPLICIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:conversationId|conversation_id|conversation://)["'\s:=]*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"#).unwrap()
+    });
+    static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
+            .unwrap()
+    });
+    let parent_lower = parent_session_id.map(str::to_ascii_lowercase);
+    for re in [&*EXPLICIT_RE, &*UUID_RE] {
+        for cap in re.captures_iter(output) {
+            if let Some(m) = cap.get(1) {
+                if parent_lower.as_deref() != Some(&m.as_str().to_ascii_lowercase()) {
+                    return Some(m.as_str().to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+struct PendingCall {
+    tool_use_id: String,
+    is_subagent: bool,
+    deferred: bool,
+    tool_event: Option<Value>,
+}
+
+pub fn parse_transcript_steps(
+    steps: Vec<Value>,
+    mut full_by_index: HashMap<i64, Value>,
+    parent_session_id: Option<&str>,
+) -> Vec<Value> {
+    static SENDER_SYS_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bsender=system\b").unwrap());
+    static LOW_PRIO_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bpriority=MESSAGE_PRIORITY_LOW\b").unwrap());
+
+    let mut messages: Vec<Value> = Vec::new();
+    let mut pending: VecDeque<PendingCall> = VecDeque::new();
+    let mut total_in: u64 = 0;
+    let mut total_cache: u64 = 0;
+    let mut total_out: u64 = 0;
+    let mut last_ctx: Option<u64> = None;
+    let mut has_usage = false;
+    let mut has_current_assistant = false;
+
+    let flush_deferred = |pending: &mut VecDeque<PendingCall>, target: &mut Vec<Value>| {
+        for item in pending.iter_mut() {
+            if item.deferred {
+                item.deferred = false;
+                if let Some(ev) = item.tool_event.clone() {
+                    target.push(ev);
+                }
+            }
+        }
+    };
+
+    let finalize_assistant = |messages: &mut Vec<Value>,
+                              pending: &mut VecDeque<PendingCall>,
+                              has_current: &mut bool,
+                              total_in: &mut u64,
+                              total_cache: &mut u64,
+                              total_out: &mut u64,
+                              last_ctx: &mut Option<u64>,
+                              has_usage: &mut bool| {
+        if !*has_current {
+            return;
+        }
+        if let Some(last) = messages.last_mut() {
+            if let Some(events) = last.get_mut("events").and_then(Value::as_array_mut) {
+                flush_deferred(pending, events);
+            }
+            if *has_usage {
+                let prefix = *total_in + *total_cache;
+                let mut usage = json!({
+                    "model": "antigravity",
+                    "inputTokens": *total_in,
+                    "outputTokens": *total_out,
+                    "cacheReadTokens": *total_cache,
+                    "cacheWriteTokens": 0,
+                    "contextWindow": 0,
+                    "costUsd": 0,
+                    "cacheHitRate": if prefix > 0 { *total_cache as f64 / prefix as f64 } else { 0.0 },
+                    "coldStart": false,
+                });
+                if let Some(ctx) = *last_ctx {
+                    usage["contextTokens"] = json!(ctx);
+                }
+                last["usage"] = usage;
+            }
+        }
+        pending.clear();
+        *total_in = 0;
+        *total_cache = 0;
+        *total_out = 0;
+        *last_ctx = None;
+        *has_usage = false;
+        *has_current = false;
+    };
+
+    for mut step in steps {
+        if step
+            .get("truncated_fields")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            if let Some(idx) = step.get("step_index").and_then(Value::as_i64) {
+                if let Some(full) = full_by_index.remove(&idx) {
+                    step = full;
+                }
+            }
+        }
+
+        let timestamp = step
+            .get("created_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            });
+        let step_idx = step
+            .get("step_index")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(messages.len());
+        let step_type = step.get("type").and_then(Value::as_str).unwrap_or("");
+        let is_system_prompt = step_type == "SYSTEM_MESSAGE"
+            && step.get("content").and_then(Value::as_str).is_some_and(|c| {
+                SENDER_SYS_RE.is_match(c) && !LOW_PRIO_RE.is_match(c)
+            });
+
+        if step_type == "USER_INPUT" || is_system_prompt {
+            let content = clean_user_input(step.get("content").and_then(Value::as_str).unwrap_or(""));
+            if content.is_empty() {
+                continue;
+            }
+            finalize_assistant(
+                &mut messages,
+                &mut pending,
+                &mut has_current_assistant,
+                &mut total_in,
+                &mut total_cache,
+                &mut total_out,
+                &mut last_ctx,
+                &mut has_usage,
+            );
+            messages.push(json!({
+                "id": format!("agy-user-{step_idx}"),
+                "role": "user",
+                "content": content,
+                "timestamp": timestamp,
+            }));
+            continue;
+        }
+
+        let source = step.get("source").and_then(Value::as_str);
+        let is_generic_result = step_type == "GENERIC"
+            && matches!(source, Some("MODEL" | "SYSTEM") | None);
+
+        if step_type == "PLANNER_RESPONSE" || is_generic_result {
+            if !has_current_assistant {
+                messages.push(json!({
+                    "id": format!("agy-assistant-{step_idx}"),
+                    "role": "assistant",
+                    "content": "",
+                    "events": [],
+                    "timestamp": timestamp,
+                }));
+                has_current_assistant = true;
+            }
+            let current = messages.last_mut().unwrap();
+            let mut new_events: Vec<Value> = Vec::new();
+
+            if step_type == "PLANNER_RESPONSE" {
+                flush_deferred(&mut pending, &mut new_events);
+                pending.clear();
+                let inp = step.get("input_tokens").and_then(Value::as_u64);
+                let cr = step.get("cache_read_tokens").and_then(Value::as_u64);
+                let out = step.get("output_tokens").and_then(Value::as_u64);
+                if inp.is_some() || cr.is_some() || out.is_some() {
+                    let i = inp.unwrap_or(0);
+                    let c = cr.unwrap_or(0);
+                    let o = out.unwrap_or(0);
+                    total_in += i;
+                    total_cache += c;
+                    total_out += o;
+                    if i + c > 0 {
+                        last_ctx = Some(i + c);
+                    }
+                    has_usage = true;
+                }
+                if let Some(thinking) = step
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    new_events.push(json!({"type": "thinking", "content": thinking}));
+                }
+                if let Some(text) = step
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    new_events.push(json!({"type": "text", "content": text}));
+                }
+                for (i, call) in step
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    let mapped = map_tool_call(call, step_idx, i);
+                    let ev = json!({
+                        "type": "tool_use",
+                        "tool": mapped.tool,
+                        "input": mapped.input,
+                        "toolUseId": mapped.tool_use_id,
+                    });
+                    if mapped.is_subagent {
+                        pending.push_back(PendingCall {
+                            tool_use_id: mapped.tool_use_id,
+                            is_subagent: true,
+                            deferred: true,
+                            tool_event: Some(ev),
+                        });
+                    } else {
+                        new_events.push(ev.clone());
+                        pending.push_back(PendingCall {
+                            tool_use_id: mapped.tool_use_id,
+                            is_subagent: false,
+                            deferred: false,
+                            tool_event: Some(ev),
+                        });
+                    }
+                }
+            } else if is_generic_result {
+                let mut item = pending.pop_front();
+                let raw_out = step
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| step.get("error").and_then(Value::as_str))
+                    .unwrap_or("");
+                let output = clean_tool_result_output(raw_out);
+                let mut tool_use_id = item
+                    .as_ref()
+                    .map(|p| p.tool_use_id.clone())
+                    .unwrap_or_else(|| format!("agy-step-{step_idx}-result"));
+                if let Some(ref mut p) = item {
+                    if p.is_subagent {
+                        if let Some(sub_id) = extract_subagent_id(&output, parent_session_id) {
+                            tool_use_id = format!("subagent-{sub_id}");
+                            if let Some(ref mut ev) = p.tool_event {
+                                ev["toolUseId"] = json!(tool_use_id);
+                                ev["transcriptAvailable"] = json!(true);
+                            }
+                        }
+                        if p.deferred {
+                            p.deferred = false;
+                            if let Some(ev) = p.tool_event.clone() {
+                                new_events.push(ev);
+                            }
+                        }
+                    }
+                }
+                new_events.push(json!({
+                    "type": "tool_result",
+                    "output": output,
+                    "isError": step.get("status").and_then(Value::as_str) == Some("ERROR"),
+                    "toolUseId": tool_use_id,
+                }));
+            }
+
+            let events_arr = current["events"].as_array_mut().unwrap();
+            let mut text_append = String::new();
+            for ev in new_events {
+                if ev["type"] == "text" {
+                    if let Some(t) = ev["content"].as_str() {
+                        if !text_append.is_empty() {
+                            text_append.push_str("\n\n");
+                        }
+                        text_append.push_str(t);
+                    }
+                }
+                events_arr.push(ev);
+            }
+            if !text_append.is_empty() {
+                let prev = current["content"].as_str().unwrap_or("");
+                current["content"] = if prev.is_empty() {
+                    json!(text_append)
+                } else {
+                    json!(format!("{prev}\n\n{text_append}"))
+                };
+            }
+        }
+    }
+
+    finalize_assistant(
+        &mut messages,
+        &mut pending,
+        &mut has_current_assistant,
+        &mut total_in,
+        &mut total_cache,
+        &mut total_out,
+        &mut last_ctx,
+        &mut has_usage,
+    );
+    messages
+}
+
+pub fn load_history(
+    db: &Connection,
+    ppm_home: &Path,
+    session_id: &str,
+) -> Result<Vec<Value>, api::Failure> {
+    let dirs = all_brain_dirs(db, ppm_home);
+    let mut seen = HashSet::new();
+    let mut budget = MAX_TRANSCRIPT_BYTES;
+    load_history_inner(session_id, &dirs, 0, &mut seen, &mut budget)
+}
+
+fn load_history_inner(
+    session_id: &str,
+    brain_dirs: &[PathBuf],
+    depth: usize,
+    seen: &mut HashSet<String>,
+    budget: &mut u64,
+) -> Result<Vec<Value>, api::Failure> {
+    if depth > 2 || !seen.insert(session_id.to_owned()) {
+        return Ok(vec![]);
+    }
+    let Some(loc) = find_transcript_path(session_id, brain_dirs) else {
+        return Ok(vec![]);
+    };
+    let Ok((file, file_len)) = open_regular_nofollow(&loc.transcript_path) else {
+        return Ok(vec![]);
+    };
+    if file_len > MAX_TRANSCRIPT_BYTES || file_len > *budget {
+        if depth == 0 {
+            return Err(api::Failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Transcript exceeds 50 MiB".into(),
+            ));
+        }
+        return Ok(vec![]);
+    }
+
+    let mut steps: Vec<Value> = Vec::new();
+    let mut wanted_full: HashSet<i64> = HashSet::new();
+    let mut reader = BufReader::new(file.take(*budget));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        *budget = budget.saturating_sub(n as u64);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if parsed
+                .get("truncated_fields")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                if let Some(idx) = parsed.get("step_index").and_then(Value::as_i64) {
+                    wanted_full.insert(idx);
+                }
+            }
+            steps.push(parsed);
+        }
+    }
+
+    let mut full_by_index: HashMap<i64, Value> = HashMap::new();
+    if !wanted_full.is_empty() && *budget > 0 {
+        if let Some(full_path) = loc.full_transcript_path.as_ref() {
+            if let Ok((full_file, full_len)) = open_regular_nofollow(full_path) {
+                if full_len <= MAX_TRANSCRIPT_BYTES && full_len <= *budget {
+                    let mut full_reader = BufReader::new(full_file.take(*budget));
+                    line.clear();
+                    loop {
+                        line.clear();
+                        let Ok(n) = full_reader.read_line(&mut line) else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        *budget = budget.saturating_sub(n as u64);
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                            if let Some(idx) = parsed.get("step_index").and_then(Value::as_i64) {
+                                if wanted_full.contains(&idx) {
+                                    full_by_index.insert(idx, parsed);
+                                    if full_by_index.len() == wanted_full.len() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if depth == 0 && full_len > MAX_TRANSCRIPT_BYTES {
+                    return Err(api::Failure(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Transcript exceeds 50 MiB".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut messages = parse_transcript_steps(steps, full_by_index, Some(session_id));
+
+    if depth < 2 && *budget > 0 {
+        for msg in &mut messages {
+            if let Some(events) = msg.get_mut("events").and_then(Value::as_array_mut) {
+                for ev in events {
+                    if *budget == 0 {
+                        break;
+                    }
+                    if ev["type"] == "tool_use" && ev["tool"] == "Agent" {
+                        if let Some(sub_id) = ev["toolUseId"]
+                            .as_str()
+                            .and_then(|s| s.strip_prefix("subagent-"))
+                            .map(str::to_owned)
+                        {
+                            if let Ok(sub_msgs) =
+                                load_history_inner(&sub_id, brain_dirs, depth + 1, seen, budget)
+                            {
+                                let child_events: Vec<Value> = sub_msgs
+                                    .into_iter()
+                                    .flat_map(|m| {
+                                        m.get("events")
+                                            .and_then(Value::as_array)
+                                            .cloned()
+                                            .unwrap_or_default()
+                                    })
+                                    .collect();
+                                if !child_events.is_empty() {
+                                    ev["children"] = Value::Array(child_events);
+                                    ev["transcriptAvailable"] = json!(true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(messages)
+}
+
+fn normalize_path_for_match(p: &str) -> String {
+    let pb = PathBuf::from(p);
+    let abs = if pb.is_absolute() {
+        pb
+    } else {
+        std::env::current_dir().map(|c| c.join(&pb)).unwrap_or(pb)
+    };
+    abs.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+struct SummaryEntry {
+    workspace_paths: Vec<String>,
+    is_subagent: bool,
+}
+
+fn load_summary_entries(brain_dir: &Path) -> Option<HashMap<String, SummaryEntry>> {
+    let db_path = brain_dir.parent()?.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let mut stmt = conn
+        .prepare("SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries")
+        .ok()?;
+    let mut map = HashMap::new();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })
+        .ok()?;
+    for row in rows.flatten() {
+        let uris: Vec<String> = row
+            .1
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .unwrap_or_default();
+        let workspace_paths = uris
+            .into_iter()
+            .filter_map(|u| {
+                let path = if let Ok(parsed) = url::Url::parse(&u) {
+                    parsed
+                        .to_file_path()
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+                let s = path.unwrap_or_else(|| {
+                    u.strip_prefix("file://")
+                        .unwrap_or(&u)
+                        .to_owned()
+                });
+                (!s.is_empty()).then(|| normalize_path_for_match(&s))
+            })
+            .collect();
+        let is_subagent =
+            row.2.as_deref().is_some_and(|p| !p.is_empty()) || row.3.unwrap_or(0) > 0;
+        map.insert(
+            row.0,
+            SummaryEntry {
+                workspace_paths,
+                is_subagent,
+            },
+        );
+    }
+    Some(map)
+}
+
+pub fn list_disk_sessions(
+    db: &Connection,
+    ppm_home: &Path,
+    project_path: &str,
+) -> Vec<(String, String, String, String)> {
+    let dirs = all_brain_dirs(db, ppm_home);
+    let norm_project = normalize_path_for_match(project_path);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    static CWD_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)Command Working Directory:\s*((?:[^\r\n"\\]|\\\\)+)"#).unwrap());
+
+    for brain_dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&brain_dir) else {
+            continue;
+        };
+        let summaries = load_summary_entries(&brain_dir);
+        for entry in entries.flatten() {
+            let sid = entry.file_name().to_string_lossy().into_owned();
+            if !is_safe_session_id(&sid) || seen.contains(&sid) {
+                continue;
+            }
+            if summaries
+                .as_ref()
+                .and_then(|m| m.get(&sid))
+                .is_some_and(|s| s.is_subagent)
+            {
+                continue;
+            }
+            let Some(loc) = find_transcript_path(&sid, std::slice::from_ref(&brain_dir)) else {
+                continue;
+            };
+            let summary_match: Option<bool> = summaries.as_ref().and_then(|m| m.get(&sid)).map(|sum| {
+                !sum.workspace_paths.is_empty()
+                    && sum.workspace_paths.iter().any(|p| p == &norm_project)
+            });
+            if summary_match == Some(false) {
+                continue;
+            }
+            // Single bounded streaming pass (at most LIST_SCAN_BYTES) for workspace match,
+            // created_at (step_index 0), and first USER_INPUT title.
+            let mut matches = summary_match.unwrap_or(false);
+            let mut cwd_decided = summary_match.is_some();
+            let mut title: Option<String> = None;
+            let mut created_at: Option<String> = None;
+            let mut seen_step0 = false;
+            if let Ok((file, _)) = open_regular_nofollow(&loc.transcript_path) {
+                let mut reader = BufReader::new(file.take(LIST_SCAN_BYTES));
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(n) = reader.read_line(&mut line) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    if !cwd_decided {
+                        if let Some(cap) = CWD_RE.captures(&line).and_then(|c| c.get(1)) {
+                            let norm_cwd = normalize_path_for_match(
+                                cap.as_str().replace("\\\\", "\\").trim(),
+                            );
+                            matches = norm_cwd == norm_project
+                                || norm_cwd.starts_with(&format!("{norm_project}/"));
+                            cwd_decided = true;
+                            if !matches {
+                                break;
+                            }
+                        } else if line.contains(&norm_project) {
+                            matches = true;
+                        }
+                    }
+                    if title.is_none() || !seen_step0 {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            if let Ok(step) = serde_json::from_str::<Value>(t) {
+                                if !seen_step0 && step["step_index"].as_i64() == Some(0) {
+                                    seen_step0 = true;
+                                    if let Some(ca) = step["created_at"].as_str() {
+                                        created_at = Some(ca.to_owned());
+                                    }
+                                }
+                                if title.is_none() && step["type"] == "USER_INPUT" {
+                                    if let Some(c) = step["content"].as_str() {
+                                        let cleaned = clean_user_input(c);
+                                        if let Some(first) = cleaned
+                                            .lines()
+                                            .map(str::trim)
+                                            .find(|l| !l.is_empty())
+                                        {
+                                            title = Some(first.chars().take(80).collect());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if matches && title.is_some() && seen_step0 {
+                        break;
+                    }
+                }
+            }
+            if !matches {
+                continue;
+            }
+            seen.insert(sid.clone());
+            let title = title.unwrap_or_else(|| format!("Antigravity {}", &sid[..8.min(sid.len())]));
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let mut updated_at = now.clone();
+            if let Ok(meta) = std::fs::metadata(&loc.transcript_path) {
+                if let Ok(mt) = meta.modified() {
+                    let dt: chrono::DateTime<chrono::Utc> = mt.into();
+                    updated_at = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                }
+            }
+            let created_at = created_at.unwrap_or_else(|| updated_at.clone());
+            out.push((sid, title, created_at, updated_at));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn rss_kib() -> Option<u64> {
+        let s = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next()?.parse().ok();
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn large_transcript_listing_is_bounded_and_history_returns_413() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path().join("brain");
+        let sid = "aaaaaaaa-1111-2222-3333-444444444444";
+        let logs = brain.join(sid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript.jsonl");
+
+        // Write valid header lines followed by 200 MiB sparse tail.
+        let mut f = File::create(&path).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T00:00:00.000Z","content":"Command Working Directory: /scratch/huge-proj\n<USER_REQUEST>\nHuge transcript title\n</USER_REQUEST>"})
+        )
+        .unwrap();
+        f.set_len(200 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let before = rss_kib().unwrap_or(0);
+        let mut seen = HashSet::new();
+        let mut budget = MAX_TRANSCRIPT_BYTES;
+        let err = load_history_inner(sid, std::slice::from_ref(&brain), 0, &mut seen, &mut budget)
+            .expect_err("200 MiB transcript must be rejected with 413");
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+        let after = rss_kib().unwrap_or(0);
+        assert!(
+            after.saturating_sub(before) < 32 * 1024,
+            "RSS grew too much on 200 MiB transcript: before={before}KiB after={after}KiB"
+        );
+    }
+}
