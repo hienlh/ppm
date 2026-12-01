@@ -26,7 +26,9 @@ pub fn routes() -> Router<Server> {
     Router::new().route("/api/project/{name}/chat/search", get(search))
 }
 
-const INDEXER_VERSION: i64 = 5;
+/// Bumped when what an index row holds widens, so rows written before are read again (6: Codex, Antigravity and Cursor content;
+/// an index saved at 5 holds title-only rows for them, with a matching mtime).
+const INDEXER_VERSION: i64 = 6;
 /// FTS5 cannot gain a column, so the turn-aware index is a file of its own (`search-index-db.service.ts`); the old file is left alone.
 const SEARCH_INDEX_FILE: &str = "search-index-v3.db";
 const SEARCH_INDEX_SCHEMA_VERSION: i64 = 3;
@@ -182,7 +184,9 @@ fn is_stale(c: &Connection, id: &str, mtime: i64) -> bool {
 #[derive(Clone)]
 struct SessionInfo {
     id: String,
-    provider: &'static str,
+    provider: String,
+    /// The id the provider knows the chat by, which its history is read under (the Antigravity brain id, the Cursor session id).
+    history_id: String,
     title: Option<String>,
     created: String,
     updated: Option<String>,
@@ -238,15 +242,26 @@ fn codex_messages(path: &std::path::Path) -> Vec<Value> {
 }
 
 fn index_session(s: &Server, c: &Connection, project_path: &str, info: &SessionInfo, mtime: i64) -> rusqlite::Result<()> {
-    let messages: Vec<Value> = match &info.path {
-        Some(path) if info.provider == "claude" => match crate::chat::history::parse_transcript(s, path, &info.id) {
+    // Each provider's own history path, as the chat's history route reads it (`getFullMessages` of the reference).
+    let messages: Vec<Value> = match (info.provider.as_str(), &info.path) {
+        ("claude", Some(path)) => match crate::chat::history::parse_transcript(s, path, &info.id) {
             Ok(Some((history, _))) => history,
             _ => vec![],
         },
-        Some(path) if info.provider == "codex" => codex_messages(path),
+        ("codex", Some(path)) => codex_messages(path),
+        ("antigravity", _) => crate::storage::open_known(&s.home, Some(s.db_id))
+            .ok()
+            .and_then(|db| crate::antigravity::history::load_history(&db, &s.home, &info.history_id).ok())
+            .unwrap_or_default(),
+        ("cursor", _) => crate::cursor::load_history(&info.history_id, Some(project_path)).unwrap_or_default(),
         _ => vec![],
     };
-    let stamps = stamp_turns(info, &messages);
+    write_index(c, project_path, info, mtime, &messages)
+}
+
+/// Replaces a session's rows with its messages, each stamped with the turn it belongs to, and records the version that wrote them.
+fn write_index(c: &Connection, project_path: &str, info: &SessionInfo, mtime: i64, messages: &[Value]) -> rusqlite::Result<()> {
+    let stamps = stamp_turns(info, messages);
     c.execute_batch("BEGIN")?;
     let done = (|| -> rusqlite::Result<()> {
         c.execute("DELETE FROM messages_fts WHERE session_id = ?1", [&info.id])?;
@@ -452,11 +467,46 @@ fn first_prompt(path: &std::path::Path) -> String {
     "Chat".into()
 }
 
+/// The project's chats as the chat list shows them: its rows for every provider, and the Antigravity and Cursor sessions that are on
+/// disk with no row of ours (`chatService.listSessions(undefined, projectPath)`).
 fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::Result<Vec<SessionInfo>> {
-    let mut stmt = c.prepare("SELECT s.id, s.created, x.id IS NOT NULL FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id WHERE coalesce(s.project,'__assistant__')=?1 ORDER BY s.rowid")?;
-    let rows = stmt.query_map([name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let project_path = crate::api::chat_project_path(c, home, name).ok();
+    let mut stmt = c.prepare(
+        "SELECT s.id, s.created, c.id IS NOT NULL, ag.id IS NOT NULL, cur.id IS NOT NULL, coalesce(ag.acp_id, cur.cli_id), st.title, s.title, coalesce(o.provider, '')
+         FROM chat_sessions s
+         LEFT JOIN codex_sessions c ON c.id=s.id
+         LEFT JOIN antigravity_sessions ag ON ag.id=s.id
+         LEFT JOIN cursor_sessions cur ON cur.id=s.id
+         LEFT JOIN other_chat_providers o ON o.id=s.id
+         LEFT JOIN session_titles st ON st.session_id=coalesce(c.thread_id, ag.acp_id, cur.cli_id, s.id)
+         WHERE coalesce(s.project,'__assistant__')=?1 ORDER BY s.rowid",
+    )?;
+    let rows = stmt
+        .query_map([name], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, Option<String>>(7)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    // Antigravity's sessions on disk, with what the disk says of each (`listSessionsByDir`), and Cursor's that ran in this folder.
+    let agy_disk: Vec<(String, String, String, String)> = project_path.as_deref().map(|p| crate::antigravity::history::list_disk_sessions(c, home, p)).unwrap_or_default();
+    let cursor_disk: Vec<(String, String, String)> = project_path.as_deref().map(crate::cursor::list_project_disk_sessions).unwrap_or_default();
     let mut out = Vec::new();
-    for (id, created, codex) in rows {
+    let mut seen = HashSet::new();
+    for (id, created, codex, agy, cursor, mapped, custom, plain) in rows {
+        if agy || cursor {
+            // A chat is the provider's own session under the id that provider gave it; one that never ran has no conversation to find.
+            let Some(history_id) = mapped else { continue };
+            seen.insert(history_id.clone());
+            let (provider, disk_title, updated) = if agy {
+                let found = agy_disk.iter().find(|d| d.0 == history_id);
+                ("antigravity", found.map(|d| d.1.clone()), found.map(|d| d.3.clone()))
+            } else {
+                let file = crate::cursor::find_store_db(&history_id, project_path.as_deref());
+                let modified = file.and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| iso(d.as_millis() as i64));
+                ("cursor", cursor_disk.iter().find(|d| d.0 == history_id).map(|d| d.1.clone()), modified)
+            };
+            out.push(SessionInfo { id: history_id.clone(), provider: provider.into(), history_id, title: Some(custom.or(disk_title).or(plain).unwrap_or_default()), created, updated, path: None });
+            continue;
+        }
         let (transcript, _, _) = transcript_of(c, home, &id)?;
         let file = transcript.file.filter(|_| transcript.exists);
         // The reference lists what has a conversation on disk: a chat that never ran is not there to find.
@@ -465,7 +515,18 @@ fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::
         let stored: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [&id], |r| r.get(0)).optional()?;
         let title = Some(stored.unwrap_or_else(|| if codex { crate::tab_tools::codex_turns::rollout_title(path).unwrap_or_else(|| "Codex session".into()) } else { first_prompt(path) }));
         let updated = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| iso(d.as_millis() as i64));
-        out.push(SessionInfo { id, provider: if codex { "codex" } else { "claude" }, title, created, updated, path: file });
+        out.push(SessionInfo { history_id: id.clone(), id, provider: if codex { "codex" } else { "claude" }.into(), title, created, updated, path: file });
+    }
+    for (id, title, created, updated) in agy_disk {
+        if seen.insert(id.clone()) {
+            out.push(SessionInfo { history_id: id.clone(), id, provider: "antigravity".into(), title: Some(title), created, updated: Some(updated), path: None });
+        }
+    }
+    for (id, title, created) in cursor_disk {
+        if seen.insert(id.clone()) {
+            let modified = crate::cursor::find_store_db(&id, project_path.as_deref()).and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| iso(d.as_millis() as i64));
+            out.push(SessionInfo { history_id: id.clone(), id, provider: "cursor".into(), title: Some(title), created, updated: modified, path: None });
+        }
     }
     Ok(out)
 }
@@ -636,6 +697,52 @@ mod ai_search_tests {
     }
 
     #[test]
+    fn an_index_saved_before_content_was_widened_is_read_again_and_gains_the_content() {
+        let c = index();
+        // A title-only row as the previous build wrote it for a Codex chat: its version is 5 and its mtime still matches.
+        c.execute("INSERT INTO session_meta (session_id, project_path, provider_id, title, jsonl_mtime, indexed_at, msg_count, indexer_version) VALUES ('cx', '/p', 'codex', 'Count the narwhal pod', 1000, 1, 0, 5)", []).unwrap();
+        assert!(ai_text_hits(&c, "/p", "narwhal", 10).unwrap().is_empty());
+        assert!(is_stale(&c, "cx", 1000), "a row written by an earlier indexer is stale although the file did not change");
+        let dir = std::env::temp_dir().join(format!("tt-reindex-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        let rec = |kind: &str, payload: Value| json!({"timestamp":"2026-12-01T10:00:00.000Z","type":kind,"payload":payload}).to_string();
+        let lines = [
+            rec("event_msg", json!({"type":"task_started","turn_id":"turn-1"})),
+            rec("event_msg", json!({"type":"user_message","message":"Count the narwhal pod"})),
+            rec("event_msg", json!({"type":"agent_message","message":"seven narwhals"})),
+            rec("event_msg", json!({"type":"task_complete","turn_id":"turn-1"})),
+        ];
+        std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let info = SessionInfo { id: "cx".into(), provider: "codex".into(), history_id: "cx".into(), title: Some("Count the narwhal pod".into()), created: String::new(), updated: None, path: Some(path.clone()) };
+        write_index(&c, "/p", &info, 1000, &codex_messages(&path)).unwrap();
+        let hits = ai_text_hits(&c, "/p", "narwhal", 10).unwrap();
+        assert_eq!(hits.len(), 1, "one hit for the turn, and the old title row did not make a second");
+        assert_eq!((hits[0].turn_id.as_deref(), hits[0].turn_n), (Some("turn-1"), Some(1)));
+        assert!(!is_stale(&c, "cx", 1000), "and the row now carries the current version");
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM session_meta WHERE session_id='cx'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn a_cursor_or_antigravity_chat_is_indexed_by_its_content_with_no_turn_to_name() {
+        let c = index();
+        let info = |provider: &str| SessionInfo { id: format!("{provider}-1"), provider: provider.into(), history_id: format!("{provider}-1"), title: Some("t".into()), created: String::new(), updated: None, path: None };
+        let messages = vec![
+            json!({"id":"m0","role":"user","content":"find the platypus","timestamp":"2026-12-01T10:00:00.000Z"}),
+            json!({"id":"m1","role":"assistant","content":"the platypus is here","timestamp":"2026-12-01T10:00:01.000Z"}),
+        ];
+        for provider in ["cursor", "antigravity"] {
+            write_index(&c, "/p", &info(provider), 5, &messages).unwrap();
+        }
+        let hits = ai_text_hits(&c, "/p", "platypus", 10).unwrap();
+        let mut seen: Vec<_> = hits.iter().map(|h| (h.session_id.as_str(), h.provider_id.as_str(), h.turn_id.is_none())).collect();
+        seen.sort();
+        assert!(seen.contains(&("antigravity-1", "antigravity", true)) && seen.contains(&("cursor-1", "cursor", true)), "{seen:?}");
+        assert!(ai_text_hits(&c, "/other", "platypus", 10).unwrap().is_empty(), "another project finds nothing");
+    }
+
+    #[test]
     fn a_codex_chat_is_indexed_by_its_content_and_stamped_by_native_turn() {
         let dir = std::env::temp_dir().join(format!("tt-codex-index-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -648,7 +755,7 @@ mod ai_search_tests {
             rec("event_msg", json!({"type":"task_complete","turn_id":"turn-1"})),
         ];
         std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
-        let info = SessionInfo { id: "cx".into(), provider: "codex", title: None, created: String::new(), updated: None, path: Some(path.clone()) };
+        let info = SessionInfo { id: "cx".into(), provider: "codex".into(), history_id: "cx".into(), title: None, created: String::new(), updated: None, path: Some(path.clone()) };
         let messages = codex_messages(&path);
         assert_eq!(messages.len(), 2);
         let stamps = stamp_turns(&info, &messages);
@@ -698,7 +805,7 @@ mod ai_search_tests {
         let user = |uuid: &str, pid: &str, text: &str| json!({"type":"user","uuid":uuid,"promptId":pid,"timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"user","content":text}}).to_string();
         let reply = |uuid: &str| json!({"type":"assistant","uuid":uuid,"timestamp":"2026-12-01T10:00:01.000Z","message":{"id":format!("msg_{uuid}"),"role":"assistant","content":[{"type":"text","text":"ok"}]}}).to_string();
         std::fs::write(&path, [user("u1", "p1", "first"), reply("r1"), user("u2", "p2", "second"), reply("r2")].join("\n") + "\n").unwrap();
-        let info = SessionInfo { id: "s".into(), provider: "claude", title: None, created: String::new(), updated: None, path: Some(path) };
+        let info = SessionInfo { id: "s".into(), provider: "claude".into(), history_id: "s".into(), title: None, created: String::new(), updated: None, path: Some(path) };
         let messages = vec![
             json!({"role":"user","content":"first","sdkUuid":"u1"}),
             json!({"role":"assistant","content":"merged, no uuid"}),
@@ -712,7 +819,7 @@ mod ai_search_tests {
         assert_eq!(stamps[2], Some(("u:u2".to_string(), 2)));
         assert_eq!(stamps[3], None, "a real prompt the scan has not seen opens no known turn");
         assert_eq!(stamps[4], None);
-        let other = SessionInfo { provider: "codex", ..info };
+        let other = SessionInfo { provider: "codex".into(), ..info };
         assert!(stamp_turns(&other, &messages).iter().all(Option::is_none));
     }
 }

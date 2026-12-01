@@ -338,7 +338,15 @@ pub fn list_disk_sessions() -> Vec<(String, String, String)> {
     let Some(dir) = cursor_chats_dir() else {
         return Vec::new();
     };
-    list_disk_sessions_in(&dir)
+    list_disk_sessions_in(&dir, None)
+}
+
+/// The Cursor sessions on disk that ran in one project's folder (`~/.cursor/chats/{md5(cwd)}/…`).
+pub fn list_project_disk_sessions(project_path: &str) -> Vec<(String, String, String)> {
+    let (Some(dir), Some(hash)) = (cursor_chats_dir(), md5_hex(project_path)) else {
+        return Vec::new();
+    };
+    list_disk_sessions_in(&dir, Some(&hash))
 }
 
 fn read_bounded_meta_hex(conn: &Connection) -> Option<String> {
@@ -376,7 +384,7 @@ fn read_bounded_meta_hex(conn: &Connection) -> Option<String> {
     }
 }
 
-fn list_disk_sessions_in(dir: &Path) -> Vec<(String, String, String)> {
+fn list_disk_sessions_in(dir: &Path, only_cwd: Option<&str>) -> Vec<(String, String, String)> {
     let Ok(cwd_dirs) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -387,6 +395,9 @@ fn list_disk_sessions_in(dir: &Path) -> Vec<(String, String, String)> {
         .to_string();
 
     for cwd_entry in cwd_dirs.flatten() {
+        if only_cwd.is_some_and(|only| cwd_entry.file_name().to_str() != Some(only)) {
+            continue;
+        }
         let Ok(sess_dirs) = std::fs::read_dir(cwd_entry.path()) else {
             continue;
         };
@@ -732,7 +743,7 @@ mod tests {
             conn
         };
 
-        let listed = list_disk_sessions_in(dir.path());
+        let listed = list_disk_sessions_in(dir.path(), None);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].0, sid);
         assert_eq!(listed[0].1, "Cursor deadbeef");
