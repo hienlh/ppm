@@ -90,10 +90,10 @@ fn claude_root() -> Option<PathBuf> {
         .map(|d| d.join("projects"))
 }
 
-struct Transcript {
-    file: Option<PathBuf>,
+pub(crate) struct Transcript {
+    pub(crate) file: Option<PathBuf>,
     dir: String,
-    exists: bool,
+    pub(crate) exists: bool,
 }
 
 /// `resolveSessionJsonlPath`: the folder named by the stored project path, else any project folder holding `<id>.jsonl`.
@@ -122,7 +122,7 @@ fn locate(stored: &str, id: &str) -> Transcript {
 }
 
 /// The transcript of a chat by its id, Claude's by folder and Codex's by rollout.
-fn transcript_of(c: &Connection, id: &str) -> rusqlite::Result<(Transcript, String, bool)> {
+pub(crate) fn transcript_of(c: &Connection, id: &str) -> rusqlite::Result<(Transcript, String, bool)> {
     let k = known(c, id)?;
     let stored = k.as_ref().map(|k| k.project_path.clone()).unwrap_or_default();
     if k.as_ref().is_some_and(|k| k.codex) {

@@ -82,6 +82,15 @@ export async function compareSides(label, path, method, bodies, opts = {}) {
   return [a, b];
 }
 
+/** Per-side paths (a query that names a file in each side's own folder). Compares the normalised result. */
+export async function comparePaths(label, paths, method = "GET", body, opts = {}) {
+  const { normalize = (x) => x, headers: keep = [], ...rest } = opts;
+  const [a, b] = [await call("ts", paths.ts, method, body, rest), await call("rs", paths.rs, method, body, rest)];
+  const [va, vb] = [viewOf(normalize, keep, "ts")(a), viewOf(normalize, keep, "rs")(b)];
+  try { assert.deepEqual(vb, va); ok(method + " " + paths.ts.split("?")[0] + " " + label + " -> " + a.status); } catch { fail(method + " " + paths.ts + " " + label, va, vb); }
+  return [a, b];
+}
+
 /** Per-side ids: `mk(id)` builds the path for each side; ids are masked as ID in what is compared. */
 export async function compareIds(label, ids, mk, method = "GET", body, opts = {}) {
   const { normalize = (x) => x, headers: keep = [], ...rest } = opts;

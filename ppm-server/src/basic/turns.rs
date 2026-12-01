@@ -426,7 +426,7 @@ struct Session {
     project: String,
 }
 
-fn session_file(project_path: &str, id: &str) -> Result<PathBuf, TurnError> {
+pub(crate) fn session_file(project_path: &str, id: &str) -> Result<PathBuf, TurnError> {
     let base = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".claude")))

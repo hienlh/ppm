@@ -132,7 +132,7 @@ fn refusal(key: &str, ai_chat: bool) -> Option<String> {
 // ---- JavaScript's own conversions
 
 /// `String(value)` for a parsed JSON value.
-fn js_string(v: &Value) -> String {
+pub(crate) fn js_string(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
