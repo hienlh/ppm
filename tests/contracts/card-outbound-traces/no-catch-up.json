@@ -1,0 +1,19 @@
+{
+ "start": 5000000,
+ "noUnsent": true,
+ "steps": [
+  {"op": "card", "label": "w", "kind": "approval", "outbound": "skipped"},
+  {"op": "ready", "value": true},
+  {"op": "attach"},
+  {"op": "catchUp"},
+  {"op": "card", "label": "x", "kind": "needs_decision"},
+  {"op": "event", "card": "x", "change": "created"},
+  {"op": "quiet", "end": 5100000},
+  {"op": "card", "label": "y", "kind": "needs_decision"},
+  {"op": "event", "card": "y", "change": "created"},
+  {"op": "quiet", "end": null},
+  {"op": "advance", "ms": 200000},
+  {"op": "detach"},
+  {"op": "advance", "ms": 200000}
+ ]
+}

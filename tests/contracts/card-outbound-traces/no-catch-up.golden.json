@@ -1,0 +1,181 @@
+[
+ {
+  "step": 0,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "w": "skipped"
+  },
+  "listening": false
+ },
+ {
+  "step": 1,
+  "op": "ready",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "w": "skipped"
+  },
+  "listening": false
+ },
+ {
+  "step": 2,
+  "op": "attach",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "w": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 3,
+  "op": "catchUp",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "w": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 4,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "w": "skipped",
+   "x": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 5,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "x",
+    "to": "sent",
+    "at": 5000000
+   },
+   {
+    "send": [
+     "x"
+    ]
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "w": "skipped",
+   "x": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 6,
+  "op": "quiet",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "w": "skipped",
+   "x": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 7,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "w": "skipped",
+   "x": "sent",
+   "y": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 8,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "y",
+    "to": "held",
+    "at": 5000000
+   }
+  ],
+  "timers": [
+   5100000
+  ],
+  "outbound": {
+   "w": "skipped",
+   "x": "sent",
+   "y": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 9,
+  "op": "quiet",
+  "calls": [],
+  "timers": [
+   5100000
+  ],
+  "outbound": {
+   "w": "skipped",
+   "x": "sent",
+   "y": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 10,
+  "op": "advance",
+  "calls": [
+   {
+    "outbound": "y",
+    "to": "sent",
+    "at": 5100000
+   },
+   {
+    "send": [
+     "y"
+    ],
+    "header": "While you were away: 1 item"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "w": "skipped",
+   "x": "sent",
+   "y": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 11,
+  "op": "detach",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "w": "skipped",
+   "x": "sent",
+   "y": "sent"
+  },
+  "listening": false
+ },
+ {
+  "step": 12,
+  "op": "advance",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "w": "skipped",
+   "x": "sent",
+   "y": "sent"
+  },
+  "listening": false
+ }
+]
+
