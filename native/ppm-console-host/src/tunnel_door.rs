@@ -66,6 +66,8 @@ struct Entry {
     failures: u32,
     blocked_until: u64,
     last: u64,
+    /// Connections from this address open right now.
+    open: u32,
 }
 
 /// Connections one address may open in a minute.
@@ -73,6 +75,9 @@ pub const ATTEMPTS_PER_MINUTE: u32 = 20;
 /// Failed sign-ins before the address is held off for `BLOCK_MS`.
 pub const FAILURES_BEFORE_BLOCK: u32 = 5;
 pub const BLOCK_MS: u64 = 15 * 60 * 1000;
+/// Connections one address may hold open at once, out of the door's eight: one address can never
+/// take every slot and keep the owner out.
+pub const OPEN_PER_ADDRESS: u32 = 2;
 /// Addresses remembered at once; the least recently seen goes first.
 const MAX_TRACKED: usize = 4096;
 
@@ -99,11 +104,12 @@ impl IpLimiter {
     pub fn allow(&mut self, ip: IpAddr, now_ms: u64) -> bool {
         let ip = limit_key(ip);
         if !self.seen.contains_key(&ip) && self.seen.len() >= MAX_TRACKED {
-            if let Some(oldest) = self.seen.iter().min_by_key(|(_, e)| e.last).map(|(k, _)| *k) {
+            // An address with connections still open is never forgotten: its count must come back down.
+            if let Some(oldest) = self.seen.iter().filter(|(_, e)| e.open == 0).min_by_key(|(_, e)| e.last).map(|(k, _)| *k) {
                 self.seen.remove(&oldest);
             }
         }
-        let e = self.seen.entry(ip).or_insert(Entry { window_start: now_ms, attempts: 0, failures: 0, blocked_until: 0, last: now_ms });
+        let e = self.seen.entry(ip).or_insert(Entry { window_start: now_ms, attempts: 0, failures: 0, blocked_until: 0, last: now_ms, open: 0 });
         e.last = now_ms;
         if now_ms < e.blocked_until {
             return false;
@@ -114,6 +120,24 @@ impl IpLimiter {
         }
         e.attempts += 1;
         e.attempts <= ATTEMPTS_PER_MINUTE
+    }
+
+    /// One more connection from `ip` stays open (call after `allow`); false when it holds its share.
+    pub fn open(&mut self, ip: IpAddr) -> bool {
+        match self.seen.get_mut(&limit_key(ip)) {
+            Some(e) if e.open < OPEN_PER_ADDRESS => {
+                e.open += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A connection from `ip` that `open` let through has ended.
+    pub fn close(&mut self, ip: IpAddr) {
+        if let Some(e) = self.seen.get_mut(&limit_key(ip)) {
+            e.open = e.open.saturating_sub(1);
+        }
     }
 
     /// A sign-in from `ip` failed.
@@ -217,5 +241,19 @@ mod tests {
         assert!(!l.allow("2001:db8:1:2:ffff::9".parse().unwrap(), 2_000), "another address in the same /64 is held off too");
         assert!(l.allow("2001:db8:1:3::1".parse().unwrap(), 2_000), "the next /64 is not");
         assert_eq!(limit_key("203.0.113.7".parse().unwrap()), "203.0.113.7".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn one_address_holds_at_most_its_share_of_open_connections() {
+        let mut l = IpLimiter::default();
+        let a: IpAddr = "203.0.113.7".parse().unwrap();
+        for _ in 0..OPEN_PER_ADDRESS {
+            assert!(l.allow(a, 1_000) && l.open(a));
+        }
+        assert!(l.allow(a, 1_000) && !l.open(a), "a third connection at once is refused");
+        l.close(a);
+        assert!(l.open(a), "one ended, so one more may open");
+        let b: IpAddr = "2001:db8::1".parse().unwrap();
+        assert!(!l.open(b), "open needs allow first");
     }
 }

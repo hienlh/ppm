@@ -219,6 +219,14 @@ pub fn serve(cfg: TunnelDoorConfig, hub: Hub, signal: StopSignal) {
     }
 }
 
+/// Gives the address its open-connection slot back however the connection ends.
+struct OpenSlot<'a>(&'a Mutex<IpLimiter>, std::net::IpAddr);
+impl Drop for OpenSlot<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).close(self.1);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle(mut stream: TcpStream, files: &TunnelFiles, cloudflared: &FsPath, gate: &Arc<Gatekeeper>, ui: &UiSlot, hub: Hub, signal: &StopSignal, limiter: &Mutex<IpLimiter>) {
     let _ = stream.set_nonblocking(false);
@@ -243,10 +251,15 @@ fn handle(mut stream: TcpStream, files: &TunnelFiles, cloudflared: &FsPath, gate
         return reply("404 Not Found", "text/plain", b"not found");
     }
     let Some(ip) = client_ip(&head) else { return reply("400 Bad Request", "text/plain", b"no client address") };
-    if !limiter.lock().unwrap_or_else(|e| e.into_inner()).allow(ip, unix_now_ms()) {
+    let admitted = {
+        let mut l = limiter.lock().unwrap_or_else(|e| e.into_inner());
+        l.allow(ip, unix_now_ms()) && l.open(ip)
+    };
+    if !admitted {
         log::throttled(&format!("tunnel door: {ip} is over its limit"));
         return reply("429 Too Many Requests", "text/plain", b"slow down");
     }
+    let _open = OpenSlot(limiter, ip);
     route(head, stream, &settings, ip, gate, ui, hub, signal, limiter, &csp);
 }
 
