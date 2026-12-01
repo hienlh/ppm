@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS manager_approvals (
     undone_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS manager_approvals_project ON manager_approvals(project_key, at DESC);
+CREATE TABLE IF NOT EXISTS manager_project_settings (
+    project_key TEXT PRIMARY KEY, digest INTEGER NOT NULL DEFAULT 1,
+    telegram_detail TEXT NOT NULL DEFAULT 'full' CHECK(telegram_detail IN ('full','title')),
+    approves INTEGER NOT NULL DEFAULT 0, rules_approved TEXT, rules_accepted TEXT,
+    rules_proposed TEXT, rules_pending_hash TEXT, rules_approved_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS clawbot_paired_chats (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   telegram_chat_id TEXT NOT NULL UNIQUE,

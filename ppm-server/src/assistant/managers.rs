@@ -5,6 +5,7 @@ use std::collections::HashMap;
 pub(super) fn routes() -> Router<Server> {
     Router::new().route("/api/assistant/managers/{project}/check", get(check))
         .route("/api/assistant/managers", get(list))
+        .route("/api/assistant/managers/{project}", patch(update).delete(remove))
         .route("/api/assistant/managers/{project}/spec-actions",get(actions))
 }
 async fn list(State(s): State<Server>) -> Reply {
@@ -96,9 +97,8 @@ async fn check(
     }).await
 }
 
-async fn actions(State(s): State<Server>, Path(project): Path<String>) -> Reply {
-    api::db(s,move |db| {
-        let key=match project_path(db,&project) {
+fn current_or_retired_project(db: &Connection, project: &str) -> Result<String, Failure> {
+        Ok(match project_path(db,project) {
             Ok(path)=>path,
             Err(Failure(StatusCode::NOT_FOUND,_))=>{
                 let mut query=db.prepare("SELECT m.project_key,m.project_path FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key WHERE p.path IS NULL ORDER BY m.rowid")?;
@@ -106,7 +106,7 @@ async fn actions(State(s): State<Server>, Path(project): Path<String>) -> Reply 
                 let mut key=None;
                 while let Some(row)=rows.next()? {
                     let path:String=row.get(1)?;
-                    if std::path::Path::new(&path).file_name().and_then(|v|v.to_str())==Some(project.as_str()){
+                    if std::path::Path::new(&path).file_name().and_then(|v|v.to_str())==Some(project){
                         key=Some(row.get(0)?);
                         break;
                     }
@@ -114,7 +114,60 @@ async fn actions(State(s): State<Server>, Path(project): Path<String>) -> Reply 
                 key.ok_or_else(||missing(format!("No project named \"{project}\"")))?
             }
             Err(e)=>return Err(e),
-        };
+        })
+}
+
+fn announce(s: &Server, project: &str, managers: Vec<Value>) {
+    for event in [json!({"type":"assistant:managers_changed","managers":managers}),json!({"type":"sessions:list_changed","projectName":project})] {
+        let _ = s.events.send(event.to_string());
+    }
+}
+
+async fn remove(State(s): State<Server>, Path(project): Path<String>) -> Reply {
+    api::db(s.clone(),move |db| {
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let key=current_or_retired_project(&tx,&project)?;
+        tx.execute("INSERT OR REPLACE INTO manager_project_settings(project_key,digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)
+            SELECT project_key,digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at FROM manager_chats WHERE project_key=?", [&key])?;
+        let removed=tx.execute("DELETE FROM manager_chats WHERE project_key=?",[key])?>0;
+        let managers=if removed {Some(summaries(&tx,&s)?)}else{None};
+        tx.commit()?;
+        if let Some(managers)=managers {announce(&s,&project,managers);}
+        Ok(api::ok(json!({"removed":removed})))
+    }).await
+}
+
+async fn update(State(s):State<Server>,Path(project):Path<String>,raw:Bytes)->Reply {
+    let v=serde_json::from_slice::<Value>(&raw).ok().filter(Value::is_object).ok_or_else(||api::bad("Body must be a JSON object"))?;
+    let revoke=v.get("approves").is_some();
+    if revoke && v["approves"]!=false{return Err(api::bad("approves can only be turned off here; the manager chat asks you on a card to turn it on"));}
+    let digest=v.get("digest").map(|d|d.as_bool().ok_or_else(||api::bad("digest must be true or false"))).transpose()?;
+    let telegram=v.get("telegramDetail").map(|d|d.as_str().filter(|s|matches!(*s,"title"|"full")).map(str::to_owned).ok_or_else(||api::bad("telegramDetail must be one of full, title"))).transpose()?;
+    api::db(s.clone(),move |db|{
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let no_manager=||missing("That project has no manager chat".to_owned());
+        let key=current_or_retired_project(&tx,&project).map_err(|e|if revoke && e.0==StatusCode::NOT_FOUND{no_manager()}else{e})?;
+        let (id,approved)=tx.query_row("SELECT session_id,approves FROM manager_chats WHERE project_key=?",[&key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?.ok_or_else(no_manager)?;
+        let revoked=revoke && approved;
+        if revoked{
+            tx.execute("INSERT INTO manager_approvals(project_key,manager_session_id,spec_slug,action,summary,reason,at) VALUES(?,?,'','revoke',?,'Revoked by the user in Settings',?)",
+                params![key,id,format!("Took back the manager chat's right to manage specs in {project}"),jiff::Timestamp::now().as_millisecond()])?;
+        }
+        let changed=revoked || digest.is_some() || telegram.is_some();
+        let managers=if changed{
+            tx.execute("UPDATE manager_chats SET approves=CASE WHEN ?1 THEN 0 ELSE approves END,digest=coalesce(?2,digest),telegram_detail=coalesce(?3,telegram_detail) WHERE project_key=?4",params![revoked,digest,telegram,key])?;
+            Some(summaries(&tx,&s)?)
+        }else{None};
+        tx.commit()?;
+        if let Some(managers)=managers{announce(&s,&project,managers);}
+        if revoked{let _=s.events.send(json!({"type":"assistant:manager_spec_actions_changed","projectName":project}).to_string());}
+        Ok(api::ok(json!({"updated":true})))
+    }).await
+}
+
+async fn actions(State(s): State<Server>, Path(project): Path<String>) -> Reply {
+    api::db(s,move |db| {
+        let key=current_or_retired_project(db,&project)?;
         let approves=db.query_row("SELECT approves FROM manager_chats WHERE project_key=?", [&key], |r|r.get::<_,bool>(0)).optional()?.unwrap_or(false);
         let mut stmt=db.prepare("SELECT id,manager_session_id,spec_slug,action,phase,task_id,detail,summary,reason,at,undone_at FROM manager_approvals WHERE project_key=? ORDER BY at DESC,id DESC LIMIT 100")?;
         let actions=stmt.query_map([&key],|r|{

@@ -156,6 +156,17 @@ for (const [port,home,file,query] of [
   assert.equal(list[0].projectPath,folder);
   transcript.at(-1)[3].data.managers[0].sessionId="<manager>";
   transcript.at(-1)[3].data.managers[0].projectPath="<folder>";
+  const managerRoute="managers/managed";
+  for(const invalid of [null,{approves:true},{digest:1},{telegramDetail:"restricted"}])
+    assert.equal((await request("PATCH",managerRoute,invalid)).ok,false);
+  for(const valid of [{},{digest:false,telegramDetail:"title"},{approves:false}])
+    assert.deepEqual((await request("PATCH",managerRoute,valid)).data,{updated:true});
+  assert.deepEqual((await request("DELETE",managerRoute)).data,{removed:true});
+  assert.deepEqual((await request("DELETE",managerRoute)).data,{removed:false});
+  assert.equal((await request("PATCH",managerRoute,{digest:true})).ok,false);
+  const retired=new Database(home+"/"+file,{readonly:true});
+  assert.deepEqual(retired.query("SELECT digest,telegram_detail FROM manager_project_settings WHERE project_key=?").get(folder),{digest:0,telegram_detail:"title"});
+  retired.close();
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant",port,transcript.length,"steps");
