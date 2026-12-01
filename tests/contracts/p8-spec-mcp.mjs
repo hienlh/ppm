@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port,home,file,query] of [
@@ -32,7 +32,7 @@ for (const [port,home,file,query] of [
     fixtureDb.query("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,?)").run(taskId,"demo","planner","1");
     fixtureDb.close();
   }
-  async function turn(id,content,project="demo"){
+  async function turn(id,content,project="demo",onApproval=()=>true){
     const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/"+project+"/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token));
     const outputs=[];
     try{
@@ -41,7 +41,7 @@ for (const [port,home,file,query] of [
         ws.onmessage=e=>{
           const f=JSON.parse(e.data);
           if(f.type==="session_state") ws.send(JSON.stringify({type:"message",content,permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));
-          if(f.type==="approval_request") ws.send(JSON.stringify({type:"approval_response",requestId:f.requestId,approved:true}));
+          if(f.type==="approval_request") ws.send(JSON.stringify({type:"approval_response",requestId:f.requestId,approved:onApproval(f)}));
           if(f.type==="tool_result") outputs.push(JSON.stringify(f.output));
           if(f.type==="done"){clearTimeout(timer);resolve();}
         };
@@ -71,6 +71,11 @@ for (const [port,home,file,query] of [
   console.log(port, "Assistant permission mode and settings sources",launch);
   assert.deepEqual(launch,port===8305?["default",[]]:"default empty");
   assert.ok(result.some(t=>t.includes(path)),JSON.stringify(result));
+  const marker=path+"/approval-marker";
+  const asked=[];
+  await turn(assistant.data.id,"RUN: touch "+marker,"__assistant__",f=>{asked.push(f.tool);return false;});
+  assert.deepEqual(asked,["Bash"]);
+  assert.equal(existsSync(marker),false);
   console.log("PASS Assistant scoped project listing and login token refusal",port);
   console.log("PASS Claude Specs MCP creation, status, duplicate binding and missing task",port);
 }

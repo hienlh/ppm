@@ -16,6 +16,10 @@ use std::{
 };
 use tokio::sync::{broadcast, mpsc};
 
+fn assistant_tool_allowed(name: &Value) -> bool {
+    matches!(name.as_str(), Some("ToolSearch" | "TodoWrite" | "mcp__ppm-assistant__projects_list"))
+}
+
 #[derive(Clone, Default)]
 pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>);
 impl Chats {
@@ -694,7 +698,7 @@ impl Turn {
                             continue;
                         }
                         if f["request"]["subtype"]=="can_use_tool"{
-                            if (!restricted && f["request"]["tool_name"]!="AskUserQuestion") || (restricted && f["request"]["tool_name"]=="mcp__ppm-assistant__projects_list") {
+                            if (!restricted && f["request"]["tool_name"]!="AskUserQuestion") || (restricted && assistant_tool_allowed(&f["request"]["tool_name"])) {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
                                 continue;
                             }
@@ -702,12 +706,12 @@ impl Turn {
                             self.approval(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
-                            if matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) || (restricted && tool["tool_name"]=="mcp__ppm-assistant__projects_list") {
+                            if !restricted && matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
-                            if restricted {
-                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Read-only Assistant"}}}})).await?;
+                            if restricted && assistant_tool_allowed(&tool["tool_name"]) {
+                                conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;
                                 continue;
                             }
                             pending.insert(id.to_owned(),(true,tool["tool_input"].clone()));
