@@ -166,7 +166,7 @@ pub(super) async fn columns(State(s): State<Server>, Param(id): Param<String>, Q
 }
 
 /// The structure of one table or view, or `None` when there is none by that name.
-async fn structure_of(session: Session, schema: Option<&str>, table: &str) -> Result<Option<Value>, String> {
+pub(super) async fn structure_of(session: Session, schema: Option<&str>, table: &str) -> Result<Option<Value>, String> {
     match session {
         Session::Pg(c) => {
             let v = pg::version(&c).await.map_err(pg_msg)?;

@@ -19,7 +19,7 @@ rust_port=${PPM_RS_PORT:-8363}
 ts_port=${PPM_TS_PORT:-8365}
 all_suites="connections introspection query-edit rollback exports audit mcp structure-edit"
 [ "$engine" = sqlite ] && all_suites="sqlite-saved sqlite-query-edit sqlite-structure exports audit rollback sqlite-file-door sqlite-door-edges structure-edit"
-[ "$want" = all ] && want=$all_suites
+[ "$want" = all ] && want="$all_suites structure-commands"
 [ -x "$binary" ] || { echo "no binary" >&2; exit 1; }
 "$here/preflight.sh"
 for port in "$rust_port" "$ts_port"; do

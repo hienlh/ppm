@@ -3,6 +3,7 @@ mod saved;
 mod imported;
 pub(crate) mod uploads;
 mod impexp;
+mod structure;
 mod servers;
 mod server_routes;
 mod ppm_password;
@@ -78,6 +79,8 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/{id}/objects", get(sqlite_routes::objects))
         .route("/api/db/connections/{id}/columns", get(sqlite_routes::columns))
         .route("/api/db/connections/{id}/structure", get(sqlite_routes::structure))
+        .route("/api/db/connections/{id}/structure/preview", axum::routing::post(structure::preview))
+        .route("/api/db/connections/{id}/structure/apply", axum::routing::post(structure::apply))
         .route("/api/db/connections/{id}/object-sql", get(sqlite_routes::object_sql))
         .route("/api/db/connections/{id}/schema", get(sqlite_routes::schema))
         .route("/api/db/connections/{id}/data", get(sqlite_routes::data))

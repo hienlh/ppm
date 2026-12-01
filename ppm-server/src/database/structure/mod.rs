@@ -1,0 +1,287 @@
+mod objects;
+use super::{
+    audit, driver,
+    grid::Dialect,
+    introspect_routes::{self, Ready},
+    sqlite_catalog, sqlite_target, Params,
+};
+use crate::{
+    api::{self, Failure},
+    Server,
+};
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use objects::Plan;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+fn error(status: StatusCode, msg: impl Into<String>) -> Failure {
+    Failure(status, msg.into())
+}
+fn server(msg: impl Into<String>) -> Failure {
+    error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+}
+fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str, Failure> {
+    let value = v[key]
+        .as_str()
+        .ok_or_else(|| api::bad(format!("change.{key} must be a string")))?;
+    if value.trim().is_empty() {
+        return Err(api::bad(format!("change.{key} is required")));
+    }
+    Ok(value)
+}
+async fn lookup(r: &Ready, schema: Option<&str>, table: &str) -> Result<Option<Value>, Failure> {
+    if let Some(target) = r.sqlite.clone() {
+        let table = table.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            sqlite_catalog::get_structure(&target.open(true)?, &table).map_err(Failure::from)
+        })
+        .await
+        .map_err(|e| server(e.to_string()))?;
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let session = driver::connect(&r.cfg, r.readonly)
+            .await
+            .map_err(|e| server(e.message))?;
+        introspect_routes::structure_of(session, schema, table)
+            .await
+            .map_err(server)
+    })
+    .await
+    .map_err(|_| server("Structure request timed out"))?
+}
+async fn execute(r: &Ready, plan: &Plan) -> Result<(), Failure> {
+    if let Some(target) = r.sqlite.clone() {
+        let statements = plan.statements.clone();
+        return tokio::task::spawn_blocking(move || {
+            let mut db = target.open(false)?;
+            let tx = db.transaction()?;
+            for sql in statements {
+                tx.execute(&sql, [])?;
+            }
+            tx.commit().map_err(Failure::from)
+        })
+        .await
+        .map_err(|e| server(e.to_string()))?;
+    }
+    match driver::connect(&r.cfg, false)
+        .await
+        .map_err(|e| server(e.message))?
+    {
+        driver::Session::Pg(mut client) => {
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| server(e.to_string()))?;
+            for sql in &plan.statements {
+                tx.execute(sql, &[])
+                    .await
+                    .map_err(|e| server(e.to_string()))?;
+            }
+            tx.commit().await.map_err(|e| server(e.to_string()))
+        }
+        driver::Session::My(mut client) => {
+            use mysql_async::prelude::Queryable;
+            for sql in &plan.statements {
+                client
+                    .query_drop(sql)
+                    .await
+                    .map_err(|e| server(e.to_string()))?;
+            }
+            let _ = client.disconnect().await;
+            Ok(())
+        }
+    }
+}
+async fn route(
+    s: Server,
+    id: String,
+    q: Params,
+    headers: HeaderMap,
+    body: Bytes,
+    apply: bool,
+) -> Result<Response, Failure> {
+    let r = match sqlite_target::resolve(&s, &id, &q, false).await {
+        Err(response) => return Ok(response),
+        Ok(Some(t)) => Ready::of_sqlite(t),
+        Ok(None) => match introspect_routes::ready(&s, id, &q, true).await {
+            Ok(r) => r,
+            Err(response) => return Ok(response),
+        },
+    };
+    const READONLY: &str =
+        "Connection is readonly — changing the structure is disabled. Change this in PPM web UI.";
+    if r.readonly && !apply {
+        return Err(error(StatusCode::FORBIDDEN, READONLY));
+    }
+    let request: Value =
+        serde_json::from_slice(&body).map_err(|_| api::bad("Request body must be JSON"))?;
+    if !request.is_object() {
+        return Err(api::bad("request must be an object"));
+    }
+    let change = &request["change"];
+    if !change.is_object() {
+        return Err(api::bad("change must be an object"));
+    }
+    let kind = change["kind"].as_str().unwrap_or("");
+    match kind {
+        "drop-table" | "truncate-table" | "rename-table" => {}
+        "create" | "alter" | "backup-table" | "rename-column" | "drop-column" => {
+            return Err(error(
+                StatusCode::NOT_IMPLEMENTED,
+                "Feature unavailable in this build",
+            ))
+        }
+        _ => return Err(api::bad("change.kind is not a structure change PPM knows")),
+    }
+    let schema = match change.get("schema") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(v)) => Some(v.as_str()),
+        _ => return Err(api::bad("change.schema must be a string")),
+    };
+    let table = required(change, "table")?;
+    let new = if kind == "rename-table" {
+        required(change, "newName")?.trim()
+    } else {
+        ""
+    };
+    if request
+        .get("allowRecreate")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(api::bad("allowRecreate must be true or false"));
+    }
+    if request.get("sql").is_some_and(|v| !v.is_string()) {
+        return Err(api::bad("sql must be a string"));
+    }
+    let started = Instant::now();
+    let dialect = Dialect {
+        postgres: r.postgres,
+        sqlite: r.sqlite.is_some(),
+    };
+    let qualify = |name: &str| {
+        schema
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| name.to_owned(), |s| format!("{s}.{name}"))
+    };
+    let prepare = async {
+        let live = lookup(&r, schema, table).await?.ok_or_else(|| {
+            error(
+                StatusCode::NOT_FOUND,
+                format!("Table {} not found", qualify(table)),
+            )
+        })?;
+        if live["kind"] != "table" {
+            return Err(api::bad(format!(
+                "{} is a {}, not a table",
+                qualify(table),
+                if live["kind"] == "foreign" {
+                    "foreign table"
+                } else {
+                    "view"
+                }
+            )));
+        }
+        if kind == "rename-table" {
+            let old = live["name"].as_str().unwrap_or(table);
+            if new == old {
+                return Err(api::bad(format!("{old} already has that name")));
+            }
+            if (dialect.postgres || new.to_lowercase() != old.to_lowercase())
+                && lookup(&r, schema, new).await?.is_some()
+            {
+                return Err(error(
+                    StatusCode::CONFLICT,
+                    format!("There is already a table or view named {}", qualify(new)),
+                ));
+            }
+        }
+        objects::table_command(dialect, &live, kind, new).map_err(api::bad)
+    }
+    .await;
+    let mut params = json!({"schema":schema,"kind":kind,"table":table});
+    if let Some(v) = change.get("newName") {
+        params["newName"] = v.clone();
+    }
+    if let Some(d) = q.get("database").filter(|s| !s.is_empty()) {
+        params["database"] = json!(d);
+    }
+    let caller = audit::Caller::of(&headers);
+    let log = |sql: &str, status: &str, message: Option<&str>, steps: usize| {
+        audit::insert(
+            &s.home,
+            &r.subject(),
+            &caller,
+            &audit::Entry {
+                sql,
+                params: Some(params.clone()),
+                source: "structure",
+                operation: if steps == 1 {
+                    audit::operation(sql)
+                } else {
+                    "script"
+                },
+                status,
+                error: message,
+                count: None,
+                result: None,
+                duration: started.elapsed().as_millis(),
+            },
+        )
+    };
+    let script = |plan: &Plan| {
+        plan.statements
+            .iter()
+            .map(|s| format!("{s};"))
+            .collect::<Vec<_>>()
+    };
+    if r.readonly {
+        let (attempt, n) = prepare
+            .as_ref()
+            .map(|p| (script(p).join("\n"), p.statements.len()))
+            .unwrap_or_else(|_| (format!("-- {kind} {}", qualify(table)), 1));
+        log(&attempt, "blocked", Some(READONLY), n)?;
+        return Err(error(StatusCode::FORBIDDEN, READONLY));
+    }
+    let plan = prepare?;
+    let statements = script(&plan);
+    let sql = statements.join("\n");
+    let preview = json!({"sql":sql,"statements":statements.iter().map(|s|json!({"sql":s})).collect::<Vec<_>>(),"transactional":dialect.postgres||dialect.sqlite,"recreate":false,"warnings":plan.warnings});
+    if !apply {
+        return Ok(api::ok(preview).into_response());
+    }
+    if request["sql"].as_str().is_some_and(|v| v != sql) {
+        return Ok((StatusCode::CONFLICT,Json(json!({"ok":false,"error":"The table has changed since this script was made. Review the new script and save again.","data":preview}))).into_response());
+    }
+    let began = Instant::now();
+    if let Err(e) = execute(&r, &plan).await {
+        log(&sql, "error", Some(&e.1), statements.len())?;
+        return Err(e);
+    }
+    let ms = began.elapsed().as_millis();
+    log(&sql, "ok", None, statements.len())?;
+    Ok(api::ok(json!({"executionTimeMs":ms})).into_response())
+}
+pub(super) async fn preview(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    Query(q): Query<Params>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    route(s, id, q, headers, body, false).await
+}
+pub(super) async fn apply(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    Query(q): Query<Params>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    route(s, id, q, headers, body, true).await
+}

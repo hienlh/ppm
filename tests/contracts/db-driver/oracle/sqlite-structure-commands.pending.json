@@ -1,0 +1,7 @@
+{
+  "engine": "sqlite",
+  "suite": "structure-commands",
+  "image": "none",
+  "steps": 16,
+  "pending": []
+}
