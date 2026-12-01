@@ -14,7 +14,7 @@ for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
+case "$suite" in p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
 test -x "$binary"
@@ -149,6 +149,29 @@ fi
       exit $rc
     fi
     bun "/contracts/$PPM_CONTRACT.mjs"
+    if [ "$PPM_CONTRACT" = p8-startup ]; then
+      # Boots 2 and 3. Signals go only to the two servers this script started, by the pids it saved.
+      restart_both() {
+        sig=$1
+        shift
+        kill "-$sig" "$old" "$new"
+        wait "$old" || true
+        wait "$new" || true
+        env "$@" bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >>/scratch/reference.log 2>&1 &
+        old=$!
+        env "$@" ppm-server >>/scratch/rust.log 2>&1 &
+        new=$!
+        trap "kill $old $new 2>/dev/null || true" EXIT
+        for i in $(seq 1 100); do
+          if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
+          sleep .1
+        done
+      }
+      restart_both TERM PPM_START_REASON=manual PPM_START_DETAIL="p8 fixture restart"
+      RESTARTED=1 bun "/contracts/$PPM_CONTRACT.mjs"
+      restart_both KILL
+      RESTARTED=2 bun "/contracts/$PPM_CONTRACT.mjs"
+    fi
     if [ "$PPM_CONTRACT" = p8-card-files ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
       kill "$old" "$new"
       wait "$old" || true
