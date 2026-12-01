@@ -28,11 +28,16 @@ for (const c of clients) {
 const route = "/api/project/switch-test/chat/sessions";
 
 /** One turn on one server: the frames a browser sees that say which account served it and how it ended. */
-async function turn(c, session, content, provider = "claude") {
+// A 1x1 PNG: an attachment the retry must carry over.
+const PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+async function turn(c, session, content, provider = "claude", opts = {}) {
   const ws = new WebSocket("ws://127.0.0.1:" + c.port + "/ws/project/switch-test/chat/" + session + "?providerId=" + provider + "&token=" + encodeURIComponent(c.password));
   try {
     return await new Promise((resolve, reject) => {
-      const events = []; let sent = false, answer = "", finish = null;
+      const events = []; let sent = false, steered = false, answer = "", finish = null;
+      // A follow-up sent with "Send now" during the turn, as the composer does.
+      const steer = () => { if (opts.steer && !steered) { steered = true; ws.send(JSON.stringify({ type: "message", content: opts.steer, queued: true, sendNow: true, clientMessageId: crypto.randomUUID() })); } };
       const end = () => { clearTimeout(timer); resolve({ events, answer, session }); };
       const timer = setTimeout(() => reject(Error("Timeout on " + c.port + " " + content + " " + JSON.stringify(events))), 60000);
       ws.onmessage = (e) => {
@@ -40,7 +45,15 @@ async function turn(c, session, content, provider = "claude") {
         if (f.type === "session_migrated") session = f.newSessionId;
         // The fake Claude CLI runs no UserPromptSubmit hook, so only Codex names its turns here.
         if (f.type === "turn_started" && provider === "codex") events.push([f.type]);
-        if (f.type === "session_state" && !sent) { sent = true; ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID() })); }
+        if (f.type === "session_state" && !sent) {
+          sent = true;
+          ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID(), ...(opts.image ? { images: [{ mediaType: "image/png", data: PIXEL }] } : {}), ...(opts.mode ? { permissionMode: opts.mode } : {}) }));
+          // The fake Claude CLI names no turn, so its follow-up goes after a pause.
+          if (provider === "claude") setTimeout(steer, 500);
+        }
+        if (f.type === "turn_started" && provider === "codex") steer();
+        if (f.type === "approval_request") events.push([f.type, f.tool]);
+        if (f.type === "approval_resolved") events.push([f.type, f.approved]);
         if (f.type === "account_retry") events.push([f.type, f.reason, f.accountLabel]);
         if (f.type === "status_update" && f.phase === "retrying") events.push([f.type, f.message]);
         if (f.type === "text") { answer += f.content; if (events.at(-1)?.[0] !== "text") events.push(["text"]); }
@@ -83,11 +96,18 @@ async function accounts(c, first) {
     assert.equal(status, 200);
     ids.push(made.data.id);
   }
+  if (first === "single") return ids;
   const [status, bob] = await c("/api/accounts", "POST", { apiKey: "fixture-bob", label: "bob" });
   assert.equal(status, 200);
   ids.push(bob.data.id);
   return ids;
 }
+
+/** Minutes left on a cooldown, when it is short enough to tell one escalation step from the next. */
+const minutesLeft = (a) => {
+  const left = (a.cooldownUntil - Date.now() / 1000) / 60;
+  return left < 60 ? Math.round(left) : "later";
+};
 
 /**
  * What the servers stored: each account's status by label, in enrolment order. Read 1.5 s after
@@ -102,7 +122,7 @@ async function stored(c, provider) {
   }
   const [, rows] = await c("/api/accounts", "GET");
   const lapsed = (a) => a.status === "cooldown" && !(a.cooldownUntil > Date.now() / 1000);
-  return rows.data.map((a) => [a.label ?? a.email, lapsed(a) ? "active" : a.status]);
+  return rows.data.map((a) => [a.label ?? a.email, lapsed(a) ? "active" : a.status, ...(a.status === "cooldown" && !lapsed(a) ? [minutesLeft(a)] : [])]);
 }
 
 async function scenario(name, first, content, check) {
@@ -110,7 +130,7 @@ async function scenario(name, first, content, check) {
   const settled = await Promise.allSettled(clients.map(async (c) => {
     const ids = await accounts(c, first);
     const [, made] = await c(route, "POST", { providerId: provider, accountId: ids[0] });
-    const rejected = await turn(c, made.data.id, content, provider);
+    const rejected = await turn(c, made.data.id, content, provider, check);
     const after = await stored(c, provider);
     const next = check.next ? await turn(c, rejected.session, "ordinary next turn", provider) : null;
     // TS names a Codex turn from the `turn/start` reply only when that reply beats the turn's
@@ -119,11 +139,19 @@ async function scenario(name, first, content, check) {
     return { rejected: { events, answer: rejected.answer }, after, next: next && { answer: next.answer, events: next.events } };
   }));
   console.log("switch transcript", name, JSON.stringify(settled.map((r) => r.value ?? String(r.reason))));
-  const runs = settled.map((r) => { if (r.status === "rejected") throw r.reason; return r.value; });
-  assert.deepEqual(runs[1], runs[0], name);
-  check(runs[0]);
-  console.log("PASS", name);
+  try {
+    const runs = settled.map((r) => { if (r.status === "rejected") throw r.reason; return r.value; });
+    assert.deepEqual(runs[1], runs[0], name);
+    check(runs[0]);
+    console.log("PASS", name);
+  } catch (e) {
+    // Every scenario runs, so one report shows each difference.
+    console.log("FAIL", name, String(e.message).split("\n")[0]);
+    failures.push(name);
+  }
 }
+const failures = [];
+
 
 // 429 on the first account: one switch notice naming bob, then bob's answer, all in the one turn.
 await scenario("429 then success on account 2", "alice", "fixture-switch-429", Object.assign((t) => {
@@ -183,3 +211,39 @@ await scenario("Codex every account at its usage limit", "codex", "fixture-codex
   assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["next"]);
   assert(t.rejected.events.some((e) => e[0] === "error"));
 }, { unnamedTurns: true }));
+
+// Refused while an approval card is open: the turn still moves to bob.
+await scenario("429 with an approval card open", "alice", "fixture-switch-approval", Object.assign((t) => {
+  assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["bob"]);
+  assert.equal(t.rejected.answer, "bob");
+}, { next: true, mode: "default" }));
+
+// Refused after a follow-up was steered in: the retry sends the latest message.
+await scenario("429 after a steered follow-up", "alice", "fixture-switch-steer", Object.assign((t) => {
+  assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["bob"]);
+}, { next: true, steer: "steer-followup" }));
+
+// Text streamed but no assistant message committed: the original prompt goes again, image and all.
+await scenario("429 after streamed text only", "alice", "fixture-switch-delta", Object.assign((t) => {
+  assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["bob"]);
+  assert.equal(t.rejected.answer, "partial bob-image");
+}, { next: true, image: true }));
+
+// One account refused with a 429 and then a 401 in one turn: the auth cooldown is the second step.
+await scenario("cooldown escalates per account", "single", "fixture-escalate", (t) => {
+  assert.equal(t.rejected.events.filter((e) => e[0] === "status_update").length, 1);
+  assert.deepEqual(t.after, [["alice", "cooldown", 10]]);
+});
+
+// Codex: a refusal answered by turn/start itself, and a follow-up steered into the refused turn.
+await scenario("Codex refusal returned by turn/start", "codex", "fixture-codex-switch-start", Object.assign((t) => {
+  assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["next"]);
+  assert.equal(t.rejected.answer, "next");
+}, { next: true, unnamedTurns: true }));
+await scenario("Codex steered follow-up replayed on account 2", "codex", "fixture-codex-switch-steer", Object.assign((t) => {
+  assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["next"]);
+  assert.equal(t.rejected.answer, "next-steered");
+}, { next: true, steer: "steer-followup" }));
+
+if (failures.length) { console.log("FAILED", JSON.stringify(failures)); process.exit(1); }
+console.log("ALL PASS");
