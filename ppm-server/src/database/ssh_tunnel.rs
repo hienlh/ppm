@@ -28,6 +28,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// The SSH handshake and login, for each hop: a bastion has a budget of its own.
@@ -836,26 +837,39 @@ pub(crate) fn open_count() -> usize {
 
 // ---- the MySQL bridge ---------------------------------------------------------------------------------------------
 
-/// A loopback TCP port that carries exactly one connection into the tunnel, for a driver that cannot be handed a stream.
-/// It is TCP on purpose: mysql_async trusts a unix socket (it skips TLS on one and sends the caching_sha2 password in clear),
-/// but this socket leads on to the database over the SSH server's own, unencrypted, last leg. As TCP the driver negotiates TLS
-/// when it is configured and otherwise sends the password RSA-encrypted, which is what mysql2 does over the stream it is handed.
-/// The listener is closed as soon as one connection has been accepted (or after 30 s), so the port serves nobody else: a local
-/// process that got there first only makes the driver's own connect fail, before it sends anything.
-pub(crate) async fn tcp_bridge(settings: &Settings, target: &Target) -> Result<u16, SshError> {
-    // The login first, so its failure is reported as the tunnel's, not as a driver that found nothing at the port.
+/// A unix socket in a private directory that carries exactly one connection into the tunnel, for a driver that cannot be
+/// handed a stream. The vendored mysql_async is told the socket is forwarded (`socket_forwarded`): it then treats it like TCP,
+/// negotiating TLS when configured and never sending the password as is over it, because the SSH server's own last leg to
+/// the database is plain TCP. Only the owner of this process can reach the socket (a 0700 directory, a 0600 socket) and the
+/// peer's uid is checked again on accept: a connection from anyone else is dropped and the wait goes on. The first accepted
+/// connection is the only one: the directory is removed at once and the listener closed (or after 30 s without a peer).
+pub(crate) async fn socket_bridge(settings: &Settings, target: &Target) -> Result<PathBuf, SshError> {
+    // The login first, so its failure is reported as the tunnel's, not as a driver that found nothing at the socket.
     let stream = open(settings, target).await?;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| SshError::new(Kind::Network, format!("Cannot make the tunnel's local port: {e}")))?;
-    let port = listener.local_addr().map_err(|e| SshError::new(Kind::Network, format!("Cannot make the tunnel's local port: {e}")))?.port();
+    let made = |e: io::Error| SshError::new(Kind::Network, format!("Cannot make the tunnel's socket: {e}"));
+    let dir = tempfile::Builder::new().prefix("ppm-ssh-").tempdir().map_err(made)?;
+    let owner = std::fs::metadata(dir.path()).map_err(made)?.uid();
+    let path = dir.path().join("db.sock");
+    let listener = tokio::net::UnixListener::bind(&path).map_err(made)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(made)?;
     tokio::spawn(async move {
         let mut stream = stream;
-        let accepted = tokio::time::timeout(Duration::from_secs(30), listener.accept()).await;
+        let accepted = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let (local, _) = listener.accept().await.ok()?;
+                if local.peer_cred().is_ok_and(|c| c.uid() == owner) {
+                    return Some(local);
+                }
+            }
+        })
+        .await;
         drop(listener);
-        if let Ok(Ok((mut local, _))) = accepted {
+        drop(dir);
+        if let Ok(Some(mut local)) = accepted {
             let _ = tokio::io::copy_bidirectional(&mut local, &mut stream).await;
         }
     });
-    Ok(port)
+    Ok(path)
 }
 
 /// Tests only: how long an unused session stays open.

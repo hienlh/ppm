@@ -441,11 +441,12 @@ async fn connect_my(t: &Target, address: &str, readonly: bool) -> Result<mysql_a
     let p = &t.parts;
     let mut b = mysql_async::OptsBuilder::default();
     if let Some(ssh) = &t.ssh {
-        // mysql_async cannot be handed a stream: it dials a loopback port that takes this one connection into the tunnel.
-        // The name a certificate is checked against stays the database's own (below), not 127.0.0.1.
+        // mysql_async cannot be handed a stream: it dials a private unix socket that takes this one connection into the tunnel,
+        // and is told the socket is forwarded, so it negotiates TLS and protects the password as it would over TCP. The host
+        // stays the database's own: it is the name a certificate is checked against, never the tunnel's.
         let target = t.ssh_target();
-        let port = ssh_tunnel::tcp_bridge(ssh, &target).await.map_err(ssh_error)?;
-        b = b.ip_or_hostname("127.0.0.1").tcp_port(port);
+        let socket = ssh_tunnel::socket_bridge(ssh, &target).await.map_err(ssh_error)?;
+        b = b.ip_or_hostname(target.host).tcp_port(target.port).socket(Some(socket.to_string_lossy().into_owned())).socket_forwarded(true);
     } else if p.socket.is_empty() {
         b = b.ip_or_hostname(if p.host.is_empty() { "localhost".to_string() } else { p.host.clone() }).tcp_port(p.port.unwrap_or(3306));
     } else {
@@ -467,11 +468,7 @@ async fn connect_my(t: &Target, address: &str, readonly: bool) -> Result<mysql_a
     if let Some(verify) = mode {
         // The same verifier as PostgreSQL's (the vendored mysql_async takes a ready rustls config).
         let config = tls::client_config(verify, &t.files).map_err(|m| tls_config_error(&t.engine, m))?;
-        let mut ssl = mysql_async::SslOpts::default().with_rustls_config(Some(Arc::new(config)));
-        if t.ssh.is_some() {
-            ssl = ssl.with_danger_tls_hostname_override(Some(t.ssh_target().host));
-        }
-        b = b.ssl_opts(Some(ssl));
+        b = b.ssl_opts(Some(mysql_async::SslOpts::default().with_rustls_config(Some(Arc::new(config)))));
     }
     let mut init = vec!["SET NAMES utf8mb4".to_string()];
     if readonly {

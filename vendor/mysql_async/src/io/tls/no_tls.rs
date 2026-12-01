@@ -18,6 +18,7 @@ impl Endpoint {
         &mut self,
         _domain: String,
         _tls_connector: &TlsConnector,
+        _forwarded: bool,
     ) -> Result<()> {
         unreachable!();
     }

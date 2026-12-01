@@ -589,8 +589,9 @@ impl Conn {
                 .unwrap_or_else(|| conn.opts().ip_or_hostname())
                 .into();
             let tls_connector = ssl_opts.build_tls_connector().await?;
+            let forwarded = conn.opts().socket_forwarded();
             conn.stream_mut()?
-                .make_secure(domain, &tls_connector)
+                .make_secure(domain, &tls_connector, forwarded)
                 .await?;
             Ok(())
         } else {
@@ -809,7 +810,8 @@ impl Conn {
                     let mut pass = crate::buffer_pool().get_with(pass.as_bytes());
                     pass.as_mut().push(0);
 
-                    if self.is_secure() || self.is_socket() {
+                    // PPM-PATCH: a forwarded socket is not private: only an encrypted stream receives the password as is.
+                    if self.is_secure() || (self.is_socket() && !self.inner.opts.socket_forwarded()) {
                         self.write_packet(pass).await?;
                     } else {
                         if self.inner.server_key.is_none() {

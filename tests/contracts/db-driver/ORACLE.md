@@ -155,8 +155,10 @@ verify-full / verify-ca / require, plain for disable / no mode, and the database
 (MySQL's password cache is flushed first, so authentication is the full one). Both sides verify against the database's host
 name as written in the connection, not the tunnel's `127.0.0.1`.
 
-Rust MySQL cannot be handed a stream, so it dials a loopback TCP port that carries exactly one connection into the tunnel
-(not a unix socket: mysql_async skips TLS on a socket and sends the caching_sha2 password in clear, and the last leg is plain).
-The TLS verification name is set with `with_danger_tls_hostname_override`. Mutation checks, each of which makes `paired`
-fail: the driver trusting the connection as private (`if true || …` in `continue_caching_sha2_password_auth`), and verifying
-against the loopback address instead of the database host.
+Rust MySQL cannot be handed a stream, so it dials a unix socket in a private 0700 directory (socket 0600, peer uid checked on
+accept, directory removed after the first accepted connection) that bridges into the tunnel. The vendored mysql_async is told
+the socket is forwarded (`OptsBuilder::socket_forwarded(true)`, PPM-PATCH): it then negotiates TLS over it and never sends the
+`caching_sha2` password as is, because the last leg is plain TCP. A real local socket (flag unset) behaves as before. The TLS
+verification name is the connection's own host. Mutation checks, each of which makes `paired` fail: the flag not set, and
+verifying against the loopback address instead of the database host. (A loopback TCP bridge was tried first and dropped: the
+first peer to connect would own the forwarded transport, and mysql_async may reconnect through the server's `@@socket` path.)

@@ -39,6 +39,7 @@ impl Endpoint {
         &mut self,
         domain: String,
         tls_connector: &TlsConnector,
+        _forwarded: bool,
     ) -> Result<()> {
         #[cfg(unix)]
         if self.is_socket() {

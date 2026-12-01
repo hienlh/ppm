@@ -692,6 +692,12 @@ pub(crate) struct MysqlOpts {
     /// Path to unix socket (or named pipe on Windows) (defaults to `None`).
     socket: Option<String>,
 
+    /// PPM-PATCH: the socket is the near end of a tunnel to a remote server, not a socket of the local machine
+    /// (defaults to `false`). A real local socket is trusted as private (no TLS, and `caching_sha2_password` sends the
+    /// password as is); a forwarded one is treated like TCP: TLS is negotiated when asked for and the password is
+    /// never sent unless the connection is encrypted or the server's RSA key encrypts it.
+    socket_forwarded: bool,
+
     /// If not `None`, then client will ask for compression if server supports it
     /// (defaults to `None`).
     ///
@@ -1099,6 +1105,11 @@ impl Opts {
         self.inner.mysql_opts.socket.as_deref()
     }
 
+    /// PPM-PATCH: see [`OptsBuilder::socket_forwarded`].
+    pub fn socket_forwarded(&self) -> bool {
+        self.inner.mysql_opts.socket_forwarded
+    }
+
     /// If not `None`, then client will ask for compression if server supports it
     /// (defaults to `None`).
     ///
@@ -1250,6 +1261,7 @@ impl Default for MysqlOpts {
             ssl_opts: None,
             prefer_socket: cfg!(not(target_os = "windows")),
             socket: None,
+            socket_forwarded: false,
             compression: None,
             max_allowed_packet: None,
             wait_timeout: None,
@@ -1532,6 +1544,12 @@ impl OptsBuilder {
     /// Defines socket path. See [`Opts::socket`].
     pub fn socket<T: Into<String>>(mut self, socket: Option<T>) -> Self {
         self.opts.socket = socket.map(Into::into);
+        self
+    }
+
+    /// PPM-PATCH: marks [`OptsBuilder::socket`] as the near end of a tunnel to a remote server. See [`Opts::socket_forwarded`].
+    pub fn socket_forwarded(mut self, forwarded: bool) -> Self {
+        self.opts.socket_forwarded = forwarded;
         self
     }
 

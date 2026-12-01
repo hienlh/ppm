@@ -124,6 +124,9 @@ pub(crate) enum Endpoint {
     Secure(tokio_rustls::client::TlsStream<tokio::net::TcpStream>),
     #[cfg(unix)]
     Socket(Socket),
+    /// PPM-PATCH: a forwarded socket after the TLS handshake.
+    #[cfg(all(unix, feature = "rustls-tls"))]
+    SecureSocket(tokio_rustls::client::TlsStream<Socket>),
 }
 
 /// This future will check that TcpStream is live.
@@ -182,12 +185,21 @@ impl Endpoint {
                 let _ = socket.write(&[]).await?;
                 Ok(())
             }
+            #[cfg(all(unix, feature = "rustls-tls"))]
+            Endpoint::SecureSocket(stream) => {
+                let _ = stream.write(&[]).await?;
+                Ok(())
+            }
             Endpoint::Plain(None) => unreachable!(),
         }
     }
 
     #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
     pub fn is_secure(&self) -> bool {
+        #[cfg(all(unix, feature = "rustls-tls"))]
+        if matches!(self, Endpoint::SecureSocket(_)) {
+            return true;
+        }
         matches!(self, Endpoint::Secure(_))
     }
 
@@ -206,6 +218,8 @@ impl Endpoint {
             }
             #[cfg(unix)]
             Endpoint::Socket(_) => (/* inapplicable */),
+            #[cfg(all(unix, feature = "rustls-tls"))]
+            Endpoint::SecureSocket(_) => (/* inapplicable */),
         }
         Ok(())
     }
@@ -252,6 +266,8 @@ impl AsyncRead for Endpoint {
             Self::Secure(stream) => Pin::new(stream).poll_read(cx, buf),
             #[cfg(unix)]
             Self::Socket(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(all(unix, feature = "rustls-tls"))]
+            Self::SecureSocket(stream) => Pin::new(stream).poll_read(cx, buf),
         })
     }
 }
@@ -273,6 +289,8 @@ impl AsyncWrite for Endpoint {
             Self::Secure(stream) => Pin::new(stream).poll_write(cx, buf),
             #[cfg(unix)]
             Self::Socket(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(all(unix, feature = "rustls-tls"))]
+            Self::SecureSocket(stream) => Pin::new(stream).poll_write(cx, buf),
         })
     }
 
@@ -291,6 +309,8 @@ impl AsyncWrite for Endpoint {
             Self::Secure(stream) => Pin::new(stream).poll_flush(cx),
             #[cfg(unix)]
             Self::Socket(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(all(unix, feature = "rustls-tls"))]
+            Self::SecureSocket(stream) => Pin::new(stream).poll_flush(cx),
         })
     }
 
@@ -309,6 +329,8 @@ impl AsyncWrite for Endpoint {
             Self::Secure(stream) => Pin::new(stream).poll_shutdown(cx),
             #[cfg(unix)]
             Self::Socket(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(all(unix, feature = "rustls-tls"))]
+            Self::SecureSocket(stream) => Pin::new(stream).poll_shutdown(cx),
         })
     }
 }
@@ -390,10 +412,11 @@ impl Stream {
         &mut self,
         domain: String,
         tls_connector: &TlsConnector,
+        forwarded: bool,
     ) -> crate::error::Result<()> {
         let codec = self.codec.take().unwrap();
         let FramedParts { mut io, codec, .. } = codec.into_parts();
-        io.make_secure(domain, tls_connector).await?;
+        io.make_secure(domain, tls_connector, forwarded).await?;
         let codec = Framed::new(io, codec);
         self.codec = Some(Box::new(codec));
         Ok(())

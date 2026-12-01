@@ -76,11 +76,25 @@ impl Endpoint {
         &mut self,
         domain: String,
         tls_connector: &TlsConnector,
+        forwarded: bool,
     ) -> Result<()> {
+        // PPM-PATCH: a socket of the local machine is not secured; the near end of a tunnel is, like TCP.
         #[cfg(unix)]
-        if self.is_socket() {
+        if self.is_socket() && !forwarded {
             // won't secure socket connection
             return Ok(());
+        }
+        #[cfg(unix)]
+        if forwarded {
+            if let Endpoint::Socket(_) = self {
+                let server_name = ServerName::try_from(domain.as_str())
+                    .map_err(TlsError::InvalidDnsName)?
+                    .to_owned();
+                let Endpoint::Socket(socket) = std::mem::replace(self, Endpoint::Plain(None)) else { unreachable!() };
+                let connection = tls_connector.connect(server_name, socket).await?;
+                *self = Endpoint::SecureSocket(connection);
+                return Ok(());
+            }
         }
 
         *self = match self {
@@ -97,6 +111,8 @@ impl Endpoint {
             Endpoint::Secure(_) => unreachable!(),
             #[cfg(unix)]
             Endpoint::Socket(_) => unreachable!(),
+            #[cfg(unix)]
+            Endpoint::SecureSocket(_) => unreachable!(),
         };
 
         Ok(())

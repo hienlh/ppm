@@ -6,7 +6,13 @@
 trusted by equality, chain-only mode, Node-style error texts), so `SslOpts` gains `with_rustls_config(Some(config))` and
 `build_tls_connector` returns a connector over that config unchanged when it is set.
 
-Every changed line is marked `PPM-PATCH` (`src/opts/mod.rs`, `src/io/tls/rustls_io.rs`). In `Cargo.toml` only the `[[test]]`
+A second change: `OptsBuilder::socket_forwarded(true)` says the unix socket is the near end of a tunnel to a remote server
+(PPM's SSH tunnel), not a socket of the local machine. Upstream trusts any socket as private: it skips TLS on it and sends the
+`caching_sha2_password` password as is. With the flag, TLS is negotiated over the socket (`Endpoint::SecureSocket`, rustls
+only) and the password is sent as is only on an encrypted stream; otherwise the server's RSA key encrypts it, as on TCP. With the
+flag unset nothing changes.
+
+Every changed line is marked `PPM-PATCH` (`src/opts/mod.rs`, `src/io/mod.rs`, `src/io/tls/*.rs`, `src/conn/mod.rs`). In `Cargo.toml` only the `[[test]]`
 entries (files not vendored) are removed. Tests and READMEs are left out.
 
 ## Provenance and license
