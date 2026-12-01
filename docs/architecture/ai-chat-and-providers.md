@@ -1599,6 +1599,35 @@ systemd-run --user --slice=app.slice --unit=deploy-guard -- ./wait-then-restart.
 `ppm.log` names every stop, and at 0 every stop a limit would have made (`[chat-procs]`). Code and gotchas: `src/services/chat-session-processes/`
 and its `CLAUDE.md`.
 
+## Releasing quiet chats and waiting for memory
+
+A chat's Claude CLI is about 700 MB, and about 1.2 GB with the user's stdio MCP servers under it.
+The memory guard (`src/services/memory-guard/`) runs on every reading of the server's memory
+watchdog, every minute and every 15 s once free commit is under the warn threshold. It releases
+a chat's CLI (with its MCP servers) only between turns: no card on screen, nothing arriving or queued,
+no background work, and not woken a moment ago. It releases in three cases:
+
+- **Idle**: quiet for `ai.idle_cli_release_minutes` (`DEFAULT_IDLE_CLI_RELEASE_MINUTES`), tab open
+  or not.
+- **Memory**: under the warn threshold (`ai.memory_warn_free_gb`, 15 GB), the chats quiet for
+  5 minutes or more, oldest first, at most 3 a reading. Under the block threshold (10 GB), the bar
+  drops to 2 minutes. Releasing only under the block threshold used to make 10 GB the level free
+  memory settled at for hours.
+- **Waiting for memory**: a chat that called `memory_wait` and ended its turn is released on the
+  next reading, whatever the pressure.
+
+`memory_wait { free_gb, hours?, note? }` (on `ppm-sessions`, a Settings → Tools switch, on by default)
+is how a chat waits for free memory without holding its process. The wait is recorded in
+`<ppm dir>/memory-waits.json` (`memory-waits.<profile>.json` for a profile database), so it
+survives a restart. When at least `free_gb` is free, the guard wakes the oldest waiting chat. It
+wakes one chat per 3 minutes, because the first one usually starts a heavy job that takes the
+memory. A wait that passes its deadline (6 h unless asked, 24 h at most) is woken too, saying so.
+The wake message goes in as `ppm_ui`: it uses the chat's own mode, answers no card, and waits
+behind a running turn. A background watcher, a sleep loop or Monitor would count as background
+work and keep the CLI for the whole wait. That is why the tool's description, the heavy-command
+gate's refusal and the manager chat's rules (`MANAGER_MEMORY_WAIT_RULE`) all point at
+`memory_wait` instead.
+
 ## AI database tools
 
 The AI works on the databases the user saved in PPM without ever holding their credentials.

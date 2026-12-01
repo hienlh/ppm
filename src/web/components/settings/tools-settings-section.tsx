@@ -18,6 +18,7 @@ import { VAULT_TOOLS } from "../../../shared/vault";
 import { PPM_TASK_TOOLS } from "../../../shared/ppm-task-tools";
 import { CARD_TOOLS } from "../../../shared/card-withdraw";
 import { CHAT_MODE_TOOLS } from "../../../shared/chat-mode-tool";
+import { MEMORY_WAIT_TOOLS } from "../../../shared/memory-wait-tool";
 import { SectionHeader, SwitchRow } from "./settings-rows";
 import { SessionCollabSettingsControls } from "./session-collab-settings-controls";
 
@@ -164,6 +165,10 @@ const TOOL_COPY: Record<PpmTool, { label: string; note: string }> = {
     label: "Withdraw stale cards",
     note: "A manager chat takes back its cards a newer card replaced or you handled elsewhere (the Assistant too, when you ask it), saying why. Restore brings one back.",
   },
+  memory_wait: {
+    label: "Wait for memory",
+    note: "A chat that needs more free memory for a heavy job ends its turn and is woken once that much is free. PPM frees the chat's Claude process while it waits.",
+  },
   session_set_mode: {
     label: "Change a chat's mode",
     note: "The PPM Assistant (any project) and a manager chat (its own project) switch one chat's permission mode. Stricter happens at once; more rights wait for your card, in PPM or on Telegram.",
@@ -212,6 +217,11 @@ const GROUPS: Array<{ title: string; intro: string; tools: readonly PpmTool[] }>
     title: "Chat modes",
     intro: "Ordinary chats never get this tool. Giving a chat more rights always waits for you; no AI can allow it.",
     tools: CHAT_MODE_TOOLS,
+  },
+  {
+    title: "Memory",
+    intro: "How a chat waits for free memory on this machine. It only ever wakes the chat that asked.",
+    tools: MEMORY_WAIT_TOOLS,
   },
 ];
 

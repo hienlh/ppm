@@ -35,6 +35,8 @@ import { callPpmTaskTool, livePpmTaskToolsEnv, type PpmTaskToolsEnv } from "../p
 import { ppmTaskToolOffReason } from "../ppm-tasks/tools/ppm-task-tool-caller.ts";
 import { SESSION_SET_MODE_TOOL } from "../../shared/chat-mode-tool.ts";
 import { sessionSetModeTool, type SetModeDeps } from "./collab-set-mode.ts";
+import { liveMemoryWaitDeps, memoryWaitTool, type MemoryWaitDeps } from "./collab-memory-wait.ts";
+import { MEMORY_WAIT_TOOL } from "../../shared/memory-wait-tool.ts";
 
 /**
  * `/api/sessions-mcp` — serves `create_session`, `send_to_session` and `session_status`, and the
@@ -66,6 +68,8 @@ export function createSessionCollabMcpHandler(deps: {
   taskOff?: (tool: string, sessionId: string) => string | null;
   /** What `session_set_mode` reads and changes modes through (the live chat socket by default). */
   setMode?: () => Promise<SetModeDeps>;
+  /** What `memory_wait` records waits and reads memory through (the live memory guard by default). */
+  memoryWait?: () => Promise<MemoryWaitDeps>;
 }) {
   const limiter = deps.limiter ?? createCollabLimiter();
   const report = deps.report ?? reportToAssistantCall;
@@ -146,6 +150,11 @@ export function createSessionCollabMcpHandler(deps: {
         } finally {
           slot.release();
         }
+      }
+      // The caller's own wait for memory: nothing is delivered to anyone, so no send policy applies.
+      if (name === MEMORY_WAIT_TOOL) {
+        const memoryDeps = deps.memoryWait ? await deps.memoryWait() : await liveMemoryWaitDeps();
+        return memoryWaitTool(memoryDeps, caller.value, isObj(rawArgs) ? rawArgs : {});
       }
       // Decided before anything is asked or delivered: an unattended Assistant turn is refused here.
       const policy = collabToolPolicy(caller.value, name);

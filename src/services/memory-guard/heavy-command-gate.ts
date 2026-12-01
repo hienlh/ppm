@@ -196,8 +196,10 @@ export function decideHeavyGate(f: {
     return {
       action: "deny",
       reason: `PPM held this command: the machine has only ${gb(f.freeMB)} GB of memory free (under ${f.blockGB} GB), and heavy jobs `
-        + "(tests, type checks, builds, e2e) are not started until memory comes back. Wait a few minutes and try again, "
-        + "or run less at once (for jest: --maxWorkers=1, and no --max-old-space-size above 4096).",
+        + "(tests, type checks, builds, e2e) are not started until memory comes back. Do not wait for it with a loop, a "
+        + "sleep or a background watcher: that keeps this chat's process, about 1.2 GB. Call memory_wait with the free GB "
+        + "this job needs and end your turn, and PPM wakes you once it is free (without that tool, end your turn and say "
+        + "what is waiting). Or run less at once (for jest: --maxWorkers=1, and no --max-old-space-size above 4096).",
     };
   }
   if (f.running.length === 0 && !f.leased) return { action: "allow" };

@@ -3,7 +3,8 @@
  * `read_session_turns`), `report_to_assistant` and the `session_schedule_*` tools, read from the
  * call's arguments and from what they answer (`session-history-tools.ts`, `turn-render.ts`,
  * `manager-report-env.ts`, `collab-schedules.ts`, `collab-schedule-proposals.ts`), the Assistant's
- * `ui_open_file_browser`, and `session_set_mode` (`collab-set-mode.ts`).
+ * `ui_open_file_browser`, `session_set_mode` (`collab-set-mode.ts`) and `memory_wait`
+ * (`collab-memory-wait.ts`).
  */
 import {
   isObj, joinParts, jsonAnswer, labelFor, oneLine, plural, posInt, str, type PpmToolContext, type PpmToolSummary,
@@ -221,6 +222,27 @@ function setMode(ctx: PpmToolContext): PpmToolSummary {
   };
 }
 
+/** A number of GB as the card shows it: `12 GB`, `10.4 GB`. */
+const gbText = (v: unknown): string | undefined =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? `${Math.round(v * 10) / 10} GB` : undefined;
+
+/**
+ * `memory_wait`: how much free memory the chat waits for and how much there is now, from the
+ * answer; the amount asked while it runs or when it was refused.
+ */
+function memoryWait(ctx: PpmToolContext): PpmToolSummary {
+  const answer = ctx.ok ? jsonAnswer(ctx.text) : null;
+  const asked = gbText(ctx.args.free_gb);
+  const now = gbText(answer?.free_now_gb);
+  switch (str(answer?.status)) {
+    case "waiting": return { label: "Waiting for memory", detail: joinParts(asked && `wake at ${asked} free`, now && `${now} now`) };
+    case "free_now": return { label: "Memory already free", detail: joinParts(now && `${now} free`, asked && `asked ${asked}`) };
+    case "cancelled": return { label: "Memory wait cancelled" };
+    case "not_waiting": return { label: "No memory wait to cancel" };
+    default: return { label: labelFor(ctx, "Wait for memory", "Waited for memory"), detail: asked && ctx.args.free_gb !== 0 ? `${asked} free` : undefined };
+  }
+}
+
 export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
   switch (ctx.tool) {
     case "ui_open_file_browser": return openFileBrowser(ctx);
@@ -230,6 +252,7 @@ export function sessionToolSummary(ctx: PpmToolContext): PpmToolSummary | null {
     case "report_to_assistant": return report(ctx);
     case "report_withdraw": return withdraw(ctx);
     case "session_set_mode": return setMode(ctx);
+    case "memory_wait": return memoryWait(ctx);
     default: return ctx.tool.startsWith("session_schedule_") ? schedule(ctx) : null;
   }
 }
