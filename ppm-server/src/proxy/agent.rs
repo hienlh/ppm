@@ -1058,6 +1058,7 @@ async fn start_codex_rpc(
         None,
         None,
         None,
+        None,
     )
     .await
     .map_err(|e| e.to_string())?;
