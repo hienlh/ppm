@@ -2,13 +2,14 @@ import {startBashScriptApi} from "./fixtures/bash-script-anthropic-api";
 import { startFakeAnthropicApi } from "./fixtures/fake-anthropic-api";
 const api = startFakeAnthropicApi({firstToken:"fixture-only-key",slowChunkDelayMs:["p5-chat","p8-schedules","basic-sessions","basic-chat"].includes(process.env.PPM_CONTRACT??"")?450:undefined});
 const contract = process.env.PPM_CONTRACT ?? "";
-const target = ["p10-vault","p9-design-mcp","p9-db-mcp","p8-spec-mcp","p8-settings-mcp","p7-http","p5-approval","p5-mcp","p5-stop"].includes(contract) || contract.startsWith("p8-assistant-tools-") ? startBashScriptApi() : api;
+const target = ["p10-vault","p9-design-mcp","p9-db-mcp","p8-spec-mcp","p8-settings-mcp","p7-http","p5-approval","p5-mcp","p5-stop","p8-tab-tools"].includes(contract) || contract.startsWith("p8-assistant-tools-") ? startBashScriptApi() : api;
 await Bun.write("/scratch/fixture-url", target.url);
 // Expose only a boolean about the synthetic marker, never the staged prompt.
 Bun.serve({hostname:"127.0.0.1", port:8295, fetch:() => Response.json({
   decisionTurns:api.prompts.filter(p=>p.includes('Decision on new-project/1 "Choose": B — blue')).length,
   // The text of each "tell the manager now" wake the synthetic API received, from its header to the end of the message.
   wakes:api.prompts.filter(p=>p.includes("PPM Tasks — You asked PPM to tell you now")).map(p=>p.slice(p.indexOf("PPM Tasks — You asked PPM to tell you now"))),
+  rulesChecks:api.prompts.filter(p=>p.includes("Approved rules (JSON string):")).length,
   redacted:api.prompts.some(p=>p.includes("api_key=[REDACTED]")),
   leaked:api.prompts.some(p=>p.includes("fixture-secret-marker"))
 })});

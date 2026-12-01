@@ -13,12 +13,21 @@ use std::{
 #[derive(Clone, Default)]
 pub(crate) struct Tokens(Arc<Mutex<HashMap<String, (String, String)>>>);
 
+pub(crate) fn any_spec_enabled(ai: &Value) -> bool {
+    let defs: Vec<Value> = serde_json::from_str(include_str!("mcp-tools.json")).unwrap();
+    defs.iter()
+        .filter_map(|d| d["name"].as_str())
+        .any(|name| ai["ppm_tools"][name] != false)
+}
+
 pub(crate) struct Access {
     tokens: Tokens,
     token: String,
     url: String,
+    specs_on: bool,
     sessions_token: String,
     sessions_url: String,
+    sessions_on: bool,
     sessions_store: Tokens,
     session: String,
     approvals:crate::collab::approvals::Approvals,
@@ -28,36 +37,87 @@ pub(crate) struct Access {
 }
 impl Access {
     pub(crate) fn new(s: &Server, project: &str, session: &str, sessions_on:bool) -> io::Result<Self> {
+        Self::new_scoped(s, project, session, true, sessions_on)
+    }
+    pub(crate) fn new_scoped(s: &Server, project: &str, session: &str, specs_on: bool, sessions_on: bool) -> io::Result<Self> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
         let url = format!("http://127.0.0.1:{port}/api/specs-mcp");
         let sessions_token = uuid::Uuid::new_v4().simple().to_string();
         let sessions_url = format!("http://127.0.0.1:{port}/api/sessions-mcp");
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
-        let mut config=json!({"mcpServers":{"ppm-specs":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}});
+        let mut servers = serde_json::Map::new();
+        if specs_on {
+            servers.insert("ppm-specs".into(), json!({"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}));
+        }
         if sessions_on {
-            config["mcpServers"]["ppm-sessions"]=json!({"type":"http","url":sessions_url,"headers":{"Authorization":format!("Bearer {sessions_token}")}});
+            servers.insert("ppm-sessions".into(), json!({"type":"http","url":sessions_url,"headers":{"Authorization":format!("Bearer {sessions_token}")}}));
         }
+        let config = json!({"mcpServers": servers});
         serde_json::to_writer(&mut file,&config)?;
-        let mut store = s.spec_tokens.0.lock().unwrap();
-        if store.len() >= 256 {
-            return Err(io::Error::other("Too many active spec MCP sessions"));
+        if specs_on {
+            let mut store = s.spec_tokens.0.lock().unwrap();
+            if store.len() >= 256 {
+                return Err(io::Error::other("Too many active spec MCP sessions"));
+            }
+            store.insert(token.clone(), (project.into(), session.into()));
         }
-        store.insert(token.clone(), (project.into(), session.into()));
-        if sessions_on {s.sessions_tokens.0.lock().unwrap().insert(sessions_token.clone(), (project.into(), session.into()));}
+        if sessions_on {
+            s.sessions_tokens.0.lock().unwrap().insert(sessions_token.clone(), (project.into(), session.into()));
+        }
         Ok(Self {
             session:session.into(),approvals:s.collab_approvals.clone(),waits:s.collab_waits.clone(),
             vault_broker:s.vault.broker.clone(),
-            sessions_token, sessions_url, sessions_store:s.sessions_tokens.clone(),
+            sessions_token, sessions_url, sessions_on, sessions_store:s.sessions_tokens.clone(),
             tokens: s.spec_tokens.clone(),
             token,
             url,
+            specs_on,
             file,
         })
+    }
+    pub(crate) fn acp_descriptors(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        if self.sessions_on {
+            out.push(json!({
+                "type": "http",
+                "name": "ppm-sessions",
+                "url": self.sessions_url,
+                "headers": [{"name": "Authorization", "value": format!("Bearer {}", self.sessions_token)}],
+            }));
+        }
+        if self.specs_on {
+            out.push(json!({
+                "type": "http",
+                "name": "ppm-specs",
+                "url": self.url,
+                "headers": [{"name": "Authorization", "value": format!("Bearer {}", self.token)}],
+            }));
+        }
+        out
+    }
+    pub(crate) fn rekey_session(&mut self, new_session: &str) {
+        self.session = new_session.to_owned();
+        if self.specs_on {
+            if let Some(entry) = self.tokens.0.lock().unwrap().get_mut(&self.token) {
+                entry.1 = new_session.to_owned();
+            }
+        }
+        if self.sessions_on {
+            if let Some(entry) = self.sessions_store.0.lock().unwrap().get_mut(&self.sessions_token) {
+                entry.1 = new_session.to_owned();
+            }
+        }
     }
     pub(crate) fn configure_child(&self, cmd: &mut tokio::process::Command) {
         cmd.env("PPM_SESSIONS_MCP_TOKEN", &self.sessions_token);
         cmd.env("PPM_SPECS_MCP_TOKEN", &self.token);
+    }
+    pub(crate) fn configure_cursor_child(&self, cmd: &mut tokio::process::Command) {
+        if self.specs_on {
+            cmd.env("PPM_SPEC_URL", &self.url);
+            cmd.env("PPM_SPEC_TOKEN", &self.token);
+        }
     }
     pub(crate) fn thread_config(&self) -> Value {
         let tools: Vec<Value> = serde_json::from_str(include_str!("mcp-tools.json")).unwrap();

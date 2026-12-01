@@ -1,5 +1,6 @@
 mod mcp_http;
 mod loopback;
+mod network;
 mod group_chat;
 mod notifications;
 mod schedules;
@@ -13,6 +14,8 @@ mod codex;
 mod chat;
 mod claude;
 mod accounts;
+mod antigravity;
+mod cursor;
 mod specs;
 mod org;
 mod assistant;
@@ -23,6 +26,8 @@ mod bootstrap;
 mod terminal;
 mod api;
 mod basic;
+mod logs;
+mod ops;
 mod session_trace;
 mod files;
 mod metrics;
@@ -38,6 +43,7 @@ mod design_crud;
 mod design_edit;
 mod design_share;
 mod design_mcp;
+mod tab_tools;
 mod design_shots;
 mod design_preview;
 mod database;
@@ -51,6 +57,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    network:network::NetworkState,
     schedules:schedules::Scheduler,
     group_runs:group_chat::engine::Runs,
     memory_install:memory::install::Installer,
@@ -69,14 +76,17 @@ pub struct Server {
     collab_slots:collab::Slots,
     collab_calls:collab::Calls,
     sessions_tokens:specs::mcp::Tokens,
+    tab_tokens:tab_tools::Tokens,
     assistant_tokens:assistant::mcp::Tokens,
     assistant_approvals:assistant::approval_broker::Broker,
     full_mode:assistant::full_mode::FullMode,
     assistant_saves:assistant::save_listeners::SaveBus,
+    rules_guard:org::RulesGuard,
     design_checks:design_mcp::Checks,
     db_approvals:database::mcp::Broker,
     account_oauth:accounts::oauth::Pending,
     account_codex:accounts::codex_accounts::StateStore,
+    account_retries:accounts::retry::RetryCounts,
     db_tokens:database::mcp::Tokens,
     spec_tokens:specs::mcp::Tokens,
     spec_runs:specs::testing::Runs,
@@ -111,6 +121,9 @@ pub struct Server {
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
+    pub(crate) minimal_mode: bool,
+    pub(crate) instance_id: String,
+    pub(crate) port: u16,
 }
 fn main() -> storage::Result<()> {
     if std::env::args().nth(1).as_deref()==Some("__memory_status__") {
@@ -162,8 +175,10 @@ async fn run() -> storage::Result<()> {
         if let Err(e)=refreshed.refresh(){eprintln!("Credential metadata refresh failed: {e}");}
     })?;
     use std::os::unix::fs::MetadataExt;
+    let minimal_mode = std::env::args().any(|a| a == "--minimal");
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
+        network:network::NetworkState::with_port(port),
         schedules:Default::default(),
         group_runs:Default::default(),
         memory_install:Default::default(),
@@ -182,14 +197,17 @@ async fn run() -> storage::Result<()> {
         collab_slots:Default::default(),
         collab_calls:Default::default(),
         sessions_tokens:Default::default(),
+        tab_tokens:Default::default(),
         assistant_tokens:Default::default(),
         assistant_approvals:Default::default(),
         full_mode:Default::default(),
         assistant_saves:Default::default(),
+        rules_guard:Default::default(),
         design_checks:Default::default(),
         db_approvals:Default::default(),
         account_oauth:Default::default(),
         account_codex:Default::default(),
+        account_retries:Default::default(),
         db_tokens:Default::default(),
         spec_tokens:Default::default(),
         spec_runs:Default::default(),
@@ -224,13 +242,20 @@ async fn run() -> storage::Result<()> {
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
+        minimal_mode,
+        instance_id: instance.clone(),
+        port,
     });
     let state=(*root).clone();
     state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
     let protected = Router::new()
+        .merge(network::routes())
         .merge(bootstrap::routes())
         .merge(basic::routes())
+        .merge(ops::debug_crash::routes())
+        .merge(ops::upgrade::routes())
         .merge(session_trace::routes())
+        .merge(logs::routes())
         .merge(database::routes())
         .merge(design_comments::owner::routes())
         .merge(design_crud::routes())
@@ -255,6 +280,7 @@ async fn run() -> storage::Result<()> {
         .merge(extensions::catalog::routes())
         .route("/api/extensions/contributions", get(extensions::http_contributions))
         .merge(accounts::routes())
+        .merge(antigravity::routes())
         .merge(specs::routes())
         .merge(org::routes())
         .merge(assistant::routes())
@@ -310,7 +336,7 @@ async fn run() -> storage::Result<()> {
         .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
         .route("/api/design-mcp",axum::routing::any(design_mcp::handle))
         .route("/api/db-tools-mcp",axum::routing::any(database::mcp::handle))
-        .route("/api/tab-tools-mcp",axum::routing::any(basic::tab_tools::handle))
+        .route("/api/tab-tools-mcp",axum::routing::any(tab_tools::handle))
         .route("/api/mcp-auth/callback",get(basic::mcp_auth::callback))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .merge(design_share::routes())
@@ -320,7 +346,11 @@ async fn run() -> storage::Result<()> {
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/loopback/callback",axum::routing::post(loopback::callback))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
-        .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))
+        .merge(ops::cli_hello::routes())
+        .route("/api/info",get(|axum::extract::State(s): axum::extract::State<Server>|async move{
+            let active = s.network.tunnel_service.get_tunnel_url(&s.home).is_some();
+            api::ok(json!({"version":"0.26.48","minimal_mode":s.minimal_mode,"device_name":null,"tunnel_active":active}))
+        }))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
         .route("/ws/project/{project}/group/{id}",get(group_chat::socket::upgrade))
@@ -332,6 +362,11 @@ async fn run() -> storage::Result<()> {
     // Outside the router, so a preflight is answered even where a route exists but not for that method (axum adds `Allow` to those).
     // The design share pages (`/s`) are mounted ahead of the reference's CORS layer, so this layer leaves them alone.
     let app=axum::Router::new().fallback_service(app).layer(axum::middleware::from_fn(basic::cors::headers));
+    let app=if minimal_mode {
+        app.layer(axum::middleware::from_fn(minimal_mode_guard))
+    } else {
+        app
+    };
     let listener = tokio::net::TcpListener::bind(address).await?;
     assistant::chat_control::install((*root).clone());
     let devices=root.devices.clone();
@@ -339,6 +374,13 @@ async fn run() -> storage::Result<()> {
     assistant::device_broker::assistant_ui_broker().set_delivery(
         Some(std::sync::Arc::new(move |id,frame|devices.deliver(id,frame,true))),
         Some(std::sync::Arc::new(move |id|chats.assistant_canonical(id))),
+    );
+    // A tab tool only opens a tab: the sender's device when it is there, else every device showing the chat.
+    let devices=root.devices.clone();
+    let chats=root.chats.clone();
+    assistant::device_broker::tab_open_broker().set_delivery(
+        Some(std::sync::Arc::new(move |id,frame|devices.deliver(id,frame,false))),
+        Some(std::sync::Arc::new(move |id|chats.canonical_of(id))),
     );
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
@@ -353,7 +395,12 @@ async fn run() -> storage::Result<()> {
             root_jira.jira.watchers.start_all(root_jira.clone()).await;
         });
     }
-    axum::serve(listener, app).await?;
+    tokio::spawn(network::tunnel_spawn::run_ghost_cleanup(
+        root.network.active_tunnels.clone(),
+        (*root.home).clone(),
+        root.network.frame_ancestors.clone(),
+    ));
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
 
@@ -363,4 +410,39 @@ pub(crate) async fn app_shell(uri:axum::http::Uri,headers:axum::http::HeaderMap)
         return (axum::http::StatusCode::NOT_FOUND,"Not found").into_response();
     }
     match tokio::fs::read_to_string("dist/web/index.html").await{Ok(body)=>axum::response::Html(body).into_response(),Err(_)=>axum::http::StatusCode::NOT_FOUND.into_response()}
+}
+
+fn is_minimal_path_disabled(path: &str) -> bool {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static WS_ALLOWED_FIXED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/ws/(health|global)/?$").unwrap());
+    static WS_ALLOWED_CHAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/ws/project/[^/]+/chat(?:/|$)").unwrap());
+    static ROOT_BLOCKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/(proxy|s)(/|$)").unwrap());
+    static API_BLOCKED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^/api/(db|db-tools-mcp|tab-tools-mcp|sessions-mcp|design-mcp|design-preview|design-shares|system|extensions|schedules|jira|ppmbot|group-chat|remote-desktop|android|lsp|preview|html-preview|share-host|tunnels|logs)(/|$)").unwrap()
+    });
+    static SETTINGS_BLOCKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/api/settings/(design|clawbot)(/|$)").unwrap());
+    static PROJECT_BLOCKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/api/project/[^/]+/(git|lsp|designs)(/|$)").unwrap());
+
+    if path.starts_with("/ws/") {
+        return !WS_ALLOWED_FIXED.is_match(path) && !WS_ALLOWED_CHAT.is_match(path);
+    }
+    ROOT_BLOCKED.is_match(path)
+        || API_BLOCKED.is_match(path)
+        || SETTINGS_BLOCKED.is_match(path)
+        || PROJECT_BLOCKED.is_match(path)
+}
+
+async fn minimal_mode_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if is_minimal_path_disabled(req.uri().path()) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "Unavailable in minimal mode. Restart PPM without --minimal to enable this feature."})),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }

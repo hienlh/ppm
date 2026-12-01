@@ -11,19 +11,24 @@ for(const [port,home,file,sql] of [
   const db=new Database(home+"/"+file,{readonly:true});
   const {token}=db.query(sql).get(); db.close();
   const path="/scratch/org-"+port;
+  const managedPath="/scratch/org-managed-"+port;
   mkdirSync(path);
+  mkdirSync(managedPath);
   const steps=[];
   const ids=new Map();
   function norm(v){if(typeof v==="string" && /^[0-9a-f-]{36}$/.test(v)){if(!ids.has(v))ids.set(v,"id"+ids.size);return ids.get(v);}return v;}
-  const api=async (method,route,body)=>{
-    const response=await fetch("http://127.0.0.1:"+port+"/api/"+route,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
+  const api=async (method,route,body,extraHeaders={})=>{
+    const response=await fetch("http://127.0.0.1:"+port+"/api/"+route,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json",...extraHeaders},body:body===undefined?undefined:JSON.stringify(body)});
     const result=await response.json();
     assert.ok(response.status<500,JSON.stringify({port,method,route,result}));
-    const normalized=JSON.parse(JSON.stringify(result,(k,v)=>["at","createdAt","updatedAt","archivedAt"].includes(k) && v!==null ? "<"+k+">" : k==="childCounts"?Object.fromEntries(Object.entries(v).map(([id,n])=>[norm(id),n])):v===path?"<project>":norm(v)));
+    const normalized=JSON.parse(JSON.stringify(result,(k,v)=>["at","createdAt","updatedAt","archivedAt"].includes(k) && v!==null ? "<"+k+">" : k==="childCounts"?Object.fromEntries(Object.entries(v).map(([id,n])=>[norm(id),n])):v===path?"<project>":v===managedPath?"<managed-project>":norm(v)));
     steps.push([method,route.replace(/[0-9a-f-]{36}/g,"<id>"),response.status,normalized]);
     return [response.status,result.data];
   };
   assert.equal((await api("POST","projects",{name:"org-fixture",path}))[0],201);
+  assert.equal((await api("POST","projects",{name:"org-managed",path:managedPath}))[0],201);
+  const preMgr=(await api("POST","project/org-managed/chat/sessions",{title:"Pre-org manager",providerId:"claude"}))[1].id;
+  assert.equal((await api("PUT","assistant/managers/org-managed",{sessionId:preMgr}))[0],200);
   steps.length=0;
   const base={project:"org-fixture",name:" R&D  Team "};
   assert.equal((await api("GET","org"))[1].enabled,false);
@@ -32,6 +37,22 @@ for(const [port,home,file,sql] of [
   const history="org/rules/history";
   assert.equal((await api("GET",history+"?kind=global&id=*"))[0],409);
   await api("PUT","org/settings",{enabled:true});
+  // Turning org off and back on must not repeat the rules_apply_to_team announcement card.
+  await api("PUT","org/settings",{enabled:false});
+  await api("PUT","org/settings",{enabled:true});
+  {
+    const cardsDb=new Database(home+"/"+file,{readonly:true});
+    const teamNotes=cardsDb.query("SELECT title,body,payload_json FROM assistant_cards WHERE kind='rules_note' AND project_key=? ORDER BY created_at,rowid").all(managedPath)
+      .map(({title,body,payload_json})=>({title,body,payload:JSON.parse(payload_json)}));
+    cardsDb.close();
+    assert.equal(teamNotes.length,1,JSON.stringify({port,teamNotes}));
+    assert.ok(teamNotes[0].title.startsWith("Project rules of org-managed ("),teamNotes[0].title);
+    assert.ok(teamNotes[0].title.includes("now apply to 1 agent and 0 child chats"),teamNotes[0].title);
+    assert.deepEqual(teamNotes[0].payload.openRules,{project:"org-managed"});
+    steps.push(["turn-on rules_apply_to_team",teamNotes]);
+  }
+  // Remove org-managed manager so later org? checks stay scoped cleanly to org-fixture.
+  assert.equal((await api("DELETE","assistant/managers/org-managed"))[0],200);
   for (const query of ["","?kind=global","?kind=global&id=no","?kind=self&id=missing","?kind=dept&id=missing","?kind=reports&id=missing"]) await api("GET",history+query);
   const scratch=new Database(home+"/"+file);
   function seedCard(db,hash){
@@ -121,9 +142,7 @@ for(const [port,home,file,sql] of [
   await api("DELETE","org/departments/"+dep.id);
   assert.equal((await api("GET","org"))[1].projects[0].members[0].departmentId,null);
   await api("DELETE",member(child));
-  const managed=new Database(home+"/"+file);
-  managed.query("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?,?,?,'claude','user',10)").run(path,path,lead);
-  managed.close();
+  assert.equal((await api("PUT","assistant/managers/org-fixture",{sessionId:lead}))[0],200);
   const [managedStatus,managedResult]=await api("PUT","org/rules/layer",{kind:"project",id:path,text:"Review the release."});
   assert.equal(managedStatus,200,JSON.stringify({port,last:steps.at(-1)}));
   const managedLayer=managedResult.layer;
@@ -139,12 +158,47 @@ for(const [port,home,file,sql] of [
     assert.equal((await api("POST",decision,{...scope,action,hash}))[0],200);
     checkCard(hash,note);
   }
+  // Base-bound proposal hash (b:<sha256>): stale base refuses approve with 409, fresh base approves with same-origin (no foreign card), and user edit withdraws open card.
+  {
+    const sameOrigin={"sec-fetch-site":"same-origin"};
+    const bHash=(b,p)=>"b:"+new Bun.CryptoHasher("sha256").update(`global/*\0${b}\0${p}`).digest("hex");
+    const staleHash=bHash("Outdated base","Fresh text");
+    const sdb=new Database(home+"/"+file);
+    sdb.query("UPDATE org_rules SET proposed='Fresh text',pending_hash=? WHERE scope_kind='global'").run(staleHash);
+    sdb.close();
+    assert.equal((await api("POST",decision,{...scope,action:"approve",hash:staleHash},sameOrigin))[0],409);
+    assert.equal((await api("POST",decision,{...scope,action:"revert",hash:staleHash},sameOrigin))[0],200);
+
+    const curAccepted=(await api("GET","org/rules/layer?kind=global&id=*"))[1].detail.layer.accepted;
+    const goodHash=bHash(curAccepted,"Approved via same-origin");
+    const gdb=new Database(home+"/"+file);
+    gdb.query("UPDATE org_rules SET proposed='Approved via same-origin',pending_hash=? WHERE scope_kind='global'").run(goodHash);
+    seedCard(gdb,goodHash);
+    gdb.close();
+    assert.equal((await api("POST",decision,{...scope,action:"approve",hash:goodHash},sameOrigin))[0],200);
+    checkCard(goodHash,"Change approved");
+
+    const withdrawHash="card-withdraw-on-edit";
+    const wdb=new Database(home+"/"+file);
+    wdb.query("UPDATE org_rules SET proposed='Superseded proposal',pending_hash=? WHERE scope_kind='global'").run(withdrawHash);
+    seedCard(wdb,withdrawHash);
+    wdb.close();
+    assert.equal((await api("PUT","org/rules/layer",{...scope,text:"Edited directly"},sameOrigin))[0],200);
+    const reader=new Database(home+"/"+file,{readonly:true});
+    try {
+      assert.deepEqual(
+        reader.query("SELECT status,json_extract(answer_json,'$.by') AS actor,json_extract(answer_json,'$.note') AS note FROM assistant_cards WHERE id=?").get(withdrawHash),
+        {status:"resolved",actor:"ppm",note:"The rules were edited, so there is nothing left to decide"}
+      );
+    } finally {reader.close();}
+  }
   const notesDb=new Database(home+"/"+file,{readonly:true});
   const notes=notesDb.query("SELECT title,body,payload_json FROM assistant_cards WHERE kind='rules_note' ORDER BY created_at,rowid").all()
     .map(({title,body,payload_json})=>({title,body,payload:JSON.parse(payload_json)}));
   notesDb.close();
   assert.ok(notes.some(n=>n.title.includes('approved a change to the "Global" rules')));
   assert.ok(notes.some(n=>n.title==="The rules were edited in Settings"));
+  assert.ok(!notes.some(n=>n.body.includes("same-origin")));
   steps.push(["rules notes",notes]);
   if(reference)assert.deepEqual(steps,reference);else reference=steps;
   console.log("PASS Org settings and department lifecycle",port,steps.length);

@@ -14,7 +14,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 mod members;
-mod rules;
+pub(crate) mod rules;
+pub(crate) use rules::guard::{
+    check_manager_rules, seed_manager_rules, RulesGuard, RulesTarget,
+};
 pub(crate) use rules::manager_rules_view;
 pub(crate) use rules::write::apply_manager;
 pub(crate) mod role;
@@ -106,12 +109,97 @@ fn project_name(db: &Connection, key: &str) -> Result<String, Failure> {
         .optional()?
         .unwrap_or_else(|| key.rsplit('/').next().unwrap_or(key).to_owned()))
 }
+pub(crate) fn forget_session_in_db(db: &Connection, ids: &[String]) -> Result<Vec<String>, Failure> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut touched = Vec::new();
+    let mut member: Option<(String, String, Option<String>)> = None;
+    for id in ids {
+        if let Some(m) = db
+            .query_row(
+                "SELECT session_id, project_key, superior_session_id FROM org_members WHERE session_id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        {
+            member = Some(m);
+            break;
+        }
+    }
+    if let Some((ref sid, ref key, ref sup)) = member {
+        if !touched.contains(key) {
+            touched.push(key.clone());
+        }
+        let parent = sup.as_deref().filter(|up| {
+            members::row(db, up).is_ok_and(|p| p["archivedAt"].is_null() && p["projectKey"] == *key)
+        });
+        for id in ids {
+            db.execute(
+                "UPDATE org_members SET superior_session_id=?, updated_at=? WHERE superior_session_id=?",
+                params![parent, now, id],
+            )?;
+            db.execute(
+                "UPDATE org_departments SET head_session_id=NULL WHERE head_session_id=?",
+                [id],
+            )?;
+        }
+        db.execute("DELETE FROM org_members WHERE session_id=?", [sid])?;
+    } else {
+        for id in ids {
+            let mut q = db.prepare(
+                "SELECT DISTINCT project_key FROM org_members WHERE superior_session_id=?1
+                 UNION SELECT DISTINCT project_key FROM org_departments WHERE head_session_id=?1",
+            )?;
+            for key in q.query_map([id], |r| r.get::<_, String>(0))? {
+                let key = key?;
+                if !touched.contains(&key) {
+                    touched.push(key);
+                }
+            }
+            drop(q);
+            db.execute(
+                "UPDATE org_members SET superior_session_id=NULL, updated_at=? WHERE superior_session_id=?",
+                params![now, id],
+            )?;
+            db.execute(
+                "UPDATE org_departments SET head_session_id=NULL WHERE head_session_id=?",
+                [id],
+            )?;
+        }
+    }
+    let mut names = Vec::new();
+    for key in touched {
+        names.push(project_name(db, &key)?);
+    }
+    Ok(names)
+}
+
+pub(crate) fn announce_org_changed(s: &Server, names: &[String]) {
+    changed(s, names);
+}
+
 async fn settings(State(s): State<Server>, raw: Bytes) -> Reply {
     let value = body(&raw)
         .ok()
         .and_then(|v| v["enabled"].as_bool())
         .ok_or_else(|| api::bad("enabled must be true or false"))?;
-    api::db(s.clone(),move|db|{db.execute("INSERT INTO settings(key,value) VALUES('agent_org',?) ON CONFLICT(key) DO UPDATE SET value=json_patch(value,excluded.value)",[json!({"enabled":value}).to_string()])?;changed(&s,&[]);Ok(api::ok(json!({"enabled":value}))) }).await
+    let turned_on = api::db(s.clone(), move |db| {
+        let was_on = enabled(db)?;
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES('agent_org',?) ON CONFLICT(key) DO UPDATE SET value=json_patch(value,excluded.value)",
+            [json!({"enabled":value}).to_string()],
+        )?;
+        Ok(value && !was_on)
+    })
+    .await?;
+    changed(&s, &[]);
+    if turned_on {
+        rules::guard::announce_rules_in_use(&s).await;
+    }
+    Ok(api::ok(json!({"enabled": value})))
 }
 fn dept(db: &Connection, id: &str) -> Result<Value, Failure> {
     db.query_row("SELECT project_key,name,head_session_id,created_at,archived_at FROM org_departments WHERE id=?",[id],|r|Ok(json!({"id":id,"projectKey":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"headSessionId":r.get::<_,Option<String>>(2)?,"createdAt":r.get::<_,i64>(3)?,"archivedAt":r.get::<_,Option<i64>>(4)?}))).optional()?.ok_or_else(||missing("No such department"))

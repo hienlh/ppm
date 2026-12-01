@@ -11,23 +11,6 @@
     "deferred": true
   },
   {
-    "route": "/api/logs/issues/summary",
-    "phase": 10,
-    "data": {
-      "likelyBugs": 0,
-      "running": true
-    }
-  },
-  {
-    "route": "/api/upgrade",
-    "phase": 10,
-    "data": {
-      "currentVersion": "0.26.48",
-      "availableVersion": null,
-      "installMethod": "bun"
-    }
-  },
-  {
     "route": "/api/android/capabilities",
     "phase": 10,
     "data": {
@@ -138,22 +121,7 @@
   {
     "route": "/api/tunnel/named/status",
     "phase": 10,
-    "data": {
-      "mode": "quick",
-      "liveMode": null,
-      "hostname": null,
-      "tunnelName": null,
-      "tokenMasked": null,
-      "certState": "none",
-      "dismissed": false,
-      "login": {
-        "state": "idle",
-        "url": null,
-        "message": null
-      },
-      "tunnelWarning": null,
-      "authEnabled": true
-    }
+    "deferred": true
   },
   {
     "route": "/api/tasks",

@@ -86,7 +86,7 @@ fn create_home(s: &Server, id: &str) -> Result<PathBuf, api::Failure> {
     Ok(path)
 }
 pub(crate) async fn rpc(home: &FsPath) -> Result<Client, api::Failure> {
-    Client::open_scoped(home, Some(home), None, None, None, None)
+    Client::open_scoped(home, Some(home), None, None, None, None, None)
         .await
         .map_err(bad)
 }
@@ -572,6 +572,11 @@ pub(super) async fn usage(State(s): State<Server>) -> api::Reply {
     Ok(api::ok(out))
 }
 pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
+    Ok(api::ok(select(&s, None).await?))
+}
+/// The strategy's pick, consumed. `rotate_from` is the account that just refused a turn: it and
+/// every account already signed out or at its limit are left out, with no fallback to them.
+pub(crate) async fn select(s: &Server, rotate_from: Option<&str>) -> Result<Value, api::Failure> {
     let (accounts, strategy) = api::db(s.clone(), |db| {
         Ok((
             store::all(db, "codex")?,
@@ -582,7 +587,11 @@ pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
     let mut candidates = Vec::new();
     let has_fresh=accounts.iter().any(|a|a["status"]=="active" && s.account_codex.refusal(a["id"].as_str().unwrap_or("")).is_none());
     for a in accounts.into_iter().filter(|a| a["status"] == "active") {
-        match s.account_codex.refusal(a["id"].as_str().unwrap_or("")) {
+        let id = a["id"].as_str().unwrap_or("");
+        if rotate_from.is_some_and(|from| from == id || s.account_codex.refusal(id).is_some()) {
+            continue;
+        }
+        match s.account_codex.refusal(id) {
             Some(None)=>continue,
             Some(Some(_)) if has_fresh=>continue,
             _=>{}
@@ -597,7 +606,7 @@ pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
         candidates.retain(|(_, q)| !q.is_finite() || *q < 0.95);
     }
     if candidates.is_empty() {
-        return Ok(api::ok(Value::Null));
+        return Ok(Value::Null);
     }
     let i = match strategy.as_ref().and_then(Value::as_str) {
         Some("lowest-usage") => {
@@ -615,7 +624,7 @@ pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
         _ => 0,
     };
     let a = &candidates[i].0;
-    Ok(api::ok(json!({"id":a["id"],"label":a["label"]})))
+    Ok(json!({"id":a["id"],"label":a["label"]}))
 }
 pub(super) async fn reset(
     State(s): State<Server>,

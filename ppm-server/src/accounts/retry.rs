@@ -34,11 +34,8 @@ static RELATIVE: LazyLock<Regex> = LazyLock::new(|| {
 static AGAIN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)try\s+again\s+(?:at\s+)?").unwrap());
 
-pub(crate) async fn codex_rejection(
-    s: &Server,
-    id: &str,
-    p: &Value,
-) -> Result<Option<String>, api::Failure> {
+/// A Codex `error` notification's headline, and the headline with its details.
+fn codex_texts(p: &Value) -> (&str, String) {
     let reason = p["error"]["message"]
         .as_str()
         .or(p["message"].as_str())
@@ -49,6 +46,28 @@ pub(crate) async fn codex_rejection(
         p["message"].as_str().unwrap_or(""),
     ]
     .join(" — ");
+    (reason, details)
+}
+
+/// Why Codex refused the account behind a turn, when another account could take it:
+/// its login is gone, or its usage limit is reached.
+pub(crate) fn codex_refusal(p: &Value) -> Option<&'static str> {
+    let (reason, details) = codex_texts(p);
+    if CODEX_AUTH.is_match(&details) {
+        Some("Account signed out — switching account")
+    } else if CODEX_LIMIT.is_match(reason) {
+        Some("Usage limit reached — switching account")
+    } else {
+        None
+    }
+}
+
+pub(crate) async fn codex_rejection(
+    s: &Server,
+    id: &str,
+    p: &Value,
+) -> Result<Option<String>, api::Failure> {
+    let (reason, details) = codex_texts(p);
     if CODEX_AUTH.is_match(&details) {
         let lookup = id.to_string();
         let label = api::db(s.clone(), move |db| {
@@ -174,13 +193,38 @@ fn parse_reset(text: &str) -> Option<(String, Option<i64>)> {
     Some((c[1].trim().into(), at.map(|v| v.timestamp())))
 }
 
-pub(crate) async fn rate_limited(s: Server, id: String, prior: usize) -> Result<(), api::Failure> {
-    let end = chrono::Utc::now().timestamp() + (1_i64 << prior.min(11)).min(1800);
+/// How many times each Claude account has been refused since it last succeeded, kept in memory as
+/// the reference's account selector keeps it: a rate limit and a 401 count on the same tally, so
+/// each refusal of an account lengthens its next cooldown whatever turn it lands in. A successful
+/// turn on the account, or its cooldown running out, starts it over.
+#[derive(Clone, Default)]
+pub(crate) struct RetryCounts(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>);
+
+impl RetryCounts {
+    fn bump(&self, id: &str) -> u32 {
+        let mut counts = self.0.lock().unwrap();
+        let n = counts.entry(id.to_owned()).or_default();
+        *n += 1;
+        *n
+    }
+    pub(crate) fn reset(&self, id: &str) {
+        self.0.lock().unwrap().remove(id);
+    }
+}
+
+/// The cooldown for an account's `n`th refusal: `base` doubled each time, at most 30 minutes.
+fn backoff(base: i64, n: u32) -> i64 {
+    (base << n.saturating_sub(1).min(20)).min(1800)
+}
+
+pub(crate) async fn rate_limited(s: Server, id: String) -> Result<(), api::Failure> {
+    let end = chrono::Utc::now().timestamp() + backoff(1, s.account_retries.bump(&id));
     update_cooldown(s, id, Some(end), false).await
 }
 
 pub(crate) async fn auth_failed(s:Server,id:String)->Result<(),api::Failure>{
-    update_cooldown(s,id,Some(chrono::Utc::now().timestamp()+300),false).await
+    let end = chrono::Utc::now().timestamp() + backoff(300, s.account_retries.bump(&id));
+    update_cooldown(s,id,Some(end),false).await
 }
 
 pub(crate) async fn park(s: Server, id: String, until: Option<i64>) -> Result<(), api::Failure> {
@@ -219,6 +263,61 @@ async fn update_cooldown(
     })
     .await
 }
+/// Moves a refused turn to another Claude account: the strategy's pick among the accounts not in
+/// `exclude` (those already refused this turn), never `current`. The session is bound to it so
+/// later turns start there. Answers its id, its token and the `account_retry` event to send.
+pub(crate) async fn switch(
+    s: Server,
+    session: String,
+    exclude: Vec<String>,
+    current: String,
+    reason: &'static str,
+) -> Result<Option<(String, String, Value)>, api::Failure> {
+    let picked = super::claude_accounts::pick_excluding(s.clone(), exclude).await?;
+    let Some(id) = picked["id"].as_str().filter(|id| *id != current).map(str::to_owned) else {
+        return Ok(None);
+    };
+    let home = s.home.clone();
+    api::db(s, move |db| {
+        super::bind(db, &session, "claude", &id)?;
+        let a = store::account(db, "claude", &id)?.unwrap_or_default();
+        let token = store::tokens(db, &home, "claude", &id)?.unwrap_or_default()["accessToken"]
+            .as_str()
+            .ok_or_else(|| api::bad("Account login unavailable"))?
+            .to_owned();
+        let label = a["label"].as_str().or(a["email"].as_str()).unwrap_or("Unknown");
+        let event = json!({"type":"account_retry","reason":reason,"accountId":id,"accountLabel":label});
+        Ok(Some((id, token, event)))
+    })
+    .await
+}
+
+/// Moves a refused Codex turn to another account: never `current`, nor one already signed out
+/// or at its limit. The thread is bound to it. Answers its id, its Codex home and the
+/// `account_retry` event to send.
+pub(crate) async fn codex_switch(
+    s: Server,
+    thread: String,
+    current: String,
+    reason: &'static str,
+) -> Result<Option<(String, String, Value)>, api::Failure> {
+    let picked = super::codex_accounts::select(&s, Some(&current)).await?;
+    let Some(id) = picked["id"].as_str().map(str::to_owned) else {
+        return Ok(None);
+    };
+    api::db(s, move |db| {
+        super::bind(db, &thread, "codex", &id)?;
+        let a = store::account(db, "codex", &id)?.unwrap_or_default();
+        let home = a["home"]
+            .as_str()
+            .ok_or_else(|| api::bad("Account login is unavailable."))?
+            .to_owned();
+        let event = json!({"type":"account_retry","reason":reason,"accountId":id,"accountLabel":a["label"]});
+        Ok(Some((id, home, event)))
+    })
+    .await
+}
+
 pub(crate) async fn renew(
     s: Server,
     id: String,
@@ -243,6 +342,62 @@ mod tests {
 
     fn assistant(text: &str) -> Value {
         json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}})
+    }
+
+    fn result(errors: &[&str]) -> Value {
+        json!({"type":"result","subtype":"error_during_execution","errors":errors})
+    }
+
+    #[test]
+    fn cooldowns_double_per_refusal_up_to_thirty_minutes() {
+        assert_eq!([1, 2, 3, 11, 12].map(|n| backoff(1, n)), [1, 2, 4, 1024, 1800]);
+        assert_eq!([1, 2, 3, 4].map(|n| backoff(300, n)), [300, 600, 1200, 1800]);
+        let counts = RetryCounts::default();
+        assert_eq!([counts.bump("a"), counts.bump("a"), counts.bump("b")], [1, 2, 1]);
+        counts.reset("a");
+        assert_eq!(counts.bump("a"), 1);
+    }
+
+    #[test]
+    fn result_errors_read_as_the_reference_reads_them() {
+        // The reference's detectResultErrorCode: 429 for these, 401 for the next group.
+        for text in ["API Error: 429 rate limited", "Rate limit exceeded", "Overloaded", "You've hit your session limit"] {
+            assert!(matches!(classify(&result(&[text])), Some(Failure::Transient)), "{text}");
+        }
+        for text in ["API Error: 401 Unauthorized", "Invalid API key"] {
+            assert!(matches!(classify(&result(&[text])), Some(Failure::Auth)), "{text}");
+        }
+        // With no `errors`, the `error` field is read instead.
+        let bare = json!({"type":"result","subtype":"error_during_execution","errors":[],"error":"429"});
+        assert!(matches!(classify(&bare), Some(Failure::Transient)));
+        assert!(classify(&result(&["tool failed"])).is_none());
+        // Only error_during_execution results count.
+        assert!(classify(&json!({"type":"result","subtype":"success","errors":["429"]})).is_none());
+    }
+
+    #[test]
+    fn assistant_errors_pick_switch_or_wait() {
+        let flagged = |error: &str| json!({"type":"assistant","error":error,"message":{"content":[]}});
+        assert!(matches!(classify(&flagged("rate_limit")), Some(Failure::Transient)));
+        assert!(matches!(classify(&flagged("authentication_failed")), Some(Failure::Auth)));
+        assert!(matches!(classify(&flagged("server_error")), Some(Failure::Overloaded)));
+        assert!(matches!(classify(&assistant("Failed to authenticate. API Error: 401 x")), Some(Failure::Auth)));
+        assert!(matches!(classify(&assistant("API Error: 529 Overloaded")), Some(Failure::Overloaded)));
+        // A limit with no reset time is a rate limit; with one, a usage limit that switches at once.
+        assert!(matches!(classify(&assistant("You've hit your limit")), Some(Failure::Transient)));
+        assert!(matches!(classify(&assistant("You've hit your session limit · resets at 10:10am")), Some(Failure::Limit(..))));
+    }
+
+    #[test]
+    fn codex_refusals_name_the_switch() {
+        let auth = json!({"error":{"message":"Reconnecting...","additionalDetails":"401 Unauthorized"},"willRetry":true});
+        assert_eq!(codex_refusal(&auth), Some("Account signed out — switching account"));
+        let limit = json!({"error":{"message":"You have hit your usage limit. Try again in 3 minutes"}});
+        assert_eq!(codex_refusal(&limit), Some("Usage limit reached — switching account"));
+        // The limit wording is read from the headline only, as the reference does.
+        let detail_only = json!({"error":{"message":"stream error","additionalDetails":"hit your usage limit"}});
+        assert_eq!(codex_refusal(&detail_only), None);
+        assert_eq!(codex_refusal(&json!({"error":{"message":"stream disconnected"}})), None);
     }
 
     #[test]

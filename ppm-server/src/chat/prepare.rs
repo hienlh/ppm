@@ -51,6 +51,13 @@ pub(crate) fn config(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
     {
         merge(&mut result, &serde_json::from_str(&raw)?);
     }
+    if crate::cursor::is_available() && result["providers"]["cursor"].is_null() {
+        result["providers"]["cursor"] = json!({
+            "type": "cli",
+            "cli_command": "cursor-agent",
+            "permission_mode": "bypassPermissions"
+        });
+    }
     Ok(result)
 }
 fn public(mut value: Value) -> Value {
@@ -364,6 +371,12 @@ pub(crate) fn available() -> Value {
         {
             rows.push(json!({"id":id,"name":name,"supportsDesignInstructions":true,"supportsAssistantSessions":true}));
         }
+    }
+    if crate::cursor::is_available() {
+        rows.push(json!({"id":"cursor","name":"Cursor","supportsDesignInstructions":false,"supportsAssistantSessions":false}));
+    }
+    if crate::antigravity::connection::is_available(None) {
+        rows.push(json!({"id":"antigravity","name":"Antigravity","supportsDesignInstructions":false,"supportsAssistantSessions":false}));
     }
     json!(rows)
 }

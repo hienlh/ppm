@@ -160,7 +160,22 @@ pub async fn complete_once(
 pub async fn extension_completion(
     cli: &Path, cwd: &Path, login: &CliLogin, request: &Value,
 ) -> io::Result<Value> {
-    let required = |key: &str| request[key].as_str().ok_or_else(||io::Error::other(format!("Missing {key}")));
+    one_shot_completion(cli, cwd, login, request)
+        .await
+        .map_err(|(msg, _)| io::Error::other(msg))
+}
+
+pub(crate) async fn one_shot_completion(
+    cli: &Path,
+    cwd: &Path,
+    login: &CliLogin,
+    request: &Value,
+) -> Result<Value, (String, Option<crate::accounts::retry::Failure>)> {
+    let required = |key: &str| {
+        request[key]
+            .as_str()
+            .ok_or_else(|| (format!("Missing {key}"), None))
+    };
     let model = required("model")?;
     let prompt = required("prompt")?;
     let system = required("system")?;
@@ -171,20 +186,35 @@ pub async fn extension_completion(
     let mut args = vec!["--model",model,"--tools",tools,"--strict-mcp-config","--setting-sources","","--no-session-persistence","--max-turns",turns,"--system-prompt",system];
     if web { args.extend(["--allowedTools","WebSearch"]); }
     if let Some(schema) = &schema { args.extend(["--json-schema",schema]); }
-    let deadline = std::time::Duration::from_millis(request["timeoutMs"].as_u64().ok_or_else(||io::Error::other("Missing timeout"))?);
+    let deadline = std::time::Duration::from_millis(
+        request["timeoutMs"]
+            .as_u64()
+            .ok_or_else(|| ("Missing timeout".to_string(), None))?,
+    );
     tokio::time::timeout(deadline, async {
-        let mut conn = Connection::spawn(cli, cwd, login, &args)?;
-        conn.initialize().await?;
-        conn.send(&json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":prompt}})).await?;
+        let mut conn = Connection::spawn(cli, cwd, login, &args).map_err(|e| (e.to_string(), None))?;
+        conn.initialize().await.map_err(|e| (e.to_string(), None))?;
+        conn.send(&json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":prompt}}))
+            .await
+            .map_err(|e| (e.to_string(), None))?;
+        let mut problem: Option<crate::accounts::retry::Failure> = None;
         loop {
-            let frame = conn.receive().await?;
+            let frame = conn.receive().await.map_err(|e| (e.to_string(), problem.take()))?;
             match frame["type"].as_str() {
+                Some("assistant") => {
+                    if problem.is_none() {
+                        problem = crate::accounts::retry::classify(&frame);
+                    }
+                }
                 Some("control_request") => {
-                    conn.send(&json!({"type":"control_response","response":{"request_id":frame["request_id"],"subtype":"error","error":"Tools are disabled for this request"}})).await?;
+                    conn.send(&json!({"type":"control_response","response":{"request_id":frame["request_id"],"subtype":"error","error":"Tools are disabled for this request"}}))
+                        .await
+                        .map_err(|e| (e.to_string(), None))?;
                 }
                 Some("result") => {
                     if frame["subtype"] != "success" || frame["is_error"] == true {
-                        return Err(io::Error::other("Claude did not complete the request"));
+                        let problem = problem.or_else(|| crate::accounts::retry::classify(&frame));
+                        return Err(("Claude did not complete the request".to_string(), problem));
                     }
                     let usage = &frame["usage"];
                     let input: u64 = ["input_tokens","cache_creation_input_tokens","cache_read_input_tokens"]
@@ -192,11 +222,13 @@ pub async fn extension_completion(
                     let mut result = json!({"text":frame["result"].as_str().unwrap_or(""),"model":model,
                         "provider":"claude","inputTokens":input,"outputTokens":usage["output_tokens"].as_u64().unwrap_or(0)});
                     if let Some(value) = frame.get("structured_output") { result["json"] = value.clone(); }
-                    conn.finish().await?;
+                    conn.finish().await.map_err(|e| (e.to_string(), None))?;
                     return Ok(result);
                 }
                 _ => {}
             }
         }
-    }).await?
+    })
+    .await
+    .map_err(|_| ("Claude took too long to answer".to_string(), None))?
 }

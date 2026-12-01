@@ -54,6 +54,20 @@ impl Chats {
         self.0.lock().unwrap().get(&format!("__assistant__/{id}"))
             .and_then(|h|h.preview.lock().unwrap().canonical.clone()).unwrap_or_else(||id.to_owned())
     }
+    /// The id a chat goes by now, whatever project it is in: a provider renames a new chat during its first turn (a Codex thread id, an
+    /// Antigravity session id), after a tool's token was issued under the old one.
+    pub(crate) fn canonical_of(&self,id:&str)->String{
+        // Handles are copied out so the map is not held, and a handle's two locks are taken one after the other, never nested:
+        // `collab_status` holds `state` while it waits for `preview`, so holding `preview` while waiting for `state` could deadlock.
+        let handles:Vec<Handle>=self.0.lock().unwrap().values().cloned().collect();
+        for handle in handles{
+            let session_id=handle.state.lock().unwrap()["sessionId"].clone();
+            let canonical=handle.preview.lock().unwrap().canonical.clone();
+            if session_id==id {return canonical.unwrap_or_else(||id.to_owned());}
+            if canonical.as_deref()==Some(id){return id.to_owned();}
+        }
+        id.to_owned()
+    }
     pub(crate) fn session_live(&self,id:&str)->Option<crate::assistant::telegram::ports::Live>{
         let handles=self.0.lock().unwrap();
         for handle in handles.values(){
@@ -62,7 +76,7 @@ impl Chats {
             if state["sessionId"]!=id && preview.canonical.as_deref()!=Some(id){continue}
             return Some(crate::assistant::telegram::ports::Live{
                 running:state["phase"]!="idle",card:!state["pendingApproval"].is_null(),
-                provider_id:Some(if handle.codex{"codex"}else{"claude"}.into()),
+                provider_id:Some(handle.provider.as_str().into()),
                 turn_id:preview.turn_id.clone(),
             });
         }
@@ -310,9 +324,34 @@ fn bounded_line(value: &str, limit: usize) -> String {
     }
     quoted
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Provider {
+    Claude,
+    Codex,
+    Antigravity,
+    Cursor,
+}
+impl Provider {
+    fn from_param(v: Option<&str>) -> Self {
+        match v {
+            Some("codex") => Self::Codex,
+            Some("antigravity") => Self::Antigravity,
+            Some("cursor") => Self::Cursor,
+            _ => Self::Claude,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Cursor => "cursor",
+        }
+    }
+}
 #[derive(Clone)]
 pub(super) struct Handle {
-    codex: bool,
+    provider: Provider,
     cards:Arc<Mutex<Cards>>,
     preview:Arc<Mutex<Preview>>,
     tab_results:broadcast::Sender<Value>,
@@ -338,18 +377,18 @@ pub async fn upgrade(
     if !s.token.is(q.get("token").map(String::as_str)) {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
-    let requested_codex=q.get("providerId").is_some_and(|v|v=="codex");
+    let requested = Provider::from_param(q.get("providerId").map(String::as_str));
     let server=s.clone();
     let assistant=project=="__assistant__";
     let client_id=q.get("clientId").filter(|s|(8..=64).contains(&s.len()) && s.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-')).cloned();
     let non_viewer=q.get("viewer").is_some_and(|s|s=="0");
-    match open(s,project,id,requested_codex).await {
+    match open_session(s,project,id,requested,false).await {
         Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle, server,assistant,client_id,non_viewer)),
         Err(error)=>error.into_response(),
     }
 }
 pub(super) async fn open(s:Server,project:String,session:String,requested_codex:bool)->Result<Handle,api::Failure>{
-    open_session(s,project,session,requested_codex,false).await
+    open_session(s,project,session,if requested_codex { Provider::Codex } else { Provider::Claude },false).await
 }
 
 /// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
@@ -413,20 +452,20 @@ pub(crate) fn transcript_exists(path: &str, id: &str) -> bool {
 }
 /// Opens (or finds) an existing ordinary chat for scheduled delivery.
 pub(crate) async fn open_for_delivery(s: Server, project: String, session: String) -> Result<DeliveryChat, api::Failure> {
-    open_session(s, project, session, false, true).await.map(DeliveryChat)
+    open_session(s, project, session, Provider::Claude, true).await.map(DeliveryChat)
 }
 
 pub(crate) async fn open_assistant(s:Server, session:String, codex:bool)->Result<DeliveryChat,api::Failure>{
-    open_session(s,"__assistant__".into(),session,codex,false).await.map(DeliveryChat)
+    open_session(s,"__assistant__".into(),session,if codex { Provider::Codex } else { Provider::Claude },false).await.map(DeliveryChat)
 }
 
 pub(crate) async fn send_project_turn(s:Server,project:String,session:String,text:String)->Result<bool,api::Failure>{
-    let handle=open_session(s,project,session,false,true).await?;
+    let handle=open_session(s,project,session,Provider::Claude,true).await?;
     handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text,"_systemTurn":true})).map_err(|e|api::bad(e.to_string()))
 }
 
 pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
-    let handle=open_session(s.clone(),project,id.clone(),false,true).await?;
+    let handle=open_session(s.clone(),project,id.clone(),Provider::Claude,true).await?;
     s.collab_unread.add(sender,&id,delivery);
     let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"_collabExpectedMode":expected_mode})).map_err(|e|api::bad(e.to_string()));
     if result.is_err(){s.collab_unread.taken(delivery)} else {
@@ -435,18 +474,26 @@ pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&s
     }
     result
 }
-async fn open_session(s:Server,project:String,session:String,requested_codex:bool,ordinary_existing:bool)->Result<Handle,api::Failure>{
+async fn open_session(s:Server,project:String,session:String,requested:Provider,ordinary_existing:bool)->Result<Handle,api::Failure>{
     let project_name=project.clone();
     let assistant_path=s.home.join("assistant/ppm");
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
-        if uuid::Uuid::parse_str(&session).is_err(){
+        let valid_id = uuid::Uuid::parse_str(&session).is_ok()
+            || (requested == Provider::Antigravity && crate::antigravity::history::is_safe_session_id(&session))
+            || (requested == Provider::Cursor && !session.is_empty() && !session.contains('/') && !session.contains('\\') && session != "." && session != "..");
+        if !valid_id {
             return Err(api::bad("Invalid session id"));
         }
-        let canonical:Option<String>=db.query_row("SELECT id FROM codex_sessions WHERE thread_id=?",[&session],|r|r.get(0)).optional()?;
-        let session=canonical.unwrap_or(session);
-        if let Some(provider)=db.query_row("SELECT provider FROM other_chat_providers WHERE id=?",[&session],|r|r.get::<_,String>(0)).optional()? {
-            return Err(api::bad(format!("Chat transport for provider \"{provider}\" is unavailable")));
+        let canonical_codex:Option<String>=db.query_row("SELECT id FROM codex_sessions WHERE thread_id=?",[&session],|r|r.get(0)).optional()?;
+        let canonical_ag:Option<String>=db.query_row("SELECT id FROM antigravity_sessions WHERE acp_id=?",[&session],|r|r.get(0)).optional()?;
+        let canonical_cur:Option<String>=db.query_row("SELECT id FROM cursor_sessions WHERE cli_id=?",[&session],|r|r.get(0)).optional()?;
+        let session=canonical_codex.or(canonical_ag).or(canonical_cur).unwrap_or(session);
+        let other_provider:Option<String>=db.query_row("SELECT provider FROM other_chat_providers WHERE id=?",[&session],|r|r.get::<_,String>(0)).optional()?;
+        if let Some(ref provider) = other_provider {
+            if provider != "antigravity" && provider != "cursor" {
+                return Err(api::bad(format!("Chat transport for provider \"{provider}\" is unavailable")));
+            }
         }
         let assistant=db.query_row("SELECT provider,title FROM assistant_sessions WHERE id=?",[&session],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
         let path=if project=="__assistant__"{
@@ -457,6 +504,10 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
             api::project_path(db,&project)?
         };
         let registered_codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
+        let registered_ag=other_provider.as_deref() == Some("antigravity")
+            || db.query_row("SELECT EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
+        let registered_cur=other_provider.as_deref() == Some("cursor")
+            || db.query_row("SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let row:Option<(String,String)>=db.query_row(
             "SELECT coalesce(project,'__assistant__'),title FROM chat_sessions WHERE id=?",[&session],
             |r| Ok((r.get(0)?,r.get(1)?))
@@ -467,21 +518,33 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
         if row.as_ref().is_some_and(|(owner,_)|owner!=&project){
             return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));
         }
-        let codex=assistant.as_ref().map(|(provider,_)|provider=="codex").unwrap_or(registered_codex || (row.is_none() && requested_codex));
+        let provider = if let Some((ref p, _)) = assistant {
+            Provider::from_param(Some(p.as_str()))
+        } else if registered_codex {
+            Provider::Codex
+        } else if registered_ag {
+            Provider::Antigravity
+        } else if registered_cur {
+            Provider::Cursor
+        } else if row.is_none() {
+            requested
+        } else {
+            Provider::Claude
+        };
         let title=assistant.or(row).map(|(_,t)|t);
         let started = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",[&session],|r| r.get::<_,bool>(0))?;
         let stop:Option<String>=db.query_row("SELECT stop FROM chat_turn_stops WHERE id=?",[&session],|r|r.get(0)).optional()?;
         let stop:Option<Value>=stop.map(|v|serde_json::from_str(&v)).transpose()?;
-        let resume=!codex && (started || super::history::transcript_path(&path,&session)?.symlink_metadata().is_ok_and(|m|m.is_file()));
+        let resume=provider==Provider::Claude && (started || super::history::transcript_path(&path,&session)?.symlink_metadata().is_ok_and(|m|m.is_file()));
         let stored:Option<String>=db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?",[&session],|r|r.get(0)).optional()?;
-        Ok((path,title,resume,stop,session,codex,stored))
+        Ok((path,title,resume,stop,session,provider,stored))
     })
     .await?;
-    let (path,title,started,stop,id,codex,stored) = info;
+    let (path,title,started,stop,id,provider,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let rx=CommandInbox{commands:commands_rx,wakes:wakes_rx};let(events,_)=broadcast::channel(512);
-        let h=Handle{codex,wakes,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
-        tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
+        let h=Handle{provider,wakes,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        tokio::spawn(run(s.clone(),project_name,started,provider,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
     }).clone();
     Ok(handle)
 }
@@ -491,7 +554,7 @@ impl crate::assistant::requesting_device::Socket for DeviceSocket{
 }
 struct DeviceRegistration(Server,String,u64);
 impl Drop for DeviceRegistration{
-    fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.assistant_canonical(&self.1),self.2);}
+    fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.canonical_of(&self.1),self.2);}
 }
 async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool) {
     use crate::assistant::{device_broker,requesting_device::Client};
@@ -499,10 +562,11 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
     let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
     let (device_tx,mut device_rx)=mpsc::channel(16);
     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
-    let _registration=assistant.then(||{
-        server.devices.connect(&server.chats.assistant_canonical(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
+    // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
+    let _registration={
+        server.devices.connect(&server.chats.canonical_of(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
         DeviceRegistration(server.clone(),session.clone(),socket_id)
-    });
+    };
     let mut offered=std::collections::HashSet::<String>::new();
     let mut rx = h.events.subscribe();
     let initial = h.state.lock().unwrap().clone();
@@ -515,10 +579,10 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
     }
     loop {
         tokio::select! {
-            Some(frame)=device_rx.recv(),if assistant=>{
+            Some(frame)=device_rx.recv()=>{
                 if let Ok(value)=serde_json::from_str::<Value>(&frame){
                     if let Some(id)=value["requestId"].as_str(){
-                        offered.retain(|id|device_broker::assistant_ui_broker().owns(id));
+                        offered.retain(|id|device_broker::assistant_ui_broker().owns(id)||device_broker::tab_open_broker().owns(id));
                         offered.insert(id.to_owned());
                     }
                 }
@@ -536,8 +600,18 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                         }
                         continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_deviceSocket");if assistant && !non_viewer{obj.insert("_deviceSocket".into(),json!(socket_id));}}
-                    if v["type"]=="tab_open_result"{let _=h.tab_results.send(v);continue;}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_deviceSocket");if !non_viewer{obj.insert("_deviceSocket".into(),json!(socket_id));}}
+                    if v["type"]=="tab_open_result"{
+                        // A tab tool's answer settles its call only from the socket the request was offered to.
+                        if !non_viewer{
+                            if let Some(result)=crate::tab_tools::parse_tab_open_result(&v){
+                                if result["requestId"].as_str().is_some_and(|id|offered.remove(id)){
+                                    device_broker::tab_open_broker().settle(&session,&result);
+                                }
+                            }
+                        }
+                        let _=h.tab_results.send(v);continue;
+                    }
                     if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
@@ -598,7 +672,8 @@ fn provider_card(server: &Server, session: &str, event: &Value) {
     );
 }
 struct Turn {
-    codex:bool,
+    provider: Provider,
+    acp: Option<crate::antigravity::acp::LiveAcp>,
     cancel_origin:Option<String>,
     last_error:Option<String>,
     cards:Arc<Mutex<Cards>>,
@@ -613,6 +688,10 @@ struct Turn {
     started: bool,
     queue: std::collections::VecDeque<(Value, Value)>,
     queue_paused: bool,
+    /// Cards a replaced CLI was waiting on when its turn moved to another account. Nothing will
+    /// read their answer, but the reference leaves them shown, past the turn's end, until the user
+    /// answers one or sends a message (which refuses them).
+    held_cards: Vec<String>,
 }
 impl Turn {
     fn publish_end(&self,subtype:&str){
@@ -626,14 +705,15 @@ impl Turn {
                 final_text:(!preview.final_text.is_empty()).then(||preview.final_text.clone()),error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
                 turn_still_running:!self.queue_paused && !self.queue.is_empty(),
                 origin:preview.origin.map(|o|o.channel().into()),
-                project_name:self.project.clone(),provider_id:if self.codex{"codex"}else{"claude"}.into(),
+                project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
             });
         }
     }
     fn publish_user_message(&self,msg:&Value){
         use crate::assistant::{full_mode::TurnOrigin,telegram::ports::{self,Lifecycle}};
-        if self.project=="__assistant__"{
-            let canonical=self.server.chats.assistant_canonical(&self.id);
+        {
+            // The device that typed the message is where the Assistant's screen tools and any chat's tab tools open things.
+            let canonical=self.server.chats.canonical_of(&self.id);
             self.server.devices.note_sender(&canonical,msg["_deviceSocket"].as_u64(),false);
         }
         if let Some(ports)=ports::get(){
@@ -642,13 +722,26 @@ impl Turn {
                 session_id,text:msg["content"].as_str().unwrap_or_default().into(),
                 origin:TurnOrigin::of_message(msg).channel().into(),
                 image_count:msg["images"].as_array().map_or(0,Vec::len),
-                project_name:self.project.clone(),provider_id:if self.codex{"codex"}else{"claude"}.into(),
+                project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
             });
         }
     }
     fn finish_provider_card(&self,id:&str,resolved:Option<Value>){
         let mut state=self.state.lock().unwrap();
         self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
+    }
+    /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
+    fn release_held_cards(&mut self){
+        for id in std::mem::take(&mut self.held_cards){
+            self.finish_provider_card(&id,Some(json!({"type":"approval_resolved","requestId":id,"approved":false,"answers":null})));
+        }
+    }
+    /// An answer to a held card only takes it away: the CLI that asked is gone.
+    fn answer_held_card(&mut self,id:&str,approved:bool)->bool{
+        let Some(at)=self.held_cards.iter().position(|h|h==id) else{return false};
+        self.held_cards.remove(at);
+        self.finish_provider_card(id,Some(json!({"type":"approval_resolved","requestId":id,"approved":approved,"answers":null})));
+        true
     }
     fn approval(&self, mut event:Value, extension:bool) {
         let unattended=extension && self.events.receiver_count()==0;
@@ -710,8 +803,10 @@ impl Turn {
                 self.publish_end(event["resultSubtype"].as_str().unwrap_or_default());
                 self.preview.lock().unwrap().finish();
                 s["phase"] = json!("idle");
-                s["pendingApproval"] = Value::Null;
-                *self.cards.lock().unwrap()=Cards::default();
+                if !self.held_cards.iter().any(|id|s["pendingApproval"]["requestId"]==id.as_str()) {
+                    s["pendingApproval"] = Value::Null;
+                    *self.cards.lock().unwrap()=Cards::default();
+                }
             }
             _ => {}
         }
@@ -788,7 +883,7 @@ impl Turn {
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let id=self.id.clone();
         let project=self.project.clone();
-        let (provider,recovery_on,design,binding,sessions_on)=api::db(self.server.clone(),move|db|{
+        let (provider,recovery_on,design,binding,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
@@ -803,7 +898,7 @@ impl Turn {
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
             let ext_bound=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let sessions_on=crate::collab::any_enabled(&ai) || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound);
-            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,sessions_on))
+            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,sessions_on,crate::tab_tools::any_on(&ai)))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
@@ -822,6 +917,9 @@ impl Turn {
         self.state.lock().unwrap()["turnStop"]=Value::Null;
         self.preview.lock().unwrap().model=Some(msg["model"].as_str().or(provider["model"].as_str()).unwrap_or("claude-opus-5-5").to_owned());
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
+        if !msg["content"].as_str().unwrap_or("").trim_start().starts_with('/') {
+            crate::org::check_manager_rules(&self.server, &self.id).await;
+        }
         let mut user_content=msg["content"].clone();
         if self.started && super::history::transcript_path(&self.cwd.to_string_lossy(),&self.id)
             .is_ok_and(|p|p.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound)) {
@@ -871,13 +969,15 @@ impl Turn {
         let design_access=if design && !restricted && binding.is_null(){Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{args.extend(["--mcp-config",access.path(),"--allowedTools","mcp__ppm-design__design_check","--append-system-prompt",&access.instructions]);}
         if let Some(access)=&db_access{args.extend(["--mcp-config",access.path()]);}
+        let tab_access=if tabs_on && !restricted && !design && binding.is_null(){Some(crate::tab_tools::Access::new(&self.server,&self.id)?)}else{None};
+        if let Some(access)=&tab_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
         if let Some(access)=&assistant_access{args.extend(["--strict-mcp-config","--setting-sources","","--mcp-config",access.path()]);}
         if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
         if limit!="0"{args.extend(["--max-turns",&limit]);}
-        let account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
+        let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &login, &args)?;
@@ -901,8 +1001,17 @@ impl Turn {
         }
         let initial_frame=json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}});
         conn.send(&initial_frame).await?;
+        // What a retry before any committed output sends again: the latest message pushed into the
+        // CLI, its images included, as the reference re-sends its last user content.
+        let mut last_frame=initial_frame.clone();
+        // A top-level assistant message has reached the transcript: a retry then asks the CLI to
+        // carry on instead. Streamed text alone never commits anything.
+        let mut progressed=false;
         let mut retries=0usize;
-        let mut refreshed=false;
+        let mut auth_retries=0usize;
+        // Accounts refused this turn, so a switch moves to one that has not said no yet.
+        let mut usage_limited=Vec::<String>::new();
+        let mut rate_limited=Vec::<String>::new();
         let mut retry_at=None::<tokio::time::Instant>;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
@@ -926,7 +1035,24 @@ impl Turn {
                     drop(conn);
                     conn=Connection::spawn(cli.as_ref(),&self.cwd,&login,&args)?;
                     conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
-                    conn.send(&initial_frame).await?;
+                    // Whatever the old CLI was waiting on or about to do went with it.
+                    self.held_cards.extend(pending.drain().map(|(id,_)|id));
+                    grace=None;background_request=None;interrupted_for_queue=false;
+                    // Once an assistant message is in the transcript, sending the prompt again would
+                    // start the turn over, so the CLI is asked to carry on instead.
+                    if progressed {conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?;}
+                    else {conn.send(&last_frame).await?;}
+                    // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
+                    // again above (or, after output, nothing was), and its turn is the one now running.
+                    if let Some((next_id,next))=steered.pop_back(){
+                        for _ in 0..=steered.len(){self.take_queued();}
+                        steered.clear();
+                        if !progressed{
+                            self.store_mode(&next).await?;
+                            turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
+                            self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
+                        }
+                    }
                 }
                 _=async {match grace {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>{
                     grace=None; background_request=None;
@@ -941,9 +1067,10 @@ impl Turn {
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
                         {let mut state=self.state.lock().unwrap();state["pendingApproval"]=Value::Null;*self.cards.lock().unwrap()=Cards::default();}
+                        self.held_cards.clear();
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
-                    Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if let Some((hook,input))=pending.remove(id){
+                    Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if self.answer_held_card(id,v["approved"]==true){continue;} if let Some((hook,input))=pending.remove(id){
                         let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
                         let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));
@@ -952,6 +1079,7 @@ impl Turn {
                     Some("message"|"queue_send_now")=>{
                         if v["type"]=="message" {
                             if !self.accept(&v).await? {continue;}
+                            self.release_held_cards();
                             let now=v["queued"]==true && v["sendNow"]==true;
                             let requested=v.get("permissionMode").map(|v|v.as_str().unwrap_or(""))
                                 .unwrap_or(selected_mode);
@@ -972,7 +1100,9 @@ impl Turn {
                             let next=self.queue[steered.len()].0.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
                             let content=with_card_notes(&self.project,&self.id,&next,&next["content"]);
-                            conn.send(&json!({"type":"user","uuid":steer_id,"priority":"next","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}})).await?;
+                            last_frame=json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}});
+                            let mut frame=last_frame.clone();frame["priority"]=json!("next");
+                            conn.send(&frame).await?;
                         }
                         if expedite && steered.is_empty() {
                             // Switching grants needs a new process. Interrupt before opening it
@@ -990,37 +1120,55 @@ impl Turn {
                     },_=>{}
                 }},
                 frame=conn.receive(),if retry_at.is_none()=>{let f=frame?;
-                    if let Some((id,_))=&account{
-                        if answer.is_empty() && tools.is_empty() && pending.is_empty() && live_tasks.is_empty() && steered.is_empty() && turn==initial_frame["uuid"]{
+                    if let Some((id,_))=account.clone(){
+                        {
                             use crate::accounts::retry::{self,Failure};
+                            // Another account takes the turn at once: the same message is sent again on it.
+                            macro_rules! switch_to {($exclude:expr,$reason:expr)=>{
+                                if let Some((next,token,event))=retry::switch(self.server.clone(),self.id.clone(),$exclude,id.clone(),$reason).await.map_err(|e|io::Error::other(e.1))?{
+                                    login.token=Some(token.clone());account=Some((next,token));
+                                    self.emit(event);retry_at=Some(tokio::time::Instant::now());true
+                                }else{false}
+                            }}
                             if let Some(failure)=retry::classify(&f){ 'rejection: {
                                 let message=match failure{
                                     Failure::Auth=>{
-                                        if !refreshed{
-                                            refreshed=true;
+                                        // First the account's own token is renewed; then the turn moves to another account.
+                                        if auth_retries==0{
                                             if let Ok((token,event))=retry::renew(self.server.clone(),id.clone(),login.token.as_deref().unwrap_or("")).await{
-                                                login.token=Some(token);self.emit(event);retry_at=Some(tokio::time::Instant::now());continue 'frames;
+                                                auth_retries=1;login.token=Some(token.clone());account=Some((id.clone(),token));
+                                                self.emit(event);retry_at=Some(tokio::time::Instant::now());continue 'frames;
                                             }
                                         }
-                                        retry::auth_failed(self.server.clone(),id.clone()).await.map_err(|e|io::Error::other(e.1))?;
+                                        if auth_retries<2{
+                                            retry::auth_failed(self.server.clone(),id.clone()).await.map_err(|e|io::Error::other(e.1))?;
+                                            if switch_to!(Vec::new(),"Switching account"){auth_retries+=1;continue 'frames;}
+                                        }
                                         if f["type"]=="result" {break 'rejection;}
                                         "API authentication failed. Check your account credentials in Settings → Accounts.".to_owned()
                                     }
                                     Failure::Limit(ref text,at)=>{
                                         retry::park(self.server.clone(),id.clone(),at).await.map_err(|e|io::Error::other(e.1))?;
+                                        if !usage_limited.contains(&id){usage_limited.push(id.clone());}
+                                        if switch_to!(usage_limited.clone(),"Usage limit reached — switching account"){continue 'frames;}
                                         format!("All accounts have hit their usage limit. Resets {text}. Add another account in Settings → Accounts or wait for the reset.")
                                     }
                                     Failure::Transient|Failure::Overloaded=>{
+                                        // A server error is Anthropic's, not the account's: it waits on the same account.
                                         if matches!(failure,Failure::Transient) {
-                                            retry::rate_limited(self.server.clone(),id.clone(),retries).await.map_err(|e|io::Error::other(e.1))?;
+                                            retry::rate_limited(self.server.clone(),id.clone()).await.map_err(|e|io::Error::other(e.1))?;
+                                            if !rate_limited.contains(&id){rate_limited.push(id.clone());}
+                                            if switch_to!(rate_limited.clone(),"Rate limited — switching account"){continue 'frames;}
                                         }
-                                        if let Some(delay)=[15,30,60].get(retries){
-                                            retries+=1;self.emit(json!({"type":"status_update","phase":"retrying","message":format!("Đang thử lại ({retries}/3)...")}));
-                                            retry_at=Some(tokio::time::Instant::now()+std::time::Duration::from_secs(*delay));continue 'frames;
+                                        // Waiting only helps a lone account: with several, every one has now said no.
+                                        if matches!(failure,Failure::Overloaded) || rate_limited.len()<=1 {
+                                            if let Some(delay)=[15,30,60].get(retries){
+                                                retries+=1;self.emit(json!({"type":"status_update","phase":"retrying","message":format!("Đang thử lại ({retries}/3)...")}));
+                                                retry_at=Some(tokio::time::Instant::now()+std::time::Duration::from_secs(*delay));continue 'frames;
+                                            }
                                         }
                                         if matches!(failure,Failure::Overloaded){"Anthropic API server error. Retried 3 times without success."}
-                                        else if f["type"]=="result"{"All accounts are rate limited right now. Add another account in Settings → Accounts, or wait for the limit to reset."}
-                                        else{"Rate limited by the API. Retried 3 times without success."}.to_owned()
+                                        else{"All accounts are rate limited right now. Add another account in Settings → Accounts, or wait for the limit to reset."}.to_owned()
                                     }
                                 };
                                 self.last_error=Some(message.clone());self.emit(json!({"type":"error","message":message}));
@@ -1028,6 +1176,11 @@ impl Turn {
                                 let mut done=json!({"type":"done","sessionId":self.id});
                                 if !(matches!(failure,Failure::Transient) && f["type"]=="result") {done["resultSubtype"]=json!("error_during_execution");}
                                 self.record_provider_stop(&message,done["resultSubtype"].as_str()).await?;
+                                // A turn refused after it showed output still keeps that output, as an ended turn does.
+                                if !answer.is_empty() || !tools.is_empty() {
+                                    let (id,user,recorded_turn,answer,tools)=(self.id.clone(),std::mem::take(&mut active_content),turn.clone(),std::mem::take(&mut answer),std::mem::take(&mut tools));
+                                    api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&recorded_turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
+                                }
                                 self.claude_done(done);return Ok(()) }
                             }
                         }
@@ -1121,13 +1274,17 @@ impl Turn {
                             self.approval(json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
-                    Some("assistant"|"user")=>for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
+                    Some(kind@("assistant"|"user"))=>{
+                        if kind=="assistant" && f["parent_tool_use_id"].is_null() && f["error"].is_null(){progressed=true;}
+                        for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());if n.starts_with("mcp__ppm-db__") || n.starts_with("mcp__ppm-sessions__") || n=="mcp__ppm-design__design_check"{if let Some(id)=block["id"].as_str(){ppm_mcp_calls.insert(id.to_owned());}}}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
                         Some("tool_result")=>self.emit(json!({"type":"tool_result","output":if ppm_mcp_calls.remove(block["tool_use_id"].as_str().unwrap_or("")) && block["content"].is_array(){crate::design_mcp::transcript_content(&block["content"])}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
-                    }},
+                    }}},
                     Some("result")=>{
-                        grace=None;background_request=None;
+                        grace=None;background_request=None;progressed=false;
                         let queue_interrupt=std::mem::take(&mut interrupted_for_queue) && f["subtype"]=="error_during_execution";
+                        // A turn the account served resets its refusal count, as the reference's onSuccess does.
+                        if f["subtype"]=="success" {if let Some((id,_))=&account{self.server.account_retries.reset(id);}}
 
                         let id=self.id.clone();let user=std::mem::take(&mut active_content);
                         let recorded_turn=turn.clone();let answer=std::mem::take(&mut answer);let tools=std::mem::take(&mut tools);
@@ -1175,7 +1332,7 @@ async fn run(
     server:Server,
     project:String,
     started:bool,
-    codex:bool,
+    provider:Provider,
     id: String,
     cwd: PathBuf,
     mut rx: CommandInbox,
@@ -1185,7 +1342,8 @@ async fn run(
     cards:Arc<Mutex<Cards>>,
 ) {
     let mut turn = Turn {
-        codex,
+        provider,
+        acp: None,
         cancel_origin:None,
         last_error:None,
         cards,
@@ -1199,14 +1357,24 @@ async fn run(
         started,
         queue: Default::default(),
         queue_paused:false,
+        held_cards:Vec::new(),
     };
     loop {
         let queued=if turn.queue_paused {None} else {turn.take_queued()};
-        let accepted=queued.is_some();
-        let msg=match queued {Some(msg)=>msg,None=>match rx.recv(turn.queue.is_empty()).await {Some(msg)=>msg,None=>break}};
+        let mut accepted=queued.is_some();
+        let msg=match queued {Some(msg)=>msg,None=>match turn.next_idle_command(&mut rx).await {Some(msg)=>msg,None=>break}};
+        if msg["_providerContinue"] == true { accepted = true; }
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
+        if msg["type"]=="approval_response" {if let Some(id)=msg["requestId"].as_str(){turn.answer_held_card(id,msg["approved"]==true);}continue;}
+        if msg["type"]=="cancel" {
+            if let Some(live) = turn.acp.take() {
+                live.client.close().await;
+            }
+            continue;
+        }
 
         if msg["type"] == "message" {
+            turn.release_held_cards();
             turn.cancel_origin=None;
             turn.last_error=None;
             {
@@ -1218,7 +1386,12 @@ async fn run(
             turn.server.collab_unread.taken(&delivery);
             let owner=msg["_extension"].as_str().map(str::to_owned);
             let budget=msg["timeoutMs"].as_u64().unwrap_or(1_800_000);
-            let execute=async{if codex {turn.execute_codex(msg,accepted,&mut rx).await} else {turn.execute(msg,accepted,&mut rx).await}};
+            let execute=async{match provider {
+                Provider::Codex => turn.execute_codex(msg,accepted,&mut rx).await,
+                Provider::Antigravity => turn.execute_antigravity(msg,accepted,&mut rx).await,
+                Provider::Cursor => turn.execute_cursor(msg,accepted,&mut rx).await,
+                Provider::Claude => turn.execute(msg,accepted,&mut rx).await,
+            }};
             let result=if let Some(owner)=owner{
                 let result=tokio::time::timeout(std::time::Duration::from_millis(budget),execute).await;
                 turn.server.headless.release(&owner,&turn.id);
@@ -1231,7 +1404,7 @@ async fn run(
             let failed = result.is_err();
             // The init event can precede the first transcript write. A failed or cancelled first
             // turn then has nothing for --resume to load on the next send.
-            if !codex && turn.started && (failed || turn.cancel_origin.is_some()) {
+            if provider == Provider::Claude && turn.started && (failed || turn.cancel_origin.is_some()) {
                 let missing = super::history::transcript_path(&turn.cwd.to_string_lossy(),&turn.id)
                     .ok().is_some_and(|p|p.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound));
                 if missing {
@@ -1245,24 +1418,162 @@ async fn run(
                 turn.last_error=Some(e.to_string());
                 turn.emit(json!({"type":"error","message":e.to_string()}));
                 let done=json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"});
-                if codex {turn.emit(done);} else {turn.claude_done(done);}
+                if provider==Provider::Codex {turn.emit(done);} else {turn.claude_done(done);}
             }
             turn.preview.lock().unwrap().origin=None;
         }
     }
+    if let Some(live) = turn.acp.take() {
+        live.client.close().await;
+    }
 }
 
 impl Turn {
+    async fn next_idle_command(&mut self, rx: &mut CommandInbox) -> Option<Value> {
+        use crate::antigravity::{
+            acp::{map_acp_update, AcpIncoming},
+            background_watch::{
+                AUTO_CONTINUE_PROMPT, OUT_OF_TURN_CONTINUE_PROMPT, OUT_OF_TURN_MAX_EVENTS,
+                OUT_OF_TURN_SETTLE_MS,
+            },
+            models::remember_agy_commands,
+        };
+
+        loop {
+            if self.acp.is_none() {
+                return rx.recv(self.queue.is_empty()).await;
+            }
+            let queue_empty = self.queue.is_empty();
+            let mut live = self.acp.take().unwrap();
+            let has_watch = live.task_watch.is_some();
+            let oot_deadline = live.out_of_turn_deadline;
+
+            let action: Result<Option<Value>, bool> = tokio::select! {
+                cmd = rx.recv(queue_empty) => Ok(cmd),
+                fired = async {
+                    live.task_watch.as_mut().unwrap().wait().await
+                }, if has_watch => {
+                    live.task_watch = None;
+                    if fired && !live.continue_asked {
+                        live.continue_asked = true;
+                        live.out_of_turn_deadline = None;
+                        self.emit(json!({"type": "user_message", "content": AUTO_CONTINUE_PROMPT}));
+                        Ok(Some(json!({
+                            "type": "message",
+                            "content": AUTO_CONTINUE_PROMPT,
+                            "clientMessageId": uuid::Uuid::new_v4().to_string(),
+                            "_providerContinue": true,
+                        })))
+                    } else {
+                        Err(true)
+                    }
+                }
+                _ = async {
+                    tokio::time::sleep_until(oot_deadline.unwrap()).await;
+                }, if oot_deadline.is_some() => {
+                    live.out_of_turn_deadline = None;
+                    if !live.continue_asked && !live.out_of_turn.is_empty() {
+                        live.continue_asked = true;
+                        live.task_watch = None;
+                        self.emit(json!({"type": "user_message", "content": OUT_OF_TURN_CONTINUE_PROMPT}));
+                        Ok(Some(json!({
+                            "type": "message",
+                            "content": OUT_OF_TURN_CONTINUE_PROMPT,
+                            "clientMessageId": uuid::Uuid::new_v4().to_string(),
+                            "_providerContinue": true,
+                        })))
+                    } else {
+                        Err(true)
+                    }
+                }
+                ev = live.client.incoming.recv() => {
+                    match ev {
+                        Some(AcpIncoming::Notification { method, params }) if method == "session/update" => {
+                            let update = &params["update"];
+                            match update.get("sessionUpdate").and_then(Value::as_str) {
+                                Some("available_commands_update") => {
+                                    let cmds = update["availableCommands"].clone();
+                                    let cwd_save = self.cwd.to_string_lossy().into_owned();
+                                    let _ = api::db(self.server.clone(), move |db| {
+                                        remember_agy_commands(db, &cwd_save, &cmds);
+                                        Ok(())
+                                    })
+                                    .await;
+                                }
+                                Some("session_info_update") => {
+                                    if let Some(title) = update
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|t| !t.is_empty())
+                                    {
+                                        let short: String = title.chars().take(80).collect();
+                                        self.state.lock().unwrap()["sessionTitle"] = json!(short);
+                                    }
+                                }
+                                _ => {
+                                    let mapped = map_acp_update(update, &mut live.out_of_turn_tools);
+                                    if !mapped.is_empty() {
+                                        let room = OUT_OF_TURN_MAX_EVENTS.saturating_sub(live.out_of_turn.len());
+                                        live.out_of_turn.extend(mapped.into_iter().take(room));
+                                        if !live.continue_asked && live.out_of_turn_deadline.is_none() {
+                                            live.out_of_turn_deadline = Some(
+                                                tokio::time::Instant::now()
+                                                    + std::time::Duration::from_millis(OUT_OF_TURN_SETTLE_MS),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(true)
+                        }
+                        Some(AcpIncoming::Request { id, method, .. }) => {
+                            if method == "session/request_permission" {
+                                live.client
+                                    .rpc
+                                    .respond(id, json!({"outcome": {"outcome": "cancelled"}}))
+                                    .await;
+                            } else {
+                                live.client
+                                    .rpc
+                                    .respond_error(id, -32601, &format!("Method not found: {method}"))
+                                    .await;
+                            }
+                            Err(true)
+                        }
+                        Some(AcpIncoming::Closed { .. }) | None => {
+                            Err(false)
+                        }
+                        _ => Err(true),
+                    }
+                }
+            };
+
+            match action {
+                Ok(cmd) => {
+                    self.acp = Some(live);
+                    return cmd;
+                }
+                Err(true) => {
+                    self.acp = Some(live);
+                }
+                Err(false) => {
+                    live.client.close().await;
+                }
+            }
+        }
+    }
+
     async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut CommandInbox)->io::Result<()> {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
-        let (mode,thread,design,extension,sessions_on)=api::db(self.server.clone(),move|db|{
+        let (mode,thread,design,extension,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__'))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,crate::collab::any_enabled(&ai)))
+            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,crate::collab::any_enabled(&ai),crate::tab_tools::any_on(&ai)))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
@@ -1286,21 +1597,23 @@ impl Turn {
         if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
         let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
-        let account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await.map_err(|e|io::Error::other(e.1))?;
+        let tab_access=if tabs_on && !design && !extension && self.project!="__assistant__"{Some(crate::tab_tools::Access::remote(&self.server,&self.id))}else{None};
+        if let Some(access)=&tab_access{params["config"]["mcp_servers.ppm_tabs"]=access.thread_config();}
+        let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await.map_err(|e|io::Error::other(e.1))?;
         let home=account.as_ref().map(|(_,home)|home.clone());
         if let (Some(dir),Some(id))=(&home,&thread){
             let (server,dir,cwd,id)=(self.server.clone(),std::path::PathBuf::from(dir),self.cwd.clone(),id.clone());
             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&dir,&cwd,&id)).await.map_err(io::Error::other)??;
         }
-        let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
+        let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
-        let response=rpc.request(method,params).await?;
+        let response=rpc.request(method,params.clone()).await?;
         self.preview.lock().unwrap().model=msg["model"].as_str().or(response["model"].as_str()).map(str::to_owned);
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
-        if self.project=="__assistant__" && self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
+        if self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
         if thread.is_none(){
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
             api::db(self.server.clone(),move|db|{
@@ -1321,13 +1634,68 @@ impl Turn {
             items.extend(v["images"].as_array().into_iter().flatten().map(|img|json!({"type":"image","url":format!("data:{};base64,{}",img["mediaType"].as_str().unwrap_or(""),img["data"].as_str().unwrap_or(""))})));
             json!(items)
         };
-        let start=rpc.request("turn/start",json!({"threadId":canonical,"input":input(&msg)})).await?;
-        let turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?;
-        self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
+        // A refusal to act on before reading on: an `error` notification's params, or turn/start's own
+        // error (then `true`), which the reference treats the same way.
+        let mut refusal=None::<(Value,bool)>;
+        let mut turn=String::new();
+        match rpc.request("turn/start",json!({"threadId":canonical,"input":input(&msg)})).await{
+            Ok(start)=>{
+                turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
+                self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
+            }
+            Err(e)=>refusal=Some((json!({"error":{"message":e.to_string()}}),true)),
+        }
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut pending=HashMap::new();
         let mut usage=None;
+        // Follow-ups steered into this turn, which a replay on another account is steered again, and
+        // the turn/steer calls still waiting for an answer (the message, and whether it is a replay).
+        let mut steered_inputs=Vec::<Value>::new();
+        let mut steer_calls=HashMap::<u64,(Value,bool)>::new();
         loop {
+            if let Some((p,from_start))=refusal.take(){
+                if let Some((id,_))=account.clone() {
+                    let refused=crate::accounts::retry::codex_rejection(&self.server,&id,&p).await.map_err(|e|io::Error::other(e.1))?;
+                    // The refused account is replaced: a new app-server on another account resumes
+                    // the thread and is sent the same turn. The old one's remaining events are dropped.
+                    if let Some(reason)=crate::accounts::retry::codex_refusal(&p) {
+                        if let Some((next,dir,event))=crate::accounts::retry::codex_switch(self.server.clone(),canonical.clone(),id.clone(),reason).await.map_err(|e|io::Error::other(e.1))? {
+                            self.emit(event);
+                            let (server,path,cwd,thread)=(self.server.clone(),std::path::PathBuf::from(&dir),self.cwd.clone(),canonical.clone());
+                            tokio::task::spawn_blocking(move||super::rollout::localize(&server,&path,&cwd,&thread)).await.map_err(io::Error::other)??;
+                            rpc.close().await;
+                            rpc=crate::codex::Client::open_scoped(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
+                            account=Some((next,dir));
+                            pending.clear();steer_calls.clear();
+                            params["threadId"]=json!(canonical);
+                            rpc.request("thread/resume",params.clone()).await?;
+                            match rpc.request("turn/start",json!({"threadId":canonical,"input":input(&msg)})).await{
+                                Ok(start)=>{
+                                    turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
+                                    self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
+                                    // What was steered into the refused turn is steered into its replay.
+                                    for next in std::mem::take(&mut steered_inputs){
+                                        let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
+                                        steer_calls.insert(call,(next,true));
+                                    }
+                                }
+                                Err(e)=>refusal=Some((json!({"error":{"message":e.to_string()}}),true)),
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(message)=refused {
+                        self.last_error=Some(message.clone());
+                        self.emit(json!({"type":"error","message":message}));
+                        self.record_provider_stop(&message,Some("error_during_execution")).await?;
+                        self.emit(json!({"type":"done","sessionId":canonical,"resultSubtype":"error_during_execution"}));
+                        break;
+                    }
+                }
+                if from_start {return Err(io::Error::other(p["error"]["message"].as_str().unwrap_or("Codex request failed").to_owned()));}
+                if p["willRetry"]==true {self.emit(json!({"type":"status_update","phase":"retrying","message":p["error"]["message"]}));}
+                continue;
+            }
             tokio::select!{
                 command=rx.recv(false)=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
                     Some("cancel")=>{self.queue_paused=!self.queue.is_empty();self.server.vault.broker.cancel_session(&self.id, "The call was cancelled before the user answered.");self.cancel_origin=Some("user".into());rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
@@ -1348,7 +1716,8 @@ impl Turn {
                                 break;
                             }
                             let next=self.take_queued().expect("queue front exists");
-                            rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
+                            let call=rpc.call("turn/steer",json!({"threadId":canonical,"expectedTurnId":turn,"input":input(&next)})).await?;
+                            steer_calls.insert(call,(next,false));
                         }}
                     Some("approval_response")=>if let Some((key,method))=cmd["requestId"].as_str().and_then(|id|pending.remove(id)){
                         let approved=cmd["approved"]==true;
@@ -1380,17 +1749,16 @@ impl Turn {
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             self.emit(done);break;}
-                        "error"=>{
-                            if let Some((id,_))=&account {
-                                if let Some(message)=crate::accounts::retry::codex_rejection(&self.server,id,p).await.map_err(|e|io::Error::other(e.1))? {
-                                    self.last_error=Some(message.clone());
-                                    self.emit(json!({"type":"error","message":message}));
-                                    self.record_provider_stop(&message,Some("error_during_execution")).await?;
-                                    self.emit(json!({"type":"done","sessionId":canonical,"resultSubtype":"error_during_execution"}));
-                                    break;
-                                }
+                        "error"=>refusal=Some((p.clone(),false)),
+                        // A steered message joins the running turn once Codex takes it: the turn is named
+                        // for it, as for a message of its own. A replay's steer names nothing.
+                        "" if f["id"].as_u64().is_some_and(|id|steer_calls.contains_key(&id))=>{
+                            let (next,replay)=steer_calls.remove(&f["id"].as_u64().unwrap()).unwrap();
+                            if let Some(error)=f.get("error"){self.emit(json!({"type":"error","message":error["message"]}));}
+                            else{
+                                if !replay{self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));}
+                                steered_inputs.push(next);
                             }
-                            if p["willRetry"]==true {self.emit(json!({"type":"status_update","phase":"retrying","message":p["error"]["message"]}));}
                         }
                         "" if f.get("error").is_some()=>self.emit(json!({"type":"error","message":f["error"]["message"]})),_=>{}
                     }
@@ -1399,4 +1767,1256 @@ impl Turn {
         }
         rpc.close().await; Ok(())
     }
+
+    async fn execute_antigravity(
+        &mut self,
+        msg: Value,
+        accepted: bool,
+        rx: &mut CommandInbox,
+    ) -> io::Result<()> {
+        use crate::antigravity::{
+            acp::{
+                acp_mode_for, acp_prompt_blocks, acp_system_prompt_append, acp_tool_card,
+                acp_turn_usage, agy_store_args, is_compact_command, map_acp_update,
+                permission_outcome, stop_reason_events, AcpClient, AcpIncoming, AcpToolState,
+                LiveAcp, ACP_CONTROL_TIMEOUT_MS, ACP_LOAD_TIMEOUT_MS, CANCEL_GRACE_MS,
+            },
+            history::{all_brain_dirs, find_transcript_path},
+            models::{
+                parse_agy_models, remember_agy_commands, remember_agy_models, resolve_model_id,
+                stored_agy_models,
+            },
+        };
+        use rusqlite::OptionalExtension;
+
+        if let Some(explicit) = msg.get("permissionMode").filter(|v| !v.is_null()) {
+            if !matches!(
+                explicit.as_str(),
+                Some("default" | "acceptEdits" | "plan" | "bypassPermissions")
+            ) {
+                self.emit(json!({"type": "error", "message": "Invalid permission mode"}));
+                return Ok(());
+            }
+        }
+
+        let client_id = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
+        if !accepted && !self.accept(&msg).await? {
+            return Ok(());
+        }
+        self.emit(json!({"type": "phase_changed", "phase": "initializing"}));
+
+        let id = self.id.clone();
+        let project = self.project.clone();
+        let ppm_home = self.server.home.clone();
+        let (ai, cfg, known_acp_id, brain_dirs, stored_models, design, extension) = api::db(self.server.clone(), move |db| {
+            db.execute(
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
+                rusqlite::params![id, project],
+            )?;
+            let owner: String = db.query_row(
+                "SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if owner != project {
+                return Err(api::Failure(StatusCode::NOT_FOUND, "Session not found".into()));
+            }
+            db.execute(
+                "INSERT OR IGNORE INTO other_chat_providers(id,provider) VALUES(?,'antigravity')",
+                [&id],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO antigravity_sessions(id) VALUES(?)",
+                [&id],
+            )?;
+            db.execute("DELETE FROM chat_turn_stops WHERE id=?", [&id])?;
+            let ai = super::prepare::config(db)?;
+            let acp_id: Option<String> = db
+                .query_row(
+                    "SELECT acp_id FROM antigravity_sessions WHERE id=?",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let design = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            let extension = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            let dirs = all_brain_dirs(db, &ppm_home);
+            let stored = stored_agy_models(db);
+            let cfg = ai["providers"]["antigravity"].clone();
+            Ok((ai, cfg, acp_id, dirs, stored, design, extension))
+        })
+        .await
+        .map_err(|e| io::Error::other(e.1))?;
+
+        self.state.lock().unwrap()["turnStop"] = Value::Null;
+        self.store_mode(&msg).await?;
+
+        // Drop a warm ACP client if it died while idle between turns.
+        if let Some(ref mut live) = self.acp {
+            live.task_watch = None;
+            live.out_of_turn_deadline = None;
+            let mut dead = live.client.rpc.is_closed();
+            while let Ok(ev) = live.client.incoming.try_recv() {
+                match ev {
+                    AcpIncoming::Closed { .. } => {
+                        dead = true;
+                        break;
+                    }
+                    AcpIncoming::Notification { method, params }
+                        if method == "session/update"
+                            && params.pointer("/update/sessionUpdate").and_then(Value::as_str)
+                                == Some("available_commands_update") =>
+                    {
+                        let cmds = params["update"]["availableCommands"].clone();
+                        let cwd_str = self.cwd.to_string_lossy().into_owned();
+                        let _ = api::db(self.server.clone(), move |db| {
+                            remember_agy_commands(db, &cwd_str, &cmds);
+                            Ok(())
+                        })
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+            if dead {
+                self.acp.take();
+            }
+        }
+
+        // Open a fresh `agy acp` process if none is warm.
+        if self.acp.is_none() {
+            let target_id = known_acp_id.clone().unwrap_or_else(|| self.id.clone());
+            let existing = find_transcript_path(&target_id, &brain_dirs);
+            let account = crate::antigravity::resolve_account_for_session(
+                &self.server,
+                &self.id,
+                existing.as_ref().map(|e| e.brain_dir.as_path()),
+            )
+            .await;
+            if let Some(ref acc) = account {
+                self.emit(json!({
+                    "type": "account_info",
+                    "accountId": acc["id"],
+                    "accountLabel": crate::antigravity::format_label(acc),
+                }));
+            }
+            let acct_home = account
+                .as_ref()
+                .and_then(|a| a["home"].as_str())
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from);
+            let effective_home = acct_home
+                .clone()
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .unwrap_or_default();
+            let store_args = agy_store_args(
+                &effective_home,
+                existing.as_ref().map(|e| e.brain_dir.as_path()),
+            );
+
+            let mut client = match AcpClient::spawn(
+                &self.cwd,
+                acct_home.as_deref(),
+                acct_home.is_some(),
+                &store_args,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    let message = format!("Antigravity connection failed: {e}");
+                    self.last_error = Some(message.clone());
+                    self.emit(json!({"type": "error", "message": message}));
+                    self.claude_done(json!({
+                        "type": "done",
+                        "sessionId": target_id,
+                        "resultSubtype": "error_during_execution",
+                    }));
+                    return Ok(());
+                }
+            };
+
+            let init_res = client
+                .rpc
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": 1,
+                        "clientCapabilities": {
+                            "fs": {"readTextFile": false, "writeTextFile": false},
+                            "terminal": false
+                        },
+                        "clientInfo": {"name": "ppm", "version": "0.0.0"}
+                    }),
+                    Some(ACP_CONTROL_TIMEOUT_MS),
+                )
+                .await;
+            if let Err(e) = init_res {
+                client.close().await;
+                let message = format!("Antigravity connection failed: {e}");
+                self.last_error = Some(message.clone());
+                self.emit(json!({"type": "error", "message": message}));
+                self.claude_done(json!({
+                    "type": "done",
+                    "sessionId": target_id,
+                    "resultSubtype": "error_during_execution",
+                }));
+                return Ok(());
+            }
+
+            let ppm_tools = !design && !extension && self.project != "__assistant__";
+            let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
+            let sessions_on = ppm_tools && crate::collab::any_enabled(&ai);
+            let mut spec_access = if specs_on || sessions_on {
+                Some(crate::specs::mcp::Access::new_scoped(
+                    &self.server,
+                    &self.project,
+                    &self.id,
+                    specs_on,
+                    sessions_on,
+                )?)
+            } else {
+                None
+            };
+            let db_access = if ppm_tools {
+                crate::database::mcp::Access::offered(&self.server, &self.project, &self.id)
+                    .await?
+            } else {
+                None
+            };
+            let tab_access = if ppm_tools && crate::tab_tools::any_on(&ai) {
+                Some(crate::tab_tools::Access::remote(&self.server, &self.id))
+            } else {
+                None
+            };
+            let mut mcp_list: Vec<Value> = Vec::new();
+            if let Some(ref tab_acc) = tab_access {
+                mcp_list.push(tab_acc.acp_descriptor());
+            }
+            if let Some(ref db_acc) = db_access {
+                mcp_list.push(db_acc.acp_descriptor());
+            }
+            if let Some(ref spec_acc) = spec_access {
+                mcp_list.extend(spec_acc.acp_descriptors());
+            }
+            let mcp_servers = Value::Array(mcp_list);
+            let opened_at_ms = jiff::Timestamp::now().as_millisecond();
+            let cwd_str = self.cwd.to_string_lossy().into_owned();
+            let open_res: Result<(String, Value), String> = if existing.is_some() {
+                // Run session/load while draining and dropping all replayed session/update events!
+                let rpc = client.rpc.clone();
+                let load_params = json!({
+                    "sessionId": target_id,
+                    "cwd": cwd_str,
+                    "mcpServers": mcp_servers,
+                });
+                let mut load_fut = Box::pin(rpc.request(
+                    "session/load",
+                    load_params,
+                    Some(ACP_LOAD_TIMEOUT_MS),
+                ));
+                let loaded = loop {
+                    tokio::select! {
+                        biased;
+                        ev = client.incoming.recv() => {
+                            match ev {
+                                Some(AcpIncoming::Notification { method, params })
+                                    if method == "session/update" =>
+                                {
+                                    if params.pointer("/update/sessionUpdate").and_then(Value::as_str)
+                                        == Some("available_commands_update")
+                                    {
+                                        let cmds = params["update"]["availableCommands"].clone();
+                                        let cwd_save = cwd_str.clone();
+                                        let _ = api::db(self.server.clone(), move |db| {
+                                            remember_agy_commands(db, &cwd_save, &cmds);
+                                            Ok(())
+                                        })
+                                        .await;
+                                    }
+                                    // Replay notifications during session/load are intentionally dropped.
+                                }
+                                Some(AcpIncoming::Request { id: req_id, method, .. }) => {
+                                    client
+                                        .rpc
+                                        .respond_error(req_id, -32601, &format!("Method not found: {method}"))
+                                        .await;
+                                }
+                                Some(AcpIncoming::Closed { .. }) | None => {
+                                    break Err("agy exited".into());
+                                }
+                                _ => {}
+                            }
+                        }
+                        res = &mut load_fut => {
+                            // Drain any remaining replay notifications queued ahead of the session/load response.
+                            while let Ok(ev) = client.incoming.try_recv() {
+                                if let AcpIncoming::Notification { method, params } = ev {
+                                    if method == "session/update"
+                                        && params.pointer("/update/sessionUpdate").and_then(Value::as_str)
+                                            == Some("available_commands_update")
+                                    {
+                                        let cmds = params["update"]["availableCommands"].clone();
+                                        let cwd_save = cwd_str.clone();
+                                        let _ = api::db(self.server.clone(), move |db| {
+                                            remember_agy_commands(db, &cwd_save, &cmds);
+                                            Ok(())
+                                        })
+                                        .await;
+                                    }
+                                }
+                            }
+                            break res;
+                        }
+                    }
+                };
+                loaded.map(|v| (target_id.clone(), v))
+            } else {
+                let mut params = json!({
+                    "cwd": cwd_str,
+                    "mcpServers": mcp_servers,
+                });
+                if let Some(append) = acp_system_prompt_append(cfg["system_prompt"].as_str()) {
+                    params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": append}}});
+                }
+                let rpc = client.rpc.clone();
+                let mut new_fut =
+                    Box::pin(rpc.request("session/new", params, Some(ACP_CONTROL_TIMEOUT_MS)));
+                let created = loop {
+                    tokio::select! {
+                        biased;
+                        ev = client.incoming.recv() => {
+                            match ev {
+                                Some(AcpIncoming::Notification { method, params })
+                                    if method == "session/update"
+                                        && params.pointer("/update/sessionUpdate").and_then(Value::as_str)
+                                            == Some("available_commands_update") =>
+                                {
+                                    let cmds = params["update"]["availableCommands"].clone();
+                                    let cwd_save = cwd_str.clone();
+                                    let _ = api::db(self.server.clone(), move |db| {
+                                        remember_agy_commands(db, &cwd_save, &cmds);
+                                        Ok(())
+                                    })
+                                    .await;
+                                }
+                                Some(AcpIncoming::Request { id: req_id, method, .. }) => {
+                                    client
+                                        .rpc
+                                        .respond_error(req_id, -32601, &format!("Method not found: {method}"))
+                                        .await;
+                                }
+                                Some(AcpIncoming::Closed { .. }) | None => {
+                                    break Err("agy exited".into());
+                                }
+                                _ => {}
+                            }
+                        }
+                        res = &mut new_fut => {
+                            while let Ok(ev) = client.incoming.try_recv() {
+                                if let AcpIncoming::Notification { method, params } = ev {
+                                    if method == "session/update"
+                                        && params.pointer("/update/sessionUpdate").and_then(Value::as_str)
+                                            == Some("available_commands_update")
+                                    {
+                                        let cmds = params["update"]["availableCommands"].clone();
+                                        let cwd_save = cwd_str.clone();
+                                        let _ = api::db(self.server.clone(), move |db| {
+                                            remember_agy_commands(db, &cwd_save, &cmds);
+                                            Ok(())
+                                        })
+                                        .await;
+                                    }
+                                }
+                            }
+                            break res;
+                        }
+                    }
+                };
+                match created {
+                    Ok(opened) => match opened
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(sid) => Ok((sid.to_owned(), opened)),
+                        None => Err("agy opened no session.".into()),
+                    },
+                    Err(e) => Err(e),
+                }
+            };
+
+            let (acp_session_id, opened) = match open_res {
+                Ok(v) => v,
+                Err(e) => {
+                    client.close().await;
+                    let message = format!("Antigravity connection failed: {e}");
+                    self.last_error = Some(message.clone());
+                    self.emit(json!({"type": "error", "message": message}));
+                    self.claude_done(json!({
+                        "type": "done",
+                        "sessionId": target_id,
+                        "resultSubtype": "error_during_execution",
+                    }));
+                    return Ok(());
+                }
+            };
+
+            if existing.is_none() {
+                let models_val = opened["models"].clone();
+                let caller_id = self.id.clone();
+                let new_id = acp_session_id.clone();
+                let acct_id = account.as_ref().and_then(|a| a["id"].as_str()).map(str::to_owned);
+                let _ = api::db(self.server.clone(), move |db| {
+                    remember_agy_models(db, &models_val);
+                    db.execute(
+                        "INSERT INTO antigravity_sessions(id,acp_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET acp_id=excluded.acp_id",
+                        rusqlite::params![caller_id, new_id],
+                    )?;
+                    if let Some(aid) = acct_id {
+                        let _ = db.execute(
+                            "INSERT OR REPLACE INTO managed_session_accounts(session,provider,account) VALUES(?1,'antigravity',?2)",
+                            rusqlite::params![new_id, aid],
+                        );
+                    }
+                    Ok(())
+                })
+                .await;
+                if acp_session_id != self.id {
+                    if let Some(ref mut sa) = spec_access {
+                        sa.rekey_session(&acp_session_id);
+                    }
+                    if let Some(ref da) = db_access {
+                        da.rekey_session(&acp_session_id);
+                    }
+                    if let Some(ref ta) = tab_access {
+                        ta.rekey_session(&acp_session_id, &self.id);
+                    }
+                    self.server.devices.rekey(&self.id, &acp_session_id);
+                    self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
+                    self.emit(json!({
+                        "type": "session_migrated",
+                        "oldSessionId": self.id,
+                        "newSessionId": acp_session_id,
+                    }));
+                }
+            } else {
+                if acp_session_id != self.id {
+                    if let Some(ref mut sa) = spec_access {
+                        sa.rekey_session(&acp_session_id);
+                    }
+                    if let Some(ref da) = db_access {
+                        da.rekey_session(&acp_session_id);
+                    }
+                    if let Some(ref ta) = tab_access {
+                        ta.rekey_session(&acp_session_id, &self.id);
+                    }
+                    self.server.devices.rekey(&self.id, &acp_session_id);
+                }
+                self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
+            }
+
+            let model_id = opened
+                .pointer("/models/currentModelId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let agy_models = parse_agy_models(&opened["models"]);
+            let mode_id = opened
+                .pointer("/modes/currentModeId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            self.acp = Some(LiveAcp {
+                client,
+                acp_session_id,
+                model_id,
+                agy_models,
+                mode_id,
+                permission_mode: None,
+                opened_at_ms,
+                out_of_turn: Vec::new(),
+                out_of_turn_tools: AcpToolState::default(),
+                out_of_turn_deadline: None,
+                continue_asked: false,
+                task_watch: None,
+                _spec_access: spec_access,
+                _db_access: db_access,
+                _tab_access: tab_access,
+            });
+        }
+
+        // Apply permission mode & model/mode settings before sending the prompt.
+        let stored_perm = self.state.lock().unwrap()["permissionMode"]
+            .as_str()
+            .map(str::to_owned);
+        let cfg_perm = cfg["permission_mode"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| Some("bypassPermissions".into()));
+        let cfg_model = cfg["model"].as_str().map(str::to_owned);
+        let cfg_effort = cfg["effort"].as_str().map(str::to_owned);
+
+        let (acp_session_id, active_model, rpc) = {
+            let live = self.acp.as_mut().unwrap();
+            let chosen_perm = msg["permissionMode"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| live.permission_mode.clone())
+                .or(stored_perm)
+                .or(cfg_perm);
+            live.permission_mode = chosen_perm;
+
+            let agy_ref = live.agy_models.as_ref().or(stored_models.as_ref());
+            let wanted_model = resolve_model_id(
+                msg["model"].as_str().filter(|s| !s.is_empty()).or(cfg_model.as_deref()),
+                msg["effort"].as_str().filter(|s| !s.is_empty()).or(cfg_effort.as_deref()),
+                agy_ref,
+            );
+            if let Some(ref m) = wanted_model {
+                if live.model_id.as_deref() != Some(m.as_str()) {
+                    if live
+                        .client
+                        .rpc
+                        .request(
+                            "session/set_model",
+                            json!({"sessionId": live.acp_session_id, "modelId": m}),
+                            Some(ACP_CONTROL_TIMEOUT_MS),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        live.model_id = Some(m.clone());
+                    }
+                }
+            }
+            let wanted_mode = acp_mode_for(live.permission_mode.as_deref());
+            if live.mode_id.is_some() && live.mode_id.as_deref() != Some(wanted_mode) {
+                if live
+                    .client
+                    .rpc
+                    .request(
+                        "session/set_mode",
+                        json!({"sessionId": live.acp_session_id, "modeId": wanted_mode}),
+                        Some(ACP_CONTROL_TIMEOUT_MS),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    live.mode_id = Some(wanted_mode.to_owned());
+                }
+            }
+            (
+                live.acp_session_id.clone(),
+                live.model_id
+                    .clone()
+                    .unwrap_or_else(|| "antigravity".into()),
+                live.client.rpc.clone(),
+            )
+        };
+
+        self.preview.lock().unwrap().model = Some(active_model.clone());
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let content = msg["content"].as_str().unwrap_or("");
+        let compacting = is_compact_command(content);
+        if compacting {
+            self.emit(json!({"type": "compact_status", "status": "compacting"}));
+        }
+
+        let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<(bool, Result<Value, String>)>();
+        let spawn_prompt = |rpc_c: crate::antigravity::acp::AcpRpc,
+                            sid: String,
+                            text: String,
+                            imgs: Option<Vec<Value>>,
+                            is_cmp: bool,
+                            tx: mpsc::UnboundedSender<(bool, Result<Value, String>)>| {
+            tokio::spawn(async move {
+                let blocks = acp_prompt_blocks(&text, imgs.as_deref());
+                let res = rpc_c
+                    .request(
+                        "session/prompt",
+                        json!({"sessionId": sid, "prompt": blocks}),
+                        None,
+                    )
+                    .await;
+                let _ = tx.send((is_cmp, res));
+            });
+        };
+
+        spawn_prompt(
+            rpc.clone(),
+            acp_session_id.clone(),
+            content.to_owned(),
+            msg["images"].as_array().cloned(),
+            compacting,
+            prompt_tx.clone(),
+        );
+        let mut in_flight: usize = 1;
+        let mut live = self.acp.take().unwrap();
+        live.continue_asked = false;
+        live.out_of_turn_deadline = None;
+        live.task_watch = None;
+        let held_events: Vec<Value> = live.out_of_turn.drain(..).collect();
+        let mut tools = std::mem::take(&mut live.out_of_turn_tools);
+        let mut turn_usage: Option<Value> = None;
+        let mut pending_perms: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
+
+        self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
+        self.emit(json!({"type": "phase_changed", "phase": "thinking"}));
+        for ev in held_events {
+            if ev["type"] == "text" {
+                self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
+            }
+            self.emit(ev);
+        }
+
+        let mut keep_alive = true;
+        'turn: loop {
+            tokio::select! {
+                biased;
+                ev = live.client.incoming.recv() => {
+                    match ev {
+                        Some(AcpIncoming::Notification { method, params }) => {
+                            if method != "session/update" {
+                                continue;
+                            }
+                            let update = &params["update"];
+                            match update.get("sessionUpdate").and_then(Value::as_str) {
+                                Some("available_commands_update") => {
+                                    let cmds = update["availableCommands"].clone();
+                                    let cwd_save = self.cwd.to_string_lossy().into_owned();
+                                    let _ = api::db(self.server.clone(), move |db| {
+                                        remember_agy_commands(db, &cwd_save, &cmds);
+                                        Ok(())
+                                    })
+                                    .await;
+                                }
+                                Some("session_info_update") => {
+                                    if let Some(title) = update
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|t| !t.is_empty())
+                                    {
+                                        let short: String = title.chars().take(80).collect();
+                                        self.state.lock().unwrap()["sessionTitle"] = json!(short);
+                                    }
+                                }
+                                _ => {
+                                    for ev in map_acp_update(update, &mut tools) {
+                                        if ev["type"] == "text" {
+                                            self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
+                                        }
+                                        self.emit(ev);
+                                    }
+                                }
+                            }
+                        }
+                        Some(AcpIncoming::Request { id: req_id, method, params }) => {
+                            if method != "session/request_permission" {
+                                live.client
+                                    .rpc
+                                    .respond_error(req_id, -32601, &format!("Method not found: {method}"))
+                                    .await;
+                                continue;
+                            }
+                            let options = params
+                                .get("options")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            if live.permission_mode.as_deref() == Some("bypassPermissions") {
+                                live.client
+                                    .rpc
+                                    .respond(req_id, permission_outcome(&options, true))
+                                    .await;
+                                continue;
+                            }
+                            let (tool, input) = acp_tool_card(&params["toolCall"]);
+                            let key = uuid::Uuid::new_v4().to_string();
+                            pending_perms.insert(key.clone(), (req_id, options));
+                            self.approval(
+                                json!({
+                                    "type": "approval_request",
+                                    "requestId": key,
+                                    "tool": tool,
+                                    "input": input,
+                                    "origin": "ppm",
+                                }),
+                                false,
+                            );
+                        }
+                        Some(AcpIncoming::Closed { code, last_stderr }) => {
+                            keep_alive = false;
+                            let code_str = code.map_or_else(|| "unknown".into(), |c| c.to_string());
+                            let detail = if last_stderr.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {last_stderr}")
+                            };
+                            let message = format!(
+                                "Antigravity stopped unexpectedly (exit code {code_str}){detail}. Send the message again to continue."
+                            );
+                            self.last_error = Some(message.clone());
+                            self.emit(json!({"type": "error", "message": message}));
+                            let _ = self.record_provider_stop(&message, Some("error_during_execution")).await;
+                            self.claude_done(json!({
+                                "type": "done",
+                                "sessionId": acp_session_id,
+                                "resultSubtype": "error_during_execution",
+                            }));
+                            break 'turn;
+                        }
+                        None => {
+                            keep_alive = false;
+                            break 'turn;
+                        }
+                    }
+                }
+                done = prompt_rx.recv() => {
+                    // Drain any session/update notifications queued on stdout before the prompt response.
+                    while let Ok(ev) = live.client.incoming.try_recv() {
+                        if let AcpIncoming::Notification { method, params } = ev {
+                            if method == "session/update" {
+                                let update = &params["update"];
+                                match update.get("sessionUpdate").and_then(Value::as_str) {
+                                    Some("available_commands_update") => {
+                                        let cmds = update["availableCommands"].clone();
+                                        let cwd_save = self.cwd.to_string_lossy().into_owned();
+                                        let _ = api::db(self.server.clone(), move |db| {
+                                            remember_agy_commands(db, &cwd_save, &cmds);
+                                            Ok(())
+                                        })
+                                        .await;
+                                    }
+                                    Some("session_info_update") => {
+                                        if let Some(title) = update
+                                            .get("title")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|t| !t.is_empty())
+                                        {
+                                            let short: String = title.chars().take(80).collect();
+                                            self.state.lock().unwrap()["sessionTitle"] = json!(short);
+                                        }
+                                    }
+                                    _ => {
+                                        for ev in map_acp_update(update, &mut tools) {
+                                            if ev["type"] == "text" {
+                                                self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
+                                            }
+                                            self.emit(ev);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let AcpIncoming::Closed { .. } = ev {
+                            keep_alive = false;
+                        }
+                    }
+                    let Some((was_compact, res)) = done else { break 'turn; };
+                    in_flight = in_flight.saturating_sub(1);
+                    match res {
+                        Ok(val) => {
+                            if was_compact && val["stopReason"] == "end_turn" {
+                                self.emit(json!({"type": "compact_status", "status": "done"}));
+                            }
+                            if let Some(u) = acp_turn_usage(val.get("usage"), &active_model) {
+                                turn_usage = Some(u);
+                            }
+                            if in_flight == 0 {
+                                for ev in stop_reason_events(
+                                    val["stopReason"].as_str(),
+                                    &acp_session_id,
+                                    turn_usage.as_ref(),
+                                ) {
+                                    if ev["type"] == "error" {
+                                        self.last_error = ev["message"].as_str().map(str::to_owned);
+                                        self.emit(ev);
+                                    } else if ev["type"] == "done" {
+                                        self.claude_done(ev);
+                                    } else {
+                                        self.emit(ev);
+                                    }
+                                }
+                                break 'turn;
+                            }
+                        }
+                        Err(err) => {
+                            if live.client.rpc.is_closed() {
+                                keep_alive = false;
+                            }
+                            let message = format!("Antigravity: {err}");
+                            self.last_error = Some(message.clone());
+                            self.emit(json!({"type": "error", "message": message}));
+                            if in_flight == 0 {
+                                self.claude_done(json!({
+                                    "type": "done",
+                                    "sessionId": acp_session_id,
+                                    "resultSubtype": "error_during_execution",
+                                }));
+                                break 'turn;
+                            }
+                        }
+                    }
+                }
+                cmd = rx.recv(false) => {
+                    let Some(v) = cmd else {
+                        keep_alive = false;
+                        break 'turn;
+                    };
+                    match v["type"].as_str() {
+                        Some("approval_response") => {
+                            if let Some(req_id) = v["requestId"].as_str() {
+                                if let Some((rpc_id, options)) = pending_perms.remove(req_id) {
+                                    let approved = v["approved"] == true;
+                                    live.client
+                                        .rpc
+                                        .respond(rpc_id, permission_outcome(&options, approved))
+                                        .await;
+                                    self.finish_provider_card(req_id, None);
+                                }
+                            }
+                        }
+                        Some("cancel") => {
+                            keep_alive = false;
+                            self.queue_paused = !self.queue.is_empty();
+                            self.cancel_origin = Some("user".into());
+                            for (_, (rpc_id, _)) in pending_perms.drain() {
+                                live.client
+                                    .rpc
+                                    .respond(rpc_id, json!({"outcome": {"outcome": "cancelled"}}))
+                                    .await;
+                            }
+                            live.client
+                                .rpc
+                                .notify("session/cancel", json!({"sessionId": acp_session_id}))
+                                .await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(CANCEL_GRACE_MS),
+                                prompt_rx.recv(),
+                            )
+                            .await;
+                            self.publish_end("stopped");
+                            {
+                                let id_c = self.id.clone();
+                                let _ = api::db(self.server.clone(), move |db| {
+                                    db.execute(
+                                        "INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",
+                                        rusqlite::params![id_c, jiff::Timestamp::now().as_millisecond()],
+                                    )?;
+                                    Ok(())
+                                })
+                                .await;
+                            }
+                            {
+                                let mut state = self.state.lock().unwrap();
+                                state["pendingApproval"] = Value::Null;
+                                *self.cards.lock().unwrap() = Cards::default();
+                            }
+                            self.emit(json!({"type": "phase_changed", "phase": "idle"}));
+                            break 'turn;
+                        }
+                        Some("message" | "queue_send_now") => {
+                            if v["type"] == "message" {
+                                if !self.accept(&v).await? {
+                                    continue;
+                                }
+                                let now = v["queued"] == true && v["sendNow"] == true;
+                                self.enqueue(v);
+                                if !now {
+                                    continue;
+                                }
+                            }
+                            if let Some(next) = self.take_queued() {
+                                let next_text = next["content"].as_str().unwrap_or("").to_owned();
+                                let next_cmp = is_compact_command(&next_text);
+                                if next_cmp {
+                                    self.emit(json!({"type": "compact_status", "status": "compacting"}));
+                                }
+                                spawn_prompt(
+                                    live.client.rpc.clone(),
+                                    acp_session_id.clone(),
+                                    next_text,
+                                    next["images"].as_array().cloned(),
+                                    next_cmp,
+                                    prompt_tx.clone(),
+                                );
+                                in_flight += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if keep_alive {
+            let sys_dir = find_transcript_path(&live.acp_session_id, &brain_dirs)
+                .map(|loc| loc.brain_dir.join(&live.acp_session_id).join(".system_generated"))
+                .or_else(|| {
+                    brain_dirs
+                        .iter()
+                        .map(|d| d.join(&live.acp_session_id).join(".system_generated"))
+                        .find(|p| p.is_dir())
+                });
+            if let Some(dir) = sys_dir {
+                live.task_watch = crate::antigravity::background_watch::watch_background_tasks(
+                    dir,
+                    live.acp_session_id.clone(),
+                    live.opened_at_ms,
+                    None,
+                );
+            }
+            self.acp = Some(live);
+        } else {
+            live.client.close().await;
+        }
+        Ok(())
+    }
+
+    async fn execute_cursor(
+        &mut self,
+        msg: Value,
+        accepted: bool,
+        rx: &mut CommandInbox,
+    ) -> io::Result<()> {
+        use crate::cursor::{
+            build_args, extract_session_id, find_store_db, map_cursor_event, resolve_cursor_exe,
+        };
+        use rusqlite::OptionalExtension;
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        if let Some(explicit) = msg.get("permissionMode").filter(|v| !v.is_null()) {
+            if !matches!(
+                explicit.as_str(),
+                Some("default" | "acceptEdits" | "plan" | "bypassPermissions")
+            ) {
+                self.emit(json!({"type": "error", "message": "Invalid permission mode"}));
+                return Ok(());
+            }
+        }
+
+        let client_id = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
+        if !accepted && !self.accept(&msg).await? {
+            return Ok(());
+        }
+        self.emit(json!({"type": "phase_changed", "phase": "initializing"}));
+
+        let id = self.id.clone();
+        let project = self.project.clone();
+        let (ai, cfg, known_cli_id, design, extension) = api::db(self.server.clone(), move |db| {
+            db.execute(
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
+                rusqlite::params![id, project],
+            )?;
+            let owner: String = db.query_row(
+                "SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if owner != project {
+                return Err(api::Failure(StatusCode::NOT_FOUND, "Session not found".into()));
+            }
+            db.execute(
+                "INSERT OR IGNORE INTO other_chat_providers(id,provider) VALUES(?,'cursor')",
+                [&id],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO cursor_sessions(id) VALUES(?)",
+                [&id],
+            )?;
+            db.execute("DELETE FROM chat_turn_stops WHERE id=?", [&id])?;
+            let ai = super::prepare::config(db)?;
+            let cli_id: Option<String> = db
+                .query_row(
+                    "SELECT cli_id FROM cursor_sessions WHERE id=?",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let design = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            let extension = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            let cfg = ai["providers"]["cursor"].clone();
+            Ok((ai, cfg, cli_id, design, extension))
+        })
+        .await
+        .map_err(|e| io::Error::other(e.1))?;
+
+        self.state.lock().unwrap()["turnStop"] = Value::Null;
+        self.store_mode(&msg).await?;
+
+        let cwd_str = self.cwd.to_string_lossy().into_owned();
+        let is_resume = known_cli_id.is_some() || find_store_db(&self.id, Some(&cwd_str)).is_some();
+        let target_id = known_cli_id.unwrap_or_else(|| self.id.clone());
+
+        let stored_perm = self.state.lock().unwrap()["permissionMode"]
+            .as_str()
+            .map(str::to_owned);
+        let perm = msg["permissionMode"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(stored_perm.as_deref())
+            .or(cfg["permission_mode"].as_str())
+            .or(Some("bypassPermissions"));
+        let model = cfg["model"].as_str().filter(|s| !s.is_empty());
+        let content = msg["content"].as_str().unwrap_or("");
+        let args = build_args(
+            is_resume.then_some(target_id.as_str()),
+            content,
+            model,
+            perm,
+            is_resume,
+        );
+
+        let ppm_tools = !design && !extension && self.project != "__assistant__";
+        let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
+        let mut spec_access = if specs_on {
+            Some(crate::specs::mcp::Access::new_scoped(
+                &self.server,
+                &self.project,
+                &self.id,
+                true,
+                false,
+            )?)
+        } else {
+            None
+        };
+
+        let Some(exe) = resolve_cursor_exe() else {
+            let message = "spawn cursor-agent ENOENT".to_owned();
+            self.last_error = Some(message.clone());
+            self.emit(json!({"type": "error", "message": message}));
+            self.claude_done(json!({
+                "type": "done",
+                "sessionId": target_id,
+                "resultSubtype": "error_during_execution",
+            }));
+            return Ok(());
+        };
+
+        let mut cmd = tokio::process::Command::new(&exe);
+        cmd.args(&args)
+            .current_dir(&self.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env("PPM_AI_CHAT", "1")
+            .env_remove("PPM_SPEC_URL")
+            .env_remove("PPM_SPEC_TOKEN");
+        if let Some(ref sa) = spec_access {
+            sa.configure_cursor_child(&mut cmd);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let message = e.to_string();
+                self.last_error = Some(message.clone());
+                self.emit(json!({"type": "error", "message": message}));
+                self.claude_done(json!({
+                    "type": "done",
+                    "sessionId": target_id,
+                    "resultSubtype": "error_during_execution",
+                }));
+                return Ok(());
+            }
+        };
+
+        if let Some(mut stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("cursor-agent stdout unavailable"))?;
+        let mut lines = BufReader::new(stdout).lines();
+
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
+        self.emit(json!({"type": "phase_changed", "phase": "thinking"}));
+
+        let mut captured_id: Option<String> = is_resume.then(|| target_id.clone());
+        let mut cancelled = false;
+
+        loop {
+            tokio::select! {
+                line_res = lines.next_line() => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(raw) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+                            if captured_id.is_none() {
+                                if let Some(extracted) = extract_session_id(&raw) {
+                                    captured_id = Some(extracted.clone());
+                                    let caller_id = self.id.clone();
+                                    let new_id = extracted.clone();
+                                    let _ = api::db(self.server.clone(), move |db| {
+                                        db.execute(
+                                            "INSERT INTO cursor_sessions(id,cli_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET cli_id=excluded.cli_id",
+                                            rusqlite::params![caller_id, new_id],
+                                        )?;
+                                        Ok(())
+                                    })
+                                    .await;
+                                    if extracted != self.id {
+                                        if let Some(ref mut sa) = spec_access {
+                                            sa.rekey_session(&extracted);
+                                        }
+                                        self.preview.lock().unwrap().canonical = Some(extracted.clone());
+                                        self.emit(json!({
+                                            "type": "session_migrated",
+                                            "oldSessionId": self.id,
+                                            "newSessionId": extracted,
+                                        }));
+                                    }
+                                }
+                            }
+                            for ev in map_cursor_event(&raw) {
+                                if ev["type"] == "text" {
+                                    self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
+                                }
+                                self.emit(ev);
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                cmd = rx.recv(false) => {
+                    let Some(v) = cmd else {
+                        cancelled = true;
+                        break;
+                    };
+                    match v["type"].as_str() {
+                        Some("cancel") => {
+                            cancelled = true;
+                            self.queue_paused = !self.queue.is_empty();
+                            self.cancel_origin = Some("user".into());
+                            if let Some(pid) = child.id() {
+                                if let Some(raw) = rustix::process::Pid::from_raw(pid as i32) {
+                                    let _ = rustix::process::kill_process(raw, rustix::process::Signal::TERM);
+                                }
+                            }
+                            let exited = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                child.wait(),
+                            )
+                            .await;
+                            if exited.is_err() {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                            }
+                            self.publish_end("stopped");
+                            {
+                                let id_c = self.id.clone();
+                                let _ = api::db(self.server.clone(), move |db| {
+                                    db.execute(
+                                        "INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",
+                                        rusqlite::params![id_c, jiff::Timestamp::now().as_millisecond()],
+                                    )?;
+                                    Ok(())
+                                })
+                                .await;
+                            }
+                            {
+                                let mut state = self.state.lock().unwrap();
+                                state["pendingApproval"] = Value::Null;
+                                *self.cards.lock().unwrap() = Cards::default();
+                            }
+                            self.emit(json!({"type": "phase_changed", "phase": "idle"}));
+                            break;
+                        }
+                        Some("message") => {
+                            if self.accept(&v).await? {
+                                self.enqueue(v);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if cancelled {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Ok(());
+        }
+
+        let status = child.wait().await;
+        let exit_ok = status.as_ref().is_ok_and(|s| s.success());
+        let final_sid = captured_id.unwrap_or(target_id);
+        {
+            let caller_id = self.id.clone();
+            let cli_id = final_sid.clone();
+            let _ = api::db(self.server.clone(), move |db| {
+                db.execute(
+                    "INSERT INTO cursor_sessions(id,cli_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET cli_id=excluded.cli_id",
+                    rusqlite::params![caller_id, cli_id],
+                )?;
+                Ok(())
+            })
+            .await;
+        }
+        self.claude_done(json!({
+            "type": "done",
+            "sessionId": final_sid,
+            "resultSubtype": if exit_ok { "success" } else { "error_during_execution" },
+        }));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status() {
+    let (commands, _commands_rx) = mpsc::channel(1);
+    let (wakes, _wakes_rx) = mpsc::channel(1);
+    let preview:Arc<Mutex<Preview>>=Default::default();
+    preview.lock().unwrap().canonical=Some("thread".into());
+    let handle=Handle{provider:Provider::Codex,wakes,cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
+        state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"idle","pendingApproval":null})))};
+    let chats=Chats::default();
+    chats.0.lock().unwrap().insert("app/start".into(),handle);
+    let (done,finished)=std::sync::mpsc::channel();
+    // Four threads each ask for the chat's status (state, then preview) and for its canonical id, for a bounded number of rounds.
+    let threads:Vec<_>=(0..4).map(|n|{let chats=chats.clone();let done=done.clone();std::thread::spawn(move||{
+        for _ in 0..2_000{
+            if n%2==0 {let _=chats.collab_status("app","start");} else {assert_eq!(chats.canonical_of("start"),"thread");assert_eq!(chats.canonical_of("thread"),"thread");}
+        }
+        done.send(()).unwrap();
+    })}).collect();
+    for _ in 0..4{finished.recv_timeout(std::time::Duration::from_secs(20)).expect("a status read and canonical_of deadlocked");}
+    for t in threads{t.join().unwrap();}
+    assert_eq!(chats.canonical_of("nobody"),"nobody");
 }

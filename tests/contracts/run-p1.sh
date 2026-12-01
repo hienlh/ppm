@@ -14,7 +14,7 @@ for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p10-vault|p10-proxy|p10-jira|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
+case "$suite" in p10-jira|p10-cloud|p10-tailscale|p8-tab-tools|p10-proxy|p10-preview|p10-tunnels|p10-tunnel|p10-share-host|p10-cursor-chat|p10-cli|p10-debug|p10-upgrade|p10-system|p10-antigravity-chat|p10-vault|p10-account-switch|p10-logs-live|p10-logs-issues|p10-logs|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
 test -x "$binary"
@@ -32,6 +32,15 @@ if [ "$suite" = p1-p7-route-coverage ]; then
     grep -q route-inventory "$scratch/source/src/server/index.ts"
 fi
 set --
+if [ "$suite" = basic-antigravity-accounts ] || [ "$suite" = p10-antigravity-chat ]; then
+    install -m 700 "$repo/tests/contracts/fixture-agy.py" "$scratch/fixture-agy"
+    install -m 700 "$repo/tests/contracts/fixture-antigravity-ls.py" "$scratch/fixture-antigravity-ls"
+    set -- --setenv ANTIGRAVITY_AGY_EXE /scratch/fixture-agy --setenv ANTIGRAVITY_LS_BIN /scratch/fixture-antigravity-ls
+fi
+if [ "$suite" = p10-cursor-chat ]; then
+    install -m 700 "$repo/tests/contracts/fixture-cursor-agent.py" "$scratch/fixture-cursor-agent"
+    set -- --ro-bind "$scratch/fixture-cursor-agent" /tools/cursor-agent
+fi
 if [ "$suite" = basic-provider-file-capture ]; then
     install -m 700 "$repo/tests/contracts/file-capture-provider.py" "$scratch/fake-write-provider"
     set -- --ro-bind "$scratch/fake-write-provider" /tools/claude --ro-bind "$scratch/fake-write-provider" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
@@ -46,9 +55,17 @@ if [ "$suite" = p8-spec-mcp ]; then
     # Record only the isolated SDK session's two permission settings in the scratch fixture.
     sed -i 's/^      permissionMode: p.permissionMode,$/      get permissionMode() { if (p.isolated) require("node:fs").writeFileSync("\/scratch\/assistant-sdk-mode", JSON.stringify([p.permissionMode, this.settingSources])); return p.permissionMode; },/' "$scratch/source/src/providers/claude-agent-sdk.ts"
 fi
+if [ "$suite" = p10-preview ]; then
+    # Allow the preview ghost-cleanup interval to be shortened in the fixture without waiting 30s per tick.
+    sed -i 's/setInterval(cleanupGhostTunnels, 30_000);/setInterval(cleanupGhostTunnels, Number(process.env.PPM_PREVIEW_CLEANUP_MS || 30000));/' "$scratch/source/src/server/routes/port-forwarding.ts"
+fi
 # A date-time with no offset is local time, so the design suite runs in a zone with daylight saving (override with PPM_CONTRACT_TZ).
 if [ "$suite" = p9-design-crud ]; then : "${PPM_CONTRACT_TZ:=America/New_York}"; fi
-if [ "$suite" = p5-accounts ]; then
+if [ "$suite" = p10-upgrade ]; then
+    printf '127.0.0.1 localhost registry.npmjs.org github.com\n' > "$scratch/upgrade-hosts"
+    set -- "$@" --ro-bind "$scratch/upgrade-hosts" /etc/hosts
+fi
+if [ "$suite" = p5-accounts ] || [ "$suite" = p10-account-switch ]; then
     mkdir -p "$scratch/account-bin"
     install -m 700 "$repo/tests/contracts/account-fixture-codex.py" "$scratch/account-bin/codex"
     install -m 700 "$repo/tests/contracts/account-fixture-stream.py" "$scratch/account-bin/chat-claude"
@@ -78,11 +95,11 @@ if [ "$suite" = p5-recovery ] || [ "$suite" = p8-spec-mcp ]; then
     sdk="$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude"
     set -- --ro-bind "$sdk" /tools/real-claude --ro-bind "$tracked" /tools/claude --ro-bind "$tracked" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
 fi
-if [ "$suite" = p7-http ] || [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] || [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ]; then
+if [ "$suite" = p7-http ] || [ "$suite" = p1-ui-new ] || [ "$suite" = p6-chat ] || [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ] || [ "$suite" = p8-tab-tools ]; then
     mkdir -p "$scratch/bin" "$scratch/codex" "$scratch/project"
     ln -s /tools/codex "$scratch/bin/codex"
     codex_binary=$(readlink -f "$(command -v codex)")
-    if [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ]; then codex_binary="$repo/tests/e2e/fixtures/replay-codex.py"; fi
+    if [ "$suite" = p6-controls ] || [ "$suite" = p8-assistant ] || [ "$suite" = p8-telegram ] || [ "$suite" = p8-tab-tools ]; then codex_binary="$repo/tests/e2e/fixtures/replay-codex.py"; fi
     set -- --ro-bind "$codex_binary" /tools/codex --ro-bind "$scratch/bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
 fi
 if [ "$suite" = p1-ui-new ] || [ "$suite" = p7-extensions ]; then
@@ -110,7 +127,7 @@ fi
       trap "kill $codex_fake 2>/dev/null || true" EXIT
       for i in $(seq 1 100); do [ -s /scratch/codex/config.toml ] && break; sleep .05; done
     fi
-    if [ "$PPM_CONTRACT" = p10-vault ] || [ "$PPM_CONTRACT" = p8-settings-mcp ] || [ "$PPM_CONTRACT" = p8-assistant ] || [ "$PPM_CONTRACT" = p8-telegram ] || [ "$PPM_CONTRACT" = p8-spec-mcp ] || [ "$PPM_CONTRACT" = p8-specs ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-group ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-notify-manager ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p1-ui-new ] || [ "$PPM_CONTRACT" = p5-missing ] || [ "$PPM_CONTRACT" = p5-recovery ] || [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-approval ] || [ "$PPM_CONTRACT" = p5-mcp ] || [ "$PPM_CONTRACT" = p5-stop ] || case "$PPM_CONTRACT" in basic-sessions|basic-chat*|basic-probe*|basic-mcp-auth|p8-assistant-tools-*) true;; *) false;; esac || [ "$PPM_CONTRACT" = p9-db-mcp ] || [ "$PPM_CONTRACT" = p9-design-mcp ]; then
+    if [ "$PPM_CONTRACT" = p10-vault ] || [ "$PPM_CONTRACT" = p8-tab-tools ] || [ "$PPM_CONTRACT" = p8-settings-mcp ] || [ "$PPM_CONTRACT" = p8-assistant ] || [ "$PPM_CONTRACT" = p8-telegram ] || [ "$PPM_CONTRACT" = p8-spec-mcp ] || [ "$PPM_CONTRACT" = p8-specs ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-group ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-notify-manager ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p1-ui-new ] || [ "$PPM_CONTRACT" = p5-missing ] || [ "$PPM_CONTRACT" = p5-recovery ] || [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-approval ] || [ "$PPM_CONTRACT" = p5-mcp ] || [ "$PPM_CONTRACT" = p5-stop ] || case "$PPM_CONTRACT" in basic-sessions|basic-chat*|basic-probe*|basic-mcp-auth|p8-assistant-tools-*) true;; *) false;; esac || [ "$PPM_CONTRACT" = p9-db-mcp ] || [ "$PPM_CONTRACT" = p9-design-mcp ]; then
       bun /fixtures/start-chat-fixture.ts &
       fake=$!
       trap "kill $fake 2>/dev/null || true" EXIT
@@ -125,7 +142,17 @@ fi
       export PATH=/scratch/bin:$PATH
     fi
     if [ "$PPM_CONTRACT" = p5-stop ]; then bun /fixtures/turn-limit.ts; fi
-    if [ "$PPM_CONTRACT" = p5-accounts ]; then
+    if [ "$PPM_CONTRACT" = p10-logs-issues ]; then
+      mkdir -p /scratch/bin
+      install -m 700 /contracts/account-fixture-claude.sh /scratch/bin/claude
+      export PATH=/scratch/bin:$PATH
+      bun /contracts/logs-fake-anthropic.mjs &
+      fake=$!
+      for i in $(seq 1 100); do [ -s /scratch/logs-fake-url ] && break; sleep .05; done
+      export ANTHROPIC_BASE_URL=$(cat /scratch/logs-fake-url)
+      export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+    fi
+    if [ "$PPM_CONTRACT" = p5-accounts ] || [ "$PPM_CONTRACT" = p10-account-switch ]; then
       mkdir -p /scratch/bin
       install -m 700 /contracts/account-fixture-claude.sh /scratch/bin/claude
       export PATH=/scratch/bin:$PATH
@@ -135,6 +162,23 @@ fi
       bun /contracts/account-fixture-peer.mjs &
       fake=$!
       for i in $(seq 1 100); do curl -fs https://api.anthropic.com/health >/dev/null && break; sleep .05; done
+    fi
+    if [ "$PPM_CONTRACT" = p10-preview ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=github.com -addext "subjectAltName=DNS:github.com,DNS:*.trycloudflare.com" -keyout /scratch/peer.key -out /scratch/peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/peer.pem NODE_EXTRA_CA_CERTS=/scratch/peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18446 https_proxy=http://127.0.0.1:18446 NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1
+      export PPM_PREVIEW_CLEANUP_MS=500
+      bun /contracts/preview-fixture-peer.mjs &
+      fake=$!
+      for i in $(seq 1 100); do curl -fs https://github.com/health >/dev/null && break; sleep .05; done
+    fi
+    if [ "$PPM_CONTRACT" = p10-tunnel ] || [ "$PPM_CONTRACT" = p10-share-host ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=api.cloudflare.com -addext "subjectAltName=DNS:api.cloudflare.com" -keyout /scratch/peer.key -out /scratch/peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/peer.pem NODE_EXTRA_CA_CERTS=/scratch/peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18448 https_proxy=http://127.0.0.1:18448 NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1
+      bun /contracts/cloudflare-fixture-peer.mjs &
+      fake=$!
+      for i in $(seq 1 100); do curl -fs https://api.cloudflare.com/health >/dev/null && break; sleep .05; done
     fi
     if [ "$PPM_CONTRACT" = p10-proxy ]; then
       openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=api.anthropic.com -addext subjectAltName=DNS:api.anthropic.com -keyout /scratch/peer.key -out /scratch/peer.pem 2>/dev/null
@@ -174,12 +218,29 @@ fi
       chmod +x /scratch/bin/go
       export PATH=/scratch/bin:$PATH
     fi
-    if [ "$PPM_CONTRACT" = basic-system-info ]; then
+    if [ "$PPM_CONTRACT" = p10-upgrade ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=registry.npmjs.org -addext subjectAltName=DNS:registry.npmjs.org,DNS:github.com -keyout /scratch/upgrade-peer.key -out /scratch/upgrade-peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/upgrade-peer.pem NODE_EXTRA_CA_CERTS=/scratch/upgrade-peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18454 https_proxy=http://127.0.0.1:18454 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+      bun /contracts/upgrade-fake-peer.mjs &
+      fake=$!
+      for i in $(seq 1 100); do curl -fs https://registry.npmjs.org/health >/dev/null && break; sleep .05; done
+      mkdir -p /scratch/upgrade-stage/web
+      cp /tools/ppm-server /scratch/upgrade-stage/ppm-server
+      chmod 755 /scratch/upgrade-stage/ppm-server
+      printf "<html>original</html>" > /scratch/upgrade-stage/web/index.html
+    fi
+    if [ "$PPM_CONTRACT" = basic-system-info ] || [ "$PPM_CONTRACT" = p10-system ]; then
       mkdir -p /scratch/bin
       for tool in systemctl journalctl findmnt xdg-user-dir; do cp /contracts/fake-host-tools.sh "/scratch/bin/$tool"; chmod +x "/scratch/bin/$tool"; done
       export PATH=/scratch/bin:$PATH
     fi
-    bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >/scratch/reference.log 2>&1 &
+    if [ "$PPM_CONTRACT" = p10-tunnels ] || [ "$PPM_CONTRACT" = p10-tailscale ]; then
+      mkdir -p /scratch/bin
+      install -m 755 /contracts/fake-tailscale.sh /scratch/bin/tailscale
+      export PATH=/scratch/bin:$PATH
+    fi
+    TUNNEL_ORIGIN_CERT=/scratch/reference/origin-cert.pem FAKE_TS_STATE=/scratch/fake-ts-ts bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >/scratch/reference.log 2>&1 &
     old=$!
     if [ "$PPM_CONTRACT" = p7-http ]; then cd /app; fi
     if [ "$PPM_CONTRACT" = p7-extensions ]; then
@@ -189,7 +250,11 @@ fi
       chmod +x /scratch/bin/bun
       export PATH=/scratch/bin:$PATH
     fi
-    ppm-server >/scratch/rust.log 2>&1 &
+    if [ "$PPM_CONTRACT" = p10-upgrade ]; then
+      /scratch/upgrade-stage/ppm-server >/scratch/rust.log 2>&1 &
+    else
+TUNNEL_ORIGIN_CERT=/scratch/rust/origin-cert.pem FAKE_TS_STATE=/scratch/fake-ts-rs ppm-server >/scratch/rust.log 2>&1 &
+    fi
     new=$!
     trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
     for i in $(seq 1 100); do
@@ -216,6 +281,43 @@ fi
       exit $rc
     fi
     bun "/contracts/$PPM_CONTRACT.mjs"
+    if [ "$PPM_CONTRACT" = p10-logs-live ]; then
+      kill "$old" "$new"
+      wait "$old" || true
+      wait "$new" || true
+      bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 --minimal >>/scratch/reference.log 2>&1 &
+      old=$!
+      ppm-server --minimal >>/scratch/rust.log 2>&1 &
+      new=$!
+      trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
+      for i in $(seq 1 100); do
+        if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
+        sleep .1
+      done
+      MINIMAL=1 bun "/contracts/$PPM_CONTRACT.mjs"
+    fi
+    if [ "$PPM_CONTRACT" = p10-debug ]; then
+      kill "$old" "$new"
+      wait "$old" || true
+      wait "$new" || true
+      PPM_DEBUG_CRASH_ROUTE=1 bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >>/scratch/reference.log 2>&1 &
+      old=$!
+      PPM_DEBUG_CRASH_ROUTE=1 ppm-server >>/scratch/rust.log 2>&1 &
+      new=$!
+      trap "kill $old $new 2>/dev/null || true" EXIT
+      for i in $(seq 1 100); do
+        if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
+        sleep .1
+      done
+      DEBUG_ENABLED=1 bun "/contracts/$PPM_CONTRACT.mjs"
+      ts_rc=0; wait "$old" || ts_rc=$?
+      rs_rc=0; wait "$new" || rs_rc=$?
+      if [ "$ts_rc" -ne 1 ] || [ "$rs_rc" -ne 1 ]; then
+        echo "FAIL expected exit code 1 from both servers after /api/debug/crash (ts=$ts_rc rs=$rs_rc)" >&2
+        exit 1
+      fi
+      echo "PASS both servers exited with status 1 after /api/debug/crash"
+    fi
     if [ "$PPM_CONTRACT" = p8-startup ]; then
       # Boots 2 and 3. Signals go only to the two servers this script started, by the pids it saved.
       restart_both() {
@@ -239,7 +341,7 @@ fi
       restart_both KILL
       RESTARTED=2 bun "/contracts/$PPM_CONTRACT.mjs"
     fi
-    if [ "$PPM_CONTRACT" = p8-card-files ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
+    if [ "$PPM_CONTRACT" = basic-antigravity-accounts ] || [ "$PPM_CONTRACT" = p10-cursor-chat ] || [ "$PPM_CONTRACT" = p8-card-files ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
       kill "$old" "$new"
       wait "$old" || true
       wait "$new" || true

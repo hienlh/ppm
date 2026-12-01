@@ -55,6 +55,12 @@ async fn models(State(s): State<Server>, Path((name, provider)): Path<(String, S
     if provider == "claude" {
         return Ok(ok(serde_json::from_str(include_str!("claude-models.json")).unwrap_or(Value::Null)));
     }
+    if provider == "cursor" {
+        return Ok(ok(json!(crate::cursor::list_models().await)));
+    }
+    if provider == "antigravity" {
+        return Ok(ok(json!(crate::antigravity::models::fetch_models_live(&s, None).await)));
+    }
     Ok(ok(json!([])))
 }
 
