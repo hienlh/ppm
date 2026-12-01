@@ -7,12 +7,17 @@
     {
       "path": "index.html",
       "size": 1116,
-      "sha256": "78df960ddf0c9768d884d4dfba21ed9c5e3bd076a7e8306fd11e9608afdc49fc"
+      "sha256": "e75f50649842267d71d96c71a06918b111359dea676e3b135b12549e4281deb3"
     },
     {
       "path": "viewer-6IgcOCM7.woff2",
       "size": 8004,
       "sha256": "8fa40e5d248247735eb97a0bd593b8852440430600d6ba01364c31fe0abc1fe1"
+    },
+    {
+      "path": "viewer-7x2_7Skw.js",
+      "size": 507681,
+      "sha256": "dcf9d9bff0684a2f6b0d5a899569c39d5b44b03e952eb03af3c25e0cfd5eb772"
     },
     {
       "path": "viewer-BEAKL7Jp.woff2",
@@ -38,11 +43,6 @@
       "path": "viewer-DjL33-gN.woff2",
       "size": 7420,
       "sha256": "2317fa4bb293c9c0b110e18315d529235c47a0ddd3338cea3d8c7955e927899e"
-    },
-    {
-      "path": "viewer-fPnc9xU6.js",
-      "size": 505371,
-      "sha256": "f3573ce7792dbbda77d24747ed439ba9eb2eb69a9d3c1b983c482392e143e45d"
     }
   ]
 }
