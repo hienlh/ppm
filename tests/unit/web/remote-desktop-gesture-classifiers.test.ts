@@ -5,7 +5,7 @@ import {
   classifyTwoFingerGesture,
   touchDistance,
   touchMidpoint,
-} from "../../../src/web/components/remote-desktop/remote-desktop-gesture-classifiers.ts";
+} from "../../../src/web/remote-viewer/remote-desktop-gesture-classifiers.ts";
 
 describe("isTapGesture", () => {
   it("is a tap when the finger barely moved and released quickly", () => {

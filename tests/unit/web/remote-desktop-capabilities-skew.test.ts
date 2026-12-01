@@ -80,6 +80,7 @@ describe("no call site reads a skew-prone field without going through the hook",
     const files = [
       "src/web/components/remote-desktop/remote-desktop-window-content.tsx",
       "src/web/components/remote-desktop/remote-desktop-mobile-view.tsx",
+      "src/web/components/remote-desktop/use-ppm-remote-viewer-inputs.ts",
     ];
     for (const file of files) {
       const src = await Bun.file(file).text();

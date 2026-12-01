@@ -1,0 +1,311 @@
+{
+  "about": "viewerValid must parse, viewerInvalid must be refused (the service closes the connection). serviceExamples is the exact JSON shape of every service message.",
+  "serviceExamples": [
+    {
+      "active": false,
+      "coreVersion": "1.0.0",
+      "nonce": "bm9uY2U",
+      "origin": "https://hien-pc.tail1234.ts.net:8444",
+      "rpId": "hien-pc.tail1234.ts.net",
+      "serviceEph": "BAAA",
+      "serviceStatic": "BAAA",
+      "staticSig": "c2ln",
+      "t": "challenge",
+      "v": 1
+    },
+    {
+      "active": true,
+      "coreVersion": "1.0.0",
+      "nonce": "bm9uY2U",
+      "origin": null,
+      "rpId": null,
+      "serviceEph": "BAAA",
+      "serviceStatic": "BAAA",
+      "staticSig": "c2ln",
+      "t": "challenge",
+      "v": 1
+    },
+    {
+      "reason": "busy",
+      "t": "bye"
+    },
+    {
+      "algs": [
+        -7,
+        -8
+      ],
+      "rpId": "ppm.example.com",
+      "rpName": "PPM Console Host",
+      "serviceProof": "cHJvb2Y",
+      "t": "enroll-options",
+      "timeoutMs": 120000,
+      "userDisplayName": "PPM Console Host on HIEN-PC",
+      "userId": "dXNlcg",
+      "userName": "hien-pc"
+    },
+    {
+      "credId": "Y3JlZA",
+      "t": "enrolled"
+    },
+    {
+      "capped": false,
+      "caps": {
+        "audio": true,
+        "clipboard": true,
+        "codecs": [
+          "h264",
+          "jpeg"
+        ],
+        "confirm": true,
+        "cursor": true,
+        "enrollCode": false,
+        "privacy": true,
+        "sas": true
+      },
+      "control": false,
+      "coreVersion": "1.0.0",
+      "display": 0,
+      "displays": [
+        {
+          "height": 1080,
+          "id": "\\\\.\\DISPLAY1",
+          "label": "Generic Monitor",
+          "primary": true,
+          "width": 1920,
+          "x": 0,
+          "y": 0
+        }
+      ],
+      "expiresAt": 1764576000000,
+      "path": "relay",
+      "quality": {
+        "fps": 30,
+        "tier": "balanced"
+      },
+      "sessionId": "c2Vzcw",
+      "t": "session",
+      "uiVersion": "1.0.0"
+    },
+    {
+      "display": 0,
+      "displays": [
+        {
+          "height": 1080,
+          "id": "\\\\.\\DISPLAY1",
+          "label": "Generic Monitor",
+          "primary": true,
+          "width": 1920,
+          "x": 0,
+          "y": 0
+        }
+      ],
+      "t": "displays"
+    },
+    {
+      "desktop": "Winlogon",
+      "kind": "uac",
+      "t": "surface"
+    },
+    {
+      "reason": "needs-direct",
+      "surface": "elevated",
+      "t": "blocked"
+    },
+    {
+      "enabled": true,
+      "t": "control"
+    },
+    {
+      "fps": 30,
+      "t": "quality",
+      "tier": "balanced"
+    },
+    {
+      "on": true,
+      "t": "audio"
+    },
+    {
+      "on": false,
+      "t": "privacy"
+    },
+    {
+      "on": true,
+      "t": "cursor"
+    },
+    {
+      "t": "clipboard",
+      "text": "hello"
+    },
+    {
+      "dropped": 0,
+      "encoder": "h264-mft-hardware",
+      "fps": 29.5,
+      "height": 1080,
+      "kbps": 2400,
+      "queueMs": 4,
+      "t": "stats",
+      "width": 1920
+    },
+    {
+      "expiresInMs": 60000,
+      "secret": "c2VjcmV0",
+      "t": "resume-ticket",
+      "ticketId": "dGlk"
+    },
+    {
+      "code": "7K3M-9QXR-2ABP",
+      "expiresAt": 1764547800000,
+      "path": "relay",
+      "t": "enroll-code"
+    },
+    {
+      "n": 7,
+      "t": "pong"
+    },
+    {
+      "n": 1,
+      "nonce": "bm9uY2U",
+      "process": null,
+      "surface": "uac",
+      "t": "confirm-challenge",
+      "windowMs": 10000
+    },
+    {
+      "n": 2,
+      "nonce": "bm9uY2U",
+      "process": "taskmgr.exe",
+      "surface": "elevated",
+      "t": "confirm-challenge",
+      "windowMs": 10000
+    },
+    {
+      "n": 1,
+      "surface": "uac",
+      "t": "confirmed",
+      "untilMs": 1764547810000
+    },
+    {
+      "reason": "needs-confirm",
+      "surface": "lock",
+      "t": "blocked"
+    }
+  ],
+  "viewerInvalid": [
+    {
+      "json": "{\"t\":\"shell\",\"cmd\":\"whoami\"}",
+      "why": "not in the list"
+    },
+    {
+      "json": "{\"t\":\"hello\",\"v\":1,\"path\":\"lan\",\"clientEph\":\"BAAA\"}",
+      "why": "unknown path"
+    },
+    {
+      "json": "{\"t\":\"hello\",\"v\":1,\"path\":\"direct\",\"clientEph\":\"BA+A\"}",
+      "why": "standard base64, not base64url"
+    },
+    {
+      "json": "{\"t\":\"auth\",\"credId\":\"\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"MEU\"}",
+      "why": "empty field"
+    },
+    {
+      "json": "{\"t\":\"input\",\"e\":{\"k\":\"pointer\",\"x\":1.5,\"y\":0}}",
+      "why": "outside the frame"
+    },
+    {
+      "json": "{\"t\":\"input\",\"e\":{\"k\":\"pointer\",\"x\":0,\"y\":0,\"button\":\"left\"}}",
+      "why": "button without down"
+    },
+    {
+      "json": "{\"t\":\"input\",\"e\":{\"k\":\"wheel\",\"dy\":1e9}}",
+      "why": "wheel out of range"
+    },
+    {
+      "json": "{\"t\":\"input\",\"e\":{\"k\":\"key\",\"code\":\"Key A\",\"down\":true}}",
+      "why": "space in key code"
+    },
+    {
+      "json": "{\"t\":\"input\",\"e\":{\"k\":\"text\",\"text\":\"\"}}",
+      "why": "empty text"
+    },
+    {
+      "json": "{\"t\":\"input\",\"e\":{\"k\":\"text\",\"text\":\"\\u0003\"}}",
+      "why": "control character"
+    },
+    {
+      "json": "{\"t\":\"input\",\"e\":{\"k\":\"releaseAll\"}}",
+      "why": "camelCase tag (kebab-case only)"
+    },
+    {
+      "json": "{\"t\":\"sas\",\"extra\":1}",
+      "why": "unknown field"
+    },
+    {
+      "json": "{\"t\":\"quality\",\"tier\":\"best\",\"percent\":50}",
+      "why": "both tier and percent"
+    },
+    {
+      "json": "{\"t\":\"quality\"}",
+      "why": "neither tier nor percent"
+    },
+    {
+      "json": "{\"t\":\"quality\",\"percent\":5}",
+      "why": "percent below 10"
+    },
+    {
+      "json": "{\"t\":\"quality\",\"tier\":\"ultra\"}",
+      "why": "unknown tier"
+    },
+    {
+      "json": "{\"t\":\"display\",\"id\":\"\"}",
+      "why": "empty display id"
+    },
+    {
+      "json": "{\"t\":\"cursor\"}",
+      "why": "cursor without on"
+    },
+    {
+      "json": "{\"t\":\"enroll-finish\",\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"alg\":-7,\"publicKey\":\"MFk\",\"name\":\"\"}",
+      "why": "empty device name"
+    },
+    {
+      "json": "{\"t\":\"confirm\",\"n\":1,\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"ME+U\"}",
+      "why": "standard base64 in a confirm"
+    },
+    {
+      "json": "{\"t\":\"confirm-begin\",\"surface\":\"uac\"}",
+      "why": "the service picks the surface, not the viewer"
+    }
+  ],
+  "viewerValid": [
+    "{\"t\":\"hello\",\"v\":1,\"path\":\"direct\",\"clientEph\":\"BAAA\"}",
+    "{\"t\":\"hello\",\"v\":1,\"path\":\"tunnel\",\"clientEph\":\"BAAA\"}",
+    "{\"t\":\"auth\",\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"MEU\"}",
+    "{\"t\":\"enroll-begin\",\"codeProof\":\"cHJvb2Y\"}",
+    "{\"t\":\"enroll-begin\",\"codeProof\":\"cHJvb2Y\",\"rpId\":\"ppm.example.com\",\"origin\":\"https://ppm.example.com\"}",
+    "{\"t\":\"enroll-finish\",\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"alg\":-7,\"publicKey\":\"MFk\",\"name\":\"Pixel 9\"}",
+    "{\"t\":\"resume\",\"ticketId\":\"dGlk\",\"proof\":\"cHJvb2Y\"}",
+    "{\"t\":\"input\",\"e\":{\"k\":\"pointer\",\"x\":0.5,\"y\":1}}",
+    "{\"t\":\"input\",\"e\":{\"k\":\"pointer\",\"x\":0,\"y\":0.25,\"button\":\"middle\",\"down\":true}}",
+    "{\"t\":\"input\",\"e\":{\"k\":\"wheel\",\"dy\":-120}}",
+    "{\"t\":\"input\",\"e\":{\"k\":\"wheel\",\"dy\":0,\"dx\":40}}",
+    "{\"t\":\"input\",\"e\":{\"k\":\"key\",\"code\":\"KeyA\",\"down\":false}}",
+    "{\"t\":\"input\",\"e\":{\"k\":\"text\",\"text\":\"xin chào\\n\"}}",
+    "{\"t\":\"input\",\"e\":{\"k\":\"release-all\"}}",
+    "{\"t\":\"sas\"}",
+    "{\"t\":\"control\",\"enabled\":true}",
+    "{\"t\":\"quality\",\"tier\":\"balanced\"}",
+    "{\"t\":\"quality\",\"percent\":150,\"fps\":60}",
+    "{\"t\":\"display\",\"id\":\"\\\\\\\\.\\\\DISPLAY2\"}",
+    "{\"t\":\"audio\",\"on\":true}",
+    "{\"t\":\"clipboard\",\"text\":\"hello\"}",
+    "{\"t\":\"clipboard-pull\"}",
+    "{\"t\":\"privacy\",\"on\":false}",
+    "{\"t\":\"cursor\",\"on\":false}",
+    "{\"t\":\"ack\",\"seq\":42}",
+    "{\"t\":\"keyframe\"}",
+    "{\"t\":\"ping\",\"n\":7}",
+    "{\"t\":\"enroll-code-request\"}",
+    "{\"t\":\"confirm-begin\"}",
+    "{\"t\":\"confirm\",\"n\":1,\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"MEU\"}"
+  ]
+}

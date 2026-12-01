@@ -10,8 +10,8 @@ import { describe, expect, it } from "bun:test";
 import {
   beginSingleTouch, beginTwoFingerTouch, resolveSingleTouchEnd, resolveTwoFingerEnd,
   advanceTwoFingerTouch, resolveLongPress, advanceSingleTouch, TAP_MAX_DURATION_MS,
-} from "../../../src/web/components/remote-desktop/remote-desktop-touch-gesture-tracker.ts";
-import { letterboxedContentRect } from "../../../src/web/components/remote-desktop/remote-desktop-coords.ts";
+} from "../../../src/web/remote-viewer/remote-desktop-touch-gesture-tracker.ts";
+import { letterboxedContentRect } from "../../../src/web/remote-viewer/remote-desktop-coords.ts";
 
 /** A 390x700 phone stage showing a 1920x1080 capture: letterboxed top and bottom. */
 const BOX = { left: 0, top: 0, width: 390, height: 700 };

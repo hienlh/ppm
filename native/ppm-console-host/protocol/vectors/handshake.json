@@ -1,0 +1,43 @@
+{
+  "about": "Byte-exact handshake. staticSig is RFC 6979 deterministic here; WebCrypto signs randomly, so the viewer only verifies it. Flipping any byte of transcriptHash must make staticSig fail.",
+  "cases": [
+    {
+      "authChallenge": "IyumY8G2q_TiDAG2DqIhkym4C8BQQByml6SNKQOcYCg",
+      "clientEph": "BPcttVuWM4d6JCz8BXRvEHhjvgs_RS30b_CrAr8bfLdmT5-SkyMW_eKOTyaLksrKbvwaWXALfxbNV6hqyDTPoRU",
+      "clientEphPrivate": "e14a3bab4457cdfb70c86e50402b4a56e244c4f23307774c1a3673fc85b4cfd7",
+      "ecdhShared": "a261dc6f7fdd169d7c112864b038aa97175a7af49499fcac0e01db2bd53b9726",
+      "enrollChallenge": "CSi6kzBaSTIhKmSbuGH-vU8lVZTpQnKuSKcXonwwJIM",
+      "helloFrame": "017b22636c69656e74457068223a2242506374745675574d3464364a437a38425852764548686a7667735f52533330625f437241723862664c646d54352d536b794d575f654b4f5479614c6b73724b627677615758414c6678624e56366871794454506f5255222c2270617468223a22646972656374222c2274223a2268656c6c6f222c2276223a317d",
+      "keyClientToService": "36716acda99cd155c4f107987cec366729b142727644b3f6b96b9adf9771c5bd",
+      "keyServiceToClient": "44e759ee273a0f428eafc0caf7b013f115d4e8e8d1cbf42b7f0c866893a3adc6",
+      "nonce": "lsk7Otic_NrVBeutz_NmATFVBoQEAFQvfyf5QXgcTdc",
+      "path": "direct",
+      "serviceEph": "BKjB3DmY3iCl_tuhwLPe7n0qvNn74faU3nw3OsL0zzzjmxhp-RqIV3xR2-6Q8M7DTjAjAi2fDaNVV-t6N9556KU",
+      "serviceEphPrivate": "b5098bdae46d6e70e3a514a6aa9f7b9cc60992f768b3bfa8101c7146a532cfc5",
+      "serviceStatic": "BK8rak1tbq5NPPG2xoNWD2whrBx9wS-ly-Ec8qU4k20Ld8BhgmKN1NN0wXwZo-_O0k1wtUykW60STzpUGKjo_Ac",
+      "serviceStaticPrivate": "33010afbd74362d8573156a424bd76f78df17e5fb2edd948c77103d27a1c888e",
+      "staticSig": "gReJaazPQKHOAvJJSgQ8i2BnDm8zNd8EQSubCkX5k6wx0J3UBuuMdlkPJR6yMp4MgCjEIntXWK7fmTjFirLMLA",
+      "transcriptHash": "5648352c224bc605d259f30df607711b6926a17fc6240266e64c0571d942e29c",
+      "userHandle": "tZryX4K-3IXZbY0gxn-cxWCbzdCkQwW0yVUvoAiF8bM"
+    },
+    {
+      "authChallenge": "cO_3NQYDw85fFl2hlouqO3kPR7xI-rYpxZepOlA-gPY",
+      "clientEph": "BPcttVuWM4d6JCz8BXRvEHhjvgs_RS30b_CrAr8bfLdmT5-SkyMW_eKOTyaLksrKbvwaWXALfxbNV6hqyDTPoRU",
+      "clientEphPrivate": "e14a3bab4457cdfb70c86e50402b4a56e244c4f23307774c1a3673fc85b4cfd7",
+      "ecdhShared": "a261dc6f7fdd169d7c112864b038aa97175a7af49499fcac0e01db2bd53b9726",
+      "enrollChallenge": "q3u6I5LWobYInKvT-RuVS4qrWI7-2w-bbo5pJk3NdDo",
+      "helloFrame": "017b22636c69656e74457068223a2242506374745675574d3464364a437a38425852764548686a7667735f52533330625f437241723862664c646d54352d536b794d575f654b4f5479614c6b73724b627677615758414c6678624e56366871794454506f5255222c2270617468223a2272656c6179222c2274223a2268656c6c6f222c2276223a317d",
+      "keyClientToService": "1a4426dc6071cf1cc12d5a5403bfe1929b2552432ff32f93a152dcf4df87ae37",
+      "keyServiceToClient": "9d8a16df241ba3e1e9b950a57700737ffeb18a1a5bee5fb2d6b0ba0f4e7a25b3",
+      "nonce": "lsk7Otic_NrVBeutz_NmATFVBoQEAFQvfyf5QXgcTdc",
+      "path": "relay",
+      "serviceEph": "BKjB3DmY3iCl_tuhwLPe7n0qvNn74faU3nw3OsL0zzzjmxhp-RqIV3xR2-6Q8M7DTjAjAi2fDaNVV-t6N9556KU",
+      "serviceEphPrivate": "b5098bdae46d6e70e3a514a6aa9f7b9cc60992f768b3bfa8101c7146a532cfc5",
+      "serviceStatic": "BK8rak1tbq5NPPG2xoNWD2whrBx9wS-ly-Ec8qU4k20Ld8BhgmKN1NN0wXwZo-_O0k1wtUykW60STzpUGKjo_Ac",
+      "serviceStaticPrivate": "33010afbd74362d8573156a424bd76f78df17e5fb2edd948c77103d27a1c888e",
+      "staticSig": "p_QyXkwqBQFgDRMnCCVtG2NYHNxebAdQcKSIYgVoY86Dn4P616sUjkFmHyImq92r8jNkXHc-qulPxB8MoOJITA",
+      "transcriptHash": "1e5acca67edb276507b9e06b3c44d7c6944bc091937cb4435b63f783616409be",
+      "userHandle": "tZryX4K-3IXZbY0gxn-cxWCbzdCkQwW0yVUvoAiF8bM"
+    }
+  ]
+}

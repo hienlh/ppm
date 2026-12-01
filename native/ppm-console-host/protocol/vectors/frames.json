@@ -1,0 +1,63 @@
+{
+  "about": "Relay-path keys from handshake.json. Each direction starts at counter 0 and must go up by exactly one. AAD is the kind byte; nonce is 4 zero bytes then the counter (u64 BE).",
+  "invalid": [
+    {
+      "direction": "s2c",
+      "expectedCounter": 1,
+      "frame": "11000000000000000194069be20ace88ddc9d93eec218552bef2ceb06af796e4f7b903192a357ac674ac2cc7bbbd2e27192f87251ce4ccbb6422270914",
+      "why": "tag altered"
+    },
+    {
+      "direction": "c2s",
+      "expectedCounter": 1,
+      "frame": "110000000000000001c6d56a2b5aa15ca2469ec1967ad0bb59f87514fecffd414c44e6e46b45eca50032b89bc42a01d99536811cadfff3",
+      "why": "kind byte changed (it is the AAD)"
+    },
+    {
+      "direction": "c2s",
+      "expectedCounter": 1,
+      "frame": "1000000000000000003422efcff96d0a58173f862616bebcd2f08797f339210d87c8e1d0e0b29403b17a68",
+      "why": "counter repeated"
+    },
+    {
+      "direction": "c2s",
+      "expectedCounter": 0,
+      "frame": "100000000000000001c6d56a2b5aa15ca2469ec1967ad0bb59f87514fecffd414c44e6e46b45eca50032b89bc42a01d99536811cadfff3",
+      "why": "counter skipped"
+    }
+  ],
+  "keyClientToService": "1a4426dc6071cf1cc12d5a5403bfe1929b2552432ff32f93a152dcf4df87ae37",
+  "keyServiceToClient": "9d8a16df241ba3e1e9b950a57700737ffeb18a1a5bee5fb2d6b0ba0f4e7a25b3",
+  "valid": [
+    {
+      "direction": "c2s",
+      "frame": "1000000000000000003422efcff96d0a58173f862616bebcd2f08797f339210d87c8e1d0e0b29403b17a68",
+      "kind": 16,
+      "plaintext": "7b2274223a2270696e67222c226e223a317d"
+    },
+    {
+      "direction": "c2s",
+      "frame": "100000000000000001c6d56a2b5aa15ca2469ec1967ad0bb59f87514fecffd414c44e6e46b45eca50032b89bc42a01d99536811cadfff3",
+      "kind": 16,
+      "plaintext": "7b2274223a22636f6e74726f6c222c22656e61626c6564223a747275657d"
+    },
+    {
+      "direction": "s2c",
+      "frame": "100000000000000000af450cdc09b67ae45dc5d16d5f5ae189373d91f82d7670f3a4a29512329761579f56",
+      "kind": 16,
+      "plaintext": "7b2274223a22706f6e67222c226e223a317d"
+    },
+    {
+      "direction": "s2c",
+      "frame": "11000000000000000194069be20ace88ddc9d93eec218552bef2ceb06af796e4f7b903192a357ac674ac2cc7bbbd2e27192f87251ce4ccbb6422270915",
+      "kind": 17,
+      "plaintext": "020300000000000000000000000f42400780043800000000000000016742000000016588"
+    },
+    {
+      "direction": "s2c",
+      "frame": "1200000000000000026e4bada7ccb374e5ab1a9c8c7b9aba4d2847563652ad2201412446dd6377e20d4f0364",
+      "kind": 18,
+      "plaintext": "01020000000000000000000000004e20fcfffe"
+    }
+  ]
+}

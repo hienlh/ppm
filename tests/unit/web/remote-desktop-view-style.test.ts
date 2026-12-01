@@ -8,7 +8,7 @@ import {
   DEFAULT_VIEW_STYLE, VIEW_STYLE_ORDER, canvasCssSize, clampCustomScale, clampScalePercent,
   parseViewStyle, scalePercentToPos, scalePosToPercent, snapScalePos, stepCustomScale,
   viewStyleShortLabel,
-} from "../../../src/web/components/remote-desktop/remote-desktop-view-style";
+} from "../../../src/web/remote-viewer/remote-desktop-view-style";
 
 const UHD = { width: 3440, height: 1440 };
 

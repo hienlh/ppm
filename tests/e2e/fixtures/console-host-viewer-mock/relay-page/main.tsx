@@ -1,0 +1,34 @@
+/**
+ * Stands in for PPM's Remote Desktop container on the relay path: the same `ConsoleHostViewer`
+ * the container renders, pointed at the mock's relay door, with the file callbacks recorded on
+ * `window` for the e2e to read.
+ */
+import { createRoot } from "react-dom/client";
+import "@fontsource-variable/geist/wght.css";
+import "../../../../../src/web/console-host-page/console-host.css";
+import { ConsoleHostViewer } from "@/remote-viewer/console-host/console-host-viewer";
+import { useLocalViewerSettings } from "@/remote-viewer/console-host/use-local-viewer-settings";
+
+declare global {
+  interface Window { __relayFiles: string[]; __relayPulls: number }
+}
+window.__relayFiles = [];
+window.__relayPulls = 0;
+
+function RelayPage() {
+  const settings = useLocalViewerSettings();
+  return (
+    <ConsoleHostViewer
+      url={`ws://${location.host}/ws/console-host-relay`}
+      path="relay"
+      settings={settings}
+      embedded={false}
+      files={{
+        onSendFiles: (files) => { window.__relayFiles.push(...files.map((f) => f.name)); },
+        onPullCopiedFiles: () => { window.__relayPulls++; },
+      }}
+    />
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<RelayPage />);

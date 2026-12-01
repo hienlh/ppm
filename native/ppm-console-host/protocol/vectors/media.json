@@ -1,0 +1,23 @@
+{
+  "about": "Big-endian headers at the front of a sealed video/audio plaintext.",
+  "audio": {
+    "channels": 2,
+    "codec": "opus",
+    "codecByte": 1,
+    "header": "0102000000000009000000000002bf20",
+    "seq": 9,
+    "tsUs": 180000
+  },
+  "video": {
+    "codec": "h264",
+    "codecByte": 2,
+    "display": 1,
+    "header": "020100010102030400010203040506070a0005a000000000",
+    "height": 1440,
+    "key": true,
+    "reset": false,
+    "seq": 16909060,
+    "tsUs": 283686952306183,
+    "width": 2560
+  }
+}

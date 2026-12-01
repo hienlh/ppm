@@ -15,7 +15,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   KEYBOARD_PADDING as PAD, SoftKeyboardForwarder, codeForChar, textDiff, type KeyLike,
-} from "../../../src/web/components/remote-desktop/remote-desktop-soft-keyboard";
+} from "../../../src/web/remote-viewer/remote-desktop-soft-keyboard";
 
 function rig(comboHeld = () => false) {
   const sent: Record<string, unknown>[] = [];
