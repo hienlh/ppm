@@ -11,6 +11,7 @@ mod owner;
 mod problem;
 mod run;
 mod run_block;
+pub(crate) use run_block::neutralize_ppm_tags;
 mod scheduler;
 mod script;
 mod script_routes;

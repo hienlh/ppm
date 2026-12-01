@@ -230,6 +230,10 @@ pub(crate) async fn open_for_delivery(s: Server, project: String, session: Strin
     open_session(s, project, session, false, true).await.map(DeliveryChat)
 }
 
+pub(crate) async fn open_assistant(s:Server, session:String, codex:bool)->Result<DeliveryChat,api::Failure>{
+    open_session(s,"__assistant__".into(),session,codex,false).await.map(DeliveryChat)
+}
+
 pub(crate) async fn send_project_turn(s:Server,project:String,session:String,text:String)->Result<bool,api::Failure>{
     let handle=open_session(s,project,session,false,true).await?;
     handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text,"_systemTurn":true})).map_err(|e|api::bad(e.to_string()))

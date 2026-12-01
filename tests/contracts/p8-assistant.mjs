@@ -259,6 +259,15 @@ for (const [port,home,file,query] of [
   assert.equal(createdList[0].digest,false);
   transcript.at(-1)[3].data.managers[0].sessionId="<created>";
   transcript.at(-1)[3].data.managers[0].projectPath="<folder>";
+  const replyId="00000000-0000-4000-8000-000000000055";
+  const replyDb=new Database(home+"/"+file);
+  replyDb.query("INSERT INTO assistant_cards(id,kind,project_key,session_id,title,status,payload_json,created_at,updated_at) VALUES(?,'needs_decision',?,?,'Decision','open',?,?,?)")
+    .run(replyId,folder,createdManager.sessionId,JSON.stringify({projectName:"managed"}),Date.now(),Date.now());
+  replyDb.close();
+  const reply=await post("assistant/cards/"+replyId+"/reply",{text:"Please keep the current choice."});
+  assert.equal(reply?.to,"manager");
+  assert.equal(reply.projectName,"managed");
+  transcript.push(["forward to live manager",reply.to,reply.projectName,reply.card.status]);
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant",port,transcript.length,"steps");

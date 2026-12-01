@@ -1,0 +1,145 @@
+use super::{
+    forward_blocks,
+    telegram::{
+        ports::*,
+        voice_card::{encode_voice_part, VoicePart},
+    },
+};
+use crate::{chat::socket, Server};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::sync::{Arc, LazyLock};
+
+struct Control(Server);
+
+pub fn install(server: Server) {
+    super::telegram::ports::install(Ports {
+        control: Arc::new(Control(server)),
+        lifecycle: tokio::sync::broadcast::channel(512).0,
+    });
+}
+
+fn forwarded_content(request: &DeliverWords) -> Result<String, String> {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new("(?i)typed by the user, forwarded word for word by ppm").unwrap()
+    });
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^([^\S\r\n]*)\[(Attached (?:image|file)|Voice message)").unwrap()
+    });
+    if request.text.trim().is_empty() && request.images.is_empty() {
+        return Err("The message is empty".into());
+    }
+    let safe = crate::schedules::neutralize_ppm_tags(&request.text);
+    let safe = HEADER.replace_all(&safe, "(quoted, not from PPM) $0");
+    let mut words = MARKER.replace_all(&safe, "${1}\u{200b}[$2").into_owned();
+    if words.trim_start().starts_with('/') {
+        words.insert(0, '\u{200b}');
+    }
+    if let Some(voice) = &request.voice {
+        let path = voice["path"].as_str().unwrap_or("");
+        if words.trim().is_empty() || !super::card_actions::is_stored_voice_path(path) {
+            return Err("The voice message is not one PPM stored".into());
+        }
+        words = encode_voice_part(&VoicePart {
+            path: path.into(),
+            duration_sec: voice["durationSec"].as_f64().unwrap_or_default(),
+            transcript: words,
+        });
+    }
+    let mut blocks: Vec<String> = request
+        .images
+        .iter()
+        .map(|i| {
+            format!(
+                "[Attached image (contents included in this message): {}]",
+                i.path.display()
+            )
+        })
+        .collect();
+    blocks.push(words);
+    forward_blocks::encode_forwarded(
+        &blocks.join("\n\n"),
+        &request.user_words,
+        request.card_context.as_ref(),
+    )
+    .map_err(str::to_owned)
+}
+
+impl ChatControl for Control {
+    fn send_user_message(&self, request: SendRequest) -> BoxFut<Result<Delivery, String>> {
+        let server = self.0.clone();
+        Box::pin(async move {
+            let images: Vec<_> = request
+                .images
+                .iter()
+                .map(|i| json!({"data":i.data,"mediaType":i.media_type}))
+                .collect();
+            let chat =
+                socket::open_assistant(server, request.session_id, request.provider_id == "codex")
+                    .await
+                    .map_err(|e| e.1)?;
+            let queued=chat.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":request.text,"images":images})).map_err(|e|e.to_string())?;
+            Ok(if queued {
+                Delivery::Queued
+            } else {
+                Delivery::Started
+            })
+        })
+    }
+    fn cancel_turn(&self, id: &str, _by: &'static str) -> BoxFut<bool> {
+        let cancelled = self.is_running(id) && self.0.chats.cancel("__assistant__", id).is_ok();
+        Box::pin(async move { cancelled })
+    }
+    fn is_running(&self, id: &str) -> bool {
+        self.0
+            .chats
+            .live("__assistant__", id)
+            .is_some_and(|c| c.running)
+    }
+    fn deliver_user_words(&self, request: DeliverWords) -> BoxFut<Result<Delivered, String>> {
+        let server = self.0.clone();
+        Box::pin(async move {
+            let content = forwarded_content(&request)?;
+            let (name, path, session, provider) = (
+                request.project_name.clone(),
+                request.project_path.clone(),
+                request.target_session_id.clone(),
+                request.provider_id.clone(),
+            );
+            crate::api::db(server.clone(), move |db| {
+                if crate::api::project_path(db, &name)? != path {
+                    return Err(crate::api::bad("Project path changed"));
+                }
+                let codex = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",
+                    [session],
+                    |r| r.get::<_, bool>(0),
+                )?;
+                if provider != if codex { "codex" } else { "claude" } {
+                    return Err(crate::api::bad("Session provider changed"));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.1)?;
+            let chat = socket::open_for_delivery(
+                server,
+                request.project_name,
+                request.target_session_id.clone(),
+            )
+            .await
+            .map_err(|e| e.1)?;
+            let images: Vec<Value> = request
+                .images
+                .iter()
+                .map(|i| json!({"data":i.data,"mediaType":i.media_type}))
+                .collect();
+            let queued=chat.submit(json!({"type":"message","clientMessageId":request.client_message_id,"content":content,"images":images})).map_err(|e|e.to_string())?;
+            Ok(Delivered {
+                session_id: request.target_session_id,
+                client_message_id: request.client_message_id,
+                delivered: if queued { "queued" } else { "started" }.into(),
+            })
+        })
+    }
+}
