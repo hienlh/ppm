@@ -262,6 +262,50 @@ await runPaired("AI tab tools",async kit=>{
   await journal("a day too far back","journal_write_section",{section:"X",text:"x",day:daysAgo(32)});
   await journal("a section on yesterday","journal_write_section",{section:"Recap",text:"Quiet day.",day:"yesterday"});
   await journal("read after the writes","journal_read",{from:"yesterday",to:"today"});
+  // A value the vault handed to a chat never reaches a journal page or its history: both write paths scrub it first (scrubJournalText),
+  // even in a different case, and the unlocked tier's password never appears either.
+  const VPW="synthetic-journal-pw-01-abcdef",CANARY="SYNTH-JOURNAL-CANARY-61827",EMOJI="\u{1F510}".repeat(6),CANARY2="SYNTH-JOURNAL-OTHER-90417";
+  assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{journal_append:true,journal_read:true,journal_write_section:true,vault_read:true}}))[0],200);
+  assert.equal((await call("POST","/api/vault/tiers/secure/enable",{password:VPW}))[0],200);
+  // The first value spans two lines and its second line is made of characters outside the Basic Multilingual Plane.
+  const vitem=(await call("POST","/api/vault/items",{tier:"secure",name:"Journal Canary",kind:"other",value:CANARY+"\n"+EMOJI,password:VPW,handle:"journal-test-handle-aaaaaaaaaaaaaaaaaaaaaaaa01"}))[1].data;
+  const vitem2=(await call("POST","/api/vault/items",{tier:"secure",name:"Journal Other",kind:"other",value:CANARY2,password:VPW,handle:"journal-test-handle-aaaaaaaaaaaaaaaaaaaaaaaa02"}))[1].data;
+  const vaultRead=(chatId,item)=>new Promise((resolve,reject)=>{
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/app/chat/"+chatId+"?providerId=claude&token="+encodeURIComponent(token));
+    const timer=setTimeout(()=>{ws.close();reject(Error("vault read turn timed out"));},45000);
+    let started=false,cards=0;
+    ws.onmessage=async e=>{try{
+      const f=JSON.parse(e.data);
+      if(f.type==="session_state"&&!started){started=true;ws.send(JSON.stringify({type:"message",content:"VAULTTOOL: "+JSON.stringify({name:"vault_read",input:{items:[item.id],purpose:"Journal scrub check"}}),permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));}
+      if(f.type==="approval_request"&&f.tool==="ppm:vault"){cards++;assert.equal((await call("POST","/api/vault/cards/"+f.requestId,{approved:true,itemIds:[item.id],mode:"once",password:VPW}))[0],200);}
+      if(f.type==="done"){clearTimeout(timer);ws.close();assert.equal(cards,1);resolve();}
+    }catch(err){clearTimeout(timer);ws.close();reject(err);}};
+    ws.onerror=()=>{clearTimeout(timer);reject(Error("vault ws error"));};
+  });
+  const vchat=await session(),vchat2=await session();
+  await vaultRead(vchat,vitem);
+  await vaultRead(vchat2,vitem2);
+  const leaks=[];
+  const seen=(where,v,secrets=[CANARY,EMOJI,CANARY2])=>{const flat=JSON.stringify(v).toLowerCase().replace(/\s|\\n/g,"");for(const secret of secrets)if(flat.includes(secret.toLowerCase()))leaks.push(where+": "+(secret===EMOJI?"emoji line":secret));};
+  const jv1=await journal("a vault value in an entry","journal_append",{text:"The code is "+CANARY+" for now, and "+EMOJI+" too, and "+CANARY2,kind:"note"});
+  const jv2=await journal("a vault value in a section","journal_write_section",{section:"Vault check",text:"Use "+CANARY.toLowerCase().replace(/-/g," - ")+" here\n"+CANARY+"\n"+EMOJI+"\n"+CANARY2});
+  const jv3=await journal("the page after the vault values","journal_read",{});
+  seen("entry response",jv1);seen("section response",jv2);seen("read response",jv3);
+  const pv=(await call("GET","/api/journal/day/"+today+"?project=app"))[1];seen("page route",pv);
+  const hv=(await call("GET","/api/journal/day/"+today+"/history?project=app"))[1];seen("history route",hv);
+  {const raw=new Database(home+"/"+(label==="rust"?"ppm-rs.db":"ppm.db"),{readonly:true});
+   seen("pages table",raw.query("SELECT * FROM journal_pages").all());seen("history table",raw.query("SELECT * FROM journal_history").all());raw.close();}
+  rec("journal: the vault value was scrubbed",{leaks,entry:showJ(jv1).text,section:showJ(jv2).text});
+  assert.deepEqual(leaks,[]);
+  // A deleted chat's values are forgotten, and another chat's are still hidden: its first value (and its emoji line) now reads as
+  // ordinary text, the second chat's stays replaced.
+  assert.equal((await call("DELETE","/api/project/app/chat/sessions/"+vchat))[0],200);
+  const after1=await journal("after the first chat was deleted: an entry","journal_append",{text:"Old "+CANARY+" and "+CANARY2,kind:"note"});
+  const after2=await journal("after the first chat was deleted: a section","journal_write_section",{section:"Vault after",text:CANARY+"\n"+EMOJI+"\n"+CANARY2});
+  seen("after deletion, entry",after1,[CANARY2]);seen("after deletion, section",after2,[CANARY2]);
+  rec("journal: after one chat was deleted",{entry:showJ(after1).text,section:showJ(after2).text,leaks:leaks.slice()});
+  assert.deepEqual(leaks,[]);
+  assert.ok(JSON.stringify(after1).includes(CANARY),"the deleted chat's value is no longer held");
   const page=(await call("GET","/api/journal/day/"+today+"?project=app"))[1];
   rec("journal: the page as the REST route shows it",JSON.parse(showJ({text:JSON.stringify(page)}).text));
   const hist=(await call("GET","/api/journal/day/"+today+"/history?project=app"))[1];
