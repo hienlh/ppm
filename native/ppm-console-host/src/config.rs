@@ -42,6 +42,19 @@ pub struct SpikeConfig {
     /// `gdi` or `dxgi`; the viewer page can switch while running.
     #[serde(default = "default_capture")]
     pub capture: String,
+    /// `h264` (default; JPEG only if the machine's encoder fails) or `jpeg` (never opens an H.264
+    /// encoder): the way to a picture when the encoder misbehaves where the service runs, without a
+    /// new build (`-Codec jpeg` in the installer and `update.ps1`).
+    #[serde(default)]
+    pub codec: Codec,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    #[default]
+    H264,
+    Jpeg,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -151,6 +164,16 @@ mod tests {
         assert_eq!(SpikeConfig::parse(&real).unwrap().mode, Mode::Real);
         let odd = format!(r#"{{"version":1,"codeSha256":"{HASH}","installedAt":1,"expiresAt":2,"mode":"forever"}}"#);
         assert!(SpikeConfig::parse(&odd).is_err());
+    }
+
+    #[test]
+    fn codec_defaults_to_h264_and_takes_only_h264_or_jpeg() {
+        let default = r#"{"version":1,"installedAt":1,"mode":"real"}"#;
+        assert_eq!(SpikeConfig::parse(default).unwrap().codec, Codec::H264);
+        let jpeg = r#"{"version":1,"installedAt":1,"mode":"real","codec":"jpeg"}"#;
+        assert_eq!(SpikeConfig::parse(jpeg).unwrap().codec, Codec::Jpeg);
+        let odd = r#"{"version":1,"installedAt":1,"mode":"real","codec":"vp9"}"#;
+        assert!(SpikeConfig::parse(odd).is_err());
     }
 
     #[test]

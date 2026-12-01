@@ -234,10 +234,11 @@ mod tests {
         }
     }
 
-    /// B's real package, when it is in this worktree, passes as it is.
+    /// The real viewer package, when present, passes as it is.
     #[test]
     fn the_viewer_package_in_the_repository_passes_when_present() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
+        // PPM_UI_PACKAGE_DIR points the test at a package elsewhere (another stream's worktree).
+        let dir = std::env::var_os("PPM_UI_PACKAGE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"));
         if dir.join("manifest.json").exists() {
             let p = UiPackage::load(&dir, crate::control_api::PROTOCOL_VERSION).unwrap();
             assert!(p.file_for("/").is_some());

@@ -43,10 +43,14 @@ impl Screen for Hub {
         self.send(&WorkerCommand::Quality { ratio, fps });
     }
 
-    /// The worker sends H.264 and falls back to JPEG if the machine's encoder fails; the video
-    /// header says which, picture by picture.
+    /// The worker sends H.264 and falls back to JPEG if the machine's encoder fails (the video
+    /// header says which, picture by picture), or JPEG only when config.json says so.
     fn codecs(&self) -> Vec<&'static str> {
-        vec!["h264", "jpeg"]
+        if self.jpeg_only() {
+            vec!["jpeg"]
+        } else {
+            vec!["h264", "jpeg"]
+        }
     }
 
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {

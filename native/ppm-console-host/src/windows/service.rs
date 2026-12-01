@@ -12,7 +12,7 @@ use super::admin_pipe;
 use super::pipes::{self, SDDL_CONTROL};
 use super::relay_pipe;
 use super::worker_link;
-use crate::config::{InstallPaths, Mode, SpikeConfig, CONTROL_PIPE, SERVICE_NAME};
+use crate::config::{Codec, InstallPaths, Mode, SpikeConfig, CONTROL_PIPE, SERVICE_NAME};
 use crate::control_api;
 use crate::ui_package::UiPackage;
 use crate::credential_store::{load_or_create_static_key, CredentialStore};
@@ -120,7 +120,11 @@ pub fn run(signal: &StopSignal) -> StopReason {
     std::thread::spawn(move || pipes::serve_control(control, CONTROL_PIPE, SDDL_CONTROL, s, answer, log::line));
 
     let method = if cfg.capture == "dxgi" { CaptureMethod::Dxgi } else { CaptureMethod::Gdi };
-    let hub = Hub::new(method);
+    let jpeg_only = cfg.codec == Codec::Jpeg;
+    if jpeg_only {
+        log::line("codec: JPEG only (config.json)");
+    }
+    let hub = Hub::new(method, jpeg_only);
     let (h, s, e) = (hub.clone(), signal.clone(), exe.clone());
     let supervisor = std::thread::spawn(move || worker_link::supervise(e, h, s));
 

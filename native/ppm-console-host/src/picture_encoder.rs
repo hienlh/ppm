@@ -50,6 +50,13 @@ impl PictureEncoder {
         Self { open_h264, h264: None, given_up: false, ratio, fps, key_pending: true }
     }
 
+    /// From now on JPEG only: the H.264 encoder is closed and never opened again.
+    pub fn jpeg_only(&mut self) {
+        self.open_h264 = None;
+        self.h264 = None;
+        self.key_pending = true;
+    }
+
     pub fn request_keyframe(&mut self) {
         self.key_pending = true;
     }
@@ -220,6 +227,19 @@ mod tests {
         assert_eq!(e.encode(&picture(640, 360), 640, 360).0[0].codec, VideoCodec::H264);
         let (u, note) = e.encode(&picture(640, 360), 640, 360);
         assert!(u[0].codec == VideoCodec::Jpeg && u[0].key && note.unwrap().contains("device lost"));
+    }
+
+    #[test]
+    fn switching_to_jpeg_only_closes_h264_for_good_and_starts_on_a_key_picture() {
+        let log = Arc::new(Mutex::new(Log::default()));
+        let mut e = PictureEncoder::new(Some(opener(log.clone(), true, None)), 1.0, 30);
+        assert_eq!(e.encode(&picture(640, 360), 640, 360).0[0].codec, VideoCodec::H264);
+        e.jpeg_only();
+        assert!(e.key_pending());
+        let (u, note) = e.encode(&picture(640, 360), 640, 360);
+        assert!(u[0].codec == VideoCodec::Jpeg && note.is_none());
+        assert_eq!(e.name(), "jpeg");
+        assert_eq!(log.lock().unwrap().opened.len(), 1, "never opened again");
     }
 
     #[test]

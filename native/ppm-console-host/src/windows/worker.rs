@@ -169,6 +169,7 @@ impl State {
                 self.encoder.request_keyframe();
             }
             WorkerCommand::Keyframe => self.encoder.request_keyframe(),
+            WorkerCommand::JpegOnly => self.encoder.jpeg_only(),
             WorkerCommand::Quality { ratio, fps } => self.encoder.set_quality(ratio, fps),
             WorkerCommand::Input(ev) => self.inject(ev),
             WorkerCommand::BoundInput { ev, approval } => self.inject_bound(ev, approval),

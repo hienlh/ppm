@@ -57,6 +57,8 @@ pub enum WorkerCommand {
     BoundInput { ev: InputEvent, approval: Approval },
     /// The next picture must decode on its own.
     Keyframe,
+    /// Send JPEG only, never opening an H.264 encoder (`codec: "jpeg"` in config.json).
+    JpegOnly,
     /// Bitrate ratio (times the base bitrate of the capture size) and frame rate, from `quality`.
     Quality { ratio: f64, fps: u32 },
 }

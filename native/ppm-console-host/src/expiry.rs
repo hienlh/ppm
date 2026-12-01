@@ -83,6 +83,7 @@ mod tests {
             max_run_secs,
             capture: "gdi".into(),
             mode: Mode::Test,
+            codec: Default::default(),
         }
     }
 

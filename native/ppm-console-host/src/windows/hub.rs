@@ -36,6 +36,8 @@ struct Inner {
     method: CaptureMethod,
     /// The session's encoder settings, handed again to a worker that replaces the last one.
     quality: Option<(f64, u32)>,
+    /// `codec: "jpeg"` in config.json: every worker is told before it captures anything.
+    jpeg_only: bool,
     /// Which worker the hub listens to. Reports from a replaced worker carry an older number and
     /// are ignored, so its last surface or frame can never stand in for the new worker's.
     generation: u64,
@@ -47,7 +49,7 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn new(method: CaptureMethod) -> Self {
+    pub fn new(method: CaptureMethod, jpeg_only: bool) -> Self {
         let snap = Snapshot {
             surface: SurfaceKind::Unknown,
             desktop: None,
@@ -61,7 +63,7 @@ impl Hub {
             refused_target: 0,
             refused_image: String::new(),
         };
-        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, generation: 0 };
+        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
     }
 
@@ -95,6 +97,9 @@ impl Hub {
     pub fn attach_worker(&self, mut down: File) -> u64 {
         let mut inner = self.lock();
         let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Capture(inner.method));
+        if inner.jpeg_only {
+            let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::JpegOnly);
+        }
         if let Some((ratio, fps)) = inner.quality {
             let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Quality { ratio, fps });
         }
@@ -133,6 +138,10 @@ impl Hub {
                 inner.down = None;
             }
         }
+    }
+
+    pub fn jpeg_only(&self) -> bool {
+        self.lock().jpeg_only
     }
 
     pub fn method(&self) -> CaptureMethod {
