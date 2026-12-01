@@ -2,6 +2,13 @@
 
 Baseline `main@e9104613` in `~/Projects/ppm-rs`. The TypeScript oracle is `~/Projects/ppm@b22b8718`. Antigravity implements new work. Codex independently reviews and integrates on main. The project manager assigns available coder slots. P9 has its own owner.
 
+## Reviewer A pause · 2026-12-02 00:37 +07
+
+- Integrated on main: journal and Claude turn-index A, Codex turn-index B (`f96bff18`), P10 Settings (`04e433a8`, whole-server TLS review queued at `de39cdab`), and P8 Cards/Telegram (`c96240a9`). Cards contains only three cherry-picks and its tree matches B’s accepted `9767017f`. Integrated Cargo passed 805 server tests, P1 passed 75 checks, Telegram passed 35 steps per side, Assistant passed 164 per side, and card-files (including restart) and spec-mcp passed.
+- Trace writer: timeline surrogate fix at `4e0ce803` verified. Integration held for the first cold turn after an Assistant permission restart being marked as a warm follow-up. Await the coder’s committed fix and paired immediate/deferred restart evidence. Tabs work_stats waits for the integrated trace writer and a real-turn fixture without seeded rows.
+- Permission Slice 3 (`89200033`) held for unsupported PowerShell auto-approval, classifier corpus parity and integration with current main. Digest (`f869b2f4`) held by B for delivery/start acknowledgement ordering, session-origin steer ownership and Boot 3 card wake delivery. Chat search Slice D (`a7f303aa`) held by B for provider-aware disk session coverage and stale index invalidation.
+- Schedules phase gate and valid-request audit await submissions. Reviewer A is paused until the user requests resumption. Windows/macOS native validation and the openssl-sys dependency audit remain queued.
+
 ## Checkouts and verification
 
 Every row below uses **8303 Rust / 8305 TypeScript for independent review**. Run one paired suite at a time on those ports. Branch labels below describe existing work or the base for a fresh coder worktree. Paths are under `~/Projects/`.
