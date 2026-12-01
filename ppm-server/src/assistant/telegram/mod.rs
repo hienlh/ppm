@@ -8,6 +8,8 @@ pub mod bots;
 pub mod bridge;
 pub mod buttons;
 pub mod card_format;
+pub mod card_relay;
+pub mod card_replies;
 pub mod client;
 pub mod commands;
 pub mod connect;
@@ -24,6 +26,7 @@ pub mod state;
 pub mod turn_renderer;
 pub mod voice;
 pub mod voice_card;
+pub mod voice_live;
 
 use crate::{
     api::{self, Failure, Reply},

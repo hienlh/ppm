@@ -1,0 +1,562 @@
+//! Which of the Assistant's cards go to the user's phone, and when (TS `card-outbound.ts`).
+//!
+//! A new card goes to Telegram at once, unless quiet hours are on: then it is `held` in the database, and the first moment
+//! they are over — a clock timer at the window's end, or the bridge starting after PPM was off through it — sends one
+//! "While you were away" header and the held cards, oldest first. A held card that stopped waiting meanwhile is skipped
+//! rather than sent late. An `urgent` card always goes at once, and so does a card that answers a reply the user typed on
+//! Telegram moments ago, or a schedule's chat stuck on it.
+//!
+//! A chat's approval or question made while nothing could carry it to the phone is not lost: once a chat can be reached it
+//! goes out under one "Still waiting for you" header, if it still waits — the chat it came from is stopped until someone
+//! answers. Other kinds made then stay in PPM.
+//!
+//! Everything outside is injected: the store, the clock and the place the cards are shown (`Sink`), so a trace from the
+//! pinned TypeScript gate replays here unchanged.
+use super::card_store::truthy;
+use super::digest::{Cancel, Clock};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+
+/// Where cards are shown on the phone: the Telegram bridge while it runs.
+pub trait Sink: Send + Sync {
+    /// Whether a send now reaches anyone: the bridge runs and some chat is connected.
+    fn ready(&self) -> bool;
+    /// Shows these cards, after `header` when there is one.
+    fn send(&self, cards: &[Value], header: Option<&str>);
+    /// A card shown earlier stopped waiting: its copies lose their buttons and say how it ended.
+    fn changed(&self, card: &Value);
+    /// A card sent earlier has stood unanswered past the overdue limit: one more message, with a sound.
+    fn overdue(&self, _card: &Value) {}
+}
+
+pub type Listener = Arc<dyn Fn(&Value, &str) + Send + Sync>;
+
+pub trait Deps: Send + Sync {
+    fn clock(&self) -> Arc<dyn Clock>;
+    /// Hears every change of every card (`created`, `shown`, `overdue`, `restored`, anything else); the answer stops it.
+    fn on_change(&self, listener: Listener) -> Cancel;
+    /// When the quiet window now running ends; `None` outside quiet hours. An `Err` is logged and counts as not quiet.
+    fn quiet_end(&self) -> Result<Option<i64>, String>;
+    /// Cards held for the end of quiet hours, oldest first.
+    fn held(&self) -> Vec<Value>;
+    /// Open approvals and questions that never went out; `None` when this deployment leaves the catch-up out.
+    fn unsent_waiting(&self) -> Option<Result<Vec<Value>, String>> {
+        None
+    }
+    /// The stored card, as far as its status and `outbound` go.
+    fn row(&self, id: &str) -> Option<Value>;
+    /// The card as the screens and the phone read it.
+    fn to_card(&self, row: &Value) -> Value {
+        row.clone()
+    }
+    fn set_outbound(&self, id: &str, outbound: &'static str, at: i64);
+    /// Whether the card answers a reply the user typed on Telegram moments ago: they are holding the phone and waiting.
+    fn answers_phone(&self, _card: &Value) -> bool {
+        false
+    }
+}
+
+const STILL_SHOWN: [&str; 2] = ["open", "info"];
+const MIN_TIMER_MS: i64 = 1000;
+
+pub fn away_header(n: usize) -> String {
+    format!("While you were away: {n} item{}", if n == 1 { "" } else { "s" })
+}
+pub fn still_waiting_header(n: usize) -> String {
+    format!("Still waiting for you: {n} item{}", if n == 1 { "" } else { "s" })
+}
+
+#[derive(Default)]
+struct State {
+    sink: Option<Arc<dyn Sink>>,
+    off: Option<Cancel>,
+    timer: Option<Cancel>,
+}
+
+pub struct CardOutbound {
+    deps: Arc<dyn Deps>,
+    st: Mutex<State>,
+}
+
+fn shown(status: &Value) -> bool {
+    status.as_str().is_some_and(|s| STILL_SHOWN.contains(&s))
+}
+
+impl CardOutbound {
+    pub fn new(deps: Arc<dyn Deps>) -> Arc<Self> {
+        Arc::new(Self { deps, st: Mutex::new(State::default()) })
+    }
+
+    fn sink(&self) -> Option<Arc<dyn Sink>> {
+        self.st.lock().unwrap().sink.clone()
+    }
+
+    fn ready_sink(&self) -> Option<Arc<dyn Sink>> {
+        self.sink().filter(|s| s.ready())
+    }
+
+    fn safe_quiet_end(&self) -> Option<i64> {
+        match self.deps.quiet_end() {
+            Ok(end) => end,
+            Err(e) => {
+                eprintln!("quiet hours unreadable, sending: {e}");
+                None
+            }
+        }
+    }
+
+    fn rings_now(&self, card: &Value) -> bool {
+        card["kind"] == "urgent" || card["payload"]["scheduledTurn"] == true || self.deps.answers_phone(card)
+    }
+
+    fn outbound_of(&self, id: &str) -> Option<String> {
+        self.deps.row(id).and_then(|r| r["outbound"].as_str().map(str::to_owned))
+    }
+
+    fn schedule(self: &Arc<Self>, at: i64) {
+        let clock = self.deps.clock();
+        let gate = self.clone();
+        let cancel = clock.set_timer(
+            Box::new(move || {
+                gate.st.lock().unwrap().timer = None;
+                gate.flush();
+            }),
+            (at - clock.now()).max(MIN_TIMER_MS),
+        );
+        let previous = self.st.lock().unwrap().timer.replace(cancel);
+        if let Some(previous) = previous {
+            previous();
+        }
+    }
+
+    fn on_created(self: &Arc<Self>, card: &Value) {
+        // A card waiting behind another of its chat has no buttons yet: it goes out once in front.
+        if truthy(&card["payload"]["queued"]) {
+            return;
+        }
+        let id = card["id"].as_str().unwrap_or("");
+        let now = self.deps.clock().now();
+        let Some(sink) = self.ready_sink() else { return self.deps.set_outbound(id, "skipped", now) };
+        let end = if self.rings_now(card) { None } else { self.safe_quiet_end() };
+        if let Some(end) = end {
+            self.deps.set_outbound(id, "held", now);
+            if self.st.lock().unwrap().timer.is_none() {
+                self.schedule(end);
+            }
+            return;
+        }
+        self.deps.set_outbound(id, "sent", now);
+        sink.send(std::slice::from_ref(card), None);
+    }
+
+    /// A queued card reached the front of its chat: it goes out now, as a new card would.
+    fn on_shown(self: &Arc<Self>, card: &Value) {
+        if matches!(self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref(), Some("sent" | "held")) {
+            return;
+        }
+        self.on_created(card);
+    }
+
+    /// A card left unanswered too long: rung once more, or sent now if it never went out.
+    fn on_overdue(self: &Arc<Self>, card: &Value) {
+        if !shown(&card["status"]) {
+            return;
+        }
+        let Some(sink) = self.ready_sink() else { return };
+        let id = card["id"].as_str().unwrap_or("");
+        let outbound = self.outbound_of(id);
+        if outbound.as_deref() != Some("sent") {
+            // Held for quiet hours, or made while nothing could be reached: a schedule's stuck chat goes now; anything
+            // else keeps waiting for quiet hours to end like every other held card.
+            if outbound.as_deref() == Some("held") && !self.rings_now(card) {
+                return;
+            }
+            self.deps.set_outbound(id, "sent", self.deps.clock().now());
+            sink.send(std::slice::from_ref(card), None);
+            return;
+        }
+        if !self.rings_now(card) && self.safe_quiet_end().is_some() {
+            return;
+        }
+        sink.overdue(card);
+    }
+
+    /// A withdrawn card the user brought back: its copy on the phone lost its buttons when it was withdrawn, so it goes out
+    /// once more; one that never went out goes out now as a new card would.
+    fn on_restored(self: &Arc<Self>, card: &Value) {
+        if self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref() == Some("sent") {
+            if let Some(sink) = self.ready_sink() {
+                sink.send(std::slice::from_ref(card), None);
+            }
+            return;
+        }
+        self.on_created(card);
+    }
+
+    fn on_changed(self: &Arc<Self>, card: &Value) {
+        let sent = self.outbound_of(card["id"].as_str().unwrap_or("")).as_deref() == Some("sent");
+        // Answered on the phone, then opened again because the words never arrived: the copy there has lost its buttons, so
+        // the card goes out once more, saying why.
+        if card["status"] == "open" && truthy(&card["answer"]["note"]) {
+            if sent {
+                if let Some(sink) = self.ready_sink() {
+                    sink.send(std::slice::from_ref(card), None);
+                }
+            }
+            return;
+        }
+        if shown(&card["status"]) {
+            return;
+        }
+        if sent {
+            if let Some(sink) = self.sink() {
+                sink.changed(card);
+            }
+        }
+    }
+
+    /// Sends what quiet hours held, once they are over; skips cards that stopped waiting.
+    pub fn flush(self: &Arc<Self>) {
+        if let Some(end) = self.safe_quiet_end() {
+            return self.schedule(end);
+        }
+        let rows = self.deps.held();
+        let Some(sink) = self.ready_sink().filter(|_| !rows.is_empty()) else { return };
+        let now = self.deps.clock().now();
+        let mut sendable = Vec::new();
+        for row in &rows {
+            if shown(&row["status"]) {
+                sendable.push(self.deps.to_card(row));
+            } else {
+                self.deps.set_outbound(row["id"].as_str().unwrap_or(""), "skipped", now);
+            }
+        }
+        if sendable.is_empty() {
+            return;
+        }
+        for card in &sendable {
+            self.deps.set_outbound(card["id"].as_str().unwrap_or(""), "sent", now);
+        }
+        sink.send(&sendable, Some(&away_header(sendable.len())));
+    }
+
+    /// Sends the open approvals and questions that never went out, now that a chat can be reached; in quiet hours they are
+    /// held for the window's end like any card made then. A chat may have become reachable (connected, bound): call again.
+    pub fn catch_up(self: &Arc<Self>) {
+        let Some(sink) = self.ready_sink() else { return };
+        let Some(rows) = self.deps.unsent_waiting() else { return };
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(e) => return eprintln!("unsent cards unreadable: {e}"),
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let now = self.deps.clock().now();
+        if let Some(end) = self.safe_quiet_end() {
+            for row in &rows {
+                self.deps.set_outbound(row["id"].as_str().unwrap_or(""), "held", now);
+            }
+            if self.st.lock().unwrap().timer.is_none() {
+                self.schedule(end);
+            }
+            return;
+        }
+        let cards: Vec<Value> = rows.iter().map(|r| self.deps.to_card(r)).collect();
+        for card in &cards {
+            self.deps.set_outbound(card["id"].as_str().unwrap_or(""), "sent", now);
+        }
+        sink.send(&cards, Some(&still_waiting_header(cards.len())));
+    }
+
+    /// The bridge started: cards go to it, and what quiet hours held goes out if they are over.
+    pub fn attach(self: &Arc<Self>, sink: Arc<dyn Sink>) {
+        let listen = {
+            let mut st = self.st.lock().unwrap();
+            st.sink = Some(sink);
+            st.off.is_none()
+        };
+        if listen {
+            let gate = self.clone();
+            let off = self.deps.on_change(Arc::new(move |card, change| match change {
+                "created" => gate.on_created(card),
+                "shown" => gate.on_shown(card),
+                "overdue" => gate.on_overdue(card),
+                "restored" => gate.on_restored(card),
+                _ => gate.on_changed(card),
+            }));
+            self.st.lock().unwrap().off = Some(off);
+        }
+        self.flush();
+        self.catch_up();
+    }
+
+    /// Stops listening; with `sink`, only when that sink is still the attached one.
+    pub fn detach(&self, sink: Option<&Arc<dyn Sink>>) {
+        let (off, timer) = {
+            let mut st = self.st.lock().unwrap();
+            if let (Some(given), Some(current)) = (sink, &st.sink) {
+                if !Arc::ptr_eq(given, current) {
+                    return;
+                }
+            } else if sink.is_some() {
+                // Asked to detach a sink when none is attached: nothing to compare, so it differs.
+                return;
+            }
+            st.sink = None;
+            (st.off.take(), st.timer.take())
+        };
+        if let Some(off) = off {
+            off();
+        }
+        if let Some(timer) = timer {
+            timer();
+        }
+    }
+}
+
+/// Replays the scenarios in `tests/contracts/card-outbound-traces` (golden traces from the pinned TypeScript gate,
+/// `tests/contracts/card-outbound-trace.ts`): what went to the phone, what the gate wrote into the store, the live timers.
+#[cfg(test)]
+mod card_outbound_trace {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    struct Timer {
+        id: usize,
+        at: i64,
+        f: Option<Box<dyn FnOnce() + Send>>,
+        live: bool,
+    }
+    struct FakeClock {
+        t: Mutex<i64>,
+        timers: Mutex<Vec<Arc<Mutex<Timer>>>>,
+    }
+    impl Clock for FakeClock {
+        fn now(&self) -> i64 {
+            *self.t.lock().unwrap()
+        }
+        fn set_timer(&self, f: Box<dyn FnOnce() + Send>, ms: i64) -> Cancel {
+            let mut all = self.timers.lock().unwrap();
+            let timer = Arc::new(Mutex::new(Timer { id: all.len(), at: self.now() + ms.max(0), f: Some(f), live: true }));
+            all.push(timer.clone());
+            Box::new(move || timer.lock().unwrap().live = false)
+        }
+    }
+
+    #[derive(Default)]
+    struct World {
+        rows: Mutex<BTreeMap<String, Value>>,
+        order: Mutex<i64>,
+        quiet_end: Mutex<Option<i64>>,
+        quiet_throws: Mutex<bool>,
+        unsent_throws: Mutex<bool>,
+        no_unsent: bool,
+        ready: Mutex<bool>,
+        phone: Mutex<Vec<String>>,
+        listener: Mutex<Option<Listener>>,
+        calls: Mutex<Vec<Value>>,
+    }
+
+    struct FakeDeps {
+        w: Arc<World>,
+        clock: Arc<FakeClock>,
+    }
+    impl Deps for FakeDeps {
+        fn clock(&self) -> Arc<dyn Clock> {
+            self.clock.clone()
+        }
+        fn on_change(&self, listener: Listener) -> Cancel {
+            *self.w.listener.lock().unwrap() = Some(listener);
+            let w = self.w.clone();
+            Box::new(move || *w.listener.lock().unwrap() = None)
+        }
+        fn quiet_end(&self) -> Result<Option<i64>, String> {
+            if *self.w.quiet_throws.lock().unwrap() {
+                return Err("unreadable".into());
+            }
+            Ok(*self.w.quiet_end.lock().unwrap())
+        }
+        fn held(&self) -> Vec<Value> {
+            let mut held: Vec<Value> = self.w.rows.lock().unwrap().values().filter(|r| r["outbound"] == "held").cloned().collect();
+            held.sort_by_key(|r| (r["createdAt"].as_i64(), r["order"].as_i64()));
+            held
+        }
+        fn unsent_waiting(&self) -> Option<Result<Vec<Value>, String>> {
+            if self.w.no_unsent {
+                return None;
+            }
+            if *self.w.unsent_throws.lock().unwrap() {
+                return Some(Err("unreadable".into()));
+            }
+            let mut rows: Vec<Value> = self
+                .w
+                .rows
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|r| matches!(r["outbound"].as_str(), Some("pending" | "skipped")) && r["status"] == "open" && matches!(r["kind"].as_str(), Some("approval" | "question")) && !truthy(&r["payload"]["queued"]))
+                .cloned()
+                .collect();
+            rows.sort_by_key(|r| (r["createdAt"].as_i64(), r["order"].as_i64()));
+            Some(Ok(rows))
+        }
+        fn row(&self, id: &str) -> Option<Value> {
+            self.w.rows.lock().unwrap().get(id).cloned()
+        }
+        fn set_outbound(&self, id: &str, outbound: &'static str, at: i64) {
+            if let Some(r) = self.w.rows.lock().unwrap().get_mut(id) {
+                r["outbound"] = json!(outbound);
+            }
+            self.w.calls.lock().unwrap().push(json!({"outbound":id,"to":outbound,"at":at}));
+        }
+        fn answers_phone(&self, card: &Value) -> bool {
+            self.w.phone.lock().unwrap().iter().any(|p| Some(p.as_str()) == card["id"].as_str())
+        }
+    }
+
+    struct FakeSink(Arc<World>);
+    impl Sink for FakeSink {
+        fn ready(&self) -> bool {
+            *self.0.ready.lock().unwrap()
+        }
+        fn send(&self, cards: &[Value], header: Option<&str>) {
+            let mut call = json!({"send":cards.iter().map(|c| c["id"].clone()).collect::<Vec<_>>()});
+            if let Some(h) = header {
+                call["header"] = json!(h);
+            }
+            self.0.calls.lock().unwrap().push(call);
+        }
+        fn changed(&self, card: &Value) {
+            self.0.calls.lock().unwrap().push(json!({"changed":card["id"]}));
+        }
+        fn overdue(&self, card: &Value) {
+            self.0.calls.lock().unwrap().push(json!({"overdue":card["id"]}));
+        }
+    }
+
+    fn replay(source: &str) -> Value {
+        let scenario: Value = serde_json::from_str(source).unwrap();
+        let w = Arc::new(World { no_unsent: scenario["noUnsent"] == true, ready: Mutex::new(true), ..World::default() });
+        let clock = Arc::new(FakeClock { t: Mutex::new(scenario["start"].as_i64().unwrap()), timers: Mutex::new(vec![]) });
+        let gate = CardOutbound::new(Arc::new(FakeDeps { w: w.clone(), clock: clock.clone() }));
+        let sink: Arc<dyn Sink> = Arc::new(FakeSink(w.clone()));
+        let mut out = Vec::new();
+        for (n, step) in scenario["steps"].as_array().unwrap().iter().enumerate() {
+            let op = step["op"].as_str().unwrap();
+            match op {
+                "card" => {
+                    let now = clock.now();
+                    let mut order = w.order.lock().unwrap();
+                    let label = step["label"].as_str().unwrap().to_owned();
+                    w.rows.lock().unwrap().insert(
+                        label.clone(),
+                        json!({"id":label,"kind":step["kind"],"status":step.get("status").unwrap_or(&json!("open")),"payload":step.get("payload").cloned().unwrap_or(json!({})),
+                            "answer":step.get("answer").cloned().unwrap_or(Value::Null),"sessionId":step.get("session").cloned().unwrap_or(Value::Null),
+                            "outbound":step.get("outbound").unwrap_or(&json!("pending")),"createdAt":step.get("createdAt").cloned().unwrap_or(json!(now)),"order":*order}),
+                    );
+                    *order += 1;
+                }
+                "set" => {
+                    let mut rows = w.rows.lock().unwrap();
+                    let row = rows.get_mut(step["card"].as_str().unwrap()).unwrap();
+                    for (k, v) in step["fields"].as_object().unwrap() {
+                        row[k] = v.clone();
+                    }
+                }
+                "quiet" => {
+                    *w.quiet_end.lock().unwrap() = step["end"].as_i64();
+                    *w.quiet_throws.lock().unwrap() = step["throws"] == true;
+                }
+                "ready" => *w.ready.lock().unwrap() = step["value"].as_bool().unwrap(),
+                "phone" => *w.phone.lock().unwrap() = step["labels"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect(),
+                "unsentThrows" => *w.unsent_throws.lock().unwrap() = step["value"].as_bool().unwrap(),
+                "event" => {
+                    let card = {
+                        let mut rows = w.rows.lock().unwrap();
+                        let row = rows.get_mut(step["card"].as_str().unwrap()).unwrap();
+                        if let Some(fields) = step["fields"].as_object() {
+                            for (k, v) in fields {
+                                row[k] = v.clone();
+                            }
+                        }
+                        row.clone()
+                    };
+                    let listener = w.listener.lock().unwrap().clone();
+                    if let Some(listener) = listener {
+                        listener(&card, step["change"].as_str().unwrap());
+                    }
+                }
+                "advance" => {
+                    let target = clock.now() + step["ms"].as_i64().unwrap();
+                    loop {
+                        let due = {
+                            let all = clock.timers.lock().unwrap();
+                            all.iter().filter(|t| {
+                                let t = t.lock().unwrap();
+                                t.live && t.at <= target
+                            }).min_by_key(|t| {
+                                let t = t.lock().unwrap();
+                                (t.at, t.id)
+                            }).cloned()
+                        };
+                        let Some(due) = due else { break };
+                        let f = {
+                            let mut t = due.lock().unwrap();
+                            let mut now = clock.t.lock().unwrap();
+                            *now = (*now).max(t.at);
+                            t.live = false;
+                            t.f.take()
+                        };
+                        if let Some(f) = f {
+                            f();
+                        }
+                    }
+                    *clock.t.lock().unwrap() = target;
+                }
+                "attach" => gate.attach(sink.clone()),
+                "detach" => {
+                    if step["other"] == true {
+                        let other: Arc<dyn Sink> = Arc::new(FakeSink(w.clone()));
+                        gate.detach(Some(&other));
+                    } else {
+                        gate.detach(Some(&sink));
+                    }
+                }
+                "flush" => gate.flush(),
+                "catchUp" => gate.catch_up(),
+                other => panic!("unknown op {other}"),
+            }
+            let calls = std::mem::take(&mut *w.calls.lock().unwrap());
+            let timers: Vec<i64> = clock.timers.lock().unwrap().iter().filter_map(|t| {
+                let t = t.lock().unwrap();
+                t.live.then_some(t.at)
+            }).collect();
+            let outbound: serde_json::Map<String, Value> = w.rows.lock().unwrap().values().map(|r| (r["id"].as_str().unwrap().to_owned(), r["outbound"].clone())).collect();
+            out.push(json!({"step":n,"op":op,"calls":calls,"timers":timers,"outbound":outbound,"listening":w.listener.lock().unwrap().is_some()}));
+        }
+        Value::Array(out)
+    }
+
+    fn same(got: &Value, want: &Value, name: &str) {
+        let (got, want) = (got.as_array().unwrap(), want.as_array().unwrap());
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g, w, "{name} step {} ({})", w["step"], w["op"]);
+        }
+        assert_eq!(got.len(), want.len(), "{name} step count");
+    }
+
+    macro_rules! scenario {
+        ($test:ident, $file:literal) => {
+            #[test]
+            fn $test() {
+                let got = replay(include_str!(concat!("../../../tests/contracts/card-outbound-traces/", $file, ".json")));
+                let want: Value = serde_json::from_str(include_str!(concat!("../../../tests/contracts/card-outbound-traces/", $file, ".golden.json"))).unwrap();
+                same(&got, &want, $file);
+            }
+        };
+    }
+    scenario!(card_outbound_trace_gate, "gate");
+    scenario!(card_outbound_trace_no_catch_up, "no-catch-up");
+}

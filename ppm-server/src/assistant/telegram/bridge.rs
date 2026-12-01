@@ -9,6 +9,8 @@ use super::{
     backend::{Backend, ServerBackend},
     binding, bots,
     buttons::Codes,
+    card_relay::{live_detail, LiveActions, LiveDeps, LiveStore, Relay, SystemClock},
+    card_replies::CardReplies,
     client::Client,
     commands::bot_commands,
     connect,
@@ -18,7 +20,12 @@ use super::{
     mirror::Mirror,
     ports, settings, state,
 };
-use crate::{api, notifications::telegram as telegram_api, Server};
+use crate::{
+    api,
+    assistant::card_outbound::{CardOutbound, Sink},
+    notifications::telegram as telegram_api,
+    Server,
+};
 use serde_json::Value;
 use std::{
     sync::{Arc, LazyLock, Mutex},
@@ -41,6 +48,8 @@ struct Running {
     /// The lifecycle mirror; absent while the chat engine has installed no ports.
     mirror: Option<(Mirror, tokio::task::JoinHandle<()>)>,
     server: Option<Server>,
+    /// The cards' outbound gate and the sink it shows them on; absent without a server.
+    outbound: Option<(Arc<CardOutbound>, Arc<dyn Sink>)>,
 }
 
 static RUN: LazyLock<Mutex<Option<Running>>> = LazyLock::new(Default::default);
@@ -139,8 +148,16 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         delivered,
         now_ms: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
         scale,
-        // This build has no Whisper pipeline yet: a voice message is answered as on a PPM that has none installed.
-        voice: Arc::new(super::voice::NoVoice),
+        // Whisper on this host through the server's own settings; without a server (tests) a voice message is answered as
+        // on a PPM that has none installed.
+        voice: match s {
+            Some(s) => Arc::new(super::voice_live::LiveVoice::new(s)),
+            None => Arc::new(super::voice::NoVoice),
+        },
+        cards: Arc::new(match s {
+            Some(s) => CardReplies::new(Box::new(LiveActions(s.clone()))),
+            None => CardReplies::none(),
+        }),
     });
     let dispatch = {
         let inbound = inbound.clone();
@@ -186,11 +203,32 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         let handle = m.spawn(p.lifecycle.subscribe());
         (m, handle)
     });
-    *RUN.lock().unwrap() = Some(Running { token, poller, queue, inbound, state: store, codes, client, loop_handle, mirror, server: s.cloned() });
+    // The cards the Assistant files go to every connected chat once the gate lets them through (quiet hours hold them).
+    let outbound = s.map(|s| {
+        let reachable = backend.clone();
+        let (detail_server, store_server) = (s.clone(), s.clone());
+        let relay: Arc<dyn Sink> = Arc::new(Relay {
+            queue: queue.clone(),
+            codes: codes.clone(),
+            recipients: Arc::new(move || reachable.reachable_chat_ids()),
+            detail_of: Arc::new(move |card| live_detail(&detail_server, card)),
+            // Nothing tells this build whether the user is at PPM yet: a card always rings.
+            silent: Arc::new(|| false),
+            store: Arc::new(LiveStore(store_server)),
+        });
+        let gate = CardOutbound::new(Arc::new(LiveDeps { s: s.clone(), clock: Arc::new(SystemClock) }));
+        gate.attach(relay.clone());
+        gate.catch_up();
+        (gate, relay)
+    });
+    *RUN.lock().unwrap() = Some(Running { token, poller, queue, inbound, state: store, codes, client, loop_handle, mirror, server: s.cloned(), outbound });
 }
 
 pub async fn stop() {
     let Some(run) = RUN.lock().unwrap().take() else { return };
+    if let Some((gate, sink)) = &run.outbound {
+        gate.detach(Some(sink));
+    }
     run.inbound.stop();
     run.poller.stop();
     run.queue.stop();

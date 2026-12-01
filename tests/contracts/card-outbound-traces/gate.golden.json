@@ -1,0 +1,2870 @@
+[
+ {
+  "step": 0,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "pending"
+  },
+  "listening": false
+ },
+ {
+  "step": 1,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "pending"
+  },
+  "listening": false
+ },
+ {
+  "step": 2,
+  "op": "attach",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 3,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "a",
+    "to": "sent",
+    "at": 1000000
+   },
+   {
+    "send": [
+     "a"
+    ]
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 4,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 5,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 6,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 7,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "q",
+    "to": "sent",
+    "at": 1000000
+   },
+   {
+    "send": [
+     "q"
+    ]
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 8,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 9,
+  "op": "ready",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 10,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 11,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "n",
+    "to": "skipped",
+    "at": 1000000
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 12,
+  "op": "ready",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 13,
+  "op": "quiet",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 14,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 15,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "h1",
+    "to": "held",
+    "at": 1000000
+   }
+  ],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 16,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 17,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "h2",
+    "to": "held",
+    "at": 1000000
+   }
+  ],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 18,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 19,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "h3",
+    "to": "held",
+    "at": 1000000
+   }
+  ],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 20,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 21,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "u",
+    "to": "sent",
+    "at": 1000000
+   },
+   {
+    "send": [
+     "u"
+    ]
+   }
+  ],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 22,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 23,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "s",
+    "to": "sent",
+    "at": 1000000
+   },
+   {
+    "send": [
+     "s"
+    ]
+   }
+  ],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 24,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 25,
+  "op": "phone",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 26,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "p",
+    "to": "sent",
+    "at": 1000000
+   },
+   {
+    "send": [
+     "p"
+    ]
+   }
+  ],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 27,
+  "op": "phone",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 28,
+  "op": "set",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 29,
+  "op": "advance",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 30,
+  "op": "flush",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 31,
+  "op": "ready",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 32,
+  "op": "quiet",
+  "calls": [],
+  "timers": [
+   1600000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 33,
+  "op": "advance",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 34,
+  "op": "ready",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "held",
+   "h2": "held",
+   "h3": "held",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 35,
+  "op": "flush",
+  "calls": [
+   {
+    "outbound": "h2",
+    "to": "skipped",
+    "at": 1700000
+   },
+   {
+    "outbound": "h1",
+    "to": "sent",
+    "at": 1700000
+   },
+   {
+    "outbound": "h3",
+    "to": "sent",
+    "at": 1700000
+   },
+   {
+    "send": [
+     "h1",
+     "h3"
+    ],
+    "header": "While you were away: 2 items"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 36,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 37,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "pending",
+   "c2": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 38,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "pending",
+   "c2": "skipped",
+   "c3": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 39,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "pending",
+   "c2": "skipped",
+   "c3": "skipped",
+   "c4": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 40,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "pending",
+   "c2": "skipped",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 41,
+  "op": "catchUp",
+  "calls": [
+   {
+    "outbound": "c1",
+    "to": "sent",
+    "at": 1700000
+   },
+   {
+    "outbound": "c2",
+    "to": "sent",
+    "at": 1700000
+   },
+   {
+    "send": [
+     "c1",
+     "c2"
+    ],
+    "header": "Still waiting for you: 2 items"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 42,
+  "op": "catchUp",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 43,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 44,
+  "op": "quiet",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 45,
+  "op": "catchUp",
+  "calls": [
+   {
+    "outbound": "c6",
+    "to": "held",
+    "at": 1700000
+   }
+  ],
+  "timers": [
+   2500000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 46,
+  "op": "quiet",
+  "calls": [],
+  "timers": [
+   2500000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 47,
+  "op": "advance",
+  "calls": [
+   {
+    "outbound": "c6",
+    "to": "sent",
+    "at": 2500000
+   },
+   {
+    "send": [
+     "c6"
+    ],
+    "header": "While you were away: 1 item"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 48,
+  "op": "quiet",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 49,
+  "op": "flush",
+  "calls": [],
+  "timers": [
+   3701000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 50,
+  "op": "quiet",
+  "calls": [],
+  "timers": [
+   3701000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 51,
+  "op": "advance",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 52,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 53,
+  "op": "event",
+  "calls": [
+   {
+    "changed": "a"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 54,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 55,
+  "op": "event",
+  "calls": [
+   {
+    "send": [
+     "a"
+    ]
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 56,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 57,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 58,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 59,
+  "op": "event",
+  "calls": [
+   {
+    "changed": "i"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 60,
+  "op": "event",
+  "calls": [
+   {
+    "overdue": "a"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 61,
+  "op": "quiet",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 62,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 63,
+  "op": "event",
+  "calls": [
+   {
+    "overdue": "u"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "skipped",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 64,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "n",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "send": [
+     "n"
+    ]
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 65,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 66,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 67,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 68,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "o2",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "send": [
+     "o2"
+    ]
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 69,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 70,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "o3",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "send": [
+     "o3"
+    ]
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 71,
+  "op": "quiet",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 72,
+  "op": "event",
+  "calls": [
+   {
+    "overdue": "a"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 73,
+  "op": "ready",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 74,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 75,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 76,
+  "op": "ready",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 77,
+  "op": "event",
+  "calls": [
+   {
+    "send": [
+     "a"
+    ]
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 78,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 79,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "r1",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "send": [
+     "r1"
+    ]
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 80,
+  "op": "card",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 81,
+  "op": "quiet",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 82,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "r2",
+    "to": "held",
+    "at": 4700000
+   }
+  ],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 83,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 84,
+  "op": "event",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 85,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 86,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "sh2",
+    "to": "held",
+    "at": 4700000
+   }
+  ],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 87,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 88,
+  "op": "event",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 89,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "skipped"
+  },
+  "listening": true
+ },
+ {
+  "step": 90,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "sh4",
+    "to": "held",
+    "at": 4700000
+   }
+  ],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 91,
+  "op": "quiet",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held"
+  },
+  "listening": true
+ },
+ {
+  "step": 92,
+  "op": "card",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "pending"
+  },
+  "listening": true
+ },
+ {
+  "step": 93,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "t1",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "send": [
+     "t1"
+    ]
+   }
+  ],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 94,
+  "op": "quiet",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 95,
+  "op": "unsentThrows",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 96,
+  "op": "catchUp",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 97,
+  "op": "unsentThrows",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 98,
+  "op": "detach",
+  "calls": [],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 99,
+  "op": "event",
+  "calls": [
+   {
+    "outbound": "t1",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "send": [
+     "t1"
+    ]
+   }
+  ],
+  "timers": [
+   12000000
+  ],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 100,
+  "op": "detach",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": false
+ },
+ {
+  "step": 101,
+  "op": "event",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": false
+ },
+ {
+  "step": 102,
+  "op": "flush",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": false
+ },
+ {
+  "step": 103,
+  "op": "catchUp",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "held",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "held",
+   "sh1": "held",
+   "sh2": "held",
+   "sh3": "sent",
+   "sh4": "held",
+   "t1": "sent"
+  },
+  "listening": false
+ },
+ {
+  "step": 104,
+  "op": "attach",
+  "calls": [
+   {
+    "outbound": "o1",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "outbound": "r2",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "outbound": "sh1",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "outbound": "sh2",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "outbound": "sh4",
+    "to": "sent",
+    "at": 4700000
+   },
+   {
+    "send": [
+     "o1",
+     "r2",
+     "sh1",
+     "sh2",
+     "sh4"
+    ],
+    "header": "While you were away: 5 items"
+   }
+  ],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "sent",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "sent",
+   "sh1": "sent",
+   "sh2": "sent",
+   "sh3": "sent",
+   "sh4": "sent",
+   "t1": "sent"
+  },
+  "listening": true
+ },
+ {
+  "step": 105,
+  "op": "attach",
+  "calls": [],
+  "timers": [],
+  "outbound": {
+   "a": "sent",
+   "q": "sent",
+   "n": "sent",
+   "h1": "sent",
+   "h2": "skipped",
+   "h3": "sent",
+   "u": "sent",
+   "s": "sent",
+   "p": "sent",
+   "c1": "sent",
+   "c2": "sent",
+   "c3": "skipped",
+   "c4": "pending",
+   "c5": "pending",
+   "c6": "sent",
+   "i": "sent",
+   "o1": "sent",
+   "o2": "sent",
+   "o3": "sent",
+   "r1": "sent",
+   "r2": "sent",
+   "sh1": "sent",
+   "sh2": "sent",
+   "sh3": "sent",
+   "sh4": "sent",
+   "t1": "sent"
+  },
+  "listening": true
+ }
+]
+
