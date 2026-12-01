@@ -156,3 +156,11 @@ fn history_page(home: &Path, q: &Params, id: Option<i64>, path: Option<&str>) ->
         let items=stmt.query_map(params![id,path,path,format!("%{find}%"),offset],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"sql":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,"error":r.get::<_,Option<String>>(3)?,"rowCount":r.get::<_,Option<i64>>(4)?,"durationMs":r.get::<_,Option<i64>>(5)?,"ranAt":r.get::<_,String>(6)?,"byAgent":r.get::<_,String>(7)?=="agent"})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(api::ok(json!({"items":items,"retentionDays":30,"maxSizeMb":500})))
 }
+
+pub(super) fn record_saved(home:&Path,id:i64,name:&str,e:Entry)->Result<(),Failure>{
+    let (head,tail,truncated)=sample(e.result);
+    let bytes=head.as_ref().map_or(0,String::len)+tail.as_ref().map_or(0,String::len);
+    open(home)?.execute("INSERT INTO query_log(connection_id,connection_name,db_type,source,actor,operation,sql,params_json,status,error,row_count,duration_ms,bytes,result_head,result_tail,result_truncated) VALUES(?,?,'sqlite',?,'agent',?,?,?,?,?,?,?,?,?,?,?)",
+        params![id,name,e.source,e.operation,cap(e.sql,16384),e.params.map(|v|cap(&v.to_string(),16384)),e.status,e.error,e.count.map(|n|n as i64),e.duration as i64,bytes as i64,head,tail,truncated])?;
+    Ok(())
+}

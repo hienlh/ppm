@@ -1,0 +1,362 @@
+use super::*;
+use crate::mcp_http::{bearer, err, message, text_result};
+use axum::{
+    extract::Request,
+    response::{IntoResponse, Response},
+};
+use axum::{http::StatusCode, Json};
+use rusqlite::OptionalExtension;
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Default)]
+pub(crate) struct Tokens(
+    Arc<Mutex<HashMap<String, (String, String, tokio::sync::watch::Sender<bool>)>>>,
+);
+
+pub(crate) struct Access {
+    tokens: Tokens,
+    token: String,
+    url: String,
+    file: tempfile::NamedTempFile,
+}
+impl Access {
+    pub(crate) async fn offered(
+        s: &Server,
+        project: &str,
+        session: &str,
+    ) -> io::Result<Option<Self>> {
+        let enabled = api::db(s.clone(), |db| {
+            saved::schema(db)?;
+            let ai = settings(db)?;
+            let any = ["db_query", "db_execute", "open_query"]
+                .iter()
+                .any(|name| ai["ppm_tools"][*name] != false);
+            Ok(any
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM saved_sqlite WHERE ai_access != 0)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?)
+        })
+        .await
+        .map_err(|e| io::Error::other(e.1))?;
+        if enabled {
+            Self::new(s, project, session).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    fn new(s: &Server, project: &str, session: &str) -> io::Result<Self> {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
+        let url = format!("http://127.0.0.1:{port}/api/db-tools-mcp");
+        let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
+        serde_json::to_writer(
+            &mut file,
+            &json!({"mcpServers":{"ppm-db":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}}),
+        )?;
+        let mut store = s.db_tokens.0.lock().unwrap();
+        if store.len() >= 256 {
+            return Err(io::Error::other("Too many active database MCP sessions"));
+        }
+        store.insert(
+            token.clone(),
+            (
+                project.into(),
+                session.into(),
+                tokio::sync::watch::channel(false).0,
+            ),
+        );
+        Ok(Self {
+            tokens: s.db_tokens.clone(),
+            token,
+            url,
+            file,
+        })
+    }
+    pub(crate) fn configure_child(&self, cmd: &mut tokio::process::Command) {
+        cmd.env("PPM_DB_TOOLS_MCP_TOKEN", &self.token);
+    }
+    pub(crate) fn thread_config(&self) -> Value {
+        let tools: Vec<Value> = serde_json::from_str(include_str!("tools.json")).unwrap();
+        let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
+        json!({"url":self.url,"bearer_token_env_var":"PPM_DB_TOOLS_MCP_TOKEN","enabled_tools":names,
+               "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":3900})
+    }
+    pub(crate) fn path(&self) -> &str {
+        self.file.path().to_str().unwrap()
+    }
+}
+impl Drop for Access {
+    fn drop(&mut self) {
+        self.tokens.0.lock().unwrap().remove(&self.token);
+    }
+}
+
+pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
+    let token = match bearer(&req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let binding = token.and_then(|t| s.db_tokens.0.lock().unwrap().get(t).cloned());
+    let Some((project, session, lifetime)) = binding else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"A chat session token is required"})),
+        )
+            .into_response();
+    };
+    let msg = match message(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = &msg["id"];
+    let params = &msg["params"];
+    let result = match msg["method"].as_str().unwrap() {
+        "initialize" => {
+            json!({"protocolVersion":match params["protocolVersion"].as_str(){Some(v@("2025-03-26"|"2024-11-05"))=>v,_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ppm-db","version":"1.0.0"}})
+        }
+        "ping" => json!({}),
+        method @ ("tools/list" | "tools/call") => {
+            let result = api::db(s.clone(), |db| Ok((settings(db)?, describe(db)?))).await;
+            let Ok((ai, connections)) = result else {
+                return Json(err(id, -32603, "Internal error")).into_response();
+            };
+            let mut defs: Vec<Value> = serde_json::from_str(include_str!("tools.json")).unwrap();
+            for def in &mut defs {
+                let desc = def["description"]
+                    .as_str()
+                    .unwrap()
+                    .replace("{connections}", &connections)
+                    .replace(
+                        hint(true, true),
+                        hint(
+                            ai["ppm_tools"]["db_execute"] != false,
+                            ai["ppm_tools"]["open_query"] != false,
+                        ),
+                    );
+                def["description"] = Value::String(desc);
+            }
+            if method == "tools/list" {
+                json!({"tools":defs.iter().filter(|d|ai["ppm_tools"][d["name"].as_str().unwrap()]!=false).collect::<Vec<_>>()})
+            } else {
+                let tool = params["name"].as_str().unwrap_or("undefined");
+                if !defs.iter().any(|d| d["name"] == tool) {
+                    return Json(err(
+                        id,
+                        -32602,
+                        &format!(
+                            "Unknown tool: {}",
+                            tool.chars().take(60).collect::<String>()
+                        ),
+                    ))
+                    .into_response();
+                }
+                if ai["ppm_tools"][tool] == false {
+                    text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
+                } else {
+                    let mut revoked = lifetime.subscribe();
+                    drop(lifetime);
+                    let outcome = tokio::select! {
+                        biased;
+                        _=revoked.changed()=>Err(bad("The call was cancelled before the user answered, so nothing ran.")),
+                        result=call(s,project,session,tool,params["arguments"].clone())=>result,
+                    };
+                    match outcome {
+                        Ok(v) => v,
+                        Err(Failure(status, reason)) if status.is_client_error() => {
+                            text_result(&reason, true)
+                        }
+                        Err(_) => return Json(err(id, -32603, "Internal error")).into_response(),
+                    }
+                }
+            }
+        }
+        _ => return Json(err(id, -32601, "Method not found")).into_response(),
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+fn settings(db: &Connection) -> Result<Value, Failure> {
+    let raw: Option<String> = db
+        .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(serde_json::from_str(raw.as_deref().unwrap_or("{}"))?)
+}
+fn hint(execute: bool, open: bool) -> &'static str {
+    match (execute,open) {
+        (true,true)=>"To change data, call db_execute; to give the user a script to run themselves, call open_query.",
+        (true,false)=>"To change data, call db_execute, which asks the user to approve it.",
+        (false,true)=>"To change data, give the user the script with open_query; they run it themselves.",
+        _=>"You cannot change data: the user turned PPM's tools for that off. Give them the SQL to run themselves."
+    }
+}
+fn describe(db: &Connection) -> Result<String, Failure> {
+    saved::schema(db)?;
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM saved_sqlite WHERE ai_access!=0",
+        [],
+        |r| r.get(0),
+    )?;
+    if count == 0 {
+        return Ok("No connection is available to the AI chat: the user has none saved in PPM, or turned \"Available to the AI chat\" off on each.".into());
+    }
+    let mut stmt=db.prepare("SELECT name,group_name,readonly FROM saved_sqlite WHERE ai_access!=0 ORDER BY sort_order,id LIMIT 50")?;
+    let mut lines = vec!["Connections saved in PPM that you may use:".to_owned()];
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (name, group, readonly) = row?;
+        let mut notes = vec!["SQLite".to_owned()];
+        if let Some(g) = group.filter(|g| !g.is_empty()) {
+            notes.push(format!("folder {g}"));
+        }
+        if readonly {
+            notes.push("readonly".into());
+        }
+        lines.push(format!("- {name} ({})", notes.join(", ")));
+    }
+    if count > 50 {
+        lines.push(format!("- …and {} more", count - 50));
+    }
+    Ok(lines.join("\n"))
+}
+
+mod approval;
+mod run;
+mod sql;
+pub(crate) use approval::{answer, Broker};
+
+async fn call(
+    s: Server,
+    project: String,
+    session: String,
+    tool: &str,
+    args: Value,
+) -> Result<Value, Failure> {
+    let name = args["connection"].as_str().unwrap_or("").trim().to_owned();
+    let (conn,ai)=api::db(s.clone(),move|db|{
+        let desc=describe(db)?;
+        if name.is_empty(){return Err(bad(format!("`connection` is required: the name of a connection saved in PPM.\n{desc}")));}
+        let id=db.query_row("SELECT id FROM saved_sqlite WHERE name=? COLLATE NOCASE ORDER BY (name=? COLLATE BINARY) DESC,id LIMIT 1",[&name,&name],|r|r.get::<_,i64>(0)).optional()?
+            .ok_or_else(||bad(format!("No connection named \"{name}\" is saved in PPM.\n{desc}")))?;
+        let row=saved::one(db,&id.to_string())?;
+        if row["ai_access"]==0{return Err(bad(format!("Connection \"{}\" is not available to the AI chat: \"Available to the AI chat\" is off in its settings in PPM. Ask the user to turn it on, or to run the SQL themselves.",row["name"].as_str().unwrap())));}
+        Ok((row,settings(db)?))
+    }).await?;
+    if !args["database"].is_null() && args["database"] != "" {
+        return Err(bad(if args["database"].is_string() {
+            "A database file holds no other databases"
+        } else {
+            "`database` must be a database name."
+        }));
+    }
+    let sql = args["sql"].as_str().unwrap_or("");
+    if sql.trim().is_empty() {
+        return Err(bad("`sql` is required."));
+    }
+    if sql.encode_utf16().count() > 50000 {
+        return Err(bad(
+            "`sql` is longer than 50000 characters; split it into smaller scripts.",
+        ));
+    }
+    let statements = sql::split(sql);
+    if statements.is_empty() {
+        return Err(bad(
+            "The SQL has no statements to run: only comments or semicolons.",
+        ));
+    }
+    let name = conn["name"].as_str().unwrap();
+    if tool == "open_query" {
+        return approval::open_tab(&s, &project, &session, &conn, sql).await;
+    }
+    let write = tool == "db_execute";
+    let limit = if write {
+        100
+    } else {
+        args["max_rows"].as_u64().unwrap_or(100)
+    };
+    if !write
+        && !args["max_rows"].is_null()
+        && (!args["max_rows"].is_u64() || !(1..=1000).contains(&limit))
+    {
+        return Err(bad("`max_rows` must be a whole number from 1 to 1000."));
+    }
+    let expected = args["expected_rows"].as_u64();
+    if write {
+        let reason = args["reason"].as_str().unwrap_or("").trim();
+        if reason.is_empty() {
+            return Err(bad("`reason` is required: what the change does and why, for the user to read before approving."));
+        }
+        if !args["expected_rows"].is_null() && expected.is_none() {
+            return Err(bad("`expected_rows` must be a whole number from 0."));
+        }
+        for stmt in &statements {
+            if stmt.words.first().is_some_and(|w| {
+                matches!(
+                    w.as_str(),
+                    "BEGIN"
+                        | "START"
+                        | "END"
+                        | "COMMIT"
+                        | "ABORT"
+                        | "ROLLBACK"
+                        | "SAVEPOINT"
+                        | "RELEASE"
+                )
+            }) {
+                let control = stmt
+                    .text
+                    .split_whitespace()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Err(bad(format!("Take `{control}` out of the script: PPM runs the whole script in one transaction it opens and ends itself.")));
+            }
+        }
+        approval::ask(&s, &project, &session, &conn, sql, reason, expected).await?;
+    }
+    let home = s.home.clone();
+    let name = name.to_owned();
+    let source = conn["server"].as_str().unwrap().to_owned();
+    let id = conn["id"].as_i64().unwrap();
+    let sql = sql.to_owned();
+    let hint = hint(
+        ai["ppm_tools"]["db_execute"] != false,
+        ai["ppm_tools"]["open_query"] != false,
+    );
+    let flags = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    with_connection(
+        s,
+        HashMap::from([("path".into(), source)]),
+        flags,
+        move |db, _| {
+            run::script(
+                db,
+                &home,
+                id,
+                &name,
+                &sql,
+                write,
+                limit as usize,
+                expected,
+                hint,
+            )
+        },
+    )
+    .await
+}

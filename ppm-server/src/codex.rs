@@ -46,12 +46,14 @@ pub(crate) struct Client {
 }
 impl Client {
     pub async fn open(cwd: &Path) -> io::Result<Self> {
-        Self::open_with_specs(cwd, None,None).await
+        Self::open_with_tools(cwd, None, None,None).await
     }
 
-    pub async fn open_with_specs(cwd: &Path, access: Option<&crate::specs::mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>) -> io::Result<Self> {
+    pub async fn open_with_tools(cwd: &Path, access: Option<&crate::specs::mcp::Access>, db:Option<&crate::database::mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>) -> io::Result<Self> {
         let mut cmd =
             Command::new(std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into()));
+        cmd.env_remove("PPM_DB_TOOLS_MCP_TOKEN");
+        if let Some(db)=db { db.configure_child(&mut cmd); }
         cmd.env_remove("PPM_SPECS_MCP_TOKEN");
         cmd.env_remove("PPM_ASSISTANT_MCP_TOKEN");
         if let Some(access)=assistant{access.configure(&mut cmd);}

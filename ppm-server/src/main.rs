@@ -60,6 +60,8 @@ pub struct Server {
     collab_calls:collab::Calls,
     sessions_tokens:specs::mcp::Tokens,
     assistant_tokens:assistant::mcp::Tokens,
+    db_approvals:database::mcp::Broker,
+    db_tokens:database::mcp::Tokens,
     spec_tokens:specs::mcp::Tokens,
     spec_runs:specs::testing::Runs,
     spec_schedulers:specs::scheduler::Controllers,
@@ -155,6 +157,8 @@ async fn run() -> storage::Result<()> {
         collab_calls:Default::default(),
         sessions_tokens:Default::default(),
         assistant_tokens:Default::default(),
+        db_approvals:Default::default(),
+        db_tokens:Default::default(),
         spec_tokens:Default::default(),
         spec_runs:Default::default(),
         spec_schedulers:Default::default(),
@@ -257,6 +261,7 @@ async fn run() -> storage::Result<()> {
     let app=protected
         .route("/api/assistant-mcp",axum::routing::any(assistant::mcp::handle))
         .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
+        .route("/api/db-tools-mcp",axum::routing::any(database::mcp::handle))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .merge(design_share::routes())
         .route("/api/design-preview/content/{token}/{*asset}",get(design_preview::content))

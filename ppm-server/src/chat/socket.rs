@@ -53,6 +53,30 @@ impl Chats {
         out.sort_by(|a,b|a["sessionId"].as_str().cmp(&b["sessionId"].as_str()));
         out
     }
+    pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value)->bool{
+        let map=self.0.lock().unwrap();
+        let Some(h)=map.get(&format!("{p}/{id}")) else {return false};
+        let mut state=h.state.lock().unwrap();
+        if !state["pendingApproval"].is_null() || h.events.send(e.clone()).is_err(){return false;}
+        state["pendingApproval"]=e;
+        true
+    }
+    pub(crate) fn finish_db_card(&self,p:&str,id:&str,request:&str,approved:bool){
+        if let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")){
+            let mut state=h.state.lock().unwrap();
+            if state["pendingApproval"]["requestId"]==request {
+                state["pendingApproval"]=Value::Null;
+                let _=h.events.send(json!({"type":"approval_resolved","requestId":request,"approved":approved,"answers":null}));
+            }
+        }
+    }
+    pub(crate) fn open_query_tab(&self,p:&str,id:&str,e:Value)->Option<broadcast::Receiver<Value>>{
+        let map=self.0.lock().unwrap();
+        let h=map.get(&format!("{p}/{id}"))?;
+        let rx=h.tab_results.subscribe();
+        h.events.send(e).ok()?;
+        Some(rx)
+    }
     pub(crate) fn cancel(&self, project:&str, id:&str)->crate::storage::Result<()> {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
         if let Some(handle)=handle {
@@ -156,6 +180,7 @@ fn bounded_line(value: &str, limit: usize) -> String {
 #[derive(Clone)]
 pub(super) struct Handle {
     preview:Arc<Mutex<Preview>>,
+    tab_results:broadcast::Sender<Value>,
     commands: mpsc::Sender<Value>,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
@@ -287,7 +312,7 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
     let (path,title,started,stop,id,codex,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
-        let h=Handle{preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        let h=Handle{tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
         tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone())); h
     }).clone();
     Ok(handle)
@@ -305,7 +330,7 @@ async fn attach(mut ws: WebSocket, h: Handle) {
     loop {
         tokio::select! {
             input=ws.recv()=>match input{
-                Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.insert("_fromUserSocket".into(),Value::Bool(true));}if h.commands.send(v).await.is_err(){return}},
+                Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){if v["type"]=="tab_open_result"{let _=h.tab_results.send(v);continue;}if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.insert("_fromUserSocket".into(),Value::Bool(true));}if h.commands.send(v).await.is_err(){return}},
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return,_=>{}
             },
             output=rx.recv()=>match output{Ok(v)=>if ws.send(Message::Text(v.to_string().into())).await.is_err(){return},Err(_)=>return}
@@ -553,6 +578,8 @@ impl Turn {
         let spec_access = if !restricted && !design && binding.is_null() {
             Some(crate::specs::mcp::Access::new(&self.server,&self.project,&self.id,sessions_on)?)
         } else { None };
+        let db_access = if spec_access.is_some() { crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await? } else {None};
+        if let Some(access)=&db_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
         if let Some(access)=&assistant_access{args.extend(["--strict-mcp-config","--setting-sources","","--mcp-config",access.path()]);}
@@ -586,6 +613,7 @@ impl Turn {
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
+        let mut db_calls=std::collections::HashSet::new();
         let mut pending = HashMap::new();
         let mut background_request = None::<String>;
         let mut grace = None::<tokio::time::Instant>;
@@ -731,8 +759,8 @@ impl Turn {
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
                     Some("assistant"|"user")=>for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
-                        Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
-                        Some("tool_result")=>self.emit(json!({"type":"tool_result","output":block["content"],"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
+                        Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());if n.starts_with("mcp__ppm-db__"){if let Some(id)=block["id"].as_str(){db_calls.insert(id.to_owned());}}}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
+                        Some("tool_result")=>self.emit(json!({"type":"tool_result","output":if db_calls.remove(block["tool_use_id"].as_str().unwrap_or("")) && block["content"].is_array(){json!(block["content"].to_string())}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
                     }},
                     Some("result")=>{
                         grace=None;background_request=None;
@@ -875,7 +903,9 @@ impl Turn {
         }
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
         if let Some(access)=&assistant_access{params["config"]["mcp_servers.ppm_assistant"]=access.config();}
-        let mut rpc=crate::codex::Client::open_with_specs(&self.cwd,spec_access.as_ref(),assistant_access.as_ref()).await?;
+        let db_access = if spec_access.is_some() {crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await?} else {None};
+        if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
+        let mut rpc=crate::codex::Client::open_with_tools(&self.cwd,spec_access.as_ref(),db_access.as_ref(),assistant_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};

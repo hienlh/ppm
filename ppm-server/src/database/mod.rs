@@ -1,3 +1,4 @@
+pub(crate) mod mcp;
 mod saved;
 mod audit;
 mod changeset;
@@ -24,6 +25,7 @@ type Params = HashMap<String, String>;
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/db/ai-approvals/{id}",axum::routing::post(mcp::answer))
         .route("/api/db/connections", get(saved::list).post(saved::create))
         .route("/api/db/connections/{id}", get(saved::get).delete(saved::remove).put(saved::update))
         .route("/api/db/connections/{id}/config", get(saved::config))

@@ -1,0 +1,112 @@
+[
+  {
+    "name": "db_query",
+    "title": "Query a database saved in PPM",
+    "description": "Run read-only SQL on a database connection the user saved in PPM. PPM connects with the credentials it keeps, so you never need them, and runs the SQL inside a read-only transaction: it cannot change anything. Use it, rather than `ppm db query`, psql or another client, to look at data and schema (information_schema, pg_catalog, sqlite_master). Each result is cut at max_rows. To change data, call db_execute; to give the user a script to run themselves, call open_query.\n\n{connections}",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "connection": {
+          "type": "string",
+          "description": "The connection's name, as listed below."
+        },
+        "sql": {
+          "type": "string",
+          "description": "One statement or a script of several, separated by semicolons."
+        },
+        "database": {
+          "type": "string",
+          "description": "Another database on the same server, when the connection allows it; omit for the connection's own."
+        },
+        "max_rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Rows each result keeps (default 100)."
+        }
+      },
+      "required": [
+        "connection",
+        "sql"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "open_query",
+    "title": "Open a Query tab in PPM",
+    "description": "Open a PPM Query tab on the user's device, on a database connection saved in PPM, holding SQL you wrote. Nothing runs: the user reads the script and presses Run themselves. Use it when the user wants to run or review a script on their side. The tab opens beside the chat. On a readonly connection the user can still run a change, with \"Run with write access (once)\" and PPM's password.\n\n{connections}",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "connection": {
+          "type": "string",
+          "description": "The connection's name, as listed below."
+        },
+        "sql": {
+          "type": "string",
+          "description": "One statement or a script of several, separated by semicolons."
+        },
+        "database": {
+          "type": "string",
+          "description": "Another database on the same server, when the connection allows it; omit for the connection's own."
+        }
+      },
+      "required": [
+        "connection",
+        "sql"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "db_execute",
+    "title": "Change a database, once the user approves",
+    "description": "Run SQL that changes data or schema on a database connection saved in PPM, after the user approves it. PPM shows the user the connection, your reason and the exact SQL, and runs it only after they type PPM's password; nothing runs if they decline or do not answer within 30 minutes. An approval covers exactly this SQL, once: a changed script needs a new approval. The script runs in one transaction PPM opens and ends, so do not put BEGIN, COMMIT or ROLLBACK in it; if a statement fails, or the rows changed in all are not expected_rows, everything is rolled back. On MySQL and MariaDB, a CREATE, ALTER, DROP or TRUNCATE commits by itself, with everything before it, so only what follows the last one can be rolled back. Look at what the change will touch with db_query first, and pass expected_rows whenever you know it. Readonly connections can be changed this way too: the approval is what lifts it, for this one script.\n\n{connections}",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "connection": {
+          "type": "string",
+          "description": "The connection's name, as listed below."
+        },
+        "sql": {
+          "type": "string",
+          "description": "One statement or a script of several, separated by semicolons."
+        },
+        "reason": {
+          "type": "string",
+          "description": "What the change does and why, in a sentence or two the user reads before approving."
+        },
+        "database": {
+          "type": "string",
+          "description": "Another database on the same server, when the connection allows it; omit for the connection's own."
+        },
+        "expected_rows": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Rows the script should insert, update or delete in all; any other count rolls it back."
+        }
+      },
+      "required": [
+        "connection",
+        "sql",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  }
+]
