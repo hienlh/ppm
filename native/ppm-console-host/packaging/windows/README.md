@@ -7,6 +7,7 @@ needs no administrator and changes nothing.
 | Where | What |
 |---|---|
 | `C:\Program Files\PPM Console Host\ppm-console-host.exe` | The program. Users may run it (`status`, `off`); only administrators may change it. `.prev` = the build before the last update |
+| `C:\Program Files\PPM Console Host\ui\` | The viewer page served on port 8444, checked against its `manifest.json` by the installer and again by the service at every start |
 | `C:\ProgramData\PPM Console Host\` | `config.json`, `state\` (passkeys, lockouts), `logs\service.log`, `install-record.json`. SYSTEM and Administrators only |
 | Service `PPMConsoleHost` | LocalSystem. Test install: Manual. `-Real`: Automatic + restart after a failure |
 | Firewall rule `PPM-ConsoleHost-8444` | Inbound TCP 8444 on the Tailscale interface, for this exe only |
@@ -14,14 +15,22 @@ needs no administrator and changes nothing.
 ## Install
 
 ```powershell
-.\install.ps1 -Source <folder with ppm-console-host.exe> -CheckOnly   # read-only rehearsal
+.\install.ps1 -Source <folder with ppm-console-host.exe and ui\> -CheckOnly   # read-only rehearsal
 .\install.ps1 -Source <folder>                                        # test install: expires in 2 h, each run stops after 15 min
 .\install.ps1 -Source <folder> -Real                                  # permanent: no expiry, starts with Windows
 ```
 
-Options: `-ExpiryHours 0.1..4` (test only), `-Relay on|off` (the path through PPM, on by
-default), `-Sas` (lets the service send Ctrl+Alt+Del: sets `SoftwareSASGeneration = 1` and keeps
-the old value for `uninstall.ps1`), `-NoStart`.
+Options: `-ExpiryHours 0.1..4` (test only), `-Relay on|off` (the path through PPM, on by default;
+it sees every screen but acts only on the normal desktop), `-Codec h264|jpeg` (`jpeg` never opens an
+H.264 encoder), `-Ui <folder>` (the viewer package, default `<Source>\ui`; `-NoUi` installs without a
+page), `-NoStart`.
+
+## Ctrl+Alt+Del (a separate step)
+
+```powershell
+.\set-sas-policy.ps1            # SoftwareSASGeneration = 1, the old value recorded
+.\set-sas-policy.ps1 -Restore   # put the old value back (uninstall.ps1 does too)
+```
 
 After starting, the installer shows one enrollment code per path, each on a cleared screen. Codes
 are valid 10 minutes, work once, are never stored and never appear in the summary. **No
@@ -45,6 +54,7 @@ Start-Service PPMConsoleHost                                              # elev
 
 ```powershell
 .\update.ps1 -Source <folder with the new exe> -Sha256 <hash from the card>
+.\update.ps1 -Codec jpeg      # no new build: switch the installed one to JPEG and restart it
 ```
 
 Refuses if the hash differs or a test install has expired. Holds off restart-after-failure during the
