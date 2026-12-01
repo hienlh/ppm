@@ -68,9 +68,12 @@ fn fail500(e: impl ToString) -> Failure {
 pub(super) fn key(s: &Server) -> Result<[u8; 32], Failure> {
     secret_box::load_key(&s.home, &s.protected).map_err(|e| fail500(format!("The saved connections' key cannot be used: {e}")))
 }
-pub(super) fn open(key: &[u8; 32], r: &Row) -> Result<Cfg, Failure> {
-    let plain = secret_box::open(key, &r.config).map_err(|e| fail500(format!("A saved connection's config could not be decrypted: {e}")))?;
-    Cfg::parse(&plain).map_err(fail500)
+pub(super) fn raw(key: &[u8;32], sealed: &str) -> Result<J,Failure> {
+    let plain=secret_box::open(key,sealed).map_err(|e|fail500(format!("A saved connection's config could not be decrypted: {e}")))?;
+    Ok(serde_json::from_str(&plain)?)
+}
+pub(super) fn open(key: &[u8;32], r: &Row) -> Result<Cfg,Failure> {
+    Ok(imported::properties(&raw(key,&r.config)?))
 }
 fn seal(key: &[u8; 32], cfg: &Cfg) -> Result<String, Failure> {
     secret_box::seal(key, &cfg.json()).map_err(fail500)
@@ -126,16 +129,7 @@ pub(super) fn name_taken(db: &Connection, name: &str, except: i64) -> Result<boo
 pub(super) fn json_of(key: &[u8; 32], r: &Row) -> Value {
     let mut v = json!({"id":r.id,"type":r.kind,"name":r.name,"group_name":r.group_name,"color":r.color,"readonly":r.readonly,"ai_access":r.ai_access,"sort_order":r.sort_order,"created_at":r.created_at,"updated_at":r.updated_at,
         "password_mode":"save","logged_in":held().contains_key(&r.id),"allowed_databases":[],"allowed_databases_regex":null,"default_database":null,"single_database":false,"server":null,"user":null});
-    if let Ok(cfg) = open(key, r).map_err(|_| ()) {
-        let l = config::listing(&cfg);
-        v["password_mode"] = json!(l.password_mode);
-        v["allowed_databases"] = json!(l.allowed_databases);
-        v["allowed_databases_regex"] = json!(l.allowed_regex);
-        v["default_database"] = json!(l.default_database);
-        v["single_database"] = json!(l.single_database);
-        v["server"] = json!(l.server);
-        v["user"] = json!(l.user);
-    }
+    if let Ok(cfg) = raw(key,&r.config) { imported::listing(&mut v,&cfg); }
     v
 }
 
@@ -157,10 +151,9 @@ pub(super) fn next_sort(db: &Connection) -> Result<i64, Failure> {
 }
 fn insert(
     db: &Connection,
-    key: &[u8; 32],
     kind: &str,
     name: &str,
-    cfg: &Cfg,
+    ciphertext: &str,
     group: Option<&str>,
     color: Option<&str>,
     readonly: Option<i64>,
@@ -170,7 +163,7 @@ fn insert(
     let sort = next_sort(db)?;
     db.execute(
         "INSERT INTO saved_servers(id,type,name,config,group_name,color,readonly,ai_access,sort_order) VALUES(?1,?2,?3,?4,?5,?6,COALESCE(?7,1),COALESCE(?8,1),?9)",
-        params![id, kind, name, seal(key, cfg)?, group, color, readonly, ai, sort],
+        params![id, kind, name, ciphertext, group, color, readonly, ai, sort],
     )?;
     Ok(id)
 }
@@ -212,7 +205,7 @@ pub(super) fn create(s: &Server, db: &mut Connection, body: &Value, name: &str, 
         Ok(c) => c,
         Err(e) => return Ok(config_error(e)),
     };
-    let id = insert(&tx, &key, engine.name(), name, &cfg, body["groupName"].as_str(), body["color"].as_str(), flag(body.get("readonly")), flag(body.get("aiAccess")))?;
+    let id = insert(&tx, engine.name(), name, &seal(&key,&cfg)?, body["groupName"].as_str(), body["color"].as_str(), flag(body.get("readonly")), flag(body.get("aiAccess")))?;
     let saved = by_id(&tx, id)?;
     tx.commit()?;
     announce(s);
@@ -306,13 +299,12 @@ pub(super) fn remove(s: &Server, db: &mut Connection, saved: Row) -> Result<Resp
 }
 
 pub(super) fn editable(s: &Server, saved: &Row) -> Result<Value, Failure> {
-    Ok(config::editable(&open(&key(s)?, saved)?))
+    imported::editable(&raw(&key(s)?, &saved.config)?)
 }
 
 pub(super) fn duplicate(s: &Server, db: &mut Connection, saved: Row) -> Result<Response, Failure> {
     let key = key(s)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let cfg = open(&key, &saved)?;
     let mut n = 1;
     let name = loop {
         let candidate = if n == 1 { format!("{} (copy)", saved.name) } else { format!("{} (copy {n})", saved.name) };
@@ -321,7 +313,7 @@ pub(super) fn duplicate(s: &Server, db: &mut Connection, saved: Row) -> Result<R
         }
         n += 1;
     };
-    let id = insert(&tx, &key, &saved.kind, &name, &cfg, saved.group_name.as_deref(), saved.color.as_deref(), Some(saved.readonly), Some(saved.ai_access))?;
+    let id = insert(&tx, &saved.kind, &name, &saved.config, saved.group_name.as_deref(), saved.color.as_deref(), Some(saved.readonly), Some(saved.ai_access))?;
     let copy = by_id(&tx, id)?;
     tx.commit()?;
     announce(s);
@@ -341,11 +333,11 @@ pub(super) fn export_rows(s: &Server, db: &Connection, body: &Value) -> Result<R
     let key = key(s)?;
     let mut items: Vec<(i64, i64, Value)> = vec![];
     for r in all(db)? {
-        let cfg = open(&key, &r)?;
+        let cfg = raw(&key, &r.config)?;
         items.push((
             r.sort_order,
             r.id,
-            json!({"type":r.kind,"name":r.name,"group_name":r.group_name,"color":r.color,"readonly":r.readonly,"ai_access":r.ai_access,"connection_config":cfg.json()}),
+            json!({"type":r.kind,"name":r.name,"group_name":r.group_name,"color":r.color,"readonly":r.readonly,"ai_access":r.ai_access,"connection_config":serde_json::to_string(&cfg)?}),
         ));
     }
     let mut files = db.prepare("SELECT s.id,name,path,group_name,color,readonly,ai_access,sort_order,i.config FROM saved_sqlite s LEFT JOIN saved_sqlite_imports i ON i.connection_id=s.id")?;
@@ -403,7 +395,7 @@ pub(super) fn import_rows(s: &Server, db: &mut Connection, body: &Value) -> Resu
             errors.push(format!("Skipped \"{name0}\": invalid type \"{kind}\""));
             continue;
         }
-        let Ok(cfg) = Cfg::parse(&js_string(config_v)) else {
+        let Ok(raw) = serde_json::from_str::<J>(&js_string(config_v)) else {
             errors.push(format!("Skipped \"{name0}\": invalid connection_config JSON"));
             continue;
         };
@@ -413,29 +405,28 @@ pub(super) fn import_rows(s: &Server, db: &mut Connection, body: &Value) -> Resu
             name = format!("{name0} ({suffix})");
             suffix += 1;
         }
+        let cfg=imported::properties(&raw);
+        let path=cfg.text("path").unwrap_or("");
+        if !path.trim().is_empty() && saved::checked_path(s,&json!({"path":path})).is_err() {
+            errors.push(format!("Skipped \"{name0}\": Refusing to open a protected file"));
+            continue;
+        }
+        let ciphertext=secret_box::seal(&key,&serde_json::to_string(&raw)?).map_err(fail500)?;
         if kind == "sqlite" {
-            let Some(path) = cfg.text("path") else {
-                errors.push(format!("Failed \"{name0}\": the SQLite config has no path"));
-                continue;
-            };
-            if let Err(r) = saved::checked_path(s, &json!({"path":path})) {
-                let _ = r;
-                errors.push(format!("Skipped \"{name0}\": Refusing to open a protected file"));
-                continue;
-            }
+            let path=if cfg.kind()=="sqlite" {path} else {""};
             let sort = next_sort(&tx)?;
             let id = next_id(&tx)?;
             tx.execute(
                 "INSERT INTO saved_sqlite(id,name,path,group_name,color,readonly,ai_access,sort_order) VALUES(?1,?2,?3,?4,?5,COALESCE(?6,1),COALESCE(?7,1),?8)",
                 params![id, name, path, entry["group_name"].as_str(), entry["color"].as_str(), (entry.get("readonly").and_then(Value::as_i64) == Some(0)).then_some(0), (entry.get("ai_access").and_then(Value::as_i64) == Some(0)).then_some(0), sort],
             )?;
-            tx.execute("INSERT INTO saved_sqlite_imports(connection_id,config) VALUES(?,?)",params![id,seal(&key,&cfg)?])?;
+            tx.execute("INSERT INTO saved_sqlite_imports(connection_id,config) VALUES(?,?)",params![id,ciphertext])?;
             names.insert(name);
-            created.push(saved::json_by_id(&tx, id)?);
+            created.push(imported::file_listing(s,&tx,saved::json_by_id(&tx, id)?)?);
             continue;
         }
         let zero = |k: &str| (entry.get(k).and_then(Value::as_i64) == Some(0)).then_some(0);
-        let id = insert(&tx, &key, &kind, &name, &cfg, entry["group_name"].as_str(), entry["color"].as_str(), zero("readonly"), zero("ai_access"))?;
+        let id = insert(&tx, &kind, &name, &ciphertext, entry["group_name"].as_str(), entry["color"].as_str(), zero("readonly"), zero("ai_access"))?;
         names.insert(name);
         created.push(json_of(&key, &by_id(&tx, id)?));
     }
@@ -883,7 +874,7 @@ mod tests {
         let db = fresh();
         let key = [9u8; 32];
         let cfg = ok(Ok(config::normalize(Engine::Postgres, &json!({"connectionString":"postgres://app:hunter2@h/d"}), None).unwrap()));
-        let id = ok(insert(&db, &key, "postgres", "n", &cfg, None, None, None, None));
+        let id = ok(insert(&db, "postgres", "n", &ok(seal(&key,&cfg)), None, None, None, None));
         let stored: String = db.query_row("SELECT config FROM saved_servers WHERE id=?", [id], |r| r.get(0)).unwrap();
         assert!(stored.starts_with("ppmrs1:") && !stored.contains("hunter2") && !stored.contains("postgres://"));
         let row = ok(by_id(&db, id));

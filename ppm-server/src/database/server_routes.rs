@@ -116,7 +116,7 @@ pub(super) async fn duplicate(State(s): State<Server>, Param(id): Param<String>)
         )?;
         let copy_id = tx.last_insert_rowid();
         tx.execute("INSERT INTO saved_sqlite_imports(connection_id,config) SELECT ?1,config FROM saved_sqlite_imports WHERE connection_id=?2",params![copy_id,original_id])?;
-        let created = saved::json_by_id(&tx, copy_id)?;
+        let created = imported::file_listing(&state,&tx,saved::json_by_id(&tx, copy_id)?)?;
         tx.commit()?;
         let _ = state.events.send(json!({"type":"db:connections_changed"}).to_string());
         Ok((StatusCode::CREATED, Json(json!({"ok":true,"data":created}))).into_response())

@@ -47,6 +47,9 @@ pub(super) async fn list(State(s): State<Server>) -> Reply {
             .into_iter()
             .map(|v| (v["sort_order"].as_i64().unwrap_or(0), v["id"].as_i64().unwrap_or(0), v))
             .collect();
+        for (_, _, v) in &mut items {
+            *v = imported::file_listing(&state, db, v.take())?;
+        }
         let found = servers::all(db)?;
         if !found.is_empty() {
             let key = servers::key(&state)?;
@@ -64,7 +67,7 @@ pub(super) async fn get(State(s): State<Server>, Param(id): Param<String>) -> Re
         if let Some(r) = servers::find(db, &id)? {
             return Ok(api::ok(servers::json_of(&servers::key(&state)?, &r)));
         }
-        Ok(api::ok(one(db, &id)?))
+        Ok(api::ok(imported::file_listing(&state,db,one(db,&id)?)?))
     })
     .await
 }
@@ -154,6 +157,9 @@ pub(super) async fn config(State(s): State<Server>, Param(id): Param<String>) ->
             return Ok(api::ok(servers::editable(&state, &r)?));
         }
         let saved = one(db, &id)?;
+        if let Some(raw)=imported::file_config(&state,db,saved["id"].as_i64().unwrap())? {
+            return Ok(api::ok(imported::editable(&raw)?));
+        }
         Ok(api::ok(json!({"type":"sqlite","path":saved["server"]})))
     })
     .await
@@ -180,7 +186,7 @@ pub(super) async fn update(
         if body.get("connectionConfig").is_some() {
             tx.execute("DELETE FROM saved_sqlite_imports WHERE connection_id=?", [id])?;
         }
-        let updated=one(&tx,&id.to_string())?;
+        let updated=imported::file_listing(&state,&tx,one(&tx,&id.to_string())?)?;
         tx.commit()?;
         let _=state.events.send(json!({"type":"db:connections_changed"}).to_string());
         Ok(api::ok(updated).into_response())
