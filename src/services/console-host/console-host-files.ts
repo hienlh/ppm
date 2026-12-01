@@ -24,7 +24,9 @@ export function safeFileName(raw: string): string | null {
   // Windows refuses these characters and control codes; a trailing dot or space is dropped by it.
   const cleaned = last.replace(/[<>:"|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/, "").trim().slice(0, 200);
   if (!cleaned || cleaned === "." || cleaned === "..") return null;
-  if (/^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(cleaned)) return `_${cleaned}`;
+  // Windows device names, with or without an extension: it also treats the superscript digits
+  // ¹ ² ³ as port numbers, and CONIN$ / CONOUT$ open the console.
+  if (/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\..*)?$/i.test(cleaned)) return `_${cleaned}`;
   return cleaned;
 }
 
