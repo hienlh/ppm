@@ -194,7 +194,9 @@ mod tests {
     fn service_sids_match_windows() {
         // TrustedInstaller's SID, as every Windows install shows it.
         assert_eq!(service_sid("TrustedInstaller"), "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
-        assert!(service_sid(TUNNEL_SERVICE_NAME).starts_with("S-1-5-80-"));
+        // What packaging\windows\tunnel-common.ps1 computes for the same name: the core and the
+        // installer must name the same SID, or the core would refuse the tunnel service it installed.
+        assert_eq!(service_sid(TUNNEL_SERVICE_NAME), "S-1-5-80-1189775364-315586925-3915927519-3415809702-2532246178");
         assert_eq!(service_sid("ppmconsolehosttunnel"), service_sid(TUNNEL_SERVICE_NAME), "case does not matter");
     }
 

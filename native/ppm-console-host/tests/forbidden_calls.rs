@@ -121,7 +121,7 @@ fn script(name: &str) -> String {
 
 /// The spike scripts (the time-limited test build) and the real install's scripts.
 const SPIKE: &[&str] = &["windows/spike/install.ps1", "windows/spike/uninstall.ps1", "windows/spike/set-sas-policy.ps1", "windows/spike/set-start-mode.ps1"];
-const REAL: &[&str] = &["windows/install.ps1", "windows/update.ps1", "windows/uninstall.ps1", "windows/set-sas-policy.ps1", "windows/console-host-common.ps1"];
+const REAL: &[&str] = &["windows/install.ps1", "windows/update.ps1", "windows/uninstall.ps1", "windows/set-sas-policy.ps1", "windows/console-host-common.ps1", "windows/tunnel-common.ps1", "windows/tunnel-install.ps1", "windows/set-tunnel.ps1", "windows/tunnel-uninstall.ps1"];
 
 #[test]
 fn every_script_is_one_of_the_known_ones() {
@@ -161,7 +161,9 @@ fn scripts_change_only_what_they_record() {
                 }
             }
         }
-        if !matches!(name.as_str(), "windows/spike/install.ps1" | "windows/install.ps1" | "windows/spike/set-start-mode.ps1") {
+        // The tunnel door's service is created Manual and starts with Windows only while a door is set
+        // up: set-tunnel.ps1 switches it to Automatic and -Clear back to Manual.
+        if !matches!(name.as_str(), "windows/spike/install.ps1" | "windows/install.ps1" | "windows/spike/set-start-mode.ps1" | "windows/tunnel-install.ps1" | "windows/set-tunnel.ps1") {
             for word in start_mode {
                 assert!(!text.contains(word), "{name} changes the start mode ({word})");
             }
@@ -186,7 +188,7 @@ fn no_script_reads_its_own_folder_in_a_parameter_default() {
 
 #[test]
 fn installers_updaters_and_uninstallers_offer_a_check_only_mode() {
-    for name in ["windows/spike/install.ps1", "windows/spike/uninstall.ps1", "windows/install.ps1", "windows/update.ps1", "windows/uninstall.ps1", "windows/set-sas-policy.ps1"] {
+    for name in ["windows/spike/install.ps1", "windows/spike/uninstall.ps1", "windows/install.ps1", "windows/update.ps1", "windows/uninstall.ps1", "windows/set-sas-policy.ps1", "windows/tunnel-install.ps1", "windows/set-tunnel.ps1", "windows/tunnel-uninstall.ps1"] {
         let text = script(name);
         assert!(text.contains("[switch]$checkonly"), "{name} lacks -CheckOnly");
         let check = text.find("if ($checkonly) {").expect("a CheckOnly branch");

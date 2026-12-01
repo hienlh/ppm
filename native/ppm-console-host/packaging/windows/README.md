@@ -75,3 +75,20 @@ PASS or FAIL per item. Exit code 0 only when every item passed.
 
 The earlier test build (`PPMConsoleHostSpike`) has its own scripts in `spike\`; `install.ps1`
 refuses to run while it is still installed.
+
+## Tunnel door (optional, security design D19)
+
+Not part of a plain install. After `install.ps1`:
+
+1. `tunnel-install.ps1 -Source <folder with cloudflared.exe>`: checks cloudflared 2026.3.0 against its
+   pinned SHA-256, copies it under the program folder, creates the `PPMConsoleHostTunnel` service
+   (LocalService, its own SID in its token, Manual) and four outbound block rules for that SID that
+   leave it only Cloudflare's edge and the core's door on `127.0.0.1:8445`.
+2. `set-tunnel.ps1 -Hostname <name> -TunnelId <uuid> -Credentials <file> -PpmOrigin <https://...>`:
+   hands the settings to the core through the admin pipe, removes the credentials file from where it
+   was, and starts the tunnel service with Windows. The door acts with the signed-in user's rights;
+   `-Full` gives it full rights and is refused while this machine holds `cert.pem`,
+   `cert.pem.bak-*` or `TUNNEL_ORIGIN_CERT`. `-Clear` closes the door.
+3. `tunnel-uninstall.ps1` removes all of it and checks each piece.
+
+Every script has `-CheckOnly`, which changes nothing.

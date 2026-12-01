@@ -7,8 +7,8 @@
 //! - `status`: the service's `hello` and `status` answers from the control pipe (any signed-in user).
 //! - `check`: read-only report for an admin shell: Tailscale state, certificate, config, expiry.
 //! - `dev --state <dir> ...`: the protocol on a developer PC for end-to-end tests (no service, no SYSTEM).
-//! - `enroll-code <direct|relay>`: from an elevated shell, ask the running service for one code.
-//! - `reopen <direct|relay>`: from an elevated shell, clear a path's lockout.
+//! - `enroll-code <direct|relay|tunnel>`: from an elevated shell, ask the running service for one code.
+//! - `reopen <direct|relay|tunnel>`: from an elevated shell, clear a path's lockout.
 
 #[cfg(windows)]
 fn main() {
@@ -31,7 +31,7 @@ fn main() {
         // From an elevated shell: one enrollment code, printed once, never stored.
         // From an elevated shell: `enroll-code` prints one code (never stored); `reopen` clears a
         // path's lockout, a path turned off for the day included.
-        Some(cmd @ ("enroll-code" | "reopen")) if matches!(args.get(2).map(String::as_str), Some("direct" | "relay")) => {
+        Some(cmd @ ("enroll-code" | "reopen")) if matches!(args.get(2).map(String::as_str), Some("direct" | "relay" | "tunnel")) => {
             match admin_pipe::request(admin_pipe::ADMIN_PIPE, cmd, &args[2]) {
                 Ok(reply) => {
                     println!("{reply}");
