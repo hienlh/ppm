@@ -24,7 +24,7 @@ impl Access{
     }
     pub(crate) fn path(&self)->&str{self.file.path().to_str().unwrap()}
     pub(crate) fn configure(&self,cmd:&mut tokio::process::Command){cmd.env("PPM_ASSISTANT_MCP_TOKEN",&self.token);}
-    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list","project_add","schedules_list","schedule_get","schedule_save","schedule_delete","schedule_run_now","project_update","project_remove","settings_get","settings_set","settings_history","settings_undo"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
+    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list","project_add","git_status","git_log","git_diff","git_branches","git_stage","git_discard","git_undo","git_commit","git_sync","git_branch","git_stash","git_history","schedules_list","schedule_get","schedule_save","schedule_delete","schedule_run_now","project_update","project_remove","settings_get","settings_set","settings_history","settings_undo"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
 }
 impl Drop for Access{fn drop(&mut self){self.store.0.lock().unwrap().remove(&self.token);}}
 
@@ -47,6 +47,8 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
             // The reference's order: projects_list and project_add first, the families, then project_update/remove, then the settings tools.
             let mut tools=vec![json!({"name":"projects_list","title":"List PPM projects","description":"List the projects registered in PPM, with their folders. Every other tool takes one of these names.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}})];
             tools.push(serde_json::from_str(include_str!("project-add-tool.json")).expect("project_add definition"));
+            let git: Vec<Value> = serde_json::from_str(include_str!("git-tools.json")).expect("git tool definitions");
+            tools.extend(git);
             let schedules: Vec<Value> = serde_json::from_str(include_str!("schedule-tools.json")).expect("schedule tool definitions");
             tools.extend(schedules);
             let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
@@ -79,6 +81,16 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
             // Held open until the user answers the card (or Full mode answers it), however long that takes.
             match super::project_tools::call(&s,&caller,p["name"].as_str().unwrap_or_default(),p["arguments"].clone()).await{
                 Ok(value)=>text_result(&bounded_json(value,None),false),
+                Err(super::settings_write::Refusal::Text(error))=>text_result(&error,true),
+                Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
+            }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n|super::git_tools::TOOLS.contains(&n))=>{
+            // Reads answer at once; every write is held open until the user answers its card (or Full mode answers it).
+            let name=p["name"].as_str().unwrap_or_default();
+            let list_key=match name{"git_status"|"git_log"=>Some(if name=="git_log"{"commits"}else{"files"}),_=>None};
+            match super::git_tools::call(&s,&caller,name,p["arguments"].clone()).await{
+                Ok(value)=>text_result(&bounded_json(value,list_key),false),
                 Err(super::settings_write::Refusal::Text(error))=>text_result(&error,true),
                 Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
             }

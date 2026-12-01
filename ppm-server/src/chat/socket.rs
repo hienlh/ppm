@@ -23,7 +23,11 @@ fn assistant_tool_allowed(name: &Value) -> bool {
         | "mcp__ppm-assistant__settings_set" | "mcp__ppm-assistant__settings_undo"
         | "mcp__ppm-assistant__project_add" | "mcp__ppm-assistant__project_update" | "mcp__ppm-assistant__project_remove"
         | "mcp__ppm-assistant__schedules_list" | "mcp__ppm-assistant__schedule_get" | "mcp__ppm-assistant__schedule_save"
-        | "mcp__ppm-assistant__schedule_delete" | "mcp__ppm-assistant__schedule_run_now"))
+        | "mcp__ppm-assistant__schedule_delete" | "mcp__ppm-assistant__schedule_run_now"
+        | "mcp__ppm-assistant__git_status" | "mcp__ppm-assistant__git_log" | "mcp__ppm-assistant__git_diff"
+        | "mcp__ppm-assistant__git_branches" | "mcp__ppm-assistant__git_stage" | "mcp__ppm-assistant__git_discard"
+        | "mcp__ppm-assistant__git_undo" | "mcp__ppm-assistant__git_commit" | "mcp__ppm-assistant__git_sync"
+        | "mcp__ppm-assistant__git_branch" | "mcp__ppm-assistant__git_stash" | "mcp__ppm-assistant__git_history"))
 }
 
 #[derive(Clone, Default)]
