@@ -41,6 +41,9 @@ for(const [port,home,file,sql] of [
   assert.deepEqual(ruleDetail.layer.held.removed,["Check input"]);
   assert.deepEqual(ruleDetail.layer.added,["Record it"]);
   assert.deepEqual(ruleDetail.receivers,{agents:0,childChats:0,names:[]});
+  for(const query of ["","?project=missing","?session=missing"]) await api("GET","org/rules/merged"+query);
+  const merged=(await api("GET","org/rules/merged?project=org-fixture"))[1].view;
+  assert.equal(merged.lines,2);assert.equal(merged.bytes,Buffer.byteLength(merged.text));
   assert.deepEqual((await api("GET",history+"?kind=global&id=*"))[1].history.map(h=>h.text),["newer","older"]);
   const [status,{department}]=await api("POST","org/departments",base);
   assert.equal(status,201);assert.equal(department.name,"R&D Team");
