@@ -120,6 +120,13 @@ for(const [port,home,file,sql] of [
     assert.equal(changes[0].note,"Revision 1");
     assert.equal(changes.at(-1).phase,"drawing");
     console.log("PASS retain the latest twenty change requests",port);
+    const run=id=>post("project/demo/specs/fixture-2/tasks/"+id+"/run",{});
+    assert.deepEqual(await run("bad"),[400,{ok:false,error:"Unknown task"}]);
+    assert.deepEqual(await run("99"),[404,{ok:false,error:"Unknown task"}]);
+    const blocked=(await get("fixture-2"))[1].data.tasks[0].blockedReason;
+    assert.ok(blocked);
+    assert.deepEqual(await run("1"),[409,{ok:false,error:blocked}]);
+    console.log("PASS spec chat handoff rejects unknown and blocked tasks",port);
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
     if(port===8303){

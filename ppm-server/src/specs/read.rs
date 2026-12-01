@@ -128,11 +128,15 @@ pub(super) async fn get(
     State(s): State<Server>,
     Path((name, slug)): Path<(String, String)>,
 ) -> api::Reply {
+    Ok(api::ok(detail(s, name, slug).await?))
+}
+
+pub(super) async fn detail(s: Server, name: String, slug: String) -> Result<Value, Failure> {
     let input = api::db(s.clone(), move |db| {
         load(&s, &name, &api::project_path(db, &name)?, &slug)
     })
     .await?;
-    Ok(api::ok(view(input).await?))
+    view(input).await
 }
 
 pub(super) async fn list(State(s): State<Server>, Path(name): Path<String>) -> api::Reply {

@@ -24,6 +24,7 @@ use std::{
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/specs/{slug}/tasks/{id}/run", post(tasks::run))
         .route("/api/project/{name}/specs/{slug}/request-changes/{phase}", post(request_changes))
         .route("/api/project/{name}/specs/{slug}/checks", axum::routing::put(checks))
         .route("/api/project/{name}/specs/{slug}/stop", post(tasks::stop))

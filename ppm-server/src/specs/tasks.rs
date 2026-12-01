@@ -1,5 +1,50 @@
 use super::*;
 
+pub(super) async fn run(
+    State(s): State<Server>,
+    Path((name, slug, id)): Path<(String, String, String)>,
+) -> api::Reply {
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(api::bad("Unknown task"));
+    }
+    let view = read::detail(s.clone(), name.clone(), slug).await?;
+    let task = view["tasks"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|t| t["id"] == id))
+        .ok_or_else(|| Failure(StatusCode::NOT_FOUND, "Unknown task".into()))?;
+    if task["next"] != "start" {
+        let message = task["blockedReason"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Task {id} cannot start now."));
+        return Err(Failure(StatusCode::CONFLICT, message));
+    }
+    let session = view["sessionId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Failure(
+                StatusCode::CONFLICT,
+                "This spec has no chat to run the task in; use Run all.".into(),
+            )
+        })?;
+    let message = format!(
+        "Run task {id}: {}.",
+        task["title"].as_str().unwrap_or_default()
+    );
+    let accepted =
+        crate::chat::socket::send_project_turn(s, name, session.to_owned(), message).await;
+    if !matches!(accepted, Ok(true)) {
+        return Err(Failure(
+            StatusCode::CONFLICT,
+            "The spec's chat could not take the task.".into(),
+        ));
+    }
+    Ok(api::ok(
+        json!({"message":format!("Task {id} was handed to the spec's chat."),"spec":view}),
+    ))
+}
+
 pub(super) async fn reset(
     State(s): State<Server>,
     Path((name, slug, id)): Path<(String, String, String)>,
