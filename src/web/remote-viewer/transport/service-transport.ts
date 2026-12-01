@@ -24,7 +24,8 @@ import {
 import {
   authChallenge, decodeAudioHeader, decodePlainFrame, decodeVideoHeader, encodeHelloFrame, enrollChallenge,
   enrollProofs, isValidViewerMessage, normalizeEnrollCode, parseServiceJson, proofsEqual, resumeProof,
-  transcriptHash, userHandleFor, verifyStaticSignature,
+  transcriptHash, userHandleFor, verifyStaticSignature, confirmChallenge,
+  type ConfirmChallengeMsg, type ConfirmedMsg, type ConfirmViewerMsg,
 } from "./service-protocol";
 import type { ServicePinStore } from "./service-key-pins";
 import { createPasskey, fromBase64Url, signChallenge, type EnrollOptions, type PasskeyAssertion, type PasskeyRegistration } from "./webauthn";
@@ -62,7 +63,7 @@ export interface ServiceTransportOptions {
   pageOrigin: string;
   pins: ServicePinStore;
   socketFactory?: (url: string) => SocketLike;
-  signer?: (opts: { challenge: Bytes; rpId: string }) => Promise<PasskeyAssertion>;
+  signer?: (opts: { challenge: Bytes; rpId: string; allowCredentials?: readonly string[] }) => Promise<PasskeyAssertion>;
   creator?: (opts: EnrollOptions) => Promise<PasskeyRegistration>;
   now?: () => number;
 }
@@ -99,6 +100,13 @@ export class ServiceTransport {
   /** Serialises opens, so frames are opened in arrival order even though decrypting is async. */
   private receiveChain: Promise<void> = Promise.resolve();
   private readonly now: () => number;
+  /** The passkey that opened this session, and the session itself: a confirmation must come from
+   *  the same passkey and is bound to the session id. */
+  private sessionCredId: string | null = null;
+  private sessionRpId: string | null = null;
+  private sessionId: string | null = null;
+  private pendingConfirm: { resolve: (m: ConfirmChallengeMsg) => void; reject: (e: Error) => void } | null = null;
+  private pendingConfirmed: { n: number; resolve: (m: ConfirmedMsg) => void; reject: (e: Error) => void } | null = null;
 
   constructor(private readonly opts: ServiceTransportOptions, private readonly events: ServiceTransportEvents = {}) {
     this.now = opts.now ?? Date.now;
@@ -232,6 +240,8 @@ export class ServiceTransport {
       });
     }
     const { userHandle: _kept, ...auth } = a;
+    this.sessionCredId = a.credId;
+    this.sessionRpId = rpId;
     await this.sendPre({ t: "auth", ...auth });
   }
 
@@ -304,6 +314,7 @@ export class ServiceTransport {
       case "enrolled":
         return;
       case "session": {
+        this.sessionId = msg.sessionId;
         this.setState("session");
         if (this.pendingEnroll) { this.pendingEnroll.resolve(); this.pendingEnroll = null; }
         this.pingTimer = setInterval(() => void this.send({ t: "ping", n: ++this.pingN }), PING_MS);
@@ -313,10 +324,56 @@ export class ServiceTransport {
       case "resume-ticket":
         this.ticket = { ticketId: msg.ticketId, secret: msg.secret, expiresAt: this.now() + Math.min(msg.expiresInMs, 60_000) };
         return;
-      default:
+      default: {
         if (this.state !== "session") return this.fail("protocol");
-        this.events.onMessage?.(msg);
+        const m = msg as ServiceMsg | ConfirmChallengeMsg | ConfirmedMsg;
+        if (m.t === "confirm-challenge") {
+          const p = this.pendingConfirm;
+          this.pendingConfirm = null;
+          return p ? p.resolve(m) : undefined;
+        }
+        if (m.t === "confirmed") {
+          const p = this.pendingConfirmed;
+          if (p && p.n === m.n) { this.pendingConfirmed = null; p.resolve(m); }
+          return;
+        }
+        this.events.onMessage?.(m);
+      }
     }
+  }
+
+  /**
+   * One fingerprint confirmation for the sensitive surface the service sees now (relay only). The
+   * service names the surface; the viewer signs a challenge bound to this connection, this
+   * session, that surface and the confirmation's nonce, with the passkey that opened the session.
+   * Call from a real tap. Resolves when the service has opened the confirmation window.
+   */
+  async confirm(): Promise<ConfirmedMsg> {
+    if (this.state !== "session" || !this.th || !this.sessionId) throw new Error("No session to confirm in.");
+    if (this.pendingConfirm || this.pendingConfirmed) throw new Error("A confirmation is already in progress.");
+    const challengeMsg = await new Promise<ConfirmChallengeMsg>((resolve, reject) => {
+      this.pendingConfirm = { resolve, reject };
+      void this.sendConfirm({ t: "confirm-begin" });
+    });
+    const signer = this.opts.signer ?? signChallenge;
+    const rpId = this.sessionRpId ?? this.opts.pins.get(this.opts.path, this.pinScope)?.rpId ?? new URL(this.opts.pageOrigin).hostname;
+    const a = await signer({
+      challenge: await confirmChallenge(this.th, this.sessionId, challengeMsg.surface, challengeMsg.n, challengeMsg.nonce),
+      rpId,
+      ...(this.sessionCredId ? { allowCredentials: [this.sessionCredId] } : {}),
+    });
+    return new Promise<ConfirmedMsg>((resolve, reject) => {
+      this.pendingConfirmed = { n: challengeMsg.n, resolve, reject };
+      void this.sendConfirm({
+        t: "confirm", n: challengeMsg.n, credId: a.credId, authenticatorData: a.authenticatorData,
+        clientDataJSON: a.clientDataJSON, signature: a.signature,
+      });
+    });
+  }
+
+  private sendConfirm(msg: ConfirmViewerMsg): Promise<void> {
+    if (this.state !== "session") return Promise.resolve();
+    return this.sendSealed(msg as unknown as ViewerSessionMsg);
   }
 
   private sendPre(msg: ViewerPreSessionMsg): Promise<void> {
@@ -357,6 +414,11 @@ export class ServiceTransport {
   private finish(reason: string): void {
     if (this.state === "closed" && !this.socket) return;
     this.teardown();
+    const closed = new Error(`The machine closed the connection (${reason}).`);
+    this.pendingConfirm?.reject(closed);
+    this.pendingConfirmed?.reject(closed);
+    this.pendingConfirm = null;
+    this.pendingConfirmed = null;
     if (this.pendingEnroll) {
       this.pendingEnroll.reject(new Error(`The machine closed the connection (${reason}).`));
       this.pendingEnroll = null;

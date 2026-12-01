@@ -23,6 +23,16 @@ import { toConsoleMessages } from "./console-input-mapper";
 
 export interface ConsoleBlocked { reason: string; surface: SurfaceKind; at: number }
 
+/** The last kind of action sent, so a confirmation can say what it approves. */
+export type ConsoleActionKind = "click" | "type" | "sas";
+
+export interface ConsoleConfirmState {
+  /** The service refused an action on `surface` until it is confirmed (or one is about to be). */
+  needed: { surface: SurfaceKind; kind: ConsoleActionKind } | null;
+  /** The surface a confirmation is open for, and until when. */
+  open: { surface: SurfaceKind; untilMs: number } | null;
+}
+
 export interface ConsoleHostState {
   transportState: TransportState;
   /** Why the last step failed or the connection ended, for the gate to show. */
@@ -37,6 +47,11 @@ export interface ConsoleHostState {
   sas: () => void;
   reconnect: () => void;
   display: RemoteViewerDisplayChoice;
+  /** Per-action fingerprint confirmation (relay): the service asks for it with `caps.confirm`. */
+  confirm: ConsoleConfirmState;
+  requestConfirm: (kind: ConsoleActionKind) => void;
+  dismissConfirm: () => void;
+  approveConfirm: () => Promise<void>;
 }
 
 export interface UseConsoleHostConnectionOptions extends Omit<ServiceTransportOptions, "socketFactory"> {
@@ -62,6 +77,9 @@ export function useConsoleHostConnection(
   const [privacyOn, setPrivacyOnState] = useState(false);
   const [pendingHostClipboard, setPendingHostClipboard] = useState<string | null>(null);
   const [displayIndex, setDisplayIndex] = useState(0);
+  const [confirmState, setConfirmState] = useState<ConsoleConfirmState>({ needed: null, open: null });
+  const lastActionKind = useRef<ConsoleActionKind>("click");
+  const surfaceRef = useRef<SurfaceKind>("unknown");
   const [jpegSize, setJpegSize] = useState({ width: 0, height: 0 });
   const totalBytes = useRef(0);
   const jpegFrames = useRef(0);
@@ -119,8 +137,19 @@ export function useConsoleHostConnection(
 
   const onMessage = useCallback((msg: ServiceMsg) => {
     switch (msg.t) {
-      case "surface": setSurface(msg.kind); return;
-      case "blocked": setLastBlocked({ reason: msg.reason, surface: msg.surface, at: Date.now() }); return;
+      case "surface":
+        setSurface(msg.kind);
+        surfaceRef.current = msg.kind;
+        // A confirmation is for the surface it was given on; a new surface needs its own.
+        setConfirmState((c) => ({ needed: null, open: c.open && c.open.surface === msg.kind ? c.open : null }));
+        return;
+      case "blocked":
+        if ((msg.reason as string) === "needs-confirm") {
+          setConfirmState((c) => ({ ...c, needed: { surface: msg.surface, kind: lastActionKind.current } }));
+          return;
+        }
+        setLastBlocked({ reason: msg.reason, surface: msg.surface, at: Date.now() });
+        return;
       case "control": setControlState(msg.enabled); return;
       case "quality": if (msg.tier) setQualityState({ preset: msg.tier, held: 1 }); return;
       case "audio":
@@ -182,7 +211,11 @@ export function useConsoleHostConnection(
   useEffect(() => () => { if (clipboardTimer.current) clearTimeout(clipboardTimer.current); }, []);
 
   const send = useCallback((msg: Parameters<ServiceTransport["send"]>[0]) => { void transportRef.current?.send(msg); }, []);
-  const sendMessage = useCallback((msg: Record<string, unknown>) => { for (const m of toConsoleMessages(msg)) send(m); }, [send]);
+  const sendMessage = useCallback((msg: Record<string, unknown>) => {
+    if (msg.type === "pointer" && msg.down === true) lastActionKind.current = "click";
+    else if ((msg.type === "key" && msg.down === true) || msg.type === "text") lastActionKind.current = "type";
+    for (const m of toConsoleMessages(msg)) send(m);
+  }, [send]);
 
   const connState: RemoteViewerConnState = transportState === "session" ? "streaming"
     : transportState === "closed" ? "closed" : "connecting";
@@ -264,7 +297,18 @@ export function useConsoleHostConnection(
     lastBlocked,
     scan: () => transportRef.current?.scan() ?? Promise.reject(new Error("not connected")),
     enroll: (code, name) => transportRef.current?.enroll(code, name) ?? Promise.reject(new Error("not connected")),
-    sas: () => send({ t: "sas" }),
+    sas: () => { lastActionKind.current = "sas"; send({ t: "sas" }); },
+    confirm: confirmState,
+    requestConfirm: (kind) => setConfirmState((c) => ({ ...c, needed: { surface: surfaceRef.current, kind } })),
+    dismissConfirm: () => setConfirmState((c) => ({ ...c, needed: null })),
+    approveConfirm: async () => {
+      const t = transportRef.current;
+      if (!t) throw new Error("Not connected.");
+      const ok = await t.confirm();
+      // The window is the service's: until its deadline or the next surface change.
+      const untilMs = Date.now() + Math.max(0, ok.untilMs - Date.now());
+      setConfirmState({ needed: null, open: { surface: ok.surface, untilMs } });
+    },
     reconnect: () => setGeneration((g) => g + 1),
     display,
   };

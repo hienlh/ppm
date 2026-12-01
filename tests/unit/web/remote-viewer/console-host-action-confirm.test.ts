@@ -9,17 +9,16 @@ describe("which actions through PPM need their own fingerprint", () => {
     expect(needsActionConfirm("direct", "lock", "sas")).toBe(false);
   });
 
-  test("the relay asks on every administrator and sign-in surface, and for Ctrl+Alt+Del anywhere", () => {
-    for (const s of ["uac", "elevated", "lock", "login", "cad", "secure"] as const) {
+  test("the relay asks on every administrator, lock and sign-in surface, the service's list", () => {
+    for (const s of ["uac", "elevated", "lock", "login", "secure"] as const) {
       expect(needsActionConfirm("relay", s, "click")).toBe(true);
-      expect(needsActionConfirm("relay", s, "type")).toBe(true);
+      expect(needsActionConfirm("relay", s, "sas")).toBe(true);
     }
-    expect(needsActionConfirm("relay", "desktop", "sas")).toBe(true);
   });
 
-  test("the relay does not ask on the normal desktop", () => {
+  test("the relay does not ask on the normal desktop, Ctrl+Alt+Del included", () => {
     expect(needsActionConfirm("relay", "desktop", "click")).toBe(false);
-    expect(needsActionConfirm("relay", "desktop", "type")).toBe(false);
+    expect(needsActionConfirm("relay", "desktop", "sas")).toBe(false);
   });
 
   test("the prompt names the action in plain words", () => {

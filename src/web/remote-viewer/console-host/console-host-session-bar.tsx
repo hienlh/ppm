@@ -4,7 +4,7 @@
  * input the service refused and the one-tap confirmation the click guard asks for.
  */
 import { useEffect, useState } from "react";
-import { Eye, Hand, Keyboard, Maximize, Minimize, ShieldAlert } from "@/lib/icons";
+import { Eye, Hand, Keyboard, Maximize, Minimize, ShieldAlert, ShieldCheck } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
@@ -44,10 +44,12 @@ export interface ConsoleHostSessionBarProps {
   obscured: boolean;
   /** The phone layout puts these below the stats overlay and leaves Ctrl+Alt+Del to the key bar. */
   compact?: boolean;
+  /** Offered on the relay when the console shows a surface that needs a fingerprint per action. */
+  onApproveAction?: () => void;
 }
 
 export function ConsoleHostSessionBar({
-  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact,
+  path, surface, controlEnabled, onSetControl, onSas, blocked, needsConfirm, onConfirm, obscured, compact, onApproveAction,
 }: ConsoleHostSessionBarProps) {
   const [showBlocked, setShowBlocked] = useState<ConsoleBlocked | null>(null);
   useEffect(() => {
@@ -91,6 +93,11 @@ export function ConsoleHostSessionBar({
           {controlEnabled ? <Hand className="size-3.5" /> : <Eye className="size-3.5" />}
           {controlEnabled ? "Control" : "View only"}
         </Button>
+        {onApproveAction && (
+          <Button className={TEXT_BUTTON} onClick={onApproveAction} data-testid="console-host-approve-action">
+            <ShieldCheck className="size-3.5" /> Approve with fingerprint
+          </Button>
+        )}
         {onSas && !compact && (
           <Button variant="secondary" className={TEXT_BUTTON} onClick={onSas} data-testid="console-host-sas">
             <Keyboard className="size-3.5" /> Ctrl+Alt+Del

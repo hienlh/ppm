@@ -116,7 +116,7 @@ describe("service transport against the mock console host", () => {
     await until(() => s.host.events.some((e) => e.kind === "input"));
   });
 
-  test("the relay can use an administrator prompt, like the direct path", async () => {
+  test("the relay confirms each sensitive action with the session's passkey", async () => {
     const s = await setup("relay");
     const t = s.make();
     await t.connect();
@@ -125,6 +125,45 @@ describe("service transport against the mock console host", () => {
     await t.send({ t: "control", enabled: true });
     s.host.setSurface("uac");
     await until(() => s.messages.some((m) => m.t === "surface" && m.kind === "uac"));
+    await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
+    await until(() => s.messages.some((m) => m.t === "blocked" && (m.reason as string) === "needs-confirm"));
+    expect(s.host.events.some((e) => e.kind === "input")).toBe(false);
+    const ok = await t.confirm();
+    expect(ok.surface).toBe("uac");
+    await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
+    await t.send({ t: "sas" });
+    await until(() => s.host.events.some((e) => e.kind === "input") && s.host.events.some((e) => e.kind === "sas"));
+    // A new surface needs its own confirmation.
+    s.host.setSurface("lock");
+    await until(() => s.messages.some((m) => m.t === "surface" && m.kind === "lock"));
+    const inputs = s.host.events.filter((e) => e.kind === "input").length;
+    await t.send({ t: "input", e: { k: "key", code: "KeyA", down: true } });
+    await until(() => s.messages.filter((m) => m.t === "blocked" && (m.reason as string) === "needs-confirm").length >= 2);
+    expect(s.host.events.filter((e) => e.kind === "input").length).toBe(inputs);
+  });
+
+  test("the direct path never asks for a confirmation", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    await t.send({ t: "control", enabled: true });
+    s.host.setSurface("uac");
+    await until(() => s.messages.some((m) => m.t === "surface" && m.kind === "uac"));
+    await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
+    await until(() => s.host.events.some((e) => e.kind === "input"));
+    expect(s.messages.some((m) => m.t === "blocked")).toBe(false);
+  });
+
+  test("the relay can use the desktop without a confirmation", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    await t.send({ t: "control", enabled: true });
+    await until(() => s.messages.some((m) => m.t === "control" && m.enabled));
     await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
     await t.send({ t: "sas" });
     await until(() => s.host.events.some((e) => e.kind === "input") && s.host.events.some((e) => e.kind === "sas"));

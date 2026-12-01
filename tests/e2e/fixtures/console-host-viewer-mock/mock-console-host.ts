@@ -17,7 +17,7 @@ import {
 } from "../../../../src/web/remote-viewer/transport/sealed-channel";
 import {
   authChallenge, encodeAudioHeader, encodeVideoHeader, enrollChallenge, enrollProofs, isValidViewerMessage,
-  normalizeEnrollCode, proofsEqual, resumeProof, transcriptHash, userHandleFor,
+  normalizeEnrollCode, proofsEqual, resumeProof, transcriptHash, userHandleFor, confirmChallenge, SENSITIVE_SURFACES,
 } from "../../../../src/web/remote-viewer/transport/service-protocol";
 import { fromBase64Url, toBase64Url } from "../../../../src/web/remote-viewer/transport/webauthn";
 import { LABELS } from "../../../../src/web/remote-viewer/transport/sealed-channel-format";
@@ -133,6 +133,11 @@ class Connection {
   private chain: Promise<void> = Promise.resolve();
   private sendChain: Promise<void> = Promise.resolve();
   private closed = false;
+  private sessionId = "";
+  private sessionCred: string | null = null;
+  private confirmN = 0;
+  private pendingConfirm: { n: number; nonce: string; surface: SurfaceKind; at: number } | null = null;
+  private confirmWindow: { surface: SurfaceKind; until: number } | null = null;
 
   constructor(private readonly host: MockConsoleHost, private readonly socket: MockSocket, private readonly path: Path) {}
 
@@ -190,6 +195,7 @@ class Connection {
           signature: msg.signature as string,
         });
         cred!.signCount = count;
+        this.sessionCred = cred!.id;
         this.host.log(this.path, "auth", cred!.id);
         return this.openSession();
       }
@@ -219,6 +225,7 @@ class Connection {
           enrolledAt: Math.floor(Date.now() / 1000),
         });
         this.host.credentials.push(cred);
+        this.sessionCred = cred.id;
         this.host.log(this.path, "enrolled", { id: cred.id, name: msg.name });
         await this.sendControl({ t: "enrolled", credId: cred.id });
         return this.openSession();
@@ -242,10 +249,14 @@ class Connection {
   private async openSession(): Promise<void> {
     this.inSession = true;
     this.host.register(this);
-    const caps: ConsoleCaps = { codecs: ["h264", "jpeg"], audio: true, clipboard: true, privacy: true, sas: !this.capped, enrollCode: !this.capped };
+    const caps = {
+      codecs: ["h264", "jpeg"], audio: true, clipboard: true, privacy: true, sas: true, enrollCode: this.path === "direct",
+      confirm: this.path === "relay",
+    } as ConsoleCaps & { confirm: boolean };
+    this.sessionId = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
     const displays = this.host.opts.displays ?? [{ id: "\\\\.\\DISPLAY1", label: "Mock Monitor", primary: true, x: 0, y: 0, width: this.host.opts.width, height: this.host.opts.height }];
     await this.sendControl({
-      t: "session", sessionId: toBase64Url(crypto.getRandomValues(new Uint8Array(12))), path: this.path, capped: this.capped,
+      t: "session", sessionId: this.sessionId, path: this.path, capped: this.capped,
       control: false, displays, display: 0, caps, quality: { tier: "balanced", fps: this.host.opts.fps ?? 15 },
       expiresAt: Date.now() + 8 * 3600_000, coreVersion: "0.0.0-mock", uiVersion: null,
     });
@@ -264,12 +275,18 @@ class Connection {
   }
 
   surfaceChanged(): void {
+    this.confirmWindow = null;
     void this.sendControl({ t: "surface", kind: this.host.surface, desktop: this.host.surface === "desktop" ? "Default" : "Winlogon" });
   }
 
   /** Whether input may reach the console now, and why not. */
   private inputVerdict(): string | null {
-    return this.control ? null : "view-only";
+    if (!this.control) return "view-only";
+    if (this.path === "relay" && SENSITIVE_SURFACES.has(this.host.surface)) {
+      const w = this.confirmWindow;
+      if (!w || w.surface !== this.host.surface || w.until < Date.now()) return "needs-confirm";
+    }
+    return null;
   }
 
   private async onSessionMsg(msg: { t: string; [k: string]: unknown }): Promise<void> {
@@ -285,13 +302,38 @@ class Connection {
         this.host.log(this.path, "input", e);
         return;
       }
-      case "sas":
-        if (!this.control) {
-          this.host.log(this.path, "sas-dropped");
-          return this.sendControl({ t: "blocked", reason: "view-only", surface: this.host.surface });
+      case "sas": {
+        const why = this.inputVerdict();
+        if (why) {
+          this.host.log(this.path, "sas-dropped", why);
+          return this.sendControl({ t: "blocked", reason: why as never, surface: this.host.surface });
         }
         this.host.log(this.path, "sas");
         return;
+      }
+      case "confirm-begin": {
+        if (this.path !== "relay") throw new Error("confirmations are for the relay");
+        const nonce = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+        this.pendingConfirm = { n: ++this.confirmN, nonce, surface: this.host.surface, at: Date.now() };
+        return this.sendControl({ t: "confirm-challenge", n: this.confirmN, nonce, surface: this.host.surface, windowMs: 10_000 } as never);
+      }
+      case "confirm": {
+        const p = this.pendingConfirm;
+        this.pendingConfirm = null;
+        if (!p || p.n !== msg.n || Date.now() - p.at > 60_000) throw new Error("no confirmation pending");
+        if (msg.credId !== this.sessionCred) throw new Error("confirmation from another passkey");
+        const cred = this.host.credentials.find((c) => c.id === msg.credId);
+        cred!.signCount = await verifyAssertion({
+          credential: cred, path: this.path,
+          challenge: await confirmChallenge(this.th!, this.sessionId, p.surface, p.n, p.nonce),
+          authenticatorData: msg.authenticatorData as string, clientDataJSON: msg.clientDataJSON as string,
+          signature: msg.signature as string,
+        });
+        const until = Date.now() + 10_000;
+        this.confirmWindow = p.surface === this.host.surface ? { surface: p.surface, until } : null;
+        this.host.log(this.path, "confirmed", { n: p.n, surface: p.surface });
+        return this.sendControl({ t: "confirmed", n: p.n, surface: p.surface, untilMs: until } as never);
+      }
       case "control":
         this.control = msg.enabled === true;
         this.host.log(this.path, "control", this.control);

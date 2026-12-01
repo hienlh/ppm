@@ -9,7 +9,7 @@
 import {
   AUDIO_HEADER_BYTES, CONSOLE_HOST_PROTOCOL_VERSION, FRAME_LIMITS, FrameKind, LABELS, PATH_BYTE,
   VIDEO_FLAG_KEY, VIDEO_FLAG_RESET, VIDEO_HEADER_BYTES, VideoCodec,
-  type AudioHeader, type ChallengeMsg, type HelloMsg, type Path, type ServiceMsg, type VideoHeader,
+  type AudioHeader, type ChallengeMsg, type HelloMsg, type Path, type ServiceMsg, type SurfaceKind, type VideoHeader,
   type ViewerMsg, type Bytes,
 } from "./sealed-channel-format";
 import { concatBytes, hkdf32, labelled, sha256 } from "./sealed-channel";
@@ -73,6 +73,33 @@ export async function verifyStaticSignature(serviceStatic: string, staticSig: st
 export const authChallenge = (th: Bytes) => sha256(labelled(LABELS.auth, th));
 
 const USER_HANDLE_LABEL = "ppm-console-host/1 user-handle";
+const CONFIRM_LABEL = "ppm-console-host/1 confirm";
+
+/** The byte a relay confirmation carries for each surface. */
+export const CONFIRM_SURFACE_BYTE: Record<SurfaceKind, number> = {
+  desktop: 0, login: 1, lock: 2, uac: 3, cad: 4, elevated: 5, secure: 6, unknown: 7,
+};
+
+/** Surfaces where, on the relay, every action needs its own fingerprint confirmation. */
+export const SENSITIVE_SURFACES: ReadonlySet<SurfaceKind> = new Set(["login", "lock", "uac", "secure", "elevated"]);
+
+/** Viewer ↔ service messages of the per-action confirmation (relay only). */
+export interface ConfirmChallengeMsg { t: "confirm-challenge"; n: number; nonce: string; surface: SurfaceKind; windowMs: number }
+export interface ConfirmedMsg { t: "confirmed"; n: number; surface: SurfaceKind; untilMs: number }
+export type ConfirmViewerMsg =
+  | { t: "confirm-begin" }
+  | { t: "confirm"; n: number; credId: string; authenticatorData: string; clientDataJSON: string; signature: string };
+
+/**
+ * The WebAuthn challenge for one confirmation, bound to this connection (`th`), this session,
+ * the surface the service saw, the confirmation's number and its single-use nonce.
+ */
+export async function confirmChallenge(th: Bytes, sessionId: string, surface: SurfaceKind, n: number, nonce: string): Promise<Bytes> {
+  const tail = new Uint8Array(5);
+  tail[0] = CONFIRM_SURFACE_BYTE[surface];
+  new DataView(tail.buffer).setUint32(1, n);
+  return sha256(labelled(CONFIRM_LABEL, concatBytes(th, fromBase64Url(sessionId), tail, fromBase64Url(nonce))));
+}
 
 /**
  * The passkey's `user.id`: a hash of the service's long-term key. Browsers keep passkeys apart
@@ -251,7 +278,10 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
       return onlyKeys(o, ["ticketId", "proof"]) && b64u(o.ticketId) && b64u(o.proof);
     case "input":
       return onlyKeys(o, ["e"]) && validInput(o.e);
-    case "sas": case "clipboard-pull": case "keyframe": case "enroll-code-request":
+    case "confirm":
+      return onlyKeys(o, ["n", "credId", "authenticatorData", "clientDataJSON", "signature"]) && int(o.n) && (o.n as number) >= 1
+        && b64u(o.credId) && b64u(o.authenticatorData) && b64u(o.clientDataJSON) && b64u(o.signature);
+    case "sas": case "clipboard-pull": case "keyframe": case "enroll-code-request": case "confirm-begin":
       return onlyKeys(o, []);
     case "control":
       return onlyKeys(o, ["enabled"]) && bool(o.enabled);
@@ -280,10 +310,11 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
 const SERVICE_TAGS = new Set([
   "challenge", "bye", "enroll-options", "enrolled", "session", "displays", "surface", "blocked", "control",
   "quality", "audio", "privacy", "clipboard", "stats", "resume-ticket", "enroll-code", "pong",
+  "confirm-challenge", "confirmed",
 ]);
 
 /** A shape check on what the service sent: tag known, and the fields the viewer reads typed. */
-export function isServiceMessage(msg: unknown): msg is ServiceMsg {
+export function isServiceMessage(msg: unknown): msg is ServiceMsg | ConfirmChallengeMsg | ConfirmedMsg {
   if (!isObj(msg) || !SERVICE_TAGS.has(msg.t as string)) return false;
   const o = msg;
   switch (o.t) {
@@ -309,6 +340,8 @@ export function isServiceMessage(msg: unknown): msg is ServiceMsg {
     case "resume-ticket": return b64u(o.ticketId) && b64u(o.secret) && num(o.expiresInMs);
     case "enroll-code": return typeof o.code === "string";
     case "pong": return int(o.n);
+    case "confirm-challenge": return int(o.n) && b64u(o.nonce) && typeof o.surface === "string" && num(o.windowMs);
+    case "confirmed": return int(o.n) && typeof o.surface === "string" && num(o.untilMs);
     default: return false;
   }
 }

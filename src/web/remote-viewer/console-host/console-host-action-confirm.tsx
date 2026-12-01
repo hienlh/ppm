@@ -13,15 +13,15 @@ import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import type { Path, SurfaceKind } from "../transport/sealed-channel-format";
+import { SENSITIVE_SURFACES } from "../transport/service-protocol";
 
 export type SensitiveActionKind = "click" | "type" | "sas";
 
-/** Surfaces where an action through PPM needs its own scan. */
-const SENSITIVE: ReadonlySet<SurfaceKind> = new Set(["uac", "elevated", "lock", "login", "cad", "secure"]);
-
-export function needsActionConfirm(path: Path, surface: SurfaceKind, kind: SensitiveActionKind): boolean {
-  if (path !== "relay") return false;
-  return kind === "sas" || SENSITIVE.has(surface);
+/** Whether an action on `surface` through this path needs its own scan. Ctrl+Alt+Del included:
+ *  it is an action on the surface in front like any other. The service decides; this only lets
+ *  the viewer offer the scan before the first refusal. */
+export function needsActionConfirm(path: Path, surface: SurfaceKind, _kind?: SensitiveActionKind): boolean {
+  return path === "relay" && SENSITIVE_SURFACES.has(surface);
 }
 
 const TARGET: Record<SurfaceKind, string> = {
@@ -71,7 +71,13 @@ export function ConsoleHostActionConfirm({ label, onApprove, onCancel, compact }
         <ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" />
         <div className="min-w-0 flex-1">
           <p className="font-medium" data-testid="console-host-action-label">{label}</p>
-          <p className="mt-0.5 text-xs text-text-2">Through PPM, this needs your fingerprint or face each time.</p>
+          <p className="mt-0.5 text-xs text-text-2">
+            Through PPM, each action here needs your fingerprint or face. The fingerprint prompt cannot show
+            what it approves, so check this line first.
+          </p>
+          <p className="mt-1 text-xs text-text-2" data-testid="console-host-action-advice">
+            To type a PIN or password, use Remote Desktop over Tailscale.
+          </p>
         </div>
         <button type="button" onClick={onCancel} aria-label="Cancel" className="flex size-6 shrink-0 items-center justify-center rounded text-text-3 hover:bg-panel-2 max-md:size-[22px]">
           <X className="size-3.5" />

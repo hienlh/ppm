@@ -18,6 +18,7 @@ import { ConsoleHostGate } from "./console-host-gate";
 import { ConsoleHostSessionBar } from "./console-host-session-bar";
 import { useClickGuard, useFullscreenKeyboardLock } from "./use-click-guard";
 import { ConsoleHostFileDrop, type ConsoleHostFileHandlers } from "./console-host-file-drop";
+import { ConsoleHostActionConfirm, needsActionConfirm, sensitiveActionLabel } from "./console-host-action-confirm";
 
 export type ConsoleHostViewerSettings = RemoteViewerSettings & {
   /** Remember a chosen rung; absent when the caller keeps no such preference. */
@@ -109,6 +110,11 @@ export function ConsoleHostViewer({
   }
 
   const inputEnabled = ch.controlEnabled && guard.allowed;
+  // On the relay the service asks for a fingerprint per action on sensitive surfaces; offering the
+  // scan up front saves the first click from being refused. Hidden while a confirmation is open.
+  const confirmOpen = ch.confirm.open && ch.confirm.open.surface === ch.surface;
+  const actionConfirmOffered = (caps as { confirm?: boolean } | undefined)?.confirm === true
+    && needsActionConfirm(path, ch.surface) && !confirmOpen && !ch.confirm.needed;
   const sas = caps?.sas ? ch.sas : undefined;
   const bar = (
     <ConsoleHostSessionBar
@@ -122,12 +128,22 @@ export function ConsoleHostViewer({
       onConfirm={guard.confirm}
       obscured={guard.obscured}
       compact={mobile}
+      onApproveAction={actionConfirmOffered ? () => ch.requestConfirm("click") : undefined}
     />
   );
 
+  const needed = ch.confirm.needed;
   const extra = (
     <>
       {bar}
+      {needed && (
+        <ConsoleHostActionConfirm
+          label={sensitiveActionLabel(needed.surface, needed.kind)}
+          onApprove={ch.approveConfirm}
+          onCancel={ch.dismissConfirm}
+          compact={mobile}
+        />
+      )}
       {files && <ConsoleHostFileDrop {...files} compact={mobile} />}
       {overlays}
     </>
