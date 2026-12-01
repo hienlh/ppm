@@ -93,8 +93,10 @@ function answerLine(a: NotedCardAnswer, card: AssistantCard | null, scrub: (t: s
   return a.voice ? `a voice message${images}; its transcript: ${words}.` : `their own words${images}: ${words}.`;
 }
 
-function sentLine(n: Extract<CardAnswerNote, { kind: "card" }>): string {
+/** Where the answer went; `hidden` keeps the choice's label out, as the rest of a hidden card. */
+function sentLine(n: Extract<CardAnswerNote, { kind: "card" }>, hidden: boolean): string {
   const to = n.to === "chat" ? "to the chat it came from" : "to that project's manager chat";
+  if (n.answer.type === "choice" && hidden) return `PPM sent the choice word for word ${to}.`;
   if (n.answer.type === "choice") return `PPM sent ${quote(`I choose: ${cleanEventText(n.answer.label, LABEL_MAX)}`)} word for word ${to}.`;
   if (n.answer.type === "ok") return `PPM sent the OK ${to}, which acts on it at once.`;
   return `PPM forwarded it word for word ${to}.`;
@@ -121,7 +123,7 @@ function fullEntry(index: number, n: CardAnswerNote, deps: CardAnswerNotesDeps, 
   } else {
     lines.push(`   Answer: ${answerLine(n.answer, card, scrub)}`);
   }
-  lines.push(`   ${sentLine(n)}`);
+  lines.push(`   ${sentLine(n, hidden)}`);
   return lines.join("\n");
 }
 

@@ -89,6 +89,8 @@ describe("the answered-cards entry", () => {
     expect(phone).toContain("Answer: pressed one of its choices. The choice, draft and words are left out here");
     expect(phone).toContain("Answer: OK on the card's draft.");
     expect(phone).not.toContain("Merge and release");
+    expect(phone).not.toContain("Ship tonight");
+    expect(phone).toContain("PPM sent the choice word for word to that project's manager chat.");
     expect(phone).not.toContain("Slack #nxsys-dev");
     // The same project in PPM is shown whole, and a full-detail project on the phone too.
     expect(cardAnswersEntry([choiceNote], deps({ onPhone: false, detail: () => "title" }))!.text).toContain("Merge and release");

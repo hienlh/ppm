@@ -152,7 +152,7 @@ try {
   const tg = phone(fakeInfo.control);
   const k = loopKit({ web, fx, tg, page, shotsDir, owner: OWNER, record: () => {} });
 
-  // Two managers: Nxsys shows cards whole on Telegram, Payroll titles only (PPM's default).
+  // Two managers: Nxsys shows cards whole on Telegram, Payroll titles only.
   const nxManager = (await fx.post("/api/project/Nxsys/chat/sessions", { providerId: "claude", title: "QL Nxsys" })).data.id;
   const payManager = (await fx.post("/api/project/Payroll/chat/sessions", { providerId: "claude", title: "QL Payroll" })).data.id;
   for (const [project, sid] of [["Nxsys", nxManager], ["Payroll", payManager]]) {
@@ -161,6 +161,7 @@ try {
     await fx.api(`/api/assistant/managers/${project}`, { method: "PUT", body: JSON.stringify({ sessionId: sid }) });
   }
   await fx.api("/api/assistant/managers/Nxsys", { method: "PATCH", body: JSON.stringify({ telegramDetail: "full" }) });
+  await fx.api("/api/assistant/managers/Payroll", { method: "PATCH", body: JSON.stringify({ telegramDetail: "title" }) });
 
   async function report(project, sid, label, args) {
     await k.managerTurn(project, sid, label, [{ session: "report_to_assistant", args }], `Report ${label}`, "default");
