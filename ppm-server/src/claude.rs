@@ -16,7 +16,21 @@ pub struct Connection {
 
 impl Connection {
     pub fn spawn(cli: &Path, cwd: &Path, login: &CliLogin, args: &[&str]) -> io::Result<Self> {
+        Self::spawn_with_options(cli, cwd, login, args, false)
+    }
+
+    pub fn spawn_with_options(
+        cli: &Path,
+        cwd: &Path,
+        login: &CliLogin,
+        args: &[&str],
+        assistant_isolated: bool,
+    ) -> io::Result<Self> {
         let mut command = Command::new(cli);
+        if assistant_isolated {
+            // Prevent a user's ripgrep config from enabling `--follow` inside Assistant Glob/Grep.
+            command.env_remove("RIPGREP_CONFIG_PATH");
+        }
         if let Some(token)=&login.token{
             command.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_API_KEY").env_remove("CLAUDE_CODE_OAUTH_TOKEN");
             command.env(if token.starts_with("sk-ant-oat"){"CLAUDE_CODE_OAUTH_TOKEN"}else{"ANTHROPIC_API_KEY"},token);
