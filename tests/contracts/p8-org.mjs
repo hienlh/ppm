@@ -28,7 +28,14 @@ for(const [port,home,file,sql] of [
   assert.equal((await api("GET","org"))[1].enabled,false);
   assert.equal((await api("POST","org/departments",base))[0],409);
   assert.equal((await api("PUT","org/settings",{enabled:"on"}))[0],400);
+  const history="org/rules/history";
+  assert.equal((await api("GET",history+"?kind=global&id=*"))[0],409);
   await api("PUT","org/settings",{enabled:true});
+  for (const query of ["","?kind=global","?kind=global&id=no","?kind=self&id=missing","?kind=dept&id=missing","?kind=reports&id=missing"]) await api("GET",history+query);
+  const scratch=new Database(home+"/"+file);
+  for (const text of ["older","newer"]) scratch.query("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES('global','*',?,'user_edit','user',10)").run(text);
+  scratch.close();
+  assert.deepEqual((await api("GET",history+"?kind=global&id=*"))[1].history.map(h=>h.text),["newer","older"]);
   const [status,{department}]=await api("POST","org/departments",base);
   assert.equal(status,201);assert.equal(department.name,"R&D Team");
   const route="org/departments/"+department.id;
