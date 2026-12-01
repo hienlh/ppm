@@ -95,6 +95,9 @@ fn app(s: &Server) -> Router {
         .merge(crate::assistant::routes())
         .merge(crate::schedules::routes())
         .merge(crate::git::routes())
+        .merge(crate::database::audit_retention::routes())
+        .merge(crate::accounts::routes())
+        .merge(crate::voice_settings::routes())
         .route("/api/project/{name}/git/repos", axum::routing::get(crate::api::repos))
         // The project list (the rest of that path is the project routes `basic` serves); a family reaches it only by its own rule.
         .route("/api/projects", axum::routing::get(crate::api::list))

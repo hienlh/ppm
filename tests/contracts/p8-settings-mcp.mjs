@@ -138,6 +138,28 @@ async function scenario(label,port,token){
   rec("ask again: card",await turn(set("device_name","Probe H")));
   rec("ask again: after",await changes());
 
+  // The query log's limits (PUT /api/settings/query-audit) and the account rotation strategy (PUT /api/accounts/settings).
+  const keys=['query_audit.retention_days','query_audit.max_size_mb','accounts.strategy'];
+  const audit=async()=>[await call("GET","/api/settings/query-audit"),await call("GET","/api/accounts/settings")].map(([status,body])=>[status,body?.data&&{...body.data,size_bytes:undefined}]);
+  rec("panes: read the new keys",(await turn(`get ${JSON.stringify({keys})}`)).results);
+  rec("panes: the routes before",await audit());
+  rec("panes: raise the log's days",await turn(set("query_audit.retention_days",60)));
+  rec("panes: lower the log's size",await turn(set("query_audit.max_size_mb",20)));
+  rec("panes: lower the log's days, denied",await turn(set("query_audit.retention_days",7),()=>false));
+  rec("panes: below the log's size minimum",await turn(set("query_audit.max_size_mb",9)));
+  rec("panes: above the log's days maximum",await turn(set("query_audit.retention_days",3651)));
+  rec("panes: not a whole number",await turn(set("query_audit.retention_days",1.5)));
+  rec("panes: unchanged",await turn(set("query_audit.retention_days",60)));
+  rec("panes: strategy",await turn(set("accounts.strategy","fill-first")));
+  rec("panes: strategy denied",await turn(set("accounts.strategy","lowest-usage"),()=>false));
+  rec("panes: strategy unknown",await turn(set("accounts.strategy","random")));
+  rec("panes: read after",(await turn(`get ${JSON.stringify({keys})}`)).results);
+  rec("panes: the routes after",await audit());
+  rec("panes: changes",await changes());
+  const lastId=(await changes()).at(-1).id;
+  rec("panes: undo the strategy",await turn("undo "+lastId));
+  rec("panes: after undo",[await audit(),await changes()]);
+
   // Off: the tools are not offered to a chat that starts now.
   assert.equal((await call("PUT","/api/assistant/settings",{settings_tools:false}))[0],200);
   rec("tools off: a call has no tool",await turn(set("device_name","Probe I")));

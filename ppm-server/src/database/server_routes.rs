@@ -18,16 +18,10 @@ fn found(db: &Connection, id: &str) -> Result<Result<Row, Response>, Failure> {
     if let Some(r) = servers::find(db, id)? {
         return Ok(Ok(r));
     }
-    // A saved SQLite file has no server session: what is not built for it stays unavailable, as before.
-    let file: bool = match super::sqlite_target::leading_integer(id) {
-        Some(n) => db.query_row("SELECT EXISTS(SELECT 1 FROM saved_sqlite WHERE id=?1)", [n], |r| r.get(0))?,
-        None => false,
-    };
-    Ok(Err(if file {
-        refuse(StatusCode::NOT_IMPLEMENTED, "Feature unavailable in this build")
-    } else {
-        refuse(StatusCode::NOT_FOUND, "Connection not found")
-    }))
+    // Not a saved server. A saved SQLite file never gets here: every route that reaches `found` asks `sqlite_target::resolve`
+    // first (`saved_sqlite` above, `sqlite_routes::*`, `structure`, `impexp`), which answers for any `saved_sqlite` row by its
+    // leading integer, so what is left is a connection that is not there (or was removed since).
+    Ok(Err(refuse(StatusCode::NOT_FOUND, "Connection not found")))
 }
 
 /// The saved SQLite connection `id` names, for the routes that know saved connections only: `file` is none of them.

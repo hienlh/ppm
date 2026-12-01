@@ -166,11 +166,6 @@
     "deferred": true
   },
   {
-    "route": "/api/speech/voice-settings",
-    "phase": 10,
-    "deferred": true
-  },
-  {
     "route": "/api/teams",
     "phase": 8,
     "deferred": true
