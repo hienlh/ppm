@@ -4,6 +4,7 @@ At commit `468d994`, the spec fixture covers creation, slug collisions, listing 
 
 - [ ] **Specs REST**. Complete checks, phase submission, approval and reversal, change requests, task execution and test results, suite baselines, run controls, and chat handoff. Compare returned views, persisted state, and WebSocket events after retries and restart.
 - [ ] **Specs MCP**. Compare discovery, tool results, errors, and ownership checks with the REST operations they invoke.
+- [ ] `spec_open_design`: wire to P9 design store after p9 merge, paired fixture.
 - [ ] **Org**. Compare project hierarchy reads and mutations, including membership changes and persistence.
 - [ ] **Sessions collaboration and sessions MCP**. Verify session lookup, handoff, message delivery, and cross-project ownership using fixture sessions.
 - [ ] **Assistant and assistant MCP**. Verify the assistant chat lifecycle, tool permissions, approvals, and recovery with fixture providers.
