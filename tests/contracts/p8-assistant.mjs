@@ -1,0 +1,39 @@
+import assert from "node:assert/strict";
+import { Database } from "bun:sqlite";
+
+let reference;
+for (const [port,home,file,query] of [
+  [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+]) {
+  assert.ok(home.startsWith("/scratch/"));
+  const db=new Database(home+"/"+file,{readonly:true});
+  const {token}=db.query(query).get();
+  db.close();
+  const transcript=[];
+  async function request(method,path,body){
+    const res=await fetch("http://127.0.0.1:"+port+"/api/assistant/"+path,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const value=await res.json();
+    transcript.push([method,path,res.status,JSON.parse(JSON.stringify(value,(k,v)=>["createdAt","updatedAt"].includes(k)?"<time>":v))]);
+    return value;
+  }
+  assert.deepEqual((await request("GET","notes")).data,{notes:[],used:0,cap:4000,noteMax:300});
+  await request("POST","notes",{text:"   "});
+  await request("POST","notes",{text:"🍎".repeat(151)});
+  const added=(await request("POST","notes",{text:"  apples\n\uFEFF🍎  "})).data.note;
+  assert.equal(added.text,"apples 🍎");
+  assert.equal((await request("GET","notes")).data.used,9);
+  await request("PATCH","notes/01",{text:"invalid"});
+  await request("PATCH","notes/1",{text:"invalid",verified:true});
+  await request("PATCH","notes/1",{text:"new"});
+  await request("PATCH","notes/1",{verified:true});
+  await request("DELETE","notes/1");
+  await request("DELETE","notes/1");
+  for(let i=0;i<13;i++)assert.ok((await request("POST","notes",{text:"a".repeat(300)})).ok);
+  await request("POST","notes",{text:"a".repeat(101)});
+  assert.ok((await request("POST","notes",{text:"a".repeat(100)})).ok);
+  assert.equal((await request("GET","notes")).data.used,4000);
+  if(reference)assert.deepEqual(transcript,reference);
+  else reference=transcript;
+  console.log("PASS Assistant notebook",port,transcript.length,"steps");
+}

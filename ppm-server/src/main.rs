@@ -14,6 +14,7 @@ mod claude;
 mod accounts;
 mod specs;
 mod org;
+mod assistant;
 mod collab;
 mod ai_resources;
 mod card_files;
@@ -184,6 +185,7 @@ async fn run() -> storage::Result<()> {
         .merge(accounts::routes())
         .merge(specs::routes())
         .merge(org::routes())
+        .merge(assistant::routes())
         .merge(collab::routes())
         .merge(ai_resources::routes())
         .merge(card_files::routes())

@@ -89,6 +89,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE TABLE IF NOT EXISTS auth(token TEXT NOT NULL);
         INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth);")?;
     db.execute_batch(include_str!("org/schema.sql"))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS assistant_notes(id INTEGER PRIMARY KEY AUTOINCREMENT,text TEXT NOT NULL,source TEXT NOT NULL CHECK(source IN ('user','assistant')),unverified INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)")?;
     if known.is_none() {
         db.execute_batch(include_str!("tasks/schema.sql"))?;
         db.execute_batch(include_str!("group_chat/schema.sql"))?;

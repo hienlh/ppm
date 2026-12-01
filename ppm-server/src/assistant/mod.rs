@@ -1,0 +1,114 @@
+use crate::{
+    api::{self, Failure, Reply},
+    Server,
+};
+use axum::{
+    body::Bytes,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, patch},
+    Router,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+pub fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/assistant/notes", get(list).post(add))
+        .route("/api/assistant/notes/{id}", patch(edit).delete(remove))
+}
+fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(
+        json!({"id":r.get::<_,i64>("id")?,"text":r.get::<_,String>("text")?,"source":r.get::<_,String>("source")?,"unverified":r.get::<_,bool>("unverified")?,"createdAt":r.get::<_,i64>("created_at")?,"updatedAt":r.get::<_,i64>("updated_at")?}),
+    )
+}
+fn read(db: &Connection, id: i64) -> Result<Value, Failure> {
+    db.query_row("SELECT * FROM assistant_notes WHERE id=?", [id], row)
+        .optional()?
+        .ok_or_else(|| Failure(StatusCode::NOT_FOUND, format!("No note #{id}.")))
+}
+fn note_id(raw: &str) -> Result<i64, Failure> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0 && *n <= 9007199254740991 && n.to_string() == raw)
+        .ok_or_else(|| Failure(StatusCode::NOT_FOUND, "No such note".into()))
+}
+async fn list(State(s): State<Server>) -> Reply {
+    api::db(s, |db| {
+        let mut stmt = db.prepare("SELECT * FROM assistant_notes ORDER BY id")?;
+        let notes = stmt
+            .query_map([], row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let used: usize = notes
+            .iter()
+            .map(|n| n["text"].as_str().unwrap().encode_utf16().count())
+            .sum();
+        Ok(api::ok(
+            json!({"notes":notes,"used":used,"cap":4000,"noteMax":300}),
+        ))
+    })
+    .await
+}
+enum Change {
+    Add(String),
+    Edit(i64, String),
+    Verify(i64),
+    Delete(i64),
+}
+fn checked(db: &Connection, raw: &str, exclude: i64) -> Result<String, Failure> {
+    let text=raw.split(|c:char|matches!(c,'\u{0009}'..='\u{000D}'|'\u{0020}'|'\u{00A0}'|'\u{1680}'|'\u{2000}'..='\u{200A}'|'\u{2028}'|'\u{2029}'|'\u{202F}'|'\u{205F}'|'\u{3000}'|'\u{FEFF}')).filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" ");
+    let len = text.encode_utf16().count();
+    if len == 0 {
+        return Err(api::bad("A note needs some text."));
+    }
+    if len > 300 {
+        return Err(api::bad(format!(
+            "A note is at most 300 characters; this one has {len}. Shorten it."
+        )));
+    }
+    let mut stmt = db.prepare("SELECT text FROM assistant_notes WHERE id!=?")?;
+    let mut used = 0;
+    for value in stmt.query_map([exclude], |r| r.get::<_, String>(0))? {
+        used += value?.encode_utf16().count();
+    }
+    if used + len > 4000 {
+        return Err(api::bad(format!("The notebook holds at most 4000 characters of these lines; {used} are used by other lines and this line has {len}. Delete or shorten old lines first.")));
+    }
+    Ok(text)
+}
+async fn change(s: Server, op: Change) -> Reply {
+    let events = s.events.clone();
+    api::db(s,move|db|{
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now=jiff::Timestamp::now().as_millisecond();
+        let note=match op{
+            Change::Add(raw)=>{let text=checked(&tx,&raw,-1)?;tx.execute("INSERT INTO assistant_notes(text,source,unverified,created_at,updated_at) VALUES(?1,'user',0,?2,?2)",params![text,now])?;read(&tx,tx.last_insert_rowid())?}
+            Change::Edit(id,raw)=>{read(&tx,id)?;let text=checked(&tx,&raw,id)?;tx.execute("UPDATE assistant_notes SET text=?,source='user',unverified=0,updated_at=? WHERE id=?",params![text,now,id])?;read(&tx,id)?}
+            Change::Verify(id)=>{tx.execute("UPDATE assistant_notes SET unverified=0 WHERE id=?",[id])?;read(&tx,id)?}
+            Change::Delete(id)=>{let old=read(&tx,id)?;tx.execute("DELETE FROM assistant_notes WHERE id=?",[id])?;old}
+        };
+        tx.commit()?;
+        let _=events.send(json!({"type":"assistant:notes_changed"}).to_string());
+        Ok(api::ok(json!({"note":note})))
+    }).await
+}
+async fn add(State(s): State<Server>, raw: Bytes) -> Reply {
+    let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let text = v["text"]
+        .as_str()
+        .ok_or_else(|| api::bad("Body must be { text }"))?;
+    change(s, Change::Add(text.into())).await
+}
+async fn edit(State(s): State<Server>, Path(id): Path<String>, raw: Bytes) -> Reply {
+    let id = note_id(&id)?;
+    let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let op = match (v["text"].as_str(), v["verified"] == true) {
+        (Some(t), false) => Change::Edit(id, t.into()),
+        (None, true) => Change::Verify(id),
+        _ => return Err(api::bad("Body must be { text } or { verified: true }")),
+    };
+    change(s, op).await
+}
+async fn remove(State(s): State<Server>, Path(id): Path<String>) -> Reply {
+    change(s, Change::Delete(note_id(&id)?)).await
+}
