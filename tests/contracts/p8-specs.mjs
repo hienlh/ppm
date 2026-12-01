@@ -233,6 +233,12 @@ for(const [port,home,file,sql] of [
             for(const at of [1,2])addRecord.run(project,"fixture-manager",testSlug,at);
             const [undoStatus, undone]=await undo();
             assert.deepEqual(historyDb.query("SELECT undone_at IS NOT NULL AS undone FROM manager_approvals WHERE spec_slug=? ORDER BY at").all(testSlug),[{undone:0},{undone:1}]);
+            const records=historyDb.query("SELECT id FROM manager_approvals WHERE spec_slug=? ORDER BY at").all(testSlug);
+            const undoRecord=id=>post("assistant/managers/demo/spec-actions/"+id+"/undo",{});
+            assert.deepEqual(await undoRecord(records[1].id),[409,{ok:false,error:"That approval was already taken back."}]);
+            writeFileSync(stateFile,JSON.stringify(managerState));
+            assert.deepEqual(await undoRecord(records[0].id),[200,{ok:true,data:{message:"requirements is waiting for your approval again."}}]);
+            assert.equal((await undoRecord("missing"))[0],404);
             historyDb.close();
             assert.equal(undoStatus,200,JSON.stringify(undone));
             assert.equal(undone.data.spec.phases.requirements.submitted,true);

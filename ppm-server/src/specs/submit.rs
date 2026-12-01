@@ -118,9 +118,45 @@ pub(super) async fn undo_manager(
     if !matches!(phase.as_str(), "requirements" | "design" | "tasks") {
         return Err(api::bad("Unknown phase"));
     }
+    undo(s, name, UndoTarget::Phase { slug, phase }).await
+}
+
+enum UndoTarget {
+    Phase { slug: String, phase: String },
+    Record(i64),
+}
+
+pub(super) async fn undo_action(
+    State(s): State<Server>,
+    Path((name, raw)): Path<(String, String)>,
+) -> api::Reply {
+    let id = raw
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && v.fract() == 0.0 && *v > 0.0)
+        .ok_or_else(|| Failure(StatusCode::NOT_FOUND, "Unknown action".into()))?;
+    undo(s, name, UndoTarget::Record(id as i64)).await
+}
+
+async fn undo(s: Server, name: String, target: UndoTarget) -> api::Reply {
     api::db(s.clone(), move |db| {
-        let path = api::project_path(db, &name)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let path = tx.query_row("SELECT path FROM projects WHERE name=?",[&name],|r|r.get::<_,String>(0))
+            .optional()?.ok_or_else(||Failure(StatusCode::NOT_FOUND,match target {
+                UndoTarget::Record(_)=>format!("No project named \"{name}\""),
+                _=>format!("Project not found: {name}"),
+            }))?;
+        let (slug,phase,record)=match target {
+            UndoTarget::Phase{slug,phase}=>(slug,phase,None),
+            UndoTarget::Record(id)=>{
+                let (slug,action,phase,undone)=tx.query_row("SELECT spec_slug,action,phase,undone_at FROM manager_approvals WHERE id=? AND project_key=?",rusqlite::params![id,path],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?))).optional()?.ok_or_else(||Failure(StatusCode::NOT_FOUND,"Unknown action".into()))?;
+                let phase=phase.filter(|s|!s.is_empty() && action=="approve").ok_or_else(||Failure(StatusCode::CONFLICT,"Only an approval can be taken back; the rest is done in the Spec pane.".into()))?;
+                if undone.is_some() {return Err(Failure(StatusCode::CONFLICT,"That approval was already taken back.".into()));}
+                if phase=="drawing" {return Err(Failure(StatusCode::CONFLICT,"A drawing's approval is taken back by changing the drawing or approving it again in the Spec pane.".into()));}
+                (slug,phase,Some(id))
+            }
+        };
         let mut input = read::load(&s, &name, &path, &slug)?;
         let handle = tokio::runtime::Handle::current();
         let view = handle.block_on(read::view(input.clone()))?;
@@ -157,9 +193,9 @@ pub(super) async fn undo_manager(
         let spec = handle.block_on(read::view(input))?;
         let recorded = tx.execute(
             "UPDATE manager_approvals SET undone_at=?4 WHERE id=(SELECT id FROM manager_approvals
-             WHERE project_key=?1 AND spec_slug=?2 AND phase=?3 AND action='approve' AND undone_at IS NULL
+             WHERE project_key=?1 AND spec_slug=?2 AND phase=?3 AND (?5 IS NULL OR id=?5) AND action='approve' AND undone_at IS NULL
              ORDER BY at DESC,id DESC LIMIT 1)",
-            rusqlite::params![path, slug, phase, jiff::Timestamp::now().as_millisecond()],
+            rusqlite::params![path, slug, phase, jiff::Timestamp::now().as_millisecond(),record],
         )? != 0;
         tasks::persist(&s,&path,&slug,&saved)?;
         tx.commit()?;
@@ -171,6 +207,8 @@ pub(super) async fn undo_manager(
                 tokio::spawn(crate::chat::socket::send_project_turn(s, name, id.to_owned(), text));
             }
         }
-        Ok(api::ok(json!({"message":format!("{phase} is waiting for your approval again."),"spec":spec})))
+        let mut response=json!({"message":format!("{phase} is waiting for your approval again.")});
+        if record.is_none(){response["spec"]=spec;}
+        Ok(api::ok(response))
     }).await
 }

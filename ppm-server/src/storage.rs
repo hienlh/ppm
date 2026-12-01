@@ -92,6 +92,9 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
     db.execute_batch(include_str!("assistant/schema.sql"))?;
     if known.is_none() {
         db.execute_batch(include_str!("tasks/schema.sql"))?;
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves')", [], |r| r.get::<_,bool>(0))? {
+            db.execute("ALTER TABLE manager_chats ADD COLUMN approves INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         db.execute_batch(include_str!("group_chat/schema.sql"))?;
         db.execute_batch(include_str!("schedules/schema.sql"))?;
     }

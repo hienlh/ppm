@@ -50,6 +50,16 @@ for (const [port,home,file,query] of [
   const folder="/scratch/manager-check-"+port;
   mkdirSync(folder);
   await post("projects",{name:"managed",path:folder});
+  await request("GET","managers/missing/spec-actions");
+  assert.deepEqual((await request("GET","managers/managed/spec-actions")).data,{approves:false,actions:[]});
+  const historyDb=new Database(home+"/"+file);
+  for(const [action,detail] of [["future-kind","bad-json"],["run_all",'{"waves":2}']]){
+    historyDb.query("INSERT INTO manager_approvals(project_key,manager_session_id,spec_slug,action,detail,reason,at) VALUES(?,'manager','fixture',?,?,'fixture',20)").run(folder,action,detail);
+  }
+  historyDb.close();
+  const history=(await request("GET","managers/managed/spec-actions")).data.actions;
+  assert.deepEqual(history.map(a=>[a.action,a.detail]),[["run_all",{waves:2}],["approve",null]]);
+  for(const action of transcript.at(-1)[3].data.actions)action.projectKey="<project>";
   await request("GET","managers/managed/check");
   await request("GET","managers/missing/check?sessionId=absent");
   await request("GET","managers/managed/check?sessionId=absent");
