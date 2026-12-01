@@ -580,24 +580,26 @@ fn resolve_default_provider(db: &rusqlite::Connection, home: &std::path::Path) -
 }
 
 fn insert_provider_session(
-    db: &rusqlite::Connection,
+    db: &mut rusqlite::Connection,
     project: &str,
     title: &str,
     provider: &str,
 ) -> rusqlite::Result<String> {
+    let tx = db.transaction()?;
     let codex = provider == "codex";
-    let (sid, _) = crate::chat::sessions::insert_session(db, project, title, codex)?;
+    let (sid, _) = crate::chat::sessions::insert_session(&tx, project, title, codex)?;
     if matches!(provider, "cursor" | "antigravity") {
-        db.execute(
+        tx.execute(
             "INSERT INTO other_chat_providers(id, provider) VALUES (?1, ?2)",
             rusqlite::params![sid, provider],
         )?;
     }
     if provider == "cursor" {
-        db.execute("INSERT INTO cursor_sessions(id) VALUES (?1)", [&sid])?;
+        tx.execute("INSERT INTO cursor_sessions(id) VALUES (?1)", [&sid])?;
     } else if provider == "antigravity" {
-        db.execute("INSERT INTO antigravity_sessions(id) VALUES (?1)", [&sid])?;
+        tx.execute("INSERT INTO antigravity_sessions(id) VALUES (?1)", [&sid])?;
     }
+    tx.commit()?;
     Ok(sid)
 }
 
@@ -655,11 +657,11 @@ mod tests {
 
     #[test]
     fn provider_sessions_persist_and_resolve_on_resume() {
-        let db = test_db();
-        let claude_id = insert_provider_session(&db, "demo", "Claude", "claude").unwrap();
-        let codex_id = insert_provider_session(&db, "demo", "Codex", "codex").unwrap();
-        let cursor_id = insert_provider_session(&db, "demo", "Cursor", "cursor").unwrap();
-        let ag_id = insert_provider_session(&db, "demo", "Antigravity", "antigravity").unwrap();
+        let mut db = test_db();
+        let claude_id = insert_provider_session(&mut db, "demo", "Claude", "claude").unwrap();
+        let codex_id = insert_provider_session(&mut db, "demo", "Codex", "codex").unwrap();
+        let cursor_id = insert_provider_session(&mut db, "demo", "Cursor", "cursor").unwrap();
+        let ag_id = insert_provider_session(&mut db, "demo", "Antigravity", "antigravity").unwrap();
 
         db.execute("UPDATE codex_sessions SET thread_id = 'cx-thread-1' WHERE id = ?1", [&codex_id]).unwrap();
         db.execute("UPDATE cursor_sessions SET cli_id = 'cur-cli-1' WHERE id = ?1", [&cursor_id]).unwrap();
@@ -678,5 +680,37 @@ mod tests {
             .unwrap();
         assert_eq!(cur_provider, "cursor");
         assert_eq!(ag_provider, "antigravity");
+    }
+
+    #[test]
+    fn insert_provider_session_rolls_back_atomically_on_failure_and_retry_creates_one() {
+        let mut db = test_db();
+        db.execute_batch(
+            "CREATE TRIGGER fail_cursor_insert
+             BEFORE INSERT ON cursor_sessions
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated cursor_sessions failure');
+             END;",
+        )
+        .unwrap();
+
+        let err = insert_provider_session(&mut db, "demo", "Cursor Debug", "cursor")
+            .expect_err("final insert trigger must abort transaction");
+        assert!(err.to_string().contains("simulated cursor_sessions failure"));
+
+        let count = |db: &rusqlite::Connection, table: &str| -> i64 {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(&db, "chat_sessions"), 0, "no orphan chat_sessions row");
+        assert_eq!(count(&db, "other_chat_providers"), 0, "no orphan other_chat_providers row");
+        assert_eq!(count(&db, "cursor_sessions"), 0, "no cursor_sessions row");
+
+        db.execute_batch("DROP TRIGGER fail_cursor_insert;").unwrap();
+        let sid = insert_provider_session(&mut db, "demo", "Cursor Debug", "cursor").unwrap();
+        assert_eq!(count(&db, "chat_sessions"), 1);
+        assert_eq!(count(&db, "other_chat_providers"), 1);
+        assert_eq!(count(&db, "cursor_sessions"), 1);
+        assert_eq!(lookup_existing_session(&db, &sid).unwrap(), Some(sid));
     }
 }
