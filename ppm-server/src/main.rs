@@ -14,6 +14,7 @@ mod chat;
 mod claude;
 mod accounts;
 mod antigravity;
+mod cursor;
 mod specs;
 mod org;
 mod assistant;
