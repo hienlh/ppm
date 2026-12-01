@@ -5,21 +5,32 @@ use axum::{body::Bytes, http::StatusCode};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
+pub mod appearance;
 pub mod approvals;
 pub mod chat_misc;
+pub mod json_error;
 pub mod projects;
 pub mod schema;
 pub mod sessions;
+pub mod settings_store;
 pub mod tags;
 pub mod turn_usage;
 
 pub fn routes() -> axum::Router<crate::Server> {
-    axum::Router::new().merge(projects::routes()).merge(tags::routes()).merge(sessions::routes()).merge(chat_misc::routes()).merge(approvals::routes()).merge(turn_usage::routes())
+    axum::Router::new()
+        .merge(projects::routes())
+        .merge(tags::routes())
+        .merge(sessions::routes())
+        .merge(chat_misc::routes())
+        .merge(approvals::routes())
+        .merge(turn_usage::routes())
+        .merge(appearance::routes())
 }
 
-/// What Hono's `c.req.json()` gives: any body parses, the content type is not looked at, a failure is a 400.
+/// What Hono's `c.req.json()` gives: any body parses, the content type is not looked at, a failure is a 400
+/// carrying Bun's own wording (`JSON Parse error: …`).
 pub(crate) fn json_body(bytes: &Bytes) -> Result<Value, Failure> {
-    serde_json::from_slice(bytes).map_err(|e| bad(e.to_string()))
+    serde_json::from_slice(bytes).map_err(|_| bad(json_error::message(&String::from_utf8_lossy(bytes))))
 }
 
 /// A query string as Hono reads it: the first value of a repeated key wins (axum's `Query<HashMap>` keeps the last).
