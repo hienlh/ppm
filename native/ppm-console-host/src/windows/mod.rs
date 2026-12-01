@@ -2,6 +2,7 @@
 //! `hub`, `sas`, `tailscale_pipe`) runs in session 0; the worker half (`worker`, `desktop`,
 //! `capture`, `input`) runs inside the console session. `session`, `pipes` and `log` serve both.
 
+pub mod admin_pipe;
 pub mod capture;
 pub mod desktop;
 pub mod dev_mode;

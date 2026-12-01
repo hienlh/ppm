@@ -189,7 +189,7 @@ pub fn run(args: &[String]) -> i32 {
         None => None,
     };
     let origin = format!("{}://localhost:{}", if tls.is_some() { "https" } else { "http" }, opts.port);
-    let files = StateFiles { credentials: opts.state.join("credentials.json"), codes: opts.state.join("enroll-codes.json"), lockouts: opts.state.join("lockout.json") };
+    let files = StateFiles { credentials: opts.state.join("credentials.json"), lockouts: opts.state.join("lockout.json") };
     let built = (|| {
         let credentials = CredentialStore::load(&files.credentials)?;
         let static_key = load_or_create_static_key(&opts.state.join("service-static.key"), |b| getrandom::getrandom(b).expect("system randomness"))?;

@@ -1,9 +1,8 @@
 //! One-time enrollment codes: 12 characters, valid 10 minutes, one path each, used once.
 //!
-//! A code comes from the installer or the admin command (both write `state\enroll-codes.json`,
-//! which only administrators can write), or from a direct-path session asking for a relay code.
-//! PPM never issues one. The codes are stored as typed (the HMAC key is derived from them), in the
-//! admin-only state folder.
+//! A code comes from the admin pipe (the installer and the `enroll-code` command, both elevated) or
+//! from a direct-path session asking for a relay code. PPM never issues one. Codes live only in the
+//! service's memory: a code read back from a file could be used again after it was redeemed.
 
 use crate::handshake::{code_client_proof, code_key, same, Hash, Path, CODE_ALPHABET, CODE_LEN};
 use serde::{Deserialize, Serialize};
@@ -66,19 +65,6 @@ impl EnrollCodes {
             key
         })
     }
-
-    /// Codes the admin command or the installer wrote since the service started.
-    pub fn merge_from_file(&mut self, file: &std::path::Path, now_ms: u64) {
-        let Ok(text) = std::fs::read_to_string(file) else { return };
-        let Ok(on_disk) = serde_json::from_str::<EnrollCodes>(&text) else { return };
-        for c in on_disk.codes {
-            let normal = crate::handshake::normalize_code(&c.code);
-            if normal.as_deref() == Some(c.code.as_str()) && c.expires_at_ms > now_ms && !self.codes.contains(&c) {
-                self.codes.push(c);
-            }
-        }
-        self.forget_expired(now_ms);
-    }
 }
 
 #[cfg(test)]
@@ -119,26 +105,5 @@ mod tests {
         }
         assert!(codes.redeem(Path::Direct, &proof("AAAAAAAAAAA1"), &TH, 1).is_none(), "the oldest was dropped");
         assert!(codes.redeem(Path::Direct, &proof("AAAAAAAAAAA5"), &TH, 1).is_some());
-    }
-
-    #[test]
-    fn codes_from_the_admin_file_are_picked_up_and_bad_ones_ignored() {
-        let dir = std::env::temp_dir().join(format!("ppm-ch-codes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("enroll-codes.json");
-        let on_disk = EnrollCodes {
-            codes: vec![
-                EnrollCode { code: "7K3M9QXR2ABP".into(), path: Path::Direct, expires_at_ms: 1_000 },
-                EnrollCode { code: "lowercase-no".into(), path: Path::Direct, expires_at_ms: 1_000 },
-                EnrollCode { code: "AAAAAAAAAAA1".into(), path: Path::Direct, expires_at_ms: 5 },
-            ],
-        };
-        std::fs::write(&file, serde_json::to_vec(&on_disk).unwrap()).unwrap();
-        let mut codes = EnrollCodes::default();
-        codes.merge_from_file(&file, 10);
-        assert_eq!(codes.codes.len(), 1);
-        assert!(codes.redeem(Path::Direct, &proof("7K3M9QXR2ABP"), &TH, 11).is_some());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

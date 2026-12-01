@@ -8,6 +8,7 @@
 use super::hub::Hub;
 use super::log;
 use super::net::{self, NetConfig};
+use super::admin_pipe;
 use super::pipes::{self, SDDL_CONTROL};
 use super::relay_pipe;
 use super::worker_link;
@@ -115,6 +116,8 @@ pub fn run(signal: &StopSignal) -> StopReason {
     } else {
         log::line("the relay through PPM is off in config.json");
     }
+    let g = gate.clone();
+    std::thread::spawn(move || admin_pipe::serve(admin_pipe::ADMIN_PIPE, admin_pipe::SDDL_ADMIN, g, Arc::new(|l: &str| log::line(l))));
     let (h, s, g) = (hub.clone(), signal.clone(), gate.clone());
     let port = cfg.port;
     std::thread::spawn(move || net::serve(NetConfig { port, gate: g }, h, s));
@@ -139,7 +142,7 @@ pub fn run(signal: &StopSignal) -> StopReason {
 
 /// Passkeys, lockouts and the static key from the state folder (SYSTEM and Administrators only).
 fn build_gatekeeper(paths: &InstallPaths, relay: bool) -> Result<Gatekeeper, String> {
-    let files = StateFiles { credentials: paths.state_file("credentials.json"), codes: paths.state_file("enroll-codes.json"), lockouts: paths.lockout_file() };
+    let files = StateFiles { credentials: paths.state_file("credentials.json"), lockouts: paths.lockout_file() };
     let credentials = CredentialStore::load(&files.credentials)?;
     let lockouts = Lockouts::load(&files.lockouts);
     let static_key = load_or_create_static_key(&paths.state_file("service-static.key"), |b| getrandom::getrandom(b).expect("system randomness"))?;

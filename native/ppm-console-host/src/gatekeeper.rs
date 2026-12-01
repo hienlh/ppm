@@ -32,7 +32,6 @@ pub type Clock = dyn Fn() -> u64 + Send + Sync;
 /// Where state is saved. `None` keeps everything in memory (tests).
 pub struct StateFiles {
     pub credentials: PathBuf,
-    pub codes: PathBuf,
     pub lockouts: PathBuf,
 }
 
@@ -148,9 +147,6 @@ impl Gatekeeper {
             log(&format!("refusing a {path:?} viewer: that path is locked ({gate:?})"));
             let _ = link.send(&plain_frame(&ServiceMsg::Bye { reason: ByeReason::LockedOut }.to_json()).expect("fits"));
             return None;
-        }
-        if let Some(f) = &self.files {
-            self.lock().codes.merge_from_file(&f.codes, clock());
         }
         let mut hs = Handshake::new(path, clock());
         let opened = loop {

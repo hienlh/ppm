@@ -5,12 +5,13 @@
 //! - `off`: ask a running spike to stop (any signed-in user may).
 //! - `check`: read-only report for an admin shell: Tailscale state, certificate, config, expiry.
 //! - `dev --state <dir> ...`: the protocol on a developer PC for end-to-end tests (no service, no SYSTEM).
+//! - `enroll-code <direct|relay>`: from an elevated shell, ask the running service for one code.
 
 #[cfg(windows)]
 fn main() {
     use ppm_console_host::config::{InstallPaths, SpikeConfig, CONTROL_PIPE};
     use ppm_console_host::expiry::{run_deadline, unix_now};
-    use ppm_console_host::windows::{dev_mode, pipes, service, tailscale_pipe, worker};
+    use ppm_console_host::windows::{admin_pipe, dev_mode, pipes, service, tailscale_pipe, worker};
 
     let args: Vec<String> = std::env::args().collect();
     let code = match args.get(1).map(String::as_str) {
@@ -22,6 +23,19 @@ fn main() {
             }
         },
         Some("worker") if args.len() == 4 => worker::run(&args[2], &args[3]),
+        // From an elevated shell: one enrollment code, printed once, never stored.
+        Some("enroll-code") if matches!(args.get(2).map(String::as_str), Some("direct" | "relay")) => {
+            match admin_pipe::request_code(admin_pipe::ADMIN_PIPE, &args[2]) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    if reply.contains("\"ok\":true") { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
         // Developer mode: as a normal user, loopback only, input printed, never injected.
         Some("dev") => dev_mode::run(&args[2..]),
         Some("off") => match pipes::send_off(CONTROL_PIPE) {
@@ -56,7 +70,7 @@ fn main() {
             0
         }
         _ => {
-            eprintln!("usage: ppm-console-host-spike <service|off|check|dev>");
+            eprintln!("usage: ppm-console-host-spike <service|off|check|dev|enroll-code>");
             2
         }
     };
