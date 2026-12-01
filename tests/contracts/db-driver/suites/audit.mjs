@@ -31,7 +31,7 @@ export default async function (ctx) {
   await step("script of several statements", "POST", base + "/query/script", { runId: "a-2", sql: "SELECT 1; UPDATE numbers SET label = 's' WHERE n = 4; SELECT 2" }, { expect: 200 });
   await step("script that fails", "POST", base + "/query/script", { runId: "a-3", sql: "SELECT 1; SELECT * FROM nope" }, { expect: 200 });
   await step("script blocked on readonly", "POST", "/api/db/connections/{ro}/query/script", { runId: "a-4", sql: "UPDATE numbers SET label = 'x'" }, { expect: 403 });
-  await step("script explain", "POST", base + "/query/script", { runId: "a-5", sql: "SELECT * FROM books", explain: true }, { expect: 200 });
+  await step("script explain", "POST", base + "/query/script", { runId: "a-5", sql: pg ? "SELECT * FROM books" : "SELECT * FROM books WHERE id = 1", explain: true }, { expect: 200 });
   await step("script write once refused", "POST", "/api/db/connections/{ro}/query/script", { runId: "a-6", sql: "UPDATE numbers SET label = 'x'", writeOnce: { password: "wrong" } });
   await step("script write once", "POST", "/api/db/connections/{ro}/query/script", { runId: "a-7", sql: "UPDATE numbers SET label = 'once' WHERE n = 6", writeOnce: { password: "%TOKEN%" } }, { expect: 200 });
   await step("query in a named database", "POST", base + "/query?database=" + (pg ? "postgres" : "mysql"), { sql: "SELECT 1 AS one" });
