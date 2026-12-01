@@ -103,3 +103,24 @@ CREATE TABLE IF NOT EXISTS assistant_watches (
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_watches_status ON assistant_watches(status);
 CREATE INDEX IF NOT EXISTS idx_assistant_watches_target ON assistant_watches(target_session_id);
+
+-- The change log behind Undo: one row per setting the Assistant changed, per install or removal, and per undo.
+CREATE TABLE IF NOT EXISTS assistant_setting_changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  session_id TEXT,
+  origin TEXT NOT NULL CHECK (origin IN ('ppm', 'telegram')),
+  approval TEXT NOT NULL CHECK (approval IN ('full', 'card', 'user')),
+  kind TEXT NOT NULL CHECK (kind IN ('setting', 'install', 'uninstall')),
+  key TEXT NOT NULL,
+  label TEXT NOT NULL,
+  before_json TEXT,
+  after_json TEXT,
+  before_text TEXT,
+  after_text TEXT,
+  note TEXT,
+  undoes INTEGER,
+  undone_at INTEGER,
+  undone_by INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_setting_changes_at ON assistant_setting_changes(at);

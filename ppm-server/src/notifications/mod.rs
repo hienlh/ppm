@@ -8,7 +8,7 @@ pub(crate) mod http;
 mod ntfy;
 mod push;
 mod routes;
-mod settings;
+pub(crate) mod settings;
 pub(crate) mod telegram;
 
 #[allow(unused_imports)]

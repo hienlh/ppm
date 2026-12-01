@@ -1,0 +1,75 @@
+# P8 Assistant settings
+
+The Assistant settings group: `PUT /api/assistant/settings`, `GET /api/assistant/settings-changes`, `POST /api/assistant/settings-changes/:id/undo`, and the settings tools' catalog and apply core that the Assistant's MCP endpoint will call. Reference: TypeScript pin `b22b8718` (`assistant-settings.service.ts`, `shared/assistant-settings.ts`, `routes/assistant-settings*.ts`, `assistant-settings-tools/`).
+
+## Routes
+
+| Route | Behaviour |
+|---|---|
+| `PUT /api/assistant/settings` | Body must be JSON (400 `Body must be JSON`). Every validation problem is listed in the reference's order and joined with `; ` into one 400. Answers the same payload as GET. |
+| `GET /api/assistant/settings` | Now reads the stored row through the same validator as PUT, so a stored row is normalised exactly as the reference does (persona, quiet hours, digest, time zone, report folders, connection ids). |
+| `GET /api/assistant/settings-changes?limit=` | `{enabled, changes[]}`, newest first. `enabled` is `settings_tools === true`. Each row carries `undo`: `null`, `{reason:"undone"}`, `{reason:"moved",current}` or `{reason:"not_undoable",detail}`. Limit is `Number(limit)` when a whole number, else 200, held to 1..500. |
+| `POST /api/assistant/settings-changes/:id/undo` | The user's own press (approval `user`, no card). 404 `Unknown change` for an id that is not a whole number from 1; 409 when the change cannot be undone as things stand; 404 when there is no such change; 200 `{change, undone}`. |
+
+### Secrets and origin binding
+
+- GET and PUT answer every MCP server's `env` and `headers` values blank. The keys stay.
+- A blank value on PUT means "keep the saved value", found by the server's `id`, so a rename keeps its secrets. A blank for a key with nothing saved is an error, never an empty secret.
+- A server whose transport changed takes nothing saved. An http server whose URL changed **origin** (scheme, host or port) does not reuse saved headers: the error says the URL now points at a different server. Typing the value again is the only way.
+- A save that names no `main_session`, `timezone`, `permission_mode`, `settings_tools`, digest, quiet hours, persona or the other switches keeps the saved value. Naming `null` un-chooses `permission_mode`, `settings_tools` and `timezone`.
+- Naming `permission_mode` broadcasts `assistant:permission-mode` on `/ws/global`; naming it or `settings_tools` settles the "PPM has new features" questions the switch already answers (`feature-intros:changed`, `change:"settings"`).
+
+## Change log
+
+Table `assistant_setting_changes` (migration 79 in the reference) is in `assistant/schema.sql`, created with the rest. 90-day retention, pruned on each write. `settings_log.rs` holds record, list, and the compare-and-set claim, release and mark that make a second Undo press do nothing; `on_change` is the listener bus Telegram posts its card from; `announce` sends `assistant:settings_changes_changed`.
+
+## Catalog and apply: interface for the Assistant MCP
+
+The MCP endpoint owns the card. It calls the `plan_*` functions, asks with the plan's `summary` and `always_ask`, and only after an Allow calls the `apply_*` functions. Nothing in `settings_tools.rs` asks and nothing writes before `apply_*`.
+
+```rust
+use crate::assistant::{settings_tools as tools, settings_route::in_process};
+
+tools::tools_on(&db) -> bool                       // settings_tools switch; OFF text when false
+tools::get(&db, &args)     -> Result<Value, String>   // settings_get   (Err = the tool's error text)
+tools::history(&db, &args) -> Result<Value, String>   // settings_history
+tools::plan_set(&db, &args) -> Result<SetPlan, String> // SetPlan::{Unchanged, Ready(Plan{planned, summary, always_ask})}
+tools::apply_set(&server, &in_process(server.clone()), &ctx, &plan, auto).await -> Result<Value, String>
+tools::plan_undo(&db, &args) -> Result<UndoPlan, String>
+tools::apply_undo(&server, &route, &ctx, &undo_plan, auto).await -> Result<Value, String>
+tools::unchanged_answer() -> Value
+```
+
+- `ToolContext { session_id, origin }`, origin `ppm` or `telegram`. `auto` is true when Full mode allowed it with no card (approval `full`), false after a card (`card`).
+- `summary` is the card: `{headline, facts[{label,value,tone?}], body?, warning?}`, built from the catalog and the values read, never from the agent's words. `always_ask` is the reason a card is shown even in Full mode, or `None` when every change is `direct`.
+- `apply_set` reads every value again after the card; one that moved answers `{outcome:"stale"}` and nothing is written. A write that fails returns `Err` naming what was already changed.
+- Answers use the reference's `SettingsToolResult` shape (`outcome`, `approval`, `changes[{changeId,key,label,before,after}]`, `note`); fields are only ever added.
+- `settings_apply::undo_setting_change(&server, &route, id, UndoOpts)` is the one undo, shared by the route, the tool and Telegram.
+- Writes go through `settings_route::in_process`, which calls the real pane routers in-process with no auth layer. **The allowlist (`SETTINGS_ROUTES`) is the boundary**: exact method and path, a body that is a JSON object of at most 1 MiB, and `config-key` limited to `log_level` and `auth.enabled`. Anything else, the password, access token, vault, MCP servers, keybindings, UI preferences included, is a 403 `route_not_allowed`. A listed route this build does not serve answers 501.
+- Tool names, definitions and the card readers belong to the MCP endpoint's owner (`settings_get`, `settings_set`, `settings_history`, `settings_undo`).
+
+### What a tool may not touch
+
+`settings_refused.rs` is the reference's refused list: the password, tokens, ports, hosts, bot tokens, ntfy server, Firebase, provider API keys and commands, MCP servers, the settings switch itself, tunnels, the vault, remembered approvals, account sign-ins. A refused key wins over any entry. A secret is answered as `{secret:true,set:bool}` plus a link to its pane, never its value.
+
+## Deviations and gaps
+
+- **Entries exist only while their pane's route is part of this build.** Not in the Rust catalog yet, each a data entry plus its route: `voice.*` (no `/api/speech/voice-settings`), `voice.learned.*` and `voice.learning.*`, `query_audit.*` (no `/api/settings/query-audit`), `accounts.strategy` (no `/api/accounts/settings`), `ai.ppm_tools.*` (the per-tool switches and the feature-intro semantics of `ppmToolOn` are not ported). `SETTINGS_ROUTES` already lists those routes, so adding the pane makes the entry reachable.
+- **Installers are out of scope** (`settings_install`, `settings_install_status`, install and uninstall rows): speech, language servers, database drivers and the relay are other groups' routes. The change log keeps `install` and `uninstall` kinds so those rows are accepted and shown.
+- `design.instructions` is limited to the route's 8 KB here, not the reference's 16,000 characters.
+- `serde_json` now has `preserve_order` (one added line in `ppm-server/Cargo.toml`, `indexmap` in `Cargo.lock`), so object keys keep insertion order like the reference; the validation errors for `providers` and `env`/`headers` list in the order the body names them, which the contract's "many errors" step checks. `Map::remove` is a swap-remove under that feature, so do not rely on order after a remove.
+- `tower` (feature `util`) is a new dependency, for the in-process `oneshot` route calls.
+- A save that fails in the database answers 400 with the error text, not 500.
+- Saving does not notify listeners (the digest timer and the open-chat restart in the reference's `onAssistantSettingsSaved`): the Rust digest, restart news and wake code read the row afresh each time.
+- `?limit=0x10` and similar JavaScript number spellings answer the default (200) rather than being parsed.
+
+## Verifying
+
+`scripts/locked-cargo.sh test assistant::` for the unit tests. The paired contract compares Rust (8343) with the pinned TypeScript server (8345) in a network namespace, from a private binary whose sha256 and source tree are checked against its build record:
+
+```
+scripts/locked-cargo.sh build <dir>
+PPM_RS_BINARY=<dir>/ppm-server tests/contracts/run-h2-assistant-settings.sh
+```
+
+The change-log rows are seeded straight into each database (the tools that write them are reached through the MCP endpoint, not HTTP); an undo then writes through the real pane routes on both sides.
