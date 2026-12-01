@@ -15,6 +15,7 @@ use crate::sealed_frame::{KIND_CONTROL, KIND_VIDEO, MAX_VIEWER_FRAME};
 use crate::service_messages::*;
 use crate::session_policy::{Decision, RELAY_CONFIRMATIONS};
 use crate::surface::SurfaceKind;
+use crate::displays::DisplayInfo;
 use crate::video_feed::Pending;
 use crate::video_pacer::VideoPacer;
 use crate::viewer_messages::{parse_viewer, Button, InputEvent, QualityTier, ViewerMsg};
@@ -31,6 +32,8 @@ pub trait Screen {
     fn quality(&self, ratio: f64, fps: u32);
     /// The codecs this screen may send (`caps.codecs`).
     fn codecs(&self) -> Vec<&'static str>;
+    /// Show the display with this id; false when there is no such display.
+    fn select_display(&self, id: &str) -> bool;
     /// `approval`: a relay input, injected only if the console still matches it at that moment.
     fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>);
     fn sas(&self) -> Result<(), String>;
@@ -46,6 +49,10 @@ pub struct ScreenView {
     pub video_seq: u64,
     /// What encodes the pictures (`stats.encoder`).
     pub encoder: String,
+    /// The console's monitors, ordered as PPM's viewer orders them; empty when not known yet.
+    pub displays: Vec<DisplayInfo>,
+    /// Index into `displays` of the one shown.
+    pub display: usize,
     pub width: u32,
     pub height: u32,
     /// Which appearance of the surface (see `input_approval`).
@@ -65,7 +72,16 @@ const REFUSED_TARGET_FOR_MS: u64 = 15_000;
 
 /// The test build streams the whole virtual screen as one picture; one entry stands for it.
 fn displays(v: &ScreenView) -> Vec<Display> {
-    vec![Display { id: "all".into(), label: "All displays".into(), primary: true, x: 0, y: 0, width: v.width, height: v.height }]
+    if v.displays.is_empty() {
+        // No monitor known yet (or a screen that has none): the whole picture as one entry.
+        return vec![Display { id: "all".into(), label: "All displays".into(), primary: true, x: 0, y: 0, width: v.width, height: v.height }];
+    }
+    v.displays.iter().map(|d| Display { id: d.id.clone(), label: d.label.clone(), primary: d.primary, x: d.x, y: d.y, width: d.width, height: d.height }).collect()
+}
+
+/// Index of the display shown, within `displays(v)`.
+fn shown(v: &ScreenView) -> usize {
+    if v.displays.is_empty() { 0 } else { v.display.min(v.displays.len() - 1) }
 }
 
 /// The viewer's input in the worker's terms. The middle button and sideways wheel are not
@@ -139,7 +155,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         capped: false,
         control: gate.control(g),
         displays: displays(&view),
-        display: 0,
+        display: shown(&view),
         caps: Caps { codecs: screen.codecs(), audio: false, clipboard: false, privacy: false, sas: true, enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
         quality,
         expires_at: gate.expires_at_ms(g),
@@ -154,6 +170,8 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     screen.streaming(true);
     let mut limiter = InputLimiter::new();
     let mut seen_surface = u64::MAX;
+    // The display list and the one shown, as last told to the viewer.
+    let mut seen_displays = (displays(&view), shown(&view));
     let mut pacer = VideoPacer::new(view.video_seq, clock());
     // The desktop the pictures come from; a change resets the viewer's decoder on a key frame.
     let mut scene: Option<(SurfaceKind, Option<String>)> = None;
@@ -205,6 +223,17 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 pacer.surface_changed();
             }
         }
+        let now_displays = (displays(&v), shown(&v));
+        if now_displays != seen_displays {
+            // Another display (or the list changed): the viewer resets its decoder on the next key frame.
+            if now_displays.1 != seen_displays.1 || now_displays.0.get(now_displays.1) != seen_displays.0.get(seen_displays.1) {
+                pacer.surface_changed();
+            }
+            seen_displays = now_displays.clone();
+            if !out.msg(&ServiceMsg::Displays { displays: now_displays.0, display: now_displays.1 }) {
+                return ByeReason::Closed;
+            }
+        }
         if v.surface.is_served() {
             let plan = pacer.plan(screen.video_since(pacer.seen()), now);
             if plan.ask_keyframe {
@@ -212,7 +241,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             }
             for s in plan.send {
                 let flags = if s.unit.key { VIDEO_FLAG_KEY } else { 0 } | if s.reset { VIDEO_FLAG_RESET } else { 0 };
-                let h = VideoHeader { codec: s.unit.codec, flags, display: 0, seq: s.seq, ts_us: now * 1000, width: s.unit.width.min(u16::MAX as u32) as u16, height: s.unit.height.min(u16::MAX as u32) as u16 };
+                let h = VideoHeader { codec: s.unit.codec, flags, display: seen_displays.1.min(u16::MAX as usize) as u16, seq: s.seq, ts_us: now * 1000, width: s.unit.width.min(u16::MAX as u32) as u16, height: s.unit.height.min(u16::MAX as u32) as u16 };
                 let f = out.g.sealer.seal(KIND_VIDEO, &[&h.encode()[..], &s.unit.data[..]].concat()).expect("video is sealed");
                 if out.link.send(&f).is_err() {
                     return ByeReason::Closed;
@@ -293,8 +322,14 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             ViewerMsg::Ping { n } => {
                 out.msg(&ServiceMsg::Pong { n: *n });
             }
-            ViewerMsg::Display { id } if id == "all" => {
-                out.msg(&ServiceMsg::Displays { displays: displays(&v), display: 0 });
+            ViewerMsg::Display { id } => {
+                // The answer is the `displays` message once the worker has switched; an id that is
+                // not in the list is refused here.
+                if v.displays.is_empty() && id == "all" {
+                    out.msg(&ServiceMsg::Displays { displays: displays(&v), display: 0 });
+                } else if !screen.select_display(id) {
+                    blocked(&mut out, BlockedReason::Unsupported);
+                }
             }
             ViewerMsg::EnrollCodeRequest {} if path == Path::Direct => {
                 let code = gate.issue_code(Path::Relay, now);
@@ -313,7 +348,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 let state = apply_quality(screen, choice);
                 out.msg(&ServiceMsg::Quality(state));
             }
-            ViewerMsg::Display { .. } | ViewerMsg::Audio { .. } | ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} | ViewerMsg::Privacy { .. } => {
+            ViewerMsg::Audio { .. } | ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} | ViewerMsg::Privacy { .. } => {
                 blocked(&mut out, BlockedReason::Unsupported)
             }
             ViewerMsg::ConfirmBegin {} => {

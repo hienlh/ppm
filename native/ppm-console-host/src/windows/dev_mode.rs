@@ -98,7 +98,7 @@ fn emit(line: &str) {
 
 fn desktop_frames() -> FrameSource {
     Box::new(|_, _| {
-        let f = capture_gdi().ok()?;
+        let f = capture_gdi(None).ok()?;
         Some((f.bgra, f.width, f.height))
     })
 }

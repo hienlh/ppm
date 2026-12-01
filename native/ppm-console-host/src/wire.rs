@@ -4,6 +4,7 @@
 //!
 //! Each message: `u32` little-endian length of what follows, one kind byte, then the payload.
 
+use crate::displays::DisplayInfo;
 use crate::input_approval::Approval;
 use crate::protocol::{CaptureMethod, InputEvent};
 use crate::surface::SurfaceKind;
@@ -42,6 +43,8 @@ pub enum WorkerReport {
     },
     /// What is encoding the pictures now (`stats.encoder`).
     Encoder { name: String },
+    /// The console's monitors (ordered as PPM's viewer orders them) and the one being captured.
+    Displays { displays: Vec<DisplayInfo>, selected: Option<String> },
 }
 
 /// Service to worker.
@@ -59,6 +62,8 @@ pub enum WorkerCommand {
     Keyframe,
     /// Send JPEG only, never opening an H.264 encoder (`codec: "jpeg"` in config.json).
     JpegOnly,
+    /// Capture the display with this id (`\\.\DISPLAY2`); an id no longer there means the primary.
+    Display(String),
     /// Bitrate ratio (times the base bitrate of the capture size) and frame rate, from `quality`.
     Quality { ratio: f64, fps: u32 },
 }

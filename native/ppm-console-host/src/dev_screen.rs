@@ -110,6 +110,8 @@ impl Screen for DevScreen {
             surface_version: st.surface_version,
             video_seq: st.feed.last(),
             encoder: st.encoder.name(),
+            displays: Vec::new(),
+            display: 0,
             width: st.size.0,
             height: st.size.1,
             instance: st.surface_version,
@@ -133,6 +135,11 @@ impl Screen for DevScreen {
 
     fn codecs(&self) -> Vec<&'static str> {
         self.codecs.clone()
+    }
+
+    /// The test pattern is one picture: there is no display to switch to.
+    fn select_display(&self, _id: &str) -> bool {
+        false
     }
 
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {

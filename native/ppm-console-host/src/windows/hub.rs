@@ -4,6 +4,7 @@
 
 use crate::protocol::{CaptureMethod, ServerMsg};
 use crate::surface::SurfaceKind;
+use crate::displays::DisplayInfo;
 use crate::video_feed::{Pending, VideoFeed, VideoUnit};
 use crate::wire::{self, WorkerCommand, KIND_COMMAND};
 use std::fs::File;
@@ -20,6 +21,9 @@ pub struct Snapshot {
     /// Number of the newest picture in the queue.
     pub video_seq: u64,
     pub encoder: String,
+    /// The console's monitors (ordered as PPM's viewer orders them) and the one captured.
+    pub displays: Vec<DisplayInfo>,
+    pub display_selected: Option<String>,
     /// Which appearance of the surface (see `input_approval`).
     pub surface_instance: u64,
     /// Bound inputs the worker refused so far, and the elevated process the last one aimed at.
@@ -38,6 +42,8 @@ struct Inner {
     quality: Option<(f64, u32)>,
     /// `codec: "jpeg"` in config.json: every worker is told before it captures anything.
     jpeg_only: bool,
+    /// The display the viewer chose, handed again to a worker that replaces the last one.
+    wanted_display: Option<String>,
     /// Which worker the hub listens to. Reports from a replaced worker carry an older number and
     /// are ignored, so its last surface or frame can never stand in for the new worker's.
     generation: u64,
@@ -58,12 +64,14 @@ impl Hub {
             capture_version: 0,
             video_seq: 0,
             encoder: "none".into(),
+            displays: Vec::new(),
+            display_selected: None,
             surface_instance: 0,
             refused: 0,
             refused_target: 0,
             refused_image: String::new(),
         };
-        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, generation: 0 };
+        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, wanted_display: None, generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
     }
 
@@ -100,6 +108,9 @@ impl Hub {
         if inner.jpeg_only {
             let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::JpegOnly);
         }
+        if let Some(id) = inner.wanted_display.clone() {
+            let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Display(id));
+        }
         if let Some((ratio, fps)) = inner.quality {
             let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Quality { ratio, fps });
         }
@@ -132,6 +143,9 @@ impl Hub {
         }
         if let WorkerCommand::Quality { ratio, fps } = cmd {
             inner.quality = Some((*ratio, *fps));
+        }
+        if let WorkerCommand::Display(id) = cmd {
+            inner.wanted_display = Some(id.clone());
         }
         if let Some(down) = inner.down.as_mut() {
             if wire::write_json(down, KIND_COMMAND, cmd).is_err() {
@@ -198,6 +212,14 @@ impl Hub {
 
     pub fn video_since(&self, seen: u64) -> Pending {
         self.lock().feed.since(seen)
+    }
+
+    pub fn set_displays(&self, generation: u64, displays: Vec<DisplayInfo>, selected: Option<String>) {
+        let mut inner = self.lock();
+        if inner.generation == generation {
+            inner.snap.displays = displays;
+            inner.snap.display_selected = selected;
+        }
     }
 
     pub fn set_encoder(&self, generation: u64, name: String) {

@@ -23,7 +23,7 @@ fn jpeg(frame: &ppm_console_host::windows::capture::Frame) -> usize {
 #[ignore]
 fn gdi_captures_the_whole_virtual_screen() {
     let (_, _, w, h) = virtual_screen();
-    let frame = capture_gdi().expect("GDI capture");
+    let frame = capture_gdi(None).expect("GDI capture");
     assert_eq!((frame.width as i32, frame.height as i32), (w, h));
     assert_eq!(frame.bgra.len(), (w * h * 4) as usize);
     let size = jpeg(&frame);
@@ -33,7 +33,7 @@ fn gdi_captures_the_whole_virtual_screen() {
 #[test]
 #[ignore]
 fn dxgi_duplicates_an_attached_output() {
-    let mut dup = Duplication::open().expect("DuplicateOutput as a normal user on Default");
+    let mut dup = Duplication::open(None).expect("DuplicateOutput as a normal user on Default");
     // The first acquire usually returns at once with the current picture.
     let mut frame = None;
     for _ in 0..20 {

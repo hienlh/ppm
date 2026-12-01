@@ -22,6 +22,8 @@ impl Screen for Hub {
             surface_version: snap.surface_version,
             video_seq: snap.video_seq,
             encoder: snap.encoder,
+            display: snap.display_selected.as_deref().and_then(|id| snap.displays.iter().position(|d| d.id == id)).unwrap_or(0),
+            displays: snap.displays,
             width,
             height,
             instance: snap.surface_instance,
@@ -51,6 +53,14 @@ impl Screen for Hub {
         } else {
             vec!["h264", "jpeg"]
         }
+    }
+
+    fn select_display(&self, id: &str) -> bool {
+        if !self.snapshot().displays.iter().any(|d| d.id == id) {
+            return false;
+        }
+        self.send(&WorkerCommand::Display(id.to_string()));
+        true
     }
 
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {

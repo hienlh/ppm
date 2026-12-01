@@ -94,6 +94,10 @@ fn read_reports(mut up: File, hub: Hub, generation: u64) {
                 }
                 Ok(WorkerReport::Log { line }) => log::line(&format!("worker: {line}")),
                 Ok(WorkerReport::Refused { target, image }) => hub.note_refused(generation, target, image),
+                Ok(WorkerReport::Displays { displays, selected }) => {
+                    log::line(&format!("displays: {} (capturing {})", displays.iter().map(|d| format!("{} {}x{}", d.id, d.width, d.height)).collect::<Vec<_>>().join(", "), selected.as_deref().unwrap_or("the whole screen")));
+                    hub.set_displays(generation, displays, selected);
+                }
                 Ok(WorkerReport::Encoder { name }) => {
                     log::line(&format!("encoder: {name}"));
                     hub.set_encoder(generation, name);

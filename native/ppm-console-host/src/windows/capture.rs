@@ -1,14 +1,17 @@
-//! Screen capture on the thread's current desktop, two ways, so the spike can say which one sees
-//! the secure desktop on HIEN-PC:
-//! - GDI: `BitBlt` of the whole virtual screen from the desktop's DC. Works on any desktop the
+//! Screen capture on the thread's current desktop, of one display (or the whole virtual screen when
+//! no display is known), two ways:
+//! - GDI: `BitBlt` of the display's rectangle from the desktop's DC. Works on any desktop the
 //!   thread is attached to; slower.
-//! - DXGI Desktop Duplication of the first output attached to the desktop. Only SYSTEM gets it on
-//!   the secure desktop; every desktop switch invalidates it, so it is rebuilt after each switch.
+//! - DXGI Desktop Duplication of the output whose device name is the display's. Only SYSTEM gets it
+//!   on the secure desktop; every desktop switch invalidates it, so it is rebuilt after each switch.
 //!
 //! Read-only: nothing here changes a display, a mode or a setting.
 
 use windows::core::Interface;
-use windows::Win32::Foundation::HMODULE;
+use crate::displays::{decode_monitor_info, order, DisplayInfo};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -72,10 +75,41 @@ pub fn virtual_screen() -> (i32, i32, i32, i32) {
     unsafe { (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79)) }
 }
 
-pub fn capture_gdi() -> Result<Frame, String> {
-    let (left, top, w, h) = virtual_screen();
+/// The console's monitors, decoded and ordered by `displays` (the same ids and order as PPM's viewer).
+pub fn list_displays() -> Vec<DisplayInfo> {
+    unsafe extern "system" fn collect(monitor: HMONITOR, _dc: HDC, _rect: *mut RECT, data: LPARAM) -> BOOL {
+        let monitors = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+        monitors.push(monitor);
+        BOOL(1)
+    }
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        if !EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut monitors as *mut Vec<HMONITOR> as isize)).as_bool() {
+            return Vec::new();
+        }
+    }
+    let mut found = Vec::new();
+    for m in monitors {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(m, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool() {
+            let bytes = unsafe { std::slice::from_raw_parts(&info as *const MONITORINFOEXW as *const u8, std::mem::size_of::<MONITORINFOEXW>()) };
+            if let Some(d) = decode_monitor_info(bytes) {
+                found.push(d);
+            }
+        }
+    }
+    order(found)
+}
+
+/// One display's rectangle (left, top, width, height), or the whole virtual screen.
+pub fn capture_gdi(rect: Option<(i32, i32, u32, u32)>) -> Result<Frame, String> {
+    let (left, top, w, h) = match rect {
+        Some((x, y, w, h)) => (x, y, w as i32, h as i32),
+        None => virtual_screen(),
+    };
     if w <= 0 || h <= 0 || w > 16_384 || h > 16_384 {
-        return Err(format!("virtual screen is {w}x{h}"));
+        return Err(format!("capture area is {w}x{h}"));
     }
     unsafe {
         let screen = GetDC(0);
@@ -122,9 +156,10 @@ pub struct Duplication {
 }
 
 impl Duplication {
-    /// Duplicate the first output attached to the desktop. Must run on the thread attached to the
+    /// Duplicate the output whose device name is `device` (`\\.\DISPLAY1`), or the first output
+    /// attached to the desktop when `device` is `None`. Must run on the thread attached to the
     /// input desktop.
-    pub fn open() -> Result<Self, String> {
+    pub fn open(device: Option<&str>) -> Result<Self, String> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
             let mut i = 0;
@@ -137,10 +172,18 @@ impl Duplication {
                     if !desc.AttachedToDesktop.as_bool() {
                         continue;
                     }
+                    let name_len = desc.DeviceName.iter().position(|&u| u == 0).unwrap_or(desc.DeviceName.len());
+                    let name = String::from_utf16_lossy(&desc.DeviceName[..name_len]);
+                    if device.is_some_and(|d| !d.eq_ignore_ascii_case(&name)) {
+                        continue;
+                    }
                     return Self::on(&adapter, output.cast().map_err(|e| format!("IDXGIOutput1: {e}"))?, desc.DesktopCoordinates.left, desc.DesktopCoordinates.top);
                 }
             }
-            Err("no output attached to the desktop".into())
+            Err(match device {
+                Some(d) => format!("no output named {d} attached to the desktop"),
+                None => "no output attached to the desktop".into(),
+            })
         }
     }
 

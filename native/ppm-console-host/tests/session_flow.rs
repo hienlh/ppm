@@ -17,6 +17,7 @@ use ppm_console_host::sealed_frame::{parse_plain_frame, KIND_CONTROL, KIND_VIDEO
 use ppm_console_host::service_messages::ByeReason;
 use ppm_console_host::session_loop::{self, Screen, ScreenView};
 use ppm_console_host::surface::SurfaceKind;
+use ppm_console_host::displays::DisplayInfo;
 use ppm_console_host::media_header::VideoCodec;
 use ppm_console_host::video_feed::{Pending, VideoFeed, VideoUnit};
 use serde_json::{json, Value};
@@ -41,12 +42,14 @@ struct FakeScreen {
     feed: Mutex<VideoFeed>,
     keyframes: Mutex<u32>,
     quality: Mutex<Vec<(f64, u32)>>,
+    displays: Mutex<Vec<DisplayInfo>>,
+    display: Mutex<usize>,
 }
 
 impl Screen for FakeScreen {
     fn view(&self) -> ScreenView {
         let surface = *self.surface.lock().unwrap();
-        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, video_seq: self.feed.lock().unwrap().last(), encoder: "fake".into(), width: 1920, height: 1080, instance: *self.instance.lock().unwrap(), refused: *self.refused.lock().unwrap(), refused_target: *self.refused_target.lock().unwrap(), refused_image: "taskmgr.exe".into() }
+        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, video_seq: self.feed.lock().unwrap().last(), encoder: "fake".into(), displays: self.displays.lock().unwrap().clone(), display: *self.display.lock().unwrap(), width: 1920, height: 1080, instance: *self.instance.lock().unwrap(), refused: *self.refused.lock().unwrap(), refused_target: *self.refused_target.lock().unwrap(), refused_image: "taskmgr.exe".into() }
     }
     fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>) {
         if !matches!(ev, protocol::InputEvent::ReleaseAll) {
@@ -77,6 +80,18 @@ impl Screen for FakeScreen {
     fn codecs(&self) -> Vec<&'static str> {
         vec!["h264", "jpeg"]
     }
+    /// Like the worker: switches at once and starts the new display on a key frame.
+    fn select_display(&self, id: &str) -> bool {
+        let list = self.displays.lock().unwrap().clone();
+        match list.iter().position(|d| d.id == id) {
+            Some(i) => {
+                *self.display.lock().unwrap() = i;
+                self.push(true);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 impl FakeScreen {
@@ -100,7 +115,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
 
     fn now(&self) -> u64 {

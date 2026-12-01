@@ -4,7 +4,8 @@
 //!
 //! When the service's pipe closes, the worker exits.
 
-use super::capture::{capture_gdi, virtual_screen, Duplication, Frame};
+use super::capture::{capture_gdi, list_displays, virtual_screen, Duplication, Frame};
+use crate::displays::{pick, DisplayInfo};
 use super::desktop::DesktopFollower;
 use super::input;
 use super::pipes::{open_client, Direction};
@@ -27,6 +28,8 @@ extern "system" {
 }
 
 const OBSERVE_EVERY: Duration = Duration::from_millis(250);
+/// Monitors are looked at again this often (plugging one in or out, a resolution change).
+const DISPLAYS_EVERY: Duration = Duration::from_secs(2);
 
 struct State {
     up: File,
@@ -46,12 +49,17 @@ struct State {
     last_capture_report: Option<WorkerReport>,
     encoder: PictureEncoder,
     reported_encoder: String,
+    displays: Vec<DisplayInfo>,
+    /// The display the viewer chose; `None` (or one no longer there) means the primary.
+    wanted_display: Option<String>,
+    next_displays: Instant,
     next_frame: Instant,
     dropped_input: u64,
     /// What this worker has pressed and not yet released, so it can let go of exactly that.
     pressed_keys: Vec<String>,
     pressed_buttons: (bool, bool),
     reported_once: bool,
+    reported_displays: bool,
 }
 
 pub fn run(up_name: &str, down_name: &str) -> i32 {
@@ -106,11 +114,15 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
             PictureEncoder::new(Some(super::h264_mft::opener()), ratio, fps)
         },
         reported_encoder: String::new(),
+        displays: Vec::new(),
+        wanted_display: None,
+        next_displays: Instant::now(),
         next_frame: Instant::now(),
         dropped_input: 0,
         pressed_keys: Vec::new(),
         pressed_buttons: (false, false),
         reported_once: false,
+        reported_displays: false,
     };
     st.log(&format!("worker started in session {session}"));
     let mut next_observe = Instant::now();
@@ -169,6 +181,11 @@ impl State {
                 self.encoder.request_keyframe();
             }
             WorkerCommand::Keyframe => self.encoder.request_keyframe(),
+            WorkerCommand::Display(id) => {
+                self.wanted_display = Some(id);
+                self.on_display_change();
+                self.report_displays();
+            }
             WorkerCommand::JpegOnly => self.encoder.jpeg_only(),
             WorkerCommand::Quality { ratio, fps } => self.encoder.set_quality(ratio, fps),
             WorkerCommand::Input(ev) => self.inject(ev),
@@ -326,6 +343,43 @@ impl State {
             self.on_desktop_switch();
         }
         self.classify_now();
+        if Instant::now() >= self.next_displays {
+            self.next_displays = Instant::now() + DISPLAYS_EVERY;
+            self.refresh_displays();
+        }
+    }
+
+    /// The display being captured: (id, rectangle), or `None` when no monitor is known (the whole
+    /// virtual screen is captured then).
+    fn selected(&self) -> Option<(String, (i32, i32, u32, u32))> {
+        pick(&self.displays, self.wanted_display.as_deref()).map(|(_, d)| (d.id.clone(), (d.x, d.y, d.width, d.height)))
+    }
+
+    /// A different display (or the same one moved or resized): start the capture over, on a key frame.
+    fn on_display_change(&mut self) {
+        self.dup = None;
+        self.last_frame.clear();
+        self.encoder.request_keyframe();
+    }
+
+    fn report_displays(&mut self) {
+        let selected = self.selected().map(|(id, _)| id);
+        let report = WorkerReport::Displays { displays: self.displays.clone(), selected };
+        self.send_report(&report);
+    }
+
+    fn refresh_displays(&mut self) {
+        let list = list_displays();
+        if list == self.displays && self.reported_displays {
+            return;
+        }
+        let before = self.selected();
+        self.displays = list;
+        if self.selected() != before {
+            self.on_display_change();
+        }
+        self.reported_displays = true;
+        self.report_displays();
     }
 
     /// Classify what the attached desktop shows and report it when it changed (and once at start,
@@ -398,11 +452,12 @@ impl State {
     }
 
     fn grab(&mut self) -> Result<Option<Frame>, String> {
+        let selected = self.selected();
         match self.method {
-            CaptureMethod::Gdi => capture_gdi().map(Some),
+            CaptureMethod::Gdi => capture_gdi(selected.map(|(_, rect)| rect)).map(Some),
             CaptureMethod::Dxgi => {
                 if self.dup.is_none() {
-                    self.dup = Some(Duplication::open()?);
+                    self.dup = Some(Duplication::open(selected.as_ref().map(|(id, _)| id.as_str()))?);
                 }
                 let result = self.dup.as_mut().map(|d| d.next(50)).unwrap_or(Ok(None));
                 if result.is_err() {
