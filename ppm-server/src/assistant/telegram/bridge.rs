@@ -1,27 +1,272 @@
-//! The Assistant's Telegram bridge handle. The reading loop, inbound routing and relay arrive in the next
-//! commits; this holds what Settings already needs from it: whether it runs, a restart request, and forgetting
-//! a chat that was disconnected.
-use super::{binding, connect};
-use crate::{api, Server};
+//! The Assistant's Telegram bridge (`assistant-telegram.service.ts`): a Telegram chat is a second window onto one
+//! Assistant session. Messages from the phone go into the session through the chat engine's `ChatControl` port; its
+//! answers, cards and what is typed in PPM come back out through the lifecycle port.
+//!
+//! One reader per bot (Telegram answers a second `getUpdates` with 409), so the bridge tells the connect-link poller
+//! it is reading this bot, and passes `/start <token>` to the connect code before any access check.
+//! Nothing runs on its own: `sync` starts the bridge when the Telegram side is switched on and a bot is set.
+use super::{
+    backend::{Backend, ServerBackend},
+    binding, bots,
+    buttons::Codes,
+    client::Client,
+    commands::bot_commands,
+    connect,
+    inbound::{Deps, Inbound},
+    poller::Poller,
+    send_queue::{Options as QueueOptions, Outcome, SendQueue, Task},
+    settings, state,
+};
+use crate::{api, notifications::telegram as telegram_api, Server};
+use serde_json::Value;
+use std::{
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 
-pub fn running() -> bool {
-    super::HEALTH.lock().unwrap().running
+pub const POLL_TIMEOUT_S: u64 = 25;
+pub const RESTARTED_TEXT: &str = "⚠️ PPM restarted — this answer was cut off.";
+
+/// Everything one running bridge holds; gone when it stops.
+struct Running {
+    token: String,
+    poller: Arc<Poller>,
+    queue: SendQueue,
+    inbound: Arc<Inbound>,
+    state: state::Store,
+    codes: Arc<Codes<super::inbound::Action>>,
+    client: Arc<Client>,
+    loop_handle: tokio::task::JoinHandle<()>,
+    server: Option<Server>,
 }
 
-/// Start or stop the bridge to match the switch and the bot (`syncAssistantTelegram`). `restart` reads the
-/// bot again with the token it now holds.
+static RUN: LazyLock<Mutex<Option<Running>>> = LazyLock::new(Default::default);
+
+pub fn running() -> bool {
+    RUN.lock().unwrap().is_some()
+}
+
+fn publish_health(running: bool, error: Option<String>) {
+    super::set_health(running, error);
+}
+
+/// Answers PPM was writing and cards it was showing when it stopped: nothing will finish them.
+fn recover_interrupted(queue: &SendQueue, store: &state::Store) {
+    for (chat, msgs) in store.take_all() {
+        for id in msgs.render {
+            let chat_id = chat.clone();
+            queue.enqueue(
+                &chat,
+                Task {
+                    key: None,
+                    final_: true,
+                    label: "restart note".into(),
+                    run: Arc::new(move |c: Arc<Client>| {
+                        let chat = chat_id.clone();
+                        Box::pin(async move {
+                            match c.edit_message_text(&chat, id, RESTARTED_TEXT, None, true).await {
+                                Ok(Some(())) => Outcome::Done,
+                                Ok(None) => Outcome::Retry { after: Duration::from_secs(1), why: "edit spacing".into() },
+                                Err(f) => super::send_queue::outcome_of(&Err(f), 1),
+                            }
+                        })
+                    }),
+                    on_dropped: None,
+                },
+            );
+        }
+        for id in msgs.cards {
+            let chat_id = chat.clone();
+            queue.enqueue(
+                &chat,
+                Task {
+                    key: None,
+                    final_: true,
+                    label: "expired card".into(),
+                    run: Arc::new(move |c: Arc<Client>| {
+                        let chat = chat_id.clone();
+                        Box::pin(async move {
+                            match c.edit_message_reply_markup(&chat, id, None).await {
+                                Ok(_) => Outcome::Done,
+                                Err(f) => super::send_queue::outcome_of(&Err(f), 1),
+                            }
+                        })
+                    }),
+                    on_dropped: None,
+                },
+            );
+        }
+    }
+}
+
+/// Start with these parts; tests pass their own backend and client.
+pub struct Parts {
+    pub token: String,
+    pub client: Arc<Client>,
+    pub backend: Arc<dyn Backend>,
+    pub store: state::Store,
+    pub poll_timeout_s: u64,
+    pub scale: fn(Duration) -> Duration,
+}
+
+fn start_with(parts: Parts, s: Option<&Server>) {
+    let Parts { token, client, backend, store, poll_timeout_s, scale } = parts;
+    let can_send = {
+        let backend = backend.clone();
+        Arc::new(move |chat: &str| backend.can_send(chat))
+    };
+    let queue = SendQueue::new(client.clone(), QueueOptions { can_send, scale });
+    let codes = Arc::new(Codes::system_clock());
+    // The poller needs the inbound router to dispatch to, and the router needs the poller to confirm to.
+    let poller_slot: Arc<Mutex<Option<Arc<Poller>>>> = Arc::default();
+    let delivered = {
+        let slot = poller_slot.clone();
+        Arc::new(move |id: i64| {
+            if let Some(p) = slot.lock().unwrap().as_ref() {
+                p.delivered(id)
+            }
+        })
+    };
+    let inbound = Inbound::new(Deps {
+        client: client.clone(),
+        token: token.clone(),
+        queue: queue.clone(),
+        backend: backend.clone(),
+        codes: codes.clone(),
+        delivered,
+        now_ms: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
+        scale,
+    });
+    let dispatch = {
+        let inbound = inbound.clone();
+        Arc::new(move |update: Value| inbound.dispatch(update))
+    };
+    let poller = Poller::new(client.clone(), store.clone(), dispatch, scale);
+    *poller_slot.lock().unwrap() = Some(poller.clone());
+
+    recover_interrupted(&queue, &store);
+    if let Some(s) = s {
+        connect::bridge_reading(s, Some(&token));
+    }
+    {
+        let (client, backend) = (client.clone(), backend.clone());
+        tokio::spawn(async move {
+            let _ = client.set_my_commands(&bot_commands(backend.org_enabled())).await;
+        });
+    }
+    eprintln!("[telegram] Reading Telegram bot {}", client.bot_id());
+    let handle = poller.start(poll_timeout_s);
+    // Settings shows why the bot cannot be read; follow the poller's own account of it.
+    let health = {
+        let poller = poller.clone();
+        tokio::spawn(async move {
+            loop {
+                publish_health(true, poller.last_error());
+                if poller.token_refused() {
+                    publish_health(false, poller.last_error());
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+    };
+    publish_health(true, None);
+    let loop_handle = tokio::spawn(async move {
+        let _ = handle.await;
+        health.abort();
+    });
+    *RUN.lock().unwrap() = Some(Running { token, poller, queue, inbound, state: store, codes, client, loop_handle, server: s.cloned() });
+}
+
+pub async fn stop() {
+    let Some(run) = RUN.lock().unwrap().take() else { return };
+    run.inbound.stop();
+    run.poller.stop();
+    run.queue.stop();
+    let _ = run.loop_handle.await;
+    if let Some(s) = &run.server {
+        connect::bridge_reading(s, None);
+    }
+    publish_health(false, None);
+    let _ = (run.token, run.state, run.codes, run.client);
+    eprintln!("[telegram] Stopped reading Telegram");
+}
+
+/// Start or stop the bridge to match the switch and the bot (`syncAssistantTelegram`). `restart` reads the bot again
+/// with the token it now holds.
 pub async fn sync(s: &Server, restart: bool) {
-    let _ = (s, restart);
-    connect::bridge_reading(s, None);
+    let (enabled, token) = match api::db(s.clone(), |db| Ok((settings::config(db)["enabled"] == true, bots::token(db)))).await {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let valid = telegram_api::token_valid(&token);
+    let same_token = RUN.lock().unwrap().as_ref().map(|r| r.token == token);
+    match (enabled && valid, same_token) {
+        (true, Some(true)) if !restart => {}
+        (true, _) => {
+            stop().await;
+            let client = Arc::new(Client::curl(&token));
+            let backend: Arc<dyn Backend> = Arc::new(ServerBackend(s.clone()));
+            let bot_id = client.bot_id().to_owned();
+            let initial = {
+                let b = bot_id.clone();
+                api::db(s.clone(), move |db| Ok(state::read(crate::notifications::read(db, state::ROW).map(|v| v.to_string()).as_deref(), Some(&b))))
+                    .await
+                    .unwrap_or_default()
+            };
+            let store = state::Store::new(initial, saver(s.clone()));
+            start_with(Parts { token, client, backend, store, poll_timeout_s: POLL_TIMEOUT_S, scale: |d| d }, Some(s));
+        }
+        (false, Some(_)) => stop().await,
+        (false, None) => {
+            // Not running, not to be: the connect link may still need to read the bot itself.
+            connect::bridge_reading(s, None);
+        }
+    }
+}
+
+/// Writes every state change, in order, through one task (a change is a handful of bytes).
+fn saver(s: Server) -> Arc<dyn Fn(Value) + Send + Sync> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        while let Some(mut latest) = rx.recv().await {
+            while let Ok(newer) = rx.try_recv() {
+                latest = newer;
+            }
+            let _ = api::db(s.clone(), move |db| Ok(crate::notifications::write(db, state::ROW, &latest)?)).await;
+        }
+    });
+    Arc::new(move |v| {
+        let _ = tx.send(v);
+    })
 }
 
 pub fn refresh_card_desk(_s: &Server) {}
 
-/// The chat was disconnected: unbound, and nothing more is sent to it.
+/// The chat was disconnected: unbound, and nothing more is sent to it — not even what was queued.
 pub async fn forget_chat(s: &Server, chat_id: &str) {
     let id = chat_id.to_owned();
     let removed = api::db(s.clone(), move |db| Ok(binding::unbind_chat(db, &id)?)).await.unwrap_or(false);
     if removed {
         binding::announce(s, chat_id, None, None);
+    }
+    let run = RUN.lock().unwrap();
+    if let Some(r) = run.as_ref() {
+        r.queue.forget(chat_id, "chat disconnected");
+        r.codes.drop_chat(chat_id);
+        r.inbound.forget_chat(chat_id);
+        r.state.forget_chat(chat_id);
+    }
+}
+
+#[cfg(test)]
+pub async fn test_inbound_settle() {
+    let inbound = RUN.lock().unwrap().as_ref().map(|r| r.inbound.clone());
+    if let Some(i) = inbound {
+        i.settle().await;
+    }
+    let queue = RUN.lock().unwrap().as_ref().map(|r| r.queue.clone());
+    if let Some(q) = queue {
+        q.when_idle().await;
     }
 }

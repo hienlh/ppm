@@ -2,13 +2,18 @@
 //! which chats are connected, which conversation each talks to, and "use this conversation on
 //! Telegram". Only connected private chats are listed or accepted.
 pub mod access;
+pub mod backend;
 pub mod binding;
 pub mod bots;
 pub mod bridge;
+pub mod buttons;
 pub mod client;
+pub mod commands;
 pub mod connect;
+pub mod inbound;
 pub mod poller;
 pub mod ports;
+pub mod redact;
 pub mod send_queue;
 pub mod settings;
 pub mod state;

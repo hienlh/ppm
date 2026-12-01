@@ -42,6 +42,58 @@ pub fn can_send_to(db: &Connection, chat_id: &str) -> rusqlite::Result<bool> {
     Ok(rows(db)?.iter().any(|c| c.chat_id == chat_id && reachable(c)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A group or supergroup: refused whoever writes.
+    NotPrivate,
+    /// Never connected, or revoked.
+    NotConnected,
+    /// Connected before PPM recorded who connected it: has to be connected again.
+    Reconnect,
+    /// Someone other than the person who connected the chat.
+    WrongUser,
+}
+
+impl Refusal {
+    /// What a refused chat is told, once. Plain text that names nothing about this PPM.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NotPrivate => "PPM Assistant only answers in a private chat with the person who connected it.",
+            Self::NotConnected => "This chat is not connected to PPM Assistant. In PPM, open <b>Settings → PPM Assistant → Telegram</b> and tap <b>Connect Telegram</b>.",
+            Self::Reconnect => "This chat was connected by an older PPM. Please reconnect it from <b>Settings → PPM Assistant → Telegram</b>.",
+            Self::WrongUser => "Only the person who connected this chat can use PPM Assistant here.",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::NotPrivate => "not-private",
+            Self::NotConnected => "not-connected",
+            Self::Reconnect => "reconnect",
+            Self::WrongUser => "wrong-user",
+        }
+    }
+}
+
+/// Whether what arrived from `from` in `chat` may reach the Assistant: the chat is private, connected and not
+/// revoked, and the person writing is the one who connected it.
+pub fn check_access(db: &Connection, chat: &serde_json::Value, from: &serde_json::Value) -> rusqlite::Result<Result<(), Refusal>> {
+    if !chat.is_object() {
+        return Ok(Err(Refusal::NotConnected));
+    }
+    if chat["type"] != "private" {
+        return Ok(Err(Refusal::NotPrivate));
+    }
+    let id = chat["id"].to_string();
+    let Some(connected) = rows(db)?.into_iter().find(|c| c.chat_id == id) else { return Ok(Err(Refusal::NotConnected)) };
+    if connected.user_id.is_empty() {
+        return Ok(Err(Refusal::Reconnect));
+    }
+    Ok(match from["id"].as_i64() {
+        Some(n) if n.to_string() == connected.user_id => Ok(()),
+        _ => Err(Refusal::WrongUser),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +133,21 @@ mod tests {
         pair(&db, "2", Some("2"), "approved", Some(""), 2);
         let chats = reachable_chats(&db).unwrap();
         assert_eq!((chats[0].name.as_str(), chats[1].name.as_str()), ("Chat 2", "Old"));
+    }
+
+    #[test]
+    fn access_needs_a_private_connected_chat_written_by_its_owner() {
+        let db = db();
+        pair(&db, "5", Some("5"), "approved", None, 1);
+        pair(&db, "6", None, "approved", None, 2);
+        let chat = |id: i64, kind: &str| serde_json::json!({"id":id,"type":kind});
+        let from = |id: i64| serde_json::json!({"id":id});
+        let check = |c, f| check_access(&db, &c, &f).unwrap();
+        assert_eq!(check(chat(5, "private"), from(5)), Ok(()));
+        assert_eq!(check(chat(5, "private"), from(9)), Err(Refusal::WrongUser));
+        assert_eq!(check(chat(5, "group"), from(5)), Err(Refusal::NotPrivate));
+        assert_eq!(check(chat(7, "private"), from(7)), Err(Refusal::NotConnected));
+        assert_eq!(check(chat(6, "private"), from(6)), Err(Refusal::Reconnect));
+        assert_eq!(check(serde_json::Value::Null, from(5)), Err(Refusal::NotConnected));
     }
 }
