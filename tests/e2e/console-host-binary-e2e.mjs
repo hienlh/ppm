@@ -140,7 +140,10 @@ try {
   await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
   await canvas().click();
   const prompt = await until(() => page.locator('[data-testid="console-host-action-confirm"]').count(), 8000);
-  check("relay: needs-confirm on the administrator prompt opens the fingerprint prompt", !!prompt && inputs("uac") === 0);
+  // The binary prints the release too (releases always pass) without saying press or release, so
+  // what is compared is the count before and after the approval.
+  check("relay: needs-confirm on the administrator prompt opens the fingerprint prompt", !!prompt);
+  const uacBeforeApproval = inputs("uac");
   if (prompt) {
     check("relay: the prompt names the action", (await page.locator('[data-testid="console-host-action-label"]').innerText()) === "Click the administrator prompt (UAC)");
     await shot("relay-uac-confirm");
@@ -148,7 +151,7 @@ try {
     check("relay: the fingerprint is accepted by the console host", !!(await until(async () => (await page.locator('[data-testid="console-host-action-confirm"]').count()) === 0, 15_000)));
   }
   await canvas().click();
-  check("relay: after confirming, the administrator prompt is clicked", !!(await until(() => inputs("uac") > 0)));
+  check("relay: after confirming, the administrator prompt is clicked", !!(await until(() => inputs("uac") >= uacBeforeApproval + 2)), `${inputs("uac") - uacBeforeApproval} button events after approval`);
   await shot("relay-uac-approved");
 } catch (e) {
   failures++;
