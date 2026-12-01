@@ -16,6 +16,7 @@ pub mod config;
 pub mod control_api;
 pub mod credential_store;
 pub mod dev_screen;
+pub mod displays;
 pub mod enroll_codes;
 pub mod expiry;
 pub mod frame_link;

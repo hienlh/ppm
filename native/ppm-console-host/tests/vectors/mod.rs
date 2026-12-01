@@ -2,6 +2,7 @@
 //! own code, so the committed files pin today's behaviour and the TypeScript viewer checks itself
 //! against exactly the same bytes.
 
+pub mod displays;
 pub mod handshake_frames;
 pub mod messages;
 pub mod passkeys;
