@@ -14,9 +14,14 @@ pub(crate) enum OValue {
     Object(OMap),
 }
 
-/// An object's entries in the order they were written; a repeated key keeps its first place and its last value, as JSON.parse does.
+/// Object.entries order: array indices first, followed by the remaining names in insertion order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct OMap(pub Vec<(String, OValue)>);
+
+/// Non-index keys share the maximum rank and retain their insertion order.
+pub(super) fn property_rank(key: &str) -> u32 {
+    key.parse::<u32>().ok().filter(|n| n.to_string() == key).unwrap_or(u32::MAX)
+}
 
 impl OMap {
     pub(crate) fn get(&self, key: &str) -> Option<&OValue> {
@@ -29,7 +34,13 @@ impl OMap {
     pub(crate) fn set(&mut self, key: &str, value: OValue) {
         match self.0.iter_mut().find(|(k, _)| k == key) {
             Some(slot) => slot.1 = value,
-            None => self.0.push((key.to_string(), value)),
+            None => {
+                let rank = property_rank(key);
+                let position = if rank == u32::MAX { self.0.len() } else {
+                    self.0.partition_point(|(k, _)| property_rank(k) < rank)
+                };
+                self.0.insert(position, (key.to_string(), value));
+            }
         }
     }
     pub(crate) fn len(&self) -> usize {
@@ -117,7 +128,11 @@ impl From<&Value> for OValue {
             Value::Number(n) => OValue::Number(n.clone()),
             Value::String(s) => OValue::String(s.clone()),
             Value::Array(a) => OValue::Array(a.iter().map(OValue::from).collect()),
-            Value::Object(m) => OValue::Object(OMap(m.iter().map(|(k, v)| (k.clone(), OValue::from(v))).collect())),
+            Value::Object(m) => {
+                let mut entries: Vec<_> = m.iter().map(|(k,v)| (k.clone(), OValue::from(v))).collect();
+                entries.sort_by_key(|(k,_)| property_rank(k));
+                OValue::Object(OMap(entries))
+            }
         }
     }
 }
@@ -177,6 +192,13 @@ impl<'de> Deserialize<'de> for OValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn array_indices_precede_other_column_names() {
+        let raw = r#"{"b":0,"4294967295":1,"10":2,"01":3,"2":4,"4294967294":5,"+1":6,"0":7,"2":8}"#;
+        let value: OValue = serde_json::from_str(raw).unwrap();
+        assert_eq!(value.stringify(), r#"{"0":7,"2":8,"10":2,"4294967294":5,"b":0,"4294967295":1,"01":3,"+1":6}"#);
+    }
 
     #[test]
     fn keys_keep_their_order_and_stringify_like_javascript() {

@@ -12,12 +12,7 @@ impl Serialize for Object {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut map = s.serialize_map(Some(self.0.len()))?;
         let mut properties: Vec<_> = self.0.iter().collect();
-        properties.sort_by_key(|(key, _)| {
-            key.parse::<u32>()
-                .ok()
-                .filter(|n| n.to_string() == *key)
-                .unwrap_or(u32::MAX)
-        });
+        properties.sort_by_key(|(key, _)| super::ovalue::property_rank(key));
         for (key, value) in properties {
             if let Value::Object(bytes) = value {
                 let ordered = Object(
