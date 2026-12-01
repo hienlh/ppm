@@ -208,9 +208,12 @@ pub fn create(db: &Connection, body: &Map<String, Value>) -> Result<i64, Error> 
     }
     // Checked last: a body with bad fields is answered with all of them before the chat is looked at.
     let target = assert_can_add(db, &input.target)?;
-    if body.get("task_id").or_else(|| body.get("task")).is_some_and(|t| !t.is_null()) {
-        return Err(edit_error("Task reminders are unavailable in this build"));
-    }
+    // The task it reminds about, which then owns it: an open task of the chat's own project only.
+    let task_ref = body.get("task_id").filter(|t| !t.is_null()).or_else(|| body.get("task")).filter(|t| !t.is_null());
+    let task_id = match task_ref {
+        None => None,
+        Some(reference) => Some(super::task_reminder::resolve_linkable(db, reference, &target.project_path)?.map_err(edit_error)?),
+    };
     let creator = match body.get("created_by_session_id").filter(|v| !v.is_null()) {
         None => None,
         Some(Value::String(v)) if chat_id(v) => Some(v.as_str()),
@@ -218,8 +221,8 @@ pub fn create(db: &Connection, body: &Map<String, Value>) -> Result<i64, Error> 
     };
     let next = next_fire(&input.cron, input.timezone.as_deref(), chrono::Utc::now());
     db.execute(
-        "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,timeout_ms,enabled,next_fire_at,kind,timezone,recurring,target_session_id,created_by_session_id) VALUES(?,?,?,?,?,?,?,?,'session',?,?,?,?)",
-        rusqlite::params![input.name, input.cron, target.provider, target.project_path, input.prompt, DEFAULT_TIMEOUT_MS, body.get("enabled") != Some(&Value::Bool(false)), next, input.timezone, input.recurring, target.session_id, creator],
+        "INSERT INTO schedules(name,cron_expr,provider_id,project_path,prompt,timeout_ms,enabled,next_fire_at,kind,timezone,recurring,target_session_id,created_by_session_id,task_id) VALUES(?,?,?,?,?,?,?,?,'session',?,?,?,?,?)",
+        rusqlite::params![input.name, input.cron, target.provider, target.project_path, input.prompt, DEFAULT_TIMEOUT_MS, body.get("enabled") != Some(&Value::Bool(false)), next, input.timezone, input.recurring, target.session_id, creator, task_id],
     )?;
     Ok(db.last_insert_rowid())
 }

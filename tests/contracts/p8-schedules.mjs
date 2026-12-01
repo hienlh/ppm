@@ -695,6 +695,50 @@ async function drive(port, home, file, query) {
   note("script deleted logs", (await call("GET", "/schedules/" + sid + "/logs"))[0]);
   assert.equal(db.query("SELECT count(*) n FROM schedule_runtime WHERE schedule_id=?").get(sid).n, 0);
 
+  // Task reminders: a session schedule a task owns, made from the task page or linked by the AI.
+  await call("PUT", "/tasks/projects/sched/settings", {enabled: true});
+  const mkTask = async title => (await call("POST", "/tasks", {project: "sched", title}))[1].data.task;
+  const [tWork, tShut, tIdle] = [await mkTask("Review PR"), await mkTask("Already shut"), await mkTask("Nobody on it")];
+  db.query("UPDATE tasks SET working_session_id=? WHERE id=?").run(chat, tWork.id);
+  const shut = await call("POST", "/tasks/" + tShut.id + "/close", {revision: 1});
+  assert.equal(shut[0], 200, JSON.stringify(shut));
+  const clock = (days, zone, time = "09:30") => {
+    const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit", hourCycle: "h23"}).formatToParts(new Date(Date.now() + days * 86400e3)).map(x => [x.type, x.value]));
+    return p.year + "-" + p.month + "-" + p.day + "T" + time;
+  };
+  const remind = (task, body, raw) => call("POST", "/tasks/" + task + "/reminders", body, raw);
+  const at = clock(2, "Asia/Tokyo");
+  for (const [what, id, body, raw] of [
+    ["unknown task", "no-such-task", {at, timezone: "Asia/Tokyo"}], ["body array", tWork.id, undefined, "[]"], ["body text", tWork.id, undefined, "nope"], ["closed task", tShut.id, {at, timezone: "Asia/Tokyo"}],
+    ["no chat to remind", tIdle.id, {at, timezone: "Asia/Tokyo"}], ["no zone", tWork.id, {at}], ["bad zone", tWork.id, {at, timezone: "Mars/Base"}], ["zone number", tWork.id, {at, timezone: 5}],
+    ["no moment", tWork.id, {timezone: "Asia/Tokyo"}], ["bad moment", tWork.id, {at: "2026-02-30T10:00", timezone: "Asia/Tokyo"}], ["moment with seconds", tWork.id, {at: at + ":00", timezone: "Asia/Tokyo"}],
+    ["passed", tWork.id, {at: clock(-1, "Asia/Tokyo"), timezone: "Asia/Tokyo"}], ["too far", tWork.id, {at: clock(400, "Asia/Tokyo"), timezone: "Asia/Tokyo"}],
+    ["note long", tWork.id, {at, timezone: "Asia/Tokyo", note: "x".repeat(501)}], ["note number", tWork.id, {at, timezone: "Asia/Tokyo", note: 5}], ["everything wrong", tWork.id, {at: "x", timezone: "", note: 5}],
+  ]) note("reminder refused " + what, await remind(id, body, raw));
+  const reminded = await changed("reminder", () => remind(tWork.id, {at, timezone: "Asia/Tokyo", note: "  bring the diff  "}));
+  assert.equal(reminded[0], 201, JSON.stringify(reminded));
+  note("reminder made", reminded);
+  const plainReminder = (await remind(tWork.id, {at: clock(3, "Europe/London", "18:00"), timezone: "europe/london"}))[1];
+  note("reminder plain", plainReminder);
+  note("reminders of the task", (await call("GET", "/schedules?task=" + tWork.id))[1].data.map(x => [x.name, x.task, x.target_title, x.recurring]));
+  note("reminders bad task filter", await call("GET", "/schedules?task=nope"));
+  // The AI links a schedule to a task with `task`: an open task of the chat's own project.
+  const linkBody = extra => ({kind: "session", target_session_id: chat, prompt: "linked", cron_expr: "0 0 1 1 *", enabled: false, ...extra});
+  for (const [what, extra] of [["number", {task: "sched/1"}], ["hash", {task: "#1"}], ["bare", {task: "1"}], ["id", {task: tWork.id}], ["task_id wins", {task_id: tWork.id, task: "#99"}], ["case", {task: "SCHED/1"}],
+    ["other name", {task: "other/1"}], ["no such number", {task: "sched/99"}], ["closed", {task: "sched/2"}], ["blank", {task: "  "}], ["number type", {task: 5}], ["junk", {task: "x y"}]]) {
+    const r = await call("POST", "/schedules", linkBody(extra));
+    note("link " + what, [r[0], r[1].data && r[1].data.task, r[1].error]);
+  }
+  // A reminder goes with its task.
+  const reminders = (await call("GET", "/schedules?task=" + tWork.id))[1].data.length;
+  const closed = await changed("task close", () => call("POST", "/tasks/" + tWork.id + "/close", {revision: 1}));
+  assert.equal(reminders, 8);
+  note("task closed", [closed[0], reminders]);
+  const afterClose = (await call("GET", "/schedules?task=" + tWork.id))[1].data.length;
+  assert.equal(afterClose, 0);
+  note("reminders after close", afterClose);
+  for (const x of (await call("GET", "/schedules"))[1].data.filter(x => x.name.startsWith("Remind:") || x.prompt === "linked")) await call("DELETE", "/schedules/" + x.id);
+
   // Owner backfill: a chat's AI made these before schedules knew their owner; the session trace says which.
   const uuid = n => "00000000-0000-4000-8000-00000000000" + n;
   const trace = new Database(home + "/session-trace.db");

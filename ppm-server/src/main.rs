@@ -207,6 +207,10 @@ async fn run() -> storage::Result<()> {
         .route("/api/{*path}",axum::routing::any(||async{(axum::http::StatusCode::NOT_IMPLEMENTED,Json(json!({"ok":false,"error":"Feature unavailable in this build"})))}))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
+            schedules::after_task_write,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             api::protect,
         ));
     let app=protected

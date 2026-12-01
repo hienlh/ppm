@@ -17,6 +17,7 @@ mod script_routes;
 mod secrets;
 mod session;
 mod store;
+mod task_reminder;
 mod view;
 
 use crate::{api, Server};
@@ -38,6 +39,7 @@ type Reply = Result<Out, api::Failure>;
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/schedules", get(list).post(create))
+        .route("/api/tasks/{id}/reminders", post(task_reminder::create))
         .route("/api/schedules/owners", get(backfill::dry_run).post(backfill::link))
         .route("/api/schedules/import", post(script_routes::import))
         .route("/api/schedules/{id}", get(read).patch(update).delete(remove))
@@ -91,6 +93,7 @@ fn session_failure(e: session::Error) -> Out {
         }
     }
 }
+pub use task_reminder::after_task_write;
 pub(super) fn announce(s: &Server) {
     let _ = s.events.send(json!({"type":"schedules:changed"}).to_string());
 }

@@ -139,6 +139,7 @@ pub async fn serve(s: Server) {
     if let Err(e) = start(&s).await {
         eprintln!("Scheduler start failed: {}", e.1);
     }
+    super::task_reminder::sweep(&s).await;
     let wakes = s.schedules.dispatch().start();
     tokio::spawn(super::dispatch::run(s.clone(), wakes));
     let settle = s.clone();

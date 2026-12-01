@@ -142,7 +142,7 @@ pub fn overviews(db: &Connection, home: &Path, live: &Live, rows: Vec<Value>) ->
         v.insert("project_name".into(), json!(project));
         v.insert("effective_permission_mode".into(), row["permission_mode"].clone());
         v.insert("next_fires".into(), json!(next_fires(&row, 3)));
-        v.insert("task".into(), Value::Null);
+        v.insert("task".into(), super::task_reminder::link_of(db, row["task_id"].as_str()));
         out.push(Value::Object(v));
     }
     Ok(out)
