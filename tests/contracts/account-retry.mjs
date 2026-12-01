@@ -14,6 +14,7 @@ export async function retries(clients,ports){
         if(f.type==="account_retry")events.push([f.type,f.reason,f.accountLabel]);
         if(f.type==="status_update"&&f.phase==="retrying"){events.push([f.type,f.message]);times.push(Date.now()-start);}
         if(f.type==="error")events.push([f.type,f.message]);
+        if(f.type==="turn_stop")events.push([f.type,f.stop.subtype,f.stop.message]);
         if(f.type==="text")answer+=f.content;
         if(f.type==="done")events.push([f.type,f.resultSubtype]);
         if((f.type==="phase_changed" && f.phase==="idle" || provider==="codex" && f.type==="done") && events.some(e=>e[0]==="done" || e[0]==="error")){
