@@ -45,17 +45,17 @@ pub(super) enum HtmlStyleNode {
     Linked { href: String, conditional: bool },
 }
 
-fn attr(el: &Handle, name: &str) -> Option<String> {
+pub(super) fn attr(el: &Handle, name: &str) -> Option<String> {
     let NodeData::Element { attrs, .. } = &el.data else { return None };
     attrs.borrow().iter().find(|a| &*a.name.local == name).map(|a| a.value.to_string())
 }
-fn tag_name(el: &Handle) -> Option<String> {
+pub(super) fn tag_name(el: &Handle) -> Option<String> {
     match &el.data {
         NodeData::Element { name, .. } => Some(name.local.to_string()),
         _ => None,
     }
 }
-fn trim(s: &str) -> &str {
+pub(super) fn trim(s: &str) -> &str {
     s.trim_matches(js_space)
 }
 fn conditional_media(el: &Handle) -> bool {
@@ -79,7 +79,7 @@ fn walk(html: &HtmlSource, mut visit: impl FnMut(&Handle)) {
 }
 
 /// The end of a `<style>` text: the first `</style` followed by a tag delimiter, else the end of the text.
-fn style_text_end(text: &str, from: usize) -> usize {
+pub(super) fn style_text_end(text: &str, from: usize) -> usize {
     let bytes = text.as_bytes();
     let mut i = from;
     while i + 7 <= bytes.len() {
@@ -94,7 +94,7 @@ fn style_text_end(text: &str, from: usize) -> usize {
 }
 
 /// Relative URLs only: no scheme, no protocol-relative or root-relative path, no fragment.
-fn is_local_href(href: &str) -> bool {
+pub(super) fn is_local_href(href: &str) -> bool {
     let h = trim(href);
     let scheme = h.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         && h.chars().skip(1).skip_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')).next() == Some(':');
@@ -158,7 +158,7 @@ pub(super) fn head_end_offset(text: &str, html: &HtmlSource) -> usize {
 }
 
 /// `decodeURIComponent`, `None` where it would throw.
-fn decode_uri_component(s: &str) -> Option<String> {
+pub(super) fn decode_uri_component(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -176,7 +176,7 @@ fn decode_uri_component(s: &str) -> Option<String> {
 }
 
 /// `path.posix.normalize`.
-fn posix_normalize(path: &str) -> String {
+pub(super) fn posix_normalize(path: &str) -> String {
     if path.is_empty() {
         return ".".into();
     }
@@ -209,7 +209,7 @@ fn posix_normalize(path: &str) -> String {
         out
     }
 }
-fn posix_dirname(p: &str) -> String {
+pub(super) fn posix_dirname(p: &str) -> String {
     match p.rfind('/') {
         None => ".".into(),
         Some(0) => "/".into(),
@@ -217,11 +217,11 @@ fn posix_dirname(p: &str) -> String {
     }
 }
 
-fn valid_system_id(id: &str) -> bool {
+pub(super) fn valid_system_id(id: &str) -> bool {
     crate::design_preview::slug_ok(id)
 }
 /// `parseSystemsAliasTail`: the app id and what follows it.
-fn systems_alias_tail(tail: &str) -> Option<(&str, &str)> {
+pub(super) fn systems_alias_tail(tail: &str) -> Option<(&str, &str)> {
     let (id, rest) = tail.split_once('/').unwrap_or((tail, ""));
     valid_system_id(id).then_some((id, rest))
 }

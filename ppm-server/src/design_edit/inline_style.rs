@@ -250,7 +250,7 @@ pub(super) struct Patched {
     pub text: String,
 }
 
-fn tag_name_end(text: &str, offset: usize) -> usize {
+pub(super) fn tag_name_end(text: &str, offset: usize) -> usize {
     let b = text.as_bytes();
     let mut i = offset + 1;
     while i < b.len() && !matches!(b[i], b'\t' | b'\n' | 0x0c | b'\r' | b' ' | b'/' | b'>') {
@@ -259,9 +259,13 @@ fn tag_name_end(text: &str, offset: usize) -> usize {
     i
 }
 
-/// Where the first `style` attribute of the start tag `[from, end)` sits, as the HTML tokenizer
-/// reads attributes: `name=value` from the name's first byte to just after the value.
 fn style_span(text: &str, from: usize, end: usize) -> Option<(usize, usize)> {
+    attr_span(text, from, end, "style")
+}
+
+/// Where the first attribute called `wanted` of the start tag `[from, end)` sits, as the HTML
+/// tokenizer reads attributes: `name=value` from the name's first byte to just after the value.
+pub(super) fn attr_span(text: &str, from: usize, end: usize, wanted: &str) -> Option<(usize, usize)> {
     let b = text.as_bytes();
     let ws = |c: u8| matches!(c, b'\t' | b'\n' | 0x0c | b'\r' | b' ');
     let mut i = from;
@@ -278,7 +282,7 @@ fn style_span(text: &str, from: usize, end: usize) -> Option<(usize, usize)> {
             i += 1;
         }
         let name_end = i;
-        let is_style = text[start..name_end].eq_ignore_ascii_case("style");
+        let is_style = text[start..name_end].eq_ignore_ascii_case(wanted);
         let mut after = i;
         while after < end && ws(b[after]) {
             after += 1;

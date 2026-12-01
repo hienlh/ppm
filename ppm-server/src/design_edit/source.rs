@@ -35,6 +35,8 @@ fn io_error(e: &std::io::Error, call: &str, path: &Path) -> Refusal {
         std::io::ErrorKind::NotFound => refuse(404, "ENOENT", format!("ENOENT: no such file or directory, {call} '{shown}'")),
         _ if e.raw_os_error() == Some(20) => refuse(400, "ENOTDIR", format!("ENOTDIR: not a directory, {call} '{shown}'")),
         std::io::ErrorKind::PermissionDenied => refuse(403, "EACCES", format!("EACCES: permission denied, {call} '{shown}'")),
+        // Bun names the stat that failed `statx`.
+        _ if e.raw_os_error() == Some(36) => refuse(500, "ENAMETOOLONG", format!("ENAMETOOLONG: name too long, {} '{shown}'", if call == "lstat" { "statx" } else { call })),
         _ => refuse(500, "EFAIL", e.to_string()),
     }
 }
@@ -103,6 +105,12 @@ const PREVIEW_EXTENSIONS: [&str; 26] = [
     ".html", ".htm", ".css", ".js", ".mjs", ".json", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico", ".mp4", ".webm",
     ".mov", ".mp3", ".wav", ".ogg", ".m4a", ".woff", ".woff2", ".ttf", ".otf", ".vtt",
 ];
+
+/// Whether the file's extension is one a preview may load.
+pub(super) fn web_asset(path: &Path) -> bool {
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase())).unwrap_or_default();
+    PREVIEW_EXTENSIONS.contains(&ext.as_str())
+}
 
 /// Read one regular file without following a link swapped in, up to `max` bytes.
 pub(super) fn read_bytes(abs: &Path, max: Option<u64>) -> Result<Vec<u8>, Refusal> {
