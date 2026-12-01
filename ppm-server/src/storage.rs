@@ -117,6 +117,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
     db.execute_batch(include_str!("org/schema.sql"))?;
     db.execute_batch(include_str!("assistant/schema.sql"))?;
     db.execute_batch(include_str!("vault/schema.sql"))?;
+    db.execute_batch(include_str!("proxy/schema.sql"))?;
     if known.is_none() {
         db.execute_batch(include_str!("tasks/schema.sql"))?;
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves')", [], |r| r.get::<_,bool>(0))? {

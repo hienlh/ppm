@@ -12,7 +12,7 @@ mod claude_accounts;
 mod claude_usage;
 pub(crate) mod codex_accounts;
 pub(crate) mod oauth;
-mod store;
+pub(crate) mod store;
 pub(crate) mod retry;
 
 fn valid_strategy(value: &Value) -> bool {
