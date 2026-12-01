@@ -26,6 +26,7 @@ pub mod state;
 pub mod turn_renderer;
 pub mod voice;
 pub mod voice_card;
+pub mod voice_live;
 
 use crate::{
     api::{self, Failure, Reply},

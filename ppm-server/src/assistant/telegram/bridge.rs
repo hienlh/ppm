@@ -148,8 +148,12 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         delivered,
         now_ms: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
         scale,
-        // This build has no Whisper pipeline yet: a voice message is answered as on a PPM that has none installed.
-        voice: Arc::new(super::voice::NoVoice),
+        // Whisper on this host through the server's own settings; without a server (tests) a voice message is answered as
+        // on a PPM that has none installed.
+        voice: match s {
+            Some(s) => Arc::new(super::voice_live::LiveVoice::new(s)),
+            None => Arc::new(super::voice::NoVoice),
+        },
         cards: Arc::new(match s {
             Some(s) => CardReplies::new(Box::new(LiveActions(s.clone()))),
             None => CardReplies::none(),
