@@ -37,6 +37,7 @@ pub struct WriteCall {
 
 pub type Read = Box<dyn Fn(&Connection) -> Value + Send + Sync>;
 pub type Write = Box<dyn Fn(&Connection, &Value) -> WriteCall + Send + Sync>;
+pub type Validate = Box<dyn Fn(&Connection, &Value, &Value) -> Option<String> + Send + Sync>;
 
 pub struct Entry {
     /// Stable id the agent names: `notifications.telegram`.
@@ -56,6 +57,10 @@ pub struct Entry {
     pub read: Read,
     /// The route call that stores a value (already checked against `spec`).
     pub write: Write,
+    /// A summary switch expanded into the concrete entries it stands for.
+    pub expand: Option<fn(&Value) -> Vec<(String, Value)>>,
+    /// Extra domain check beyond `spec` (e.g. voice learned/learning lists).
+    pub validate: Option<Validate>,
     /// A warning line for the card when the new value deserves one.
     pub warn: Option<fn(&Value) -> Option<String>>,
     /// Said with the value: when it takes effect, what else it touches.
@@ -234,7 +239,7 @@ mod tests {
     fn entry(spec: Spec) -> Entry {
         Entry {
             key: "k".into(), category: "c", label: "L".into(), tier: Tier::Direct, card_reason: None, card_when: None, card_when_text: None, spec,
-            read: Box::new(|_| Value::Null), write: Box::new(|_, _| WriteCall { method: "PUT", path: String::new(), body: Value::Null }), warn: None, note: None,
+            read: Box::new(|_| Value::Null), write: Box::new(|_, _| WriteCall { method: "PUT", path: String::new(), body: Value::Null }), expand: None, validate: None, warn: None, note: None,
         }
     }
 

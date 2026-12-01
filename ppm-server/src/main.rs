@@ -353,7 +353,15 @@ async fn run() -> storage::Result<()> {
         .merge(ops::cli_hello::routes())
         .route("/api/info",get(|axum::extract::State(s): axum::extract::State<Server>|async move{
             let active = s.network.tunnel_service.get_tunnel_url(&s.home).is_some();
-            api::ok(json!({"version":"0.26.48","minimal_mode":s.minimal_mode,"device_name":null,"tunnel_active":active}))
+            let device_name = api::db(s.clone(), |c| {
+                Ok(basic::settings_store::get(c, "device_name")?
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .filter(|n| !n.is_empty()))
+            })
+            .await
+            .ok()
+            .flatten();
+            api::ok(json!({"version":"0.26.48","minimal_mode":s.minimal_mode,"device_name":device_name,"tunnel_active":active}))
         }))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))

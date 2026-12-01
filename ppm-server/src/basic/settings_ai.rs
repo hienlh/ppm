@@ -96,12 +96,33 @@ async fn set_design(State(s): State<Server>, headers: HeaderMap, body: Bytes) ->
     Ok(reply)
 }
 
-/// The design skill comes from a pinned npm tarball, and this build has no HTTPS client to fetch it with.
-async fn install_skill() -> Reply {
-    if !crate::chat::prepare::available().as_array().is_some_and(|rows| rows.iter().any(|r| r["supportsDesignInstructions"] == true)) {
+async fn install_skill(State(s): State<Server>) -> Reply {
+    let mut runtimes: Vec<String> = Vec::new();
+    for row in crate::chat::prepare::available()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["supportsDesignInstructions"] == true)
+    {
+        let rt = if row["id"].as_str() == Some("codex") {
+            "codex"
+        } else {
+            "claude"
+        };
+        if !runtimes.iter().any(|x| x == rt) {
+            runtimes.push(rt.to_string());
+        }
+    }
+    if runtimes.is_empty() {
         return Err(bad("No configured provider can run design chats"));
     }
-    Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "Installing the design skill needs to download it, and this build cannot make HTTPS requests".into()))
+    match super::design_skill::install_design_skill(&s.home, runtimes).await {
+        Ok(results) => Ok(ok(json!({
+            "results": results,
+            "python": super::design_skill::has_python_on_path(),
+        }))),
+        Err(msg) => Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, msg)),
+    }
 }
 
 // ---- providers

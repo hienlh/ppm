@@ -348,13 +348,18 @@ fn apply_changes(
     Ok(())
 }
 async fn update(State(s): State<Server>, body: Bytes) -> api::Reply {
-    let changes = serde_json::from_slice(&body).map_err(|e| api::bad(format!("{e}")))?;
+    let changes: serde_json::Map<String, Value> =
+        serde_json::from_slice(&body).map_err(|e| api::bad(format!("{e}")))?;
+    let had_ppm_tools = changes.contains_key("ppm_tools");
     api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut value=config(&tx)?;
         apply_changes(&mut value,changes)?;
         tx.execute("INSERT INTO settings(key,value) VALUES('ai',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[value.to_string()])?;
         tx.commit()?;
+        if had_ppm_tools && crate::bootstrap::choices::settle_decided_in_settings(db)? {
+            let _=s.events.send(json!({"type":"feature-intros:changed","change":"settings"}).to_string());
+        }
         let _=s.events.send(json!({"type":"settings:changed","section":"ai"}).to_string());
         Ok(api::ok(public(value)))
     }).await
