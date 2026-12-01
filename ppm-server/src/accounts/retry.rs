@@ -193,13 +193,38 @@ fn parse_reset(text: &str) -> Option<(String, Option<i64>)> {
     Some((c[1].trim().into(), at.map(|v| v.timestamp())))
 }
 
-pub(crate) async fn rate_limited(s: Server, id: String, prior: usize) -> Result<(), api::Failure> {
-    let end = chrono::Utc::now().timestamp() + (1_i64 << prior.min(11)).min(1800);
+/// How many times each Claude account has been refused since it last succeeded, kept in memory as
+/// the reference's account selector keeps it: a rate limit and a 401 count on the same tally, so
+/// each refusal of an account lengthens its next cooldown whatever turn it lands in. A successful
+/// turn on the account, or its cooldown running out, starts it over.
+#[derive(Clone, Default)]
+pub(crate) struct RetryCounts(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>);
+
+impl RetryCounts {
+    fn bump(&self, id: &str) -> u32 {
+        let mut counts = self.0.lock().unwrap();
+        let n = counts.entry(id.to_owned()).or_default();
+        *n += 1;
+        *n
+    }
+    pub(crate) fn reset(&self, id: &str) {
+        self.0.lock().unwrap().remove(id);
+    }
+}
+
+/// The cooldown for an account's `n`th refusal: `base` doubled each time, at most 30 minutes.
+fn backoff(base: i64, n: u32) -> i64 {
+    (base << n.saturating_sub(1).min(20)).min(1800)
+}
+
+pub(crate) async fn rate_limited(s: Server, id: String) -> Result<(), api::Failure> {
+    let end = chrono::Utc::now().timestamp() + backoff(1, s.account_retries.bump(&id));
     update_cooldown(s, id, Some(end), false).await
 }
 
 pub(crate) async fn auth_failed(s:Server,id:String)->Result<(),api::Failure>{
-    update_cooldown(s,id,Some(chrono::Utc::now().timestamp()+300),false).await
+    let end = chrono::Utc::now().timestamp() + backoff(300, s.account_retries.bump(&id));
+    update_cooldown(s,id,Some(end),false).await
 }
 
 pub(crate) async fn park(s: Server, id: String, until: Option<i64>) -> Result<(), api::Failure> {
@@ -321,6 +346,16 @@ mod tests {
 
     fn result(errors: &[&str]) -> Value {
         json!({"type":"result","subtype":"error_during_execution","errors":errors})
+    }
+
+    #[test]
+    fn cooldowns_double_per_refusal_up_to_thirty_minutes() {
+        assert_eq!([1, 2, 3, 11, 12].map(|n| backoff(1, n)), [1, 2, 4, 1024, 1800]);
+        assert_eq!([1, 2, 3, 4].map(|n| backoff(300, n)), [300, 600, 1200, 1800]);
+        let counts = RetryCounts::default();
+        assert_eq!([counts.bump("a"), counts.bump("a"), counts.bump("b")], [1, 2, 1]);
+        counts.reset("a");
+        assert_eq!(counts.bump("a"), 1);
     }
 
     #[test]

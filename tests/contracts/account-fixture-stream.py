@@ -12,11 +12,14 @@ labels = {"fixture-alice": "alice", "fixture-bob": "bob"}
 account_label = labels.get(key, "unbound")
 args = sys.argv[1:]
 session = next((args[args.index(k)+1] for k in ("--session-id", "--resume") if k in args), str(uuid.uuid4()))
+hooks = []
 def send(frame):
     print(json.dumps(frame), flush=True)
 for line in sys.stdin:
     frame = json.loads(line)
     if frame["type"] == "control_request":
+        if frame["request"].get("subtype") == "initialize":
+            hooks = [i for m in (frame["request"].get("hooks") or {}).get("PreToolUse", []) for i in m.get("hookCallbackIds", [])]
         send({"type":"control_response","response":{"subtype":"success","request_id":frame["request_id"],"response":{"commands":[],"models":[],"agents":[],"account":{}}}})
     elif frame["type"] == "user":
         if "pause-account-turn" in json.dumps(frame):
@@ -44,13 +47,53 @@ for line in sys.stdin:
             seen.touch()
             send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":[retry_once]})
             break
+        # The follow-up steered into a refused turn is what a retry sends again.
+        if "steer-followup" in prompt and "fixture-switch-steer" not in prompt:
+            label=account_label+"-followup"
+            message["content"][0]["text"]=label
+        # One account refused twice in one turn: a 429, then (after the backoff) a 401.
+        if "fixture-escalate" in prompt:
+            seen=base/("escalate-"+session)
+            refusal="API Error: 401 Unauthorized" if seen.exists() else "API Error: 429 rate limited"
+            seen.touch()
+            send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":[refusal]})
+            break
         # A retry after the turn has produced output sends the reference's continuation nudge.
         if "Continue from where you left off." in prompt:
             label=account_label+"-continued"
             message["content"][0]["text"]=label
         # Only bob's key gets through: every other credential is refused the same way each time.
-        switch=next((kind for kind in ("429","401","limit","mid") if "fixture-switch-"+kind in prompt),None)
+        # An attachment the retry carried over.
+        if '"type": "image"' in prompt and "fixture-switch-delta" in prompt:
+            label=label+"-image"
+            message["content"][0]["text"]=label
+        switch=next((kind for kind in ("429","401","limit","mid","approval","steer","delta") if "fixture-switch-"+kind in prompt),None)
         if switch and key!="fixture-bob":
+            if switch=="delta":
+                # Text streamed but never committed as an assistant message: nothing reached the transcript.
+                send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial "}}})
+                send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["API Error: 429 rate limited"]})
+                break
+            if switch=="approval":
+                # Refused while an approval card is open for this turn.
+                # As the CLI asks: each PreToolUse hook first, then the permission prompt.
+                tool={"command":"echo fixture"}
+                for n,hook in enumerate(hooks):
+                    send({"type":"control_request","request_id":"fixture-hook-%d"%n,"request":{"subtype":"hook_callback","callback_id":hook,"tool_use_id":"fixture-tool","input":{"hook_event_name":"PreToolUse","session_id":session,"cwd":os.getcwd(),"tool_name":"Bash","tool_input":tool,"tool_use_id":"fixture-tool"}}})
+                time.sleep(.3)
+                send({"type":"control_request","request_id":"fixture-approval","request":{"subtype":"can_use_tool","tool_name":"Bash","input":tool,"tool_use_id":"fixture-tool"}})
+                time.sleep(.5)
+            if switch=="steer":
+                # Refused once a follow-up has been steered into the turn.
+                for extra in sys.stdin:
+                    extra=json.loads(extra)
+                    if extra["type"]=="control_request":
+                        send({"type":"control_response","response":{"subtype":"success","request_id":extra["request_id"],"response":{}}})
+                    elif extra["type"]=="user":
+                        break
+            if switch in ("approval","steer"):
+                send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["API Error: 429 rate limited"]})
+                break
             if switch=="mid":
                 # Refused after the turn has already shown text: the retry must not repeat the prompt.
                 send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial "}}})

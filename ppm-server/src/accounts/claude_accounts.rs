@@ -29,13 +29,14 @@ pub(super) async fn list(State(s): State<Server>) -> api::Reply {
 
 /// A cooldown that has run out puts the account back to active, as the reference does whenever it
 /// picks an account; one whose expired token cannot be renewed is switched off instead.
-pub(super) fn clear_expired_cooldowns(db: &rusqlite::Connection, home: &std::path::Path) -> Result<(), api::Failure> {
+pub(super) fn clear_expired_cooldowns(db: &rusqlite::Connection, home: &std::path::Path, counts: &super::retry::RetryCounts) -> Result<(), api::Failure> {
     let now = chrono::Utc::now().timestamp();
     for mut a in store::all(db, "claude")? {
         if a["status"] != "cooldown" || a["cooldownUntil"].as_i64().is_none_or(|t| t > now) {
             continue;
         }
         let id = a["id"].as_str().unwrap_or_default().to_owned();
+        counts.reset(&id);
         let renewable = store::tokens(db, home, "claude", &id)?
             .is_some_and(|t| t["refreshToken"].as_str().is_some_and(|r| !r.is_empty()));
         if !renewable && a["expiresAt"].as_i64().is_some_and(|t| t < now) {
@@ -60,8 +61,9 @@ fn round_robin(order: &[Value], last: Option<&Value>, candidates: &[Value]) -> u
 
 async fn choose(s: Server, consume: bool, exclude: Vec<String>) -> api::Reply {
     let home = s.home.clone();
+    let counts = s.account_retries.clone();
     api::db(s,move |db| {
-        if consume { clear_expired_cooldowns(db, &home)?; }
+        if consume { clear_expired_cooldowns(db, &home, &counts)?; }
         let now=chrono::Utc::now().timestamp();
         let cooldown=settings_store::get(db,"account_cooldown_enabled")?==Some(json!(true));
         let mut rows=store::all(db,"claude")?;

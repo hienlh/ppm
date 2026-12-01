@@ -610,6 +610,10 @@ struct Turn {
     started: bool,
     queue: std::collections::VecDeque<(Value, Value)>,
     queue_paused: bool,
+    /// Cards a replaced CLI was waiting on when its turn moved to another account. Nothing will
+    /// read their answer, but the reference leaves them shown, past the turn's end, until the user
+    /// answers one or sends a message (which refuses them).
+    held_cards: Vec<String>,
 }
 impl Turn {
     fn publish_end(&self,subtype:&str){
@@ -646,6 +650,19 @@ impl Turn {
     fn finish_provider_card(&self,id:&str,resolved:Option<Value>){
         let mut state=self.state.lock().unwrap();
         self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
+    }
+    /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
+    fn release_held_cards(&mut self){
+        for id in std::mem::take(&mut self.held_cards){
+            self.finish_provider_card(&id,Some(json!({"type":"approval_resolved","requestId":id,"approved":false,"answers":null})));
+        }
+    }
+    /// An answer to a held card only takes it away: the CLI that asked is gone.
+    fn answer_held_card(&mut self,id:&str,approved:bool)->bool{
+        let Some(at)=self.held_cards.iter().position(|h|h==id) else{return false};
+        self.held_cards.remove(at);
+        self.finish_provider_card(id,Some(json!({"type":"approval_resolved","requestId":id,"approved":approved,"answers":null})));
+        true
     }
     fn approval(&self, mut event:Value, extension:bool) {
         let unattended=extension && self.events.receiver_count()==0;
@@ -707,8 +724,10 @@ impl Turn {
                 self.publish_end(event["resultSubtype"].as_str().unwrap_or_default());
                 self.preview.lock().unwrap().finish();
                 s["phase"] = json!("idle");
-                s["pendingApproval"] = Value::Null;
-                *self.cards.lock().unwrap()=Cards::default();
+                if !self.held_cards.iter().any(|id|s["pendingApproval"]["requestId"]==id.as_str()) {
+                    s["pendingApproval"] = Value::Null;
+                    *self.cards.lock().unwrap()=Cards::default();
+                }
             }
             _ => {}
         }
@@ -900,6 +919,12 @@ impl Turn {
         }
         let initial_frame=json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}});
         conn.send(&initial_frame).await?;
+        // What a retry before any committed output sends again: the latest message pushed into the
+        // CLI, its images included, as the reference re-sends its last user content.
+        let mut last_frame=initial_frame.clone();
+        // A top-level assistant message has reached the transcript: a retry then asks the CLI to
+        // carry on instead. Streamed text alone never commits anything.
+        let mut progressed=false;
         let mut retries=0usize;
         let mut auth_retries=0usize;
         // Accounts refused this turn, so a switch moves to one that has not said no yet.
@@ -928,10 +953,24 @@ impl Turn {
                     drop(conn);
                     conn=Connection::spawn(cli.as_ref(),&self.cwd,&login,&args)?;
                     if mode=="bypassPermissions"{conn.initialize().await?;}else{conn.initialize_with(json!({"subtype":"initialize","hooks":{"PreToolUse":[{"hookCallbackIds":["approve-write"]}]}})).await?;}
-                    // Once the turn has shown output, the transcript holds it: sending the prompt
-                    // again would start the turn over, so the CLI is asked to carry on instead.
-                    if answer.is_empty() && tools.is_empty() {conn.send(&initial_frame).await?;}
-                    else {conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?;}
+                    // Whatever the old CLI was waiting on or about to do went with it.
+                    self.held_cards.extend(pending.drain().map(|(id,_)|id));
+                    grace=None;background_request=None;interrupted_for_queue=false;
+                    // Once an assistant message is in the transcript, sending the prompt again would
+                    // start the turn over, so the CLI is asked to carry on instead.
+                    if progressed {conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?;}
+                    else {conn.send(&last_frame).await?;}
+                    // Follow-ups pushed into the old CLI open no turn in the new one: the latest was sent
+                    // again above (or, after output, nothing was), and its turn is the one now running.
+                    if let Some((next_id,next))=steered.pop_back(){
+                        for _ in 0..=steered.len(){self.take_queued();}
+                        steered.clear();
+                        if !progressed{
+                            self.store_mode(&next).await?;
+                            turn=next_id;active_content=next["content"].as_str().unwrap_or("").to_owned();ended=false;
+                            self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":next["clientMessageId"]}));
+                        }
+                    }
                 }
                 _=async {match grace {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>{
                     grace=None; background_request=None;
@@ -945,9 +984,10 @@ impl Turn {
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
                         {let mut state=self.state.lock().unwrap();state["pendingApproval"]=Value::Null;*self.cards.lock().unwrap()=Cards::default();}
+                        self.held_cards.clear();
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
-                    Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if let Some((hook,input))=pending.remove(id){
+                    Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if self.answer_held_card(id,v["approved"]==true){continue;} if let Some((hook,input))=pending.remove(id){
                         let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
                         let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));
@@ -956,6 +996,7 @@ impl Turn {
                     Some("message"|"queue_send_now")=>{
                         if v["type"]=="message" {
                             if !self.accept(&v).await? {continue;}
+                            self.release_held_cards();
                             let now=v["queued"]==true && v["sendNow"]==true;
                             let requested=v.get("permissionMode").map(|v|v.as_str().unwrap_or(""))
                                 .unwrap_or(selected_mode);
@@ -976,7 +1017,9 @@ impl Turn {
                             let next=self.queue[steered.len()].0.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
                             let content=with_card_notes(&self.project,&self.id,&next,&next["content"]);
-                            conn.send(&json!({"type":"user","uuid":steer_id,"priority":"next","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}})).await?;
+                            last_frame=json!({"type":"user","uuid":steer_id,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}});
+                            let mut frame=last_frame.clone();frame["priority"]=json!("next");
+                            conn.send(&frame).await?;
                         }
                         if expedite && steered.is_empty() {
                             // Switching grants needs a new process. Interrupt before opening it
@@ -995,7 +1038,7 @@ impl Turn {
                 }},
                 frame=conn.receive(),if retry_at.is_none()=>{let f=frame?;
                     if let Some((id,_))=account.clone(){
-                        if pending.is_empty() && steered.is_empty() && turn==initial_frame["uuid"]{
+                        {
                             use crate::accounts::retry::{self,Failure};
                             // Another account takes the turn at once: the same message is sent again on it.
                             macro_rules! switch_to {($exclude:expr,$reason:expr)=>{
@@ -1030,7 +1073,7 @@ impl Turn {
                                     Failure::Transient|Failure::Overloaded=>{
                                         // A server error is Anthropic's, not the account's: it waits on the same account.
                                         if matches!(failure,Failure::Transient) {
-                                            retry::rate_limited(self.server.clone(),id.clone(),retries).await.map_err(|e|io::Error::other(e.1))?;
+                                            retry::rate_limited(self.server.clone(),id.clone()).await.map_err(|e|io::Error::other(e.1))?;
                                             if !rate_limited.contains(&id){rate_limited.push(id.clone());}
                                             if switch_to!(rate_limited.clone(),"Rate limited — switching account"){continue 'frames;}
                                         }
@@ -1142,13 +1185,17 @@ impl Turn {
                             self.approval(json!({"type":"approval_request","requestId":id,"tool":tool["tool_name"],"input":tool["tool_input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
-                    Some("assistant"|"user")=>for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
+                    Some(kind@("assistant"|"user"))=>{
+                        if kind=="assistant" && f["parent_tool_use_id"].is_null() && f["error"].is_null(){progressed=true;}
+                        for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
                         Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());if n.starts_with("mcp__ppm-db__") || n=="mcp__ppm-design__design_check"{if let Some(id)=block["id"].as_str(){ppm_mcp_calls.insert(id.to_owned());}}}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
                         Some("tool_result")=>self.emit(json!({"type":"tool_result","output":if ppm_mcp_calls.remove(block["tool_use_id"].as_str().unwrap_or("")) && block["content"].is_array(){crate::design_mcp::transcript_content(&block["content"])}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
-                    }},
+                    }}},
                     Some("result")=>{
-                        grace=None;background_request=None;
+                        grace=None;background_request=None;progressed=false;
                         let queue_interrupt=std::mem::take(&mut interrupted_for_queue) && f["subtype"]=="error_during_execution";
+                        // A turn the account served resets its refusal count, as the reference's onSuccess does.
+                        if f["subtype"]=="success" {if let Some((id,_))=&account{self.server.account_retries.reset(id);}}
 
                         let id=self.id.clone();let user=std::mem::take(&mut active_content);
                         let recorded_turn=turn.clone();let answer=std::mem::take(&mut answer);let tools=std::mem::take(&mut tools);
@@ -1220,14 +1267,17 @@ async fn run(
         started,
         queue: Default::default(),
         queue_paused:false,
+        held_cards:Vec::new(),
     };
     loop {
         let queued=if turn.queue_paused {None} else {turn.take_queued()};
         let accepted=queued.is_some();
         let msg=match queued {Some(msg)=>msg,None=>match rx.recv(turn.queue.is_empty()).await {Some(msg)=>msg,None=>break}};
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
+        if msg["type"]=="approval_response" {if let Some(id)=msg["requestId"].as_str(){turn.answer_held_card(id,msg["approved"]==true);}continue;}
 
         if msg["type"] == "message" {
+            turn.release_held_cards();
             turn.cancel_origin=None;
             turn.last_error=None;
             {
