@@ -1,4 +1,5 @@
 mod export;
+mod query;
 use crate::{
     api::{self, bad, Failure, Reply},
     files::{
@@ -21,6 +22,10 @@ type Params = HashMap<String, String>;
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/db/connections/file/tables", get(tables))
+        .route(
+            "/api/db/connections/file/query",
+            axum::routing::post(query::execute),
+        )
         .route("/api/db/connections/file/data", get(data))
         .route("/api/db/connections/file/schema", get(schema))
         .route("/api/db/connections/file/export", get(export::download))
@@ -29,7 +34,8 @@ pub fn routes() -> Router<Server> {
 async fn with_connection<T: Send + 'static>(
     s: Server,
     q: Params,
-    action: fn(&Connection, &Params) -> Result<T, Failure>,
+    flags: OpenFlags,
+    action: impl FnOnce(&mut Connection, &Params) -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
     let private = s.home.clone();
     let guard = s.protected.clone();
@@ -62,9 +68,8 @@ async fn with_connection<T: Send + 'static>(
                 Project::system(&private, guard)?
                     .file(path.to_str().ok_or_else(|| bad("Invalid file path"))?)?
             };
-        let db =
-            Connection::open_with_flags(descriptor_path(&file), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        action(&db, &q)
+        let mut db = Connection::open_with_flags(descriptor_path(&file), flags)?;
+        action(&mut db, &q)
     })
     .await
 }
@@ -74,7 +79,11 @@ async fn read_file(
     q: Params,
     action: fn(&Connection, &Params) -> Result<Value, Failure>,
 ) -> Reply {
-    with_connection(s, q, action).await.map(api::ok)
+    with_connection(s, q, OpenFlags::SQLITE_OPEN_READ_ONLY, move |db, q| {
+        action(db, q)
+    })
+    .await
+    .map(api::ok)
 }
 
 fn quote(name: &str) -> String {

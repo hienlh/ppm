@@ -48,7 +48,7 @@ pub(super) async fn download(
     State(s): State<Server>,
     Query(q): Query<Params>,
 ) -> Result<Response, Failure> {
-    with_connection(s, q, |db, q| {
+    with_connection(s, q, OpenFlags::SQLITE_OPEN_READ_ONLY, |db, q| {
         let table = q
             .get("table")
             .filter(|s| !s.is_empty())
