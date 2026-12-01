@@ -195,13 +195,13 @@ impl NamedTunnelState {
 
 pub fn routes() -> Router<Server> {
     Router::new()
-        .route("/api/tunnel/named/status", get(status))
-        .route("/api/tunnel/named/dismiss", post(dismiss))
-        .route("/api/tunnel/named/zone", get(zone))
-        .route("/api/tunnel/named/login", post(login))
-        .route("/api/tunnel/named/login/cancel", post(login_cancel))
-        .route("/api/tunnel/named/setup", post(setup))
-        .route("/api/tunnel/named/disable", post(disable))
+        .route("/named/status", get(status))
+        .route("/named/dismiss", post(dismiss))
+        .route("/named/zone", get(zone))
+        .route("/named/login", post(login))
+        .route("/named/login/cancel", post(login_cancel))
+        .route("/named/setup", post(setup))
+        .route("/named/disable", post(disable))
 }
 
 async fn read_tunnel_setting(s: &Server) -> Result<Option<Value>, api::Failure> {

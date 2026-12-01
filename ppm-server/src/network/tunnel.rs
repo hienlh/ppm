@@ -18,10 +18,10 @@ use serde_json::{json, Value};
 
 pub fn routes() -> Router<Server> {
     Router::new()
-        .route("/api/tunnel", get(get_tunnel))
-        .route("/api/tunnel/enabled", post(set_enabled))
-        .route("/api/tunnel/start", post(start_tunnel))
-        .route("/api/tunnel/stop", post(stop_tunnel))
+        .route("/", get(get_tunnel))
+        .route("/enabled", post(set_enabled))
+        .route("/start", post(start_tunnel))
+        .route("/stop", post(stop_tunnel))
 }
 
 async fn get_tunnel(State(s): State<Server>) -> api::Reply {

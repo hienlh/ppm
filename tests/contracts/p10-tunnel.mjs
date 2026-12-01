@@ -75,8 +75,11 @@ try {
   await compare("stop quick tunnel", "/api/tunnel/stop", "POST", undefined, { expectStatus: 200 });
   await compare("tunnel status inactive after stop", "/api/tunnel", "GET", undefined, { expectStatus: 200 });
 
-  // 5. Named tunnel status + dismiss
+  // 5. Named tunnel status + dismiss + unsupported methods return 404 (not 405) matching Hono
   await compare("named status initial", "/api/tunnel/named/status", "GET", undefined, { expectStatus: 200 });
+  for (const m of ["POST", "PUT", "PATCH", "DELETE"]) {
+    await compare(`named status ${m} -> 404`, "/api/tunnel/named/status", m, undefined, { expectStatus: 404 });
+  }
   await compare("named dismiss", "/api/tunnel/named/dismiss", "POST", undefined, { expectStatus: 200 });
   await compare("named status dismissed=true", "/api/tunnel/named/status", "GET", undefined, { expectStatus: 200 });
 
