@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     routing::get,
-    Json, Router,
+    Router,
 };
 
 use serde::Deserialize;
@@ -15,7 +15,6 @@ use std::collections::HashMap;
 #[derive(Deserialize)]
 struct Read {
     route: String,
-    phase: u8,
     #[serde(default)]
     data: Value,
     #[serde(default)]
@@ -29,7 +28,6 @@ pub fn routes() -> Router<Server> {
     for read in reads {
         if read.deferred { continue; }
         let route = read.route.clone();
-        let phase = read.phase;
         router = router.route(&route, get(move |State(s): State<Server>, Path(params): Path<HashMap<String,String>>| async move {
             let mut data = read.data;
             api::db(s, move |db| {
@@ -42,8 +40,8 @@ pub fn routes() -> Router<Server> {
                 }
                 Ok(api::ok(data))
             }).await
-        }).fallback(move || async move {
-            (StatusCode::NOT_IMPLEMENTED,Json(json!({"ok":false,"error":format!("Writes to this feature are unavailable until P{phase}")})))
+        }).fallback(|| async {
+            (StatusCode::NOT_FOUND, "404 Not Found")
         }));
     }
     router

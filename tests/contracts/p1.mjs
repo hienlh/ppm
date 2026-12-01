@@ -60,11 +60,7 @@ await compare('/api/feature-intros');
 await compare('/api/tunnel/named/dismiss','POST',{});
 await compare('/api/tunnel/named/status');
 await compare('/api/org','POST',{});
-if(failures.length)throw Error(failures.length+' P1 contract differences');
-for (const path of ['/api/chat/sessions/running','/api/logs/issues/summary','/api/tunnel/named/status']) {
-  const [status,body]=await clients[1](path,'POST',{},true);
-  assert.equal(status,501);
-  assert.equal(body.ok,false);
-  assert.equal(typeof body.error,'string');
+for (const path of ['/api/logs/issues/summary','/api/upgrade','/api/android/capabilities','/api/remote-desktop/capabilities','/api/web-browser/capabilities','/api/tunnel/named/status']) {
+  for (const method of ['POST','PUT','PATCH','DELETE']) await compare(path,method,{});
 }
-console.log('Write guard verified on three bootstrap feature paths');
+if(failures.length)throw Error(failures.length+' P1 contract differences');
