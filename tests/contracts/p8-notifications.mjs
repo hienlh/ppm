@@ -288,6 +288,8 @@ async function scenario(label,port,token,peer){
     recd("push subscribe long label",await call("POST","/api/notifications/push/subscribe",sub("phonelong",{label:"é".repeat(100)})));
     recd("push subscribe again",await call("POST","/api/notifications/push/subscribe",sub("phone",{label:"Pixel browser"})));
     for(const name of ["phonegone","phonemissing","phonebusy","phonebroken","phoneredirect"])assert.equal((await call("POST","/api/notifications/push/subscribe",sub(name)))[0],200);
+    // Literal brackets and braces in a URL are not a glob: one request each, the query reaching the peer as written.
+    assert.equal((await call("POST","/api/notifications/push/subscribe",{...sub("phonebrackets"),subscription:{endpoint:pushPeer+"/push/phonebrackets?q[1-3]={a,b}&r[]=1",keys:{p256dh,auth:authKey}}}))[0],200);
     assert.equal((await call("POST","/api/notifications/push/subscribe",{...sub("down"),subscription:{endpoint:"https://127.0.0.1:1/push/down",keys:{p256dh,auth:authKey}}}))[0],200);
     assert.equal((await call("POST","/api/notifications/push/unsubscribe",{endpoint:pushPeer+"/push/phoneblank"}))[1].data.removed,true);
     const longId=(await devices()).find(d=>d.endpoint.endsWith("/phonelong")).id;
@@ -306,11 +308,11 @@ async function scenario(label,port,token,peer){
       recd(name,{ok:true});
       recd(name+" peer",got.sort((a,b)=>a.name.localeCompare(b.name)));
     };
-    await pushStage("push plain",{title:"hello",body:"line <b> & \"q\"",projectName:"tree"},6);
+    await pushStage("push plain",{title:"hello",body:"line <b> & \"q\"",projectName:"tree"},7);
     recd("push devices after",await devices());
-    await pushStage("push session",{title:"session",body:"b",sessionId:session},4);
-    await pushStage("push open command",{title:"open",body:"b",projectName:"tree",open:{command:"notify.open",args:["a",1]}},4);
-    await pushStage("push unicode",{title:"héllo ✓ 😀",body:"あ".repeat(1000)},4);
+    await pushStage("push session",{title:"session",body:"b",sessionId:session},5);
+    await pushStage("push open command",{title:"open",body:"b",projectName:"tree",open:{command:"notify.open",args:["a",1]}},5);
+    await pushStage("push unicode",{title:"héllo ✓ 😀",body:"あ".repeat(1000)},5);
 
     // The test button.
     const phoneId=(await devices()).find(d=>d.endpoint.endsWith("/phone")).id;

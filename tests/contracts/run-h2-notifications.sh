@@ -14,7 +14,10 @@ binary=${PPM_RS_BINARY:?set PPM_RS_BINARY to the private copy made by scripts/lo
 record="$(dirname "$binary")/ppm-server.build"
 [ -x "$binary" ] && [ -f "$record" ] || { echo "no private binary or build record" >&2; exit 1; }
 [ "$(sha256sum <"$binary" | cut -d' ' -f1)" = "$(sed -n 's/^binary_sha256=//p' "$record")" ] || { echo "binary does not match its build record" >&2; exit 1; }
-[ "$(sed -n 's/^head=//p' "$record")" = "$(git -C "$repo" rev-parse HEAD)" ] || echo "note: build record names another HEAD (uncommitted work is covered by tree_sha256 only)" >&2
+# The recorded source tree must be the tree on disk now (this covers uncommitted work too); a different HEAD alone is only a note.
+tree=$(cd "$repo" && git ls-files -co --exclude-standard -z ppm-server Cargo.toml Cargo.lock ppm-walk | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+[ "$tree" = "$(sed -n 's/^tree_sha256=//p' "$record")" ] || { echo "binary was built from a different source tree than the one on disk" >&2; exit 1; }
+[ "$(sed -n 's/^head=//p' "$record")" = "$(git -C "$repo" rev-parse HEAD)" ] || echo "note: build record names another HEAD (the source tree matches)" >&2
 for port in 8343 8345; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done

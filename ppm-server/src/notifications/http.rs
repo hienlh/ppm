@@ -80,6 +80,8 @@ pub async fn send(
             "-q",
             "--silent",
             "--show-error",
+            // A literal URL is exactly one request, as with fetch: without this curl expands `[1-3]` and `{a,b}`.
+            "--globoff",
             "--proto",
             "=http,https",
             "--max-time",

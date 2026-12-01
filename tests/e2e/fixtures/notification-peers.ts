@@ -140,11 +140,12 @@ function pushPeer() {
       const body = Buffer.from(await req.arrayBuffer());
       const entry: any = {
         name,
+        query: url.search,
         headers: { contentType: req.headers.get("content-type"), contentEncoding: req.headers.get("content-encoding"), ttl: req.headers.get("ttl"), urgency: req.headers.get("urgency") },
         ...checkVapid(req.headers.get("authorization")),
       };
       try {
-        const d = decrypt(name.replace(/(gone|missing|busy|redirect|broken)$/, "") || name, body);
+        const d = decrypt(name.replace(/(gone|missing|busy|redirect|broken|brackets)$/, "") || name, body);
         entry.record = d.record;
         entry.keyIdLength = d.header;
         entry.delimiter = d.delimiter;
