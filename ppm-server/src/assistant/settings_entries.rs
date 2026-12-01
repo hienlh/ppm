@@ -436,10 +436,7 @@ fn ai_rows(db: &Connection) -> Vec<Entry> {
             },
         )
         .with(
-            |db| {
-                let stored: Option<String> = db.query_row("SELECT value FROM config WHERE key='account_strategy'", [], |r| r.get(0)).ok();
-                json!(stored.unwrap_or_else(|| "round-robin".into()))
-            },
+            |db| crate::basic::settings_store::get(db, "account_strategy").ok().flatten().unwrap_or_else(|| json!("round-robin")),
             |_, v| put("/api/accounts/settings", json!({"strategy":v})),
         )
         .reason("It changes which account is charged"),
@@ -557,12 +554,11 @@ mod tests {
     #[test]
     fn the_query_log_limits_and_the_account_strategy_are_entries_with_the_references_reads_and_tiers() {
         let db = scratch();
-        db.execute_batch("CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
         assert_eq!((entry(&db, "query_audit.retention_days").read)(&db), json!(30));
         assert_eq!((entry(&db, "query_audit.max_size_mb").read)(&db), json!(500));
         assert_eq!((entry(&db, "accounts.strategy").read)(&db), json!("round-robin"));
         store(&db, "query_audit", json!({"retention_days":9,"max_size_mb":40}));
-        db.execute("INSERT INTO config(key,value) VALUES('account_strategy','lowest-usage')", []).unwrap();
+        store(&db, "account_strategy", json!("lowest-usage"));
         assert_eq!((entry(&db, "query_audit.retention_days").read)(&db), json!(9));
         assert_eq!((entry(&db, "query_audit.max_size_mb").read)(&db), json!(40));
         assert_eq!((entry(&db, "accounts.strategy").read)(&db), json!("lowest-usage"));

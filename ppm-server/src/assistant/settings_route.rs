@@ -2,12 +2,12 @@
 //! caller has already been through its card or is the user's own press). The allowlist below is the boundary:
 //! the password, the access token, the vault, account sign-ins and exports, MCP servers, keybindings and UI
 //! preferences are out of reach of these routers even though the routers hold them, and `config-key` takes only the
-//! catalog's two keys. A route in the list that this build does not serve answers 501, as the real server does.
+//! catalog's two keys.
 use crate::Server;
 use axum::{
     body::Body,
-    http::{Request, StatusCode},
-    Json, Router,
+    http::Request,
+    Router,
 };
 use serde_json::{json, Value};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -81,10 +81,6 @@ fn check(method: &str, path: &str, body: Option<&Value>) -> Result<Option<String
     Ok(Some(text))
 }
 
-async fn unavailable() -> (StatusCode, Json<Value>) {
-    (StatusCode::NOT_IMPLEMENTED, Json(json!({"ok":false,"error":"Feature unavailable in this build"})))
-}
-
 /// The routers the allowlist reaches, with no auth layer: the allowlist is the gate.
 fn app(s: &Server) -> Router {
     Router::new()
@@ -101,7 +97,6 @@ fn app(s: &Server) -> Router {
         .route("/api/project/{name}/git/repos", axum::routing::get(crate::api::repos))
         // The project list (the rest of that path is the project routes `basic` serves); a family reaches it only by its own rule.
         .route("/api/projects", axum::routing::get(crate::api::list))
-        .fallback(unavailable)
         .with_state(s.clone())
 }
 
