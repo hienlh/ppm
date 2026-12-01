@@ -716,3 +716,19 @@ fn a_passkey_or_code_from_one_door_never_opens_the_tunnel_door() {
     assert_eq!((bye["t"].as_str(), bye["reason"].as_str()), (Some("bye"), Some("protocol")));
     assert!(svc.join().unwrap().is_none());
 }
+/// Junk from the Internet before a valid hello costs the tunnel door nothing: after many bad first
+/// frames the owner still signs in there. (On the Tailscale door the same frames count.)
+#[test]
+fn junk_before_a_valid_hello_never_locks_the_tunnel_door() {
+    let w = World::new(SurfaceKind::None);
+    for i in 0..12 {
+        let (mut l, theirs) = memory_pair();
+        let svc = w.serve(theirs, Path::Tunnel, None);
+        let junk = if i % 2 == 0 { ppm_console_host::sealed_frame::plain_frame(r#"{"t":"ping","n":1}"#).unwrap() } else { Viewer::new(Path::Direct, 30).hello() };
+        l.send(&junk).unwrap();
+        let _ = l.recv(Duration::from_secs(5));
+        assert!(svc.join().unwrap().is_none());
+    }
+    let (_link, _v, session, _svc) = enroll(&w, Path::Tunnel, None, 31, &Authenticator::new(31));
+    assert_eq!(session["path"], "tunnel", "the door is still open to the owner");
+}

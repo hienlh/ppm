@@ -72,6 +72,12 @@ viewer                                                 service
    default a tunnel session acts with the signed-in user's rights, like the relay: input on sign-in, lock, UAC, the secure
    desktop and admin windows, Ctrl+Alt+Del and privacy mode get `blocked{needs-direct}`. An administrator can give the door
    full rights (`set-tunnel --full`, admin pipe); then it acts like the direct path.
+   The tunnel door is served at `https://<hostname>/` through the owner's Cloudflare tunnel, which reaches the service
+   on `127.0.0.1:8445` only from the tunnel service's own `cloudflared.exe`. Its page carries
+   `<meta name="ppm-console-door" content="tunnel">`, written by the service: the viewer reads its door there, never
+   from the address. The page may be framed only by the PPM origins given to `set-tunnel` (`frame-ancestors`), the
+   WebSocket `Origin` must be `https://<hostname>`, and each visitor address gets 20 connections a minute and a 15-minute
+   hold after 5 failed sign-ins. Junk before a valid `hello` never counts toward the door's own lockout.
 4. **Static signature**: ECDSA P-256/SHA-256 over `"ppm-console-host/1 static-sig" || 0x00 || th`, sent as the
    64-byte `r || s` (WebCrypto `verify({name:"ECDSA", hash:"SHA-256"}, …)`). The viewer **must** compare
    `serviceStatic` with the key it pinned at enrollment for this machine and path, and verify `staticSig`,

@@ -12,6 +12,7 @@ use super::admin_pipe;
 use super::pipes::{self, SDDL_CONTROL};
 use super::relay_pipe;
 use super::tunnel_files::TunnelFiles;
+use super::tunnel_listener;
 use super::worker_link;
 use crate::config::{Codec, InstallPaths, Mode, SpikeConfig, CONTROL_PIPE, SERVICE_NAME};
 use crate::control_api;
@@ -164,7 +165,10 @@ pub fn run(signal: &StopSignal, launched: bool) -> StopReason {
     let (h, s, g) = (hub.clone(), signal.clone(), gate.clone());
     let port = cfg.port;
     let ui = ui.clone();
+    let (tg, tui, th, ts, tf) = (gate.clone(), ui.clone(), hub.clone(), signal.clone(), tunnel_files.clone());
+    let cloudflared = program_dir.join("cloudflared").join("cloudflared.exe");
     std::thread::spawn(move || net::serve(NetConfig { port, gate: g, ui }, h, s));
+    std::thread::spawn(move || tunnel_listener::serve(tunnel_listener::TunnelDoorConfig { files: tf, cloudflared, gate: tg, ui: tui }, th, ts));
     let (g, s) = (gate.clone(), signal.clone());
     std::thread::spawn(move || {
         // A dropped session waits a minute for its resume; after that it is forgotten.

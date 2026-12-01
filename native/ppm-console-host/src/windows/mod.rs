@@ -24,6 +24,7 @@ pub mod service;
 pub mod session;
 pub mod tailscale_pipe;
 pub mod tunnel_files;
+pub mod tunnel_listener;
 pub mod worker;
 pub mod worker_link;
 pub mod ws_link;

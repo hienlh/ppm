@@ -237,18 +237,23 @@ impl Handshake {
     }
 
     fn on_hello(&mut self, frame: &[u8], id: &ServiceIdentity, st: &Stores, now_ms: u64, random: &mut dyn FnMut(&mut [u8])) -> Step {
+        // On the tunnel door anyone on the Internet can send a first frame: junk before a valid hello
+        // only costs the sender's own address (the listener's per-address limit), never the door's
+        // day-long lockout, which counts failures after a valid hello (security design D19.3).
+        let counts = self.path != Path::Tunnel;
         let hello = parse_plain_frame(frame).and_then(|json| parse_viewer(json.as_bytes()));
         let (v, path, client_eph) = match hello {
             Ok(ViewerMsg::Hello { v, path, client_eph }) => (v, path, client_eph),
-            Ok(_) => return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, true, "first frame was not hello")),
-            Err(e) => return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, true, e)),
+            Ok(_) => return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, counts, "first frame was not hello")),
+            Err(e) => return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, counts, e)),
         };
         if v != PROTOCOL_VERSION {
             // Counted: an endless stream of wrong-version hellos is probing, and must not cost nothing.
-            return (vec![plain_bye(ByeReason::Version)], reject_short(ByeReason::Version, format!("viewer speaks v{v}")));
+            let detail = format!("viewer speaks v{v}");
+            return (vec![plain_bye(ByeReason::Version)], if counts { reject_short(ByeReason::Version, detail) } else { reject(ByeReason::Version, false, detail) });
         }
         if path != self.path {
-            return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, true, "hello names the other path"));
+            return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, counts, "hello names the other path"));
         }
         if path == Path::Direct && id.direct_rp_id.is_empty() {
             return (vec![plain_bye(ByeReason::ServiceStopping)], reject(ByeReason::ServiceStopping, false, "the direct name is not known yet"));
@@ -261,7 +266,7 @@ impl Handshake {
         }
         let client_point = match unb64(&client_eph).and_then(|b| parse_point(&b).map(|p| (b, p))) {
             Ok(p) => p,
-            Err(e) => return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, true, e)),
+            Err(e) => return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, counts, e)),
         };
         let eph = loop {
             let mut seed = [0u8; 32];
