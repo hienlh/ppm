@@ -133,9 +133,12 @@ pub(crate) fn save(db: &mut Connection, input: &Value) -> Result<(), Vec<String>
 pub(super) async fn put(State(s): State<Server>, body: Bytes) -> Reply {
     let input: Value = serde_json::from_slice(&body).map_err(|_| api::bad("Body must be JSON"))?;
     let events = s.events.clone();
+    let saves = s.assistant_saves.clone();
     api::db(s, move |db| {
+        let before = current(db)?;
         save(db, &input).map_err(|errors| api::bad(errors.join("; ")))?;
         let after = current(db)?;
+        saves.notify(&before, &after);
         let named = input.as_object().is_some_and(|o| o.contains_key("permission_mode"));
         let mut settle = false;
         if named {

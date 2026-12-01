@@ -1,5 +1,8 @@
 mod settings;
 pub(crate) mod mcp;
+pub(crate) mod approval_broker;
+pub(crate) mod full_mode;
+pub(crate) mod save_listeners;
 mod settings_read;
 mod settings_changes;
 // The settings tools' core: the Assistant's MCP endpoint calls `settings_tools` (see docs/p8-assistant-settings.md).
@@ -18,6 +21,7 @@ pub(crate) mod settings_route;
 pub(crate) mod settings_apply;
 #[allow(dead_code)]
 pub(crate) mod settings_tools;
+pub(crate) mod settings_write;
 mod cards;
 mod card_ok;
 pub(crate) mod card_actions;
@@ -48,6 +52,11 @@ use axum::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+
+/// The Assistant's settings as the rest of PPM reads them (what the save bus hands its listeners).
+pub(crate) fn current_settings(db: &Connection) -> Result<Value, Failure> {
+    settings::current(db)
+}
 
 pub fn routes() -> Router<Server> {
     Router::new()

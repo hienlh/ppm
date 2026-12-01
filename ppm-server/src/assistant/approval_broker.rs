@@ -1,0 +1,298 @@
+//! The approvals the PPM Assistant's tool endpoint asks for before it changes anything. The tool call puts a card on the
+//! Assistant session (the chat holds it as the session's pending approval and shows it on every device showing the
+//! session), then waits — its HTTP call held open — for the first device to answer.
+//!
+//! A card waits until it is answered, however long that takes: the user may be away from every device, and a question that
+//! expires on its own only makes them ask the agent again. What ends it otherwise is the turn or the call going away.
+//!
+//! A call ends one of five ways, and only `Approved` runs anything:
+//!  - `Approved` / `Denied`: PPM's Full mode answered it (`auto`, no card shown) or a device answered the card;
+//!  - `Withdrawn`: the agent's HTTP call closed, the user typed a message instead, or the turn ended;
+//!  - `Unavailable`: nobody could be asked at all (a turn PPM started on its own, no such session, too many waiting);
+//!  - `Timeout`: only under [`TIMEOUT_ENV`], which tests set so that a card nobody answers can end within the test.
+//!
+//! An answer counts only from the session the card was asked in, and the first answer wins.
+use super::full_mode::{TurnOrigin, Verdict as FullVerdict, UNATTENDED_REFUSAL};
+use crate::{api, chat::socket::Offer, Server};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::oneshot;
+
+pub(crate) const TIMEOUT_ENV: &str = "PPM_ASSISTANT_APPROVAL_TIMEOUT_MS";
+pub(crate) const MAX_IN_FLIGHT_PER_SESSION: usize = 4;
+pub(crate) const MAX_PER_MINUTE: usize = 20;
+pub(crate) const MAX_PENDING: usize = 64;
+/// The providers' own tool timeout; a limit is held under it so the agent hears this broker's reply, not the provider's.
+const TOOL_TIMEOUT_MS: u64 = 2_147_483_647;
+const MINUTE_MS: i64 = 60_000;
+
+pub(crate) const DENIED: &str = "The user declined. Nothing was done; do not try again or reach the same result another way unless the user asks.";
+const NO_DEVICE: &str = "The approval card could not be shown: this Assistant session is not running in PPM. Nothing was done.";
+const BUSY: &str = "Too many approvals are already waiting in this session; wait for the user to answer them. Nothing was done.";
+const WITHDRAWN_CALL: &str = "The request was withdrawn before the user answered. Nothing was done.";
+
+/// How long a shown card waits for its answer: without limit (None) unless the environment names one.
+pub(crate) fn timeout_ms(raw: Option<&str>) -> Option<u64> {
+    raw?.trim().parse::<u64>().ok().filter(|n| *n >= 100 && *n < TOOL_TIMEOUT_MS)
+}
+
+/// "10 minutes", or "40 seconds" under a minute.
+fn minutes_or_seconds(ms: u64) -> String {
+    let seconds = (ms as f64 / 1000.0).round() as u64;
+    let (n, unit) = if seconds >= 60 { ((seconds as f64 / 60.0).round() as u64, "minute") } else { (seconds, "second") };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Approved { auto: bool },
+    Denied(String),
+    Timeout(String),
+    Withdrawn(String),
+    Unavailable(String),
+}
+impl Verdict {
+    /// The outcome word the agent reads in a refusal.
+    pub(crate) fn outcome(&self) -> &'static str {
+        match self {
+            Self::Approved { .. } => "approved",
+            Self::Denied(_) => "declined",
+            Self::Timeout(_) => "no-answer",
+            Self::Withdrawn(_) => "withdrawn",
+            Self::Unavailable(_) => "unavailable",
+        }
+    }
+    pub(crate) fn reason(&self) -> &str {
+        match self {
+            Self::Approved { .. } => "",
+            Self::Denied(r) | Self::Timeout(r) | Self::Withdrawn(r) | Self::Unavailable(r) => r,
+        }
+    }
+}
+
+/// What a tool asks the user to approve. `summary` is built from the catalog and the values PPM read, never from the agent's wording.
+pub(crate) struct Ask {
+    pub tool: &'static str,
+    pub input: Value,
+    pub summary: Value,
+    /// Why this card is shown even in Full mode.
+    pub always_ask: Option<String>,
+}
+
+enum End {
+    Answer(bool),
+    Withdrawn(String),
+}
+struct Pending {
+    session: String,
+    end: oneshot::Sender<End>,
+}
+#[derive(Default)]
+struct Inner {
+    pending: HashMap<String, Pending>,
+    asked: HashMap<String, VecDeque<i64>>,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Broker(Arc<Mutex<Inner>>);
+
+impl Broker {
+    /// Registers a request, or says why it cannot wait.
+    fn admit(&self, session: &str, now_ms: i64) -> Result<(String, oneshot::Receiver<End>), Verdict> {
+        let mut inner = self.0.lock().unwrap();
+        if inner.pending.len() >= MAX_PENDING || inner.pending.values().filter(|p| p.session == session).count() >= MAX_IN_FLIGHT_PER_SESSION {
+            return Err(Verdict::Unavailable(BUSY.into()));
+        }
+        let asked = inner.asked.entry(session.to_owned()).or_default();
+        while asked.front().is_some_and(|t| now_ms - t >= MINUTE_MS) {
+            asked.pop_front();
+        }
+        if asked.len() >= MAX_PER_MINUTE {
+            return Err(Verdict::Unavailable(format!("Approval was asked {MAX_PER_MINUTE} times in the last minute; wait before asking again. Nothing was done.")));
+        }
+        asked.push_back(now_ms);
+        let id = uuid::Uuid::new_v4().to_string();
+        let (end, rx) = oneshot::channel();
+        inner.pending.insert(id.clone(), Pending { session: session.to_owned(), end });
+        Ok((id, rx))
+    }
+    fn forget(&self, id: &str) {
+        self.0.lock().unwrap().pending.remove(id);
+    }
+    /// A device's answer; false when nothing with that id waits in that session (the first answer wins).
+    pub(crate) fn settle(&self, session: &str, request_id: &str, approved: bool) -> bool {
+        let mut inner = self.0.lock().unwrap();
+        if inner.pending.get(request_id).is_none_or(|p| p.session != session) {
+            return false;
+        }
+        inner.pending.remove(request_id).is_some_and(|p| p.end.send(End::Answer(approved)).is_ok())
+    }
+    /// Ends every request waiting in a session unanswered (the turn ended, or the user typed instead); how many ended.
+    pub(crate) fn withdraw_session(&self, session: &str, message: &str) -> usize {
+        let mut inner = self.0.lock().unwrap();
+        let ids: Vec<String> = inner.pending.iter().filter(|(_, p)| p.session == session).map(|(id, _)| id.clone()).collect();
+        ids.iter().filter_map(|id| inner.pending.remove(id)).filter_map(|p| p.end.send(End::Withdrawn(message.into())).ok()).count()
+    }
+    pub(crate) fn pending_for(&self, session: &str) -> usize {
+        self.0.lock().unwrap().pending.values().filter(|p| p.session == session).count()
+    }
+}
+
+/// Takes the card away again however the request ended.
+struct Card<'a> {
+    server: &'a Server,
+    project: &'a str,
+    session: &'a str,
+    id: String,
+    answer: Option<&'static str>,
+}
+impl Drop for Card<'_> {
+    fn drop(&mut self) {
+        self.server.assistant_approvals.forget(&self.id);
+        self.server.chats.clear_card(self.project, self.session, &self.id, self.answer);
+    }
+}
+
+/// Asks the session's user; resolves once they answer or the request ends without an answer. In a turn PPM started on
+/// its own it asks nobody and refuses (checked when the tool asks, so a message the user types into that turn makes it
+/// theirs again); in Full mode a card PPM may answer itself is approved without being shown, after that check.
+pub(crate) async fn request(s: &Server, project: &str, session: &str, ask: Ask) -> Verdict {
+    let origin = s.chats.turn_origin(project, session);
+    if origin == Some(TurnOrigin::Watch) {
+        return Verdict::Unavailable(UNATTENDED_REFUSAL.into());
+    }
+    let full = api::db(s.clone(), |db| Ok(super::settings::current(db).map(|v| super::save_listeners::full_mode(&v)).unwrap_or(false))).await.unwrap_or(false);
+    if s.full_mode.verdict(session, full, origin, ask.always_ask.as_deref(), crate::notifications::now_ms()) == FullVerdict::Run {
+        return Verdict::Approved { auto: true };
+    }
+    let (id, mut rx) = match s.assistant_approvals.admit(session, crate::notifications::now_ms()) {
+        Ok(admitted) => admitted,
+        Err(refusal) => return refusal,
+    };
+    let mut card = Card { server: s, project, session, id: id.clone(), answer: None };
+    let event = json!({"type":"approval_request","requestId":id,"tool":ask.tool,"input":ask.input,"summary":ask.summary,"origin":"endpoint"});
+    // A card queued behind another one waits there without any limit: it is the earlier card the user has not answered yet.
+    loop {
+        match s.chats.try_offer_card(project, session, event.clone()) {
+            Offer::Shown => break,
+            Offer::NoChat => return Verdict::Unavailable(NO_DEVICE.into()),
+            Offer::Busy => {
+                tokio::select! {
+                    ended = &mut rx => return finish(&mut card, ended),
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+        }
+    }
+    let window = timeout_ms(std::env::var(TIMEOUT_ENV).ok().as_deref());
+    match window {
+        None => {
+            let ended = rx.await;
+            finish(&mut card, ended)
+        }
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), &mut rx).await {
+            Ok(ended) => finish(&mut card, ended),
+            Err(_) => Verdict::Timeout(format!("The user did not answer within {}. Nothing was done; do not ask again unless the user asks.", minutes_or_seconds(ms))),
+        },
+    }
+}
+
+fn finish(card: &mut Card, ended: Result<End, oneshot::error::RecvError>) -> Verdict {
+    match ended {
+        Ok(End::Answer(true)) => {
+            card.answer = Some("allow_once");
+            Verdict::Approved { auto: false }
+        }
+        Ok(End::Answer(false)) => {
+            card.answer = Some("deny");
+            Verdict::Denied(DENIED.into())
+        }
+        Ok(End::Withdrawn(message)) => Verdict::Withdrawn(message),
+        Err(_) => Verdict::Withdrawn(WITHDRAWN_CALL.into()),
+    }
+}
+
+/// The message a withdrawn request carries when the user typed in the chat instead.
+pub(crate) const TYPED_INSTEAD: &str = "The user wrote in the chat instead of answering, so the request was withdrawn. Nothing was done.";
+/// …and when the turn ended or was stopped.
+pub(crate) const TURN_ENDED: &str = "The turn ended before the user answered, so the request was withdrawn. Nothing was done.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limit_is_taken_only_from_a_sane_environment_value() {
+        assert_eq!(timeout_ms(None), None);
+        assert_eq!(timeout_ms(Some("")), None);
+        assert_eq!(timeout_ms(Some("99")), None);
+        assert_eq!(timeout_ms(Some("100")), Some(100));
+        assert_eq!(timeout_ms(Some("abc")), None);
+        assert_eq!(timeout_ms(Some("2147483647")), None, "held under the provider's own timeout");
+        assert_eq!(timeout_ms(Some("2147483646")), Some(2_147_483_646));
+        assert_eq!((minutes_or_seconds(40_000), minutes_or_seconds(1_000), minutes_or_seconds(600_000), minutes_or_seconds(60_000)), ("40 seconds".into(), "1 second".into(), "10 minutes".into(), "1 minute".into()));
+    }
+
+    #[test]
+    fn the_first_answer_from_the_asking_session_wins() {
+        let b = Broker::default();
+        let (id, mut rx) = b.admit("s1", 0).unwrap();
+        assert!(!b.settle("s2", &id, true), "an answer counts only from the session the card was asked in");
+        assert!(!b.settle("s1", "nope", true));
+        assert_eq!(b.pending_for("s1"), 1);
+        assert!(b.settle("s1", &id, false));
+        assert!(matches!(rx.try_recv(), Ok(End::Answer(false))));
+        assert!(!b.settle("s1", &id, true), "the second answer finds nothing waiting");
+        assert_eq!(b.pending_for("s1"), 0);
+    }
+
+    #[test]
+    fn four_wait_per_session_twenty_ask_per_minute_sixty_four_in_all() {
+        let b = Broker::default();
+        let mut held = vec![];
+        for _ in 0..MAX_IN_FLIGHT_PER_SESSION {
+            held.push(b.admit("s", 0).unwrap());
+        }
+        assert_eq!(b.admit("s", 0).err().unwrap(), Verdict::Unavailable(BUSY.into()));
+        assert!(b.admit("t", 0).is_ok(), "another session is not held up");
+        drop(held);
+
+        let b = Broker::default();
+        for i in 0..MAX_PER_MINUTE {
+            let (id, _rx) = b.admit("s", i as i64).unwrap();
+            b.forget(&id);
+        }
+        let refused = b.admit("s", 1000).err().unwrap();
+        assert_eq!(refused.reason(), "Approval was asked 20 times in the last minute; wait before asking again. Nothing was done.");
+        assert!(b.admit("s", MINUTE_MS + 5).is_ok(), "the minute rolls");
+
+        let b = Broker::default();
+        let mut all = vec![];
+        for i in 0..MAX_PENDING {
+            all.push(b.admit(&format!("s{i}"), 0).unwrap());
+        }
+        assert_eq!(b.admit("another", 0).err().unwrap(), Verdict::Unavailable(BUSY.into()));
+    }
+
+    #[test]
+    fn withdrawing_a_session_ends_only_its_requests() {
+        let b = Broker::default();
+        let (_, mut mine) = b.admit("s", 0).unwrap();
+        let (_, mut other) = b.admit("t", 0).unwrap();
+        assert_eq!(b.withdraw_session("s", TURN_ENDED), 1);
+        assert!(matches!(mine.try_recv(), Ok(End::Withdrawn(m)) if m == TURN_ENDED));
+        assert!(other.try_recv().is_err(), "still waiting");
+        assert_eq!(b.withdraw_session("s", TURN_ENDED), 0);
+    }
+
+    #[test]
+    fn verdicts_name_their_outcome_for_the_agent() {
+        assert_eq!(Verdict::Denied(String::new()).outcome(), "declined");
+        assert_eq!(Verdict::Timeout(String::new()).outcome(), "no-answer");
+        assert_eq!(Verdict::Withdrawn(String::new()).outcome(), "withdrawn");
+        assert_eq!(Verdict::Unavailable("x".into()).reason(), "x");
+    }
+}

@@ -66,7 +66,7 @@ fn describe(db: &Connection, entry: &Entry) -> Value {
     } else {
         "without a card in Full mode, with one in Ask mode".into()
     };
-    let mut out = json!({"key":entry.key,"label":entry.label,"shown":format_value(entry, &value),"value":value,"allowed":allowed(entry),"changes":changes});
+    let mut out = json!({"key":entry.key,"label":entry.label,"value":value,"shown":format_value(entry, &value),"allowed":allowed(entry),"changes":changes});
     if let Some(note) = entry.note {
         out["note"] = json!(note);
     }
@@ -315,10 +315,11 @@ pub fn plan_set(db: &Connection, args: &Value) -> Result<SetPlan, String> {
 
 /// What `settings_set`, `settings_undo` answer, as JSON: the chat card reads it, so fields are only ever added.
 fn answer(outcome: &str, approval: Option<&str>, changes: Vec<Value>, note: Option<&str>) -> Value {
-    let mut out = json!({"outcome":outcome,"changes":changes});
+    let mut out = json!({"outcome":outcome});
     if let Some(a) = approval {
         out["approval"] = json!(a);
     }
+    out["changes"] = json!(changes);
     if let Some(n) = note {
         out["note"] = json!(n);
     }
@@ -386,7 +387,7 @@ pub async fn apply_set(s: &Server, route: &CallRoute, ctx: &ToolContext, plan: &
     Ok(answer("changed", Some(approval), done, Some("Each change can be undone with settings_undo and its changeId, or from the card's Undo.")))
 }
 
-async fn label_of(s: &Server, key: &str) -> String {
+pub async fn label_of(s: &Server, key: &str) -> String {
     let key = key.to_owned();
     api::db(s.clone(), move |db| Ok::<_, Failure>(match lookup(db, &key) {
         Lookup::Setting(e) => e.label.clone(),

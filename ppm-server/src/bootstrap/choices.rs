@@ -181,13 +181,18 @@ async fn change(
         let mut states=read(&tx,"feature_intros")?;
         let mut state=states.get(&id).cloned().unwrap_or(json!({"answer":null,"skips":0}));
         let before=state.clone();let now=jiff::Timestamp::now();let stamp=format!("{now:.3}");
+        let mut saved=None::<(Value,Value)>;
         if action=="seen-in-settings"{state["seenInSettings"]=json!(true);}
         else if action!="skip" && action!="answer"{return Err(api::Failure(axum::http::StatusCode::NOT_FOUND,"Not found".into()));}
         else if state["answer"].is_null(){
             if let Some(on)=answer{
                 let previously=effective(&tx,&item)?;
                 let chosen=previously.unwrap_or(on);
-                if previously.is_none(){set(&tx,&item,on)?;}
+                if previously.is_none(){
+                    let before=crate::assistant::current_settings(&tx)?;
+                    set(&tx,&item,on)?;
+                    saved=Some((before,crate::assistant::current_settings(&tx)?));
+                }
                 state["answer"]=json!(if chosen{"on"}else{"off"});state["via"]=json!(if previously.is_some(){"settings"}else{"tour"});state["answeredAt"]=json!(stamp);
             }else if state["lastSkipAt"].as_str().and_then(|v|v.parse::<jiff::Timestamp>().ok()).is_none_or(|last|now.as_second()-last.as_second()>=43200){
                 let n=state["skips"].as_u64().unwrap_or(0)+1;state["skips"]=json!(n);state["lastSkipAt"]=json!(stamp);
@@ -195,6 +200,8 @@ async fn change(
             }
         }
         states[&id]=state.clone();save(&tx,"feature_intros",&states)?;tx.commit()?;
+        // The answer may have written the Assistant's settings: whoever depends on them hears it, as after a pane save.
+        if let Some((before,after))=&saved{s.assistant_saves.notify(before,after);}
         if before!=state || action=="skip"{let _=s.events.send(json!({"type":"feature-intros:changed","id":id,"change":if action=="seen-in-settings"{"seen"}else{&action},"answer":state["answer"]}).to_string());}
         Ok(api::ok(state))
     }).await

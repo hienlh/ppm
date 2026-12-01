@@ -18,7 +18,9 @@ use tokio::sync::{broadcast, mpsc};
 
 fn assistant_tool_allowed(name: &Value) -> bool {
     matches!(name.as_str(), Some("ToolSearch" | "TodoWrite" | "mcp__ppm-assistant__projects_list"
-        | "mcp__ppm-assistant__settings_get" | "mcp__ppm-assistant__settings_history"))
+        | "mcp__ppm-assistant__settings_get" | "mcp__ppm-assistant__settings_history"
+        // The endpoint asks the user itself (`assistant/approval_broker.rs`), so the provider shows no second card.
+        | "mcp__ppm-assistant__settings_set" | "mcp__ppm-assistant__settings_undo"))
 }
 
 #[derive(Clone, Default)]
@@ -52,12 +54,22 @@ impl Chats {
         Ok(())
     }
     pub(crate) fn offer_card(&self,project:&str,id:&str,event:Value)->bool{
-        let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return false};
+        self.try_offer_card(project,id,event)==Offer::Shown
+    }
+    /// Like `offer_card`, but says why a card was not shown: no such chat open, or another card holds the slot.
+    pub(crate) fn try_offer_card(&self,project:&str,id:&str,event:Value)->Offer{
+        let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return Offer::NoChat};
         let mut state=h.state.lock().unwrap();
-        if !state["pendingApproval"].is_null() {return false}
+        if !state["pendingApproval"].is_null() {return Offer::Busy}
         state["pendingApproval"]=event.clone();
         let _=h.events.send(event);
-        true
+        Offer::Shown
+    }
+    /// Who opened the chat's running turn, as the server saw its first message; `None` when no turn runs.
+    pub(crate) fn turn_origin(&self,project:&str,id:&str)->Option<crate::assistant::full_mode::TurnOrigin>{
+        let h=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned()?;
+        let origin=h.preview.lock().unwrap().origin;
+        origin
     }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
@@ -84,6 +96,12 @@ impl Chats {
         result
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Offer {
+    Shown,
+    NoChat,
+    Busy,
+}
 #[derive(Default)]
 struct Preview {
     stream_start: Option<i64>,
@@ -92,6 +110,8 @@ struct Preview {
     last: Option<String>,
     current: String,
     space: bool,
+    /// Who opened the running turn, as the server saw its first message (`None` between turns).
+    origin: Option<crate::assistant::full_mode::TurnOrigin>,
 }
 impl Preview {
     fn append(&mut self,chunk:&str) {
@@ -169,8 +189,9 @@ pub async fn upgrade(
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
     let requested_codex=q.get("providerId").is_some_and(|v|v=="codex");
+    let server=s.clone();
     match open(s,project,id,requested_codex).await {
-        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle)),
+        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle, server)),
         Err(error)=>error.into_response(),
     }
 }
@@ -283,7 +304,7 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
     }).clone();
     Ok(handle)
 }
-async fn attach(mut ws: WebSocket, h: Handle) {
+async fn attach(mut ws: WebSocket, h: Handle, server: Server) {
     let mut rx = h.events.subscribe();
     let initial = h.state.lock().unwrap().clone();
     if ws
@@ -296,7 +317,18 @@ async fn attach(mut ws: WebSocket, h: Handle) {
     loop {
         tokio::select! {
             input=ws.recv()=>match input{
-                Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.insert("_fromUserSocket".into(),Value::Bool(true));}if h.commands.send(v).await.is_err(){return}},
+                Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
+                    // a message typed instead of answering withdraws it.
+                    let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
+                    match v["type"].as_str() {
+                        Some("approval_response") if v["requestId"].as_str().zip(v["approved"].as_bool()).is_some_and(|(id,approved)|server.assistant_approvals.settle(&session,id,approved))=>continue,
+                        Some("message")=>{server.assistant_approvals.withdraw_session(&session,crate::assistant::approval_broker::TYPED_INSTEAD);}
+                        _=>{}
+                    }
+                    if h.commands.send(v).await.is_err(){return}
+                },
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return,_=>{}
             },
             output=rx.recv()=>match output{Ok(v)=>if ws.send(Message::Text(v.to_string().into())).await.is_err(){return},Err(_)=>return}
@@ -801,6 +833,7 @@ async fn run(
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
 
         if msg["type"] == "message" {
+            turn.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
             let delivery=msg["clientMessageId"].as_str().unwrap_or("").to_owned();
             turn.server.collab_unread.taken(&delivery);
             let owner=msg["_extension"].as_str().map(str::to_owned);
@@ -813,6 +846,9 @@ async fn run(
             }else{execute.await};
             turn.server.spawn_slots.finish(&turn.project,&turn.id);
             turn.server.collab_waits.turn_ended(&turn.id,&delivery);
+            turn.preview.lock().unwrap().origin=None;
+            turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
+            turn.server.full_mode.turn_ended(&turn.id);
             if let Err(e) = result {
                 // The init event can precede the first transcript write. A killed first turn
                 // then has nothing for --resume to load on the next send.

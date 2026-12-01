@@ -1,0 +1,120 @@
+[
+  {
+    "name": "settings_get",
+    "title": "Read PPM's settings",
+    "description": "Read PPM's own Settings. With no arguments: the areas (Settings categories) and what can be installed. With `area`: that area's settings — key, current value, the values allowed, and whether a change needs a card — plus those the Assistant may not change and why. With `keys`: just those. A secret (a token, a key, a password) is answered only as set or not set, never its value. Asks nothing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "area": {
+          "type": "string",
+          "description": "A Settings area id, e.g. voice, notifications, appearance, assistant, ai-provider."
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 40,
+          "description": "Setting keys, as settings_get lists them."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "settings_set",
+    "title": "Change PPM's settings",
+    "description": "Change one or more of PPM's settings through the Settings panes' own routes. Read the keys and allowed values with settings_get first. In Full mode a turn the user started changes ordinary settings with no card; settings that touch permissions, security, who can reach PPM, trusted instructions or accounts always show the user a card, and Ask mode shows one for everything. Never put a secret in a value: tokens, keys and passwords are refused — send the user to the field (settings_get gives its link). Every change is recorded and can be undone (settings_undo).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "changes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "value": {
+                "description": "The new value, of the type settings_get lists."
+              }
+            },
+            "required": [
+              "key",
+              "value"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "changes"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "settings_history",
+    "title": "List the Assistant's settings changes",
+    "description": "The settings the Assistant changed (and installed or removed), newest first: before and after, whether a card allowed it, and whether it can still be undone. The user sees the same list in Settings → PPM Assistant → Changes. Asks nothing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50
+        },
+        "key": {
+          "type": "string",
+          "description": "Only this setting's changes."
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "settings_undo",
+    "title": "Undo a settings change",
+    "description": "Put back the value a change replaced, by the `changeId` settings_set or settings_history gave. Refused when the setting was changed again since. Asks like settings_set would for that setting.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "changeId": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "changeId"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  }
+]

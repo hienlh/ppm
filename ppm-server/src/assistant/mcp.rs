@@ -24,7 +24,7 @@ impl Access{
     }
     pub(crate) fn path(&self)->&str{self.file.path().to_str().unwrap()}
     pub(crate) fn configure(&self,cmd:&mut tokio::process::Command){cmd.env("PPM_ASSISTANT_MCP_TOKEN",&self.token);}
-    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list","settings_get","settings_history"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
+    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list","settings_get","settings_set","settings_history","settings_undo"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
 }
 impl Drop for Access{fn drop(&mut self){self.store.0.lock().unwrap().remove(&self.token);}}
 
@@ -32,6 +32,7 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
     if req.method()==axum::http::Method::OPTIONS{return StatusCode::NO_CONTENT.into_response();}
     let token=match bearer(&req){Ok(t)=>t,Err(r)=>return r};
     let session=token.and_then(|t|s.assistant_tokens.0.lock().unwrap().get(t).cloned());
+    let caller=session.clone().unwrap_or_default();
     let allowed=if let Some(id)=session{
         api::db(s.clone(),move|db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?1 OR id IN (SELECT id FROM codex_sessions WHERE thread_id=?1))",[id],|r|r.get::<_,bool>(0))?)).await.unwrap_or(false)
     }else{false};
@@ -45,7 +46,7 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
         Some("tools/list")=>{
             let mut tools=vec![json!({"name":"projects_list","title":"List PPM projects","description":"List the projects registered in PPM, with their folders. Every other tool takes one of these names.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}})];
             if api::db(s, |db| Ok(settings_tools::tools_on(db))).await.unwrap_or(false) {
-                let settings: Vec<Value> = serde_json::from_str(include_str!("settings-read-tools.json")).expect("settings tool definitions");
+                let settings: Vec<Value> = serde_json::from_str(include_str!("settings-tools.json")).expect("settings tool definitions");
                 tools.extend(settings);
             }
             json!({"tools":tools})
@@ -58,6 +59,14 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Ok(Ok(value))=>text_result(&bounded_json(value,history.then_some("changes")),false),
                 Ok(Err(error))=>text_result(&error,true),
                 Err(_)=>return Json(err(id,-32603,"Internal error")).into_response(),
+            }
+        }
+        Some("tools/call") if matches!(p["name"].as_str(),Some("settings_set"|"settings_undo"))=>{
+            // Held open until the user answers the card (or Full mode answers it), however long that takes.
+            match super::settings_write::call(&s,&caller,p["name"]=="settings_undo",p["arguments"].clone()).await{
+                Ok(value)=>text_result(&bounded_json(value,None),false),
+                Err(super::settings_write::Refusal::Text(error))=>text_result(&error,true),
+                Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
             }
         }
         Some("tools/call") if p["name"]=="projects_list"=>{
