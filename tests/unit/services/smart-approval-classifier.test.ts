@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { claudeSmartCall } from "../../../src/services/smart-approval/smart-call.ts";
 import { hardLimitsOf } from "../../../src/services/smart-approval/hard-limits.ts";
 import { isReadOnlyTool } from "../../../src/services/smart-approval/read-only-tools.ts";
@@ -253,6 +253,11 @@ describe("hard-limit cards of 30/11 that were false (ppm/131)", () => {
     expect(categories(`D=$(mktemp -d); D=/var/lib/app; rm -rf "$D"`)).toContain("destructive");
     expect(categories(`T=$(mktemp -d); rm -rf "$T/../.."`)).toContain("destructive");
     expect(categories(`rm -rf "${tmpdir().replace(/\\/g, "/")}"`)).toContain("destructive");
+    // This test's project lives under temp: the project, what holds it and its history are no scratch.
+    expect(categories(`rm -rf "${ROOT.replace(/\\/g, "/")}"`)).toContain("destructive");
+    expect(categories(`rm -rf "${join(ROOT, ".git").replace(/\\/g, "/")}"`)).toContain("destructive");
+    expect(categories(`rm -rf "${dirname(ROOT).replace(/\\/g, "/")}/smart-approval-x/.."`)).toContain("destructive");
+    expect(categories("rm -rf ~/projects")).toContain("destructive");
     expect(categories(`PPM_HOME=$PPM_LIVE_HOME ppm config set ai.x y`)).toContain("permissions");
     expect(categories(`ppm config set ai.providers.claude.permission_mode bypassPermissions`)).toContain("permissions");
     expect(categories(`sqlite3 ~/.ppm/ppm.db "update config set value=1"`)).toContain("permissions");

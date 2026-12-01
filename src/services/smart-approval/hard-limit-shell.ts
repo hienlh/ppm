@@ -58,6 +58,24 @@ function isolatedPpmHome(vars: Map<string, ShellVar>): boolean {
   return home.kind === "temp" || (home.kind === "path" && insideTemp(home.value));
 }
 
+/**
+ * Whether `target`, from `base`, is scratch: strictly inside a temporary folder, and neither the
+ * project nor anything holding it or inside it (a project can itself live under temp: a test
+ * checkout, a throwaway worktree, whose `.git` is still its history). `~` is never relative.
+ */
+function scratchPath(target: string, base: string | null, projectRoot: string | undefined): boolean {
+  if (/^~([/\\]|$)/.test(target)) return false;
+  const abs = isAbsolute(target) || /^\/[a-zA-Z]\//.test(target) ? target : base === null ? null : resolve(base, target);
+  if (!abs || !insideTemp(abs)) return false;
+  if (!projectRoot) return true;
+  const fold = (p: string) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+  const down = relative(fold(projectRoot), fold(abs));
+  const up = relative(fold(abs), fold(projectRoot));
+  const inside = down === "" || (!down.startsWith("..") && !isAbsolute(down));
+  const holds = !up.startsWith("..") && !isAbsolute(up);
+  return !inside && !holds;
+}
+
 /** Whether deleting `target` from `base` (null: a folder PPM lost track of) could reach outside the project. */
 function deletesOutside(target: string, base: string | null, projectRoot: string | undefined): boolean {
   if (!projectRoot || /[$`%]/.test(target) || target === "~" || /^~[/\\]/.test(target)) return true;
@@ -144,8 +162,9 @@ export function shellHardLimits(command: string, ctx: { projectRoot?: string; cw
       const writes = (has(args, /^(-X|--method)$/) && has(args, /^(POST|PATCH|PUT|DELETE)$/i)) || has(args, /^(-f|-F|--field|--raw-field|--input)$|^--(raw-)?field=/);
       // A GraphQL query sends its fields with -f/-F and changes nothing; a mutation does.
       const graphqlRead = rest[0] === "graphql" && !/\bmutation\b/i.test(joined);
-      // A reply or comment on a pull request or an issue: the user chose not to be asked about those.
-      const prComment = rest.some((a) => /(^|\/)(pulls|issues)\/\d+\/comments(\/\d+\/replies)?$|(^|\/)pulls\/comments\/\d+\/replies$/.test(a));
+      // A review comment or a reply on a pull request: the user chose not to be asked about those.
+      // `issues/<n>/comments` stays a message: through the API it cannot be told from a real issue.
+      const prComment = rest.some((a) => /(^|\/)pulls\/\d+\/comments(\/\d+\/replies)?$|(^|\/)pulls\/comments\/\d+\/replies$/.test(a));
       if (sub === "api" && writes && !graphqlRead && !prComment) add("message", "gh api writes to GitHub");
       if (sub === "release" && rest[0] === "create") add("production", "gh release create publishes a release");
       if ((sub === "repo" || sub === "release") && rest[0] === "delete") add("destructive", `gh ${sub} delete cannot be undone`);
@@ -191,7 +210,7 @@ export function shellHardLimits(command: string, ctx: { projectRoot?: string; cw
         const expanded = expandWord(t, vars);
         if (!expanded) return true;
         if ("temp" in expanded) return false;
-        if (insideTemp(expanded.text) || (base !== null && !isAbsolute(expanded.text) && insideTemp(resolve(base, expanded.text)))) return false;
+        if (scratchPath(expanded.text, base, ctx.projectRoot)) return false;
         return deletesOutside(expanded.text, base, ctx.projectRoot);
       });
       if (targets.length === 0 || outside.length > 0) add("destructive", `${prog} deletes outside the project or its history`);
