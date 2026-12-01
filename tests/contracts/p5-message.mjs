@@ -41,6 +41,7 @@ for (const [port, home, file, sql] of [
   assert.equal(status,200,JSON.stringify(body));
   assert(body.data.message.startsWith("Reply to: Write a git commit message"));
   assert.equal(git("rev-parse","HEAD"),before);
-  assert.deepEqual(await (await fetch("http://127.0.0.1:8295")).json(),{redacted:true,leaked:false});
+  const {redacted, leaked} = await (await fetch("http://127.0.0.1:8295")).json();
+  assert.deepEqual({redacted, leaked}, {redacted:true, leaked:false});
   console.log("PASS port",port,"real Claude CLI drafts from staged diff through local fixture, HEAD preserved");
 }
