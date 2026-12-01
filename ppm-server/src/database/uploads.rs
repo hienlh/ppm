@@ -27,7 +27,7 @@ const TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Default)]
 pub(crate) struct Uploads {
-    entries: Mutex<HashMap<String, (Instant, Upload)>>,
+    entries: Mutex<HashMap<String, (Instant, Arc<Upload>)>>,
     bytes: Arc<AtomicU64>,
     sweeper: tokio::sync::OnceCell<()>,
 }
@@ -43,8 +43,9 @@ impl Drop for Reservation {
     }
 }
 
-struct Upload {
-    _file: tokio::fs::File,
+pub(super) struct Upload {
+    pub file: std::fs::File,
+    pub name: String,
     _reservation: Reservation,
 }
 
@@ -96,15 +97,17 @@ pub(super) async fn save(
     }
     file.flush().await.map_err(io)?;
     let id = URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes());
+    let file = file.into_std().await;
     let reply = api::ok(json!({"id":id,"name":name,"size":reservation.size}));
     s.uploads.entries.lock().unwrap().insert(
         id,
         (
             Instant::now(),
-            Upload {
-                _file: file,
+            Arc::new(Upload {
+                file,
+                name,
                 _reservation: reservation,
-            },
+            }),
         ),
     );
     s.uploads
@@ -115,11 +118,9 @@ pub(super) async fn save(
                 loop {
                     tokio::time::sleep(Duration::from_secs(300)).await;
                     let Some(uploads) = weak.upgrade() else { break };
-                    uploads
-                        .entries
-                        .lock()
-                        .unwrap()
-                        .retain(|_, (used, _)| used.elapsed() < TTL);
+                    uploads.entries.lock().unwrap().retain(|_, (used, file)| {
+                        Arc::strong_count(file) > 1 || used.elapsed() < TTL
+                    });
                 }
             });
         })
@@ -130,4 +131,13 @@ pub(super) async fn save(
 pub(super) async fn remove(State(s): State<Server>, Path(id): Path<String>) -> Reply {
     s.uploads.entries.lock().unwrap().remove(&id);
     Ok(api::ok(Value::Null))
+}
+
+impl Uploads {
+    pub(super) fn hold(&self, id: &str) -> Option<Arc<Upload>> {
+        let mut entries = self.entries.lock().unwrap();
+        let (time, upload) = entries.get_mut(id)?;
+        *time = Instant::now();
+        Some(upload.clone())
+    }
 }
