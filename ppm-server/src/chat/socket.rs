@@ -36,8 +36,13 @@ fn assistant_tool_allowed(name: &Value) -> bool {
 #[derive(Clone, Default)]
 pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>);
 
-fn with_card_notes(project: &str, session: &str, original: &Value, rendered: &Value) -> Value {
-    if project == "__assistant__" && original.as_str().is_some_and(|s| !s.trim_start().starts_with('/')) {
+fn with_card_notes(project: &str, session: &str, message: &Value, rendered: &Value) -> Value {
+    if project == "__assistant__" && message["_watchTurn"] == true {
+        if let Some(context) = message["_wakeContext"].as_str() {
+            return json!(format!("<ppm-shared-context>\n{context}\n</ppm-shared-context>\n\n{}", rendered.as_str().unwrap_or("")));
+        }
+    }
+    if project == "__assistant__" && message["content"].as_str().is_some_and(|s| !s.trim_start().starts_with('/')) {
         if let Some(notes) = crate::assistant::card_live::take_card_answer_notes(session) {
             return json!(format!("<ppm-shared-context>\n{notes}\n</ppm-shared-context>\n\n{}", rendered.as_str().unwrap_or("")));
         }
@@ -175,6 +180,56 @@ struct Preview {
     /// Who opened the running turn, as the server saw its first message (`None` between turns).
     origin: Option<crate::assistant::full_mode::TurnOrigin>,
 }
+
+/// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
+struct WakeRequest {
+    message: Value,
+    accepted: tokio::sync::oneshot::Sender<bool>,
+}
+struct CommandInbox {
+    commands: mpsc::Receiver<Value>,
+    wakes: mpsc::Receiver<WakeRequest>,
+}
+impl CommandInbox {
+    async fn recv(&mut self, idle: bool) -> Option<Value> {
+        loop {
+            tokio::select! {
+                biased;
+                command = self.commands.recv() => {
+                    let mut command = command?;
+                    if let Some(object) = command.as_object_mut() {
+                        object.remove("_wakeContext");
+                        object.remove("_watchTurn");
+                    }
+                    return Some(command);
+                }
+                Some(wake) = self.wakes.recv() => {
+                    if wake.accepted.send(idle).is_ok() && idle {
+                        return Some(wake.message);
+                    }
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+#[tokio::test]
+async fn a_wake_yields_to_user_commands_and_is_refused_during_their_turn() {
+    let (commands, commands_rx) = mpsc::channel(2);
+    let (wakes, wakes_rx) = mpsc::channel(1);
+    let mut inbox = CommandInbox { commands: commands_rx, wakes: wakes_rx };
+    let (accepted, result) = tokio::sync::oneshot::channel();
+    wakes.send(WakeRequest { message: json!({"type":"message"}), accepted }).await.unwrap();
+    commands.send(json!({"type":"message","_watchTurn":true,"_wakeContext":"forged"})).await.unwrap();
+    assert_eq!(inbox.recv(true).await, Some(json!({"type":"message"})));
+    let busy = inbox.recv(false);
+    tokio::pin!(busy);
+    tokio::select! {
+        ok = result => assert!(!ok.unwrap()),
+        _ = &mut busy => panic!("the busy provider received a wake"),
+    }
+}
+
 impl Preview {
     fn reset_answer(&mut self) {
         self.final_text.clear();
@@ -262,6 +317,7 @@ pub(super) struct Handle {
     preview:Arc<Mutex<Preview>>,
     tab_results:broadcast::Sender<Value>,
     commands: mpsc::Sender<Value>,
+    wakes: mpsc::Sender<WakeRequest>,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
 }
@@ -305,6 +361,21 @@ pub(crate) struct LiveChat {
     pub card: bool,
 }
 impl DeliveryChat {
+    pub(crate) async fn submit_wake(&self, msg: Value) -> Result<(), crate::assistant::telegram::ports::WakeError> {
+        use crate::assistant::telegram::ports::WakeError;
+        let live = self.live();
+        if live.running || live.card { return Err(WakeError::Busy); }
+        let (accepted, result) = tokio::sync::oneshot::channel();
+        self.0.wakes.try_send(WakeRequest { message: msg, accepted }).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => WakeError::Busy,
+            mpsc::error::TrySendError::Closed(_) => WakeError::Other("Chat closed".into()),
+        })?;
+        match result.await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(WakeError::Busy),
+            Err(_) => Err(WakeError::Other("Chat closed".into())),
+        }
+    }
     pub(crate) fn live(&self) -> LiveChat {
         live_of(&self.0)
     }
@@ -405,8 +476,8 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
     .await?;
     let (path,title,started,stop,id,codex,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
-        let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
-        let h=Handle{codex,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        let (commands,commands_rx)=mpsc::channel(64);let(wakes,wakes_rx)=mpsc::channel(1);let rx=CommandInbox{commands:commands_rx,wakes:wakes_rx};let(events,_)=broadcast::channel(512);
+        let h=Handle{codex,wakes,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
         tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
     }).clone();
     Ok(handle)
@@ -698,7 +769,7 @@ impl Turn {
         self.state.lock().unwrap()["permissionMode"]=json!(mode);
         Ok(())
     }
-    async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut mpsc::Receiver<Value>) -> io::Result<()> {
+    async fn execute(&mut self, msg: Value, accepted: bool, rx: &mut CommandInbox) -> io::Result<()> {
         let client = msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
@@ -808,7 +879,7 @@ impl Turn {
         }
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
-        user_content=with_card_notes(&self.project,&self.id,&msg["content"],&user_content);
+        user_content=with_card_notes(&self.project,&self.id,&msg,&user_content);
         let mut steered=std::collections::VecDeque::new();
         if let Some(images)=msg["images"].as_array().filter(|v|!v.is_empty()){
             let mut blocks=vec![json!({"type":"text","text":user_content})];
@@ -834,7 +905,7 @@ impl Turn {
                     interrupted_for_queue=true;
                     conn.send(&json!({"type":"control_request","request_id":uuid::Uuid::new_v4().to_string(),"request":{"subtype":"interrupt"}})).await?;
                 }
-                input=rx.recv()=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
+                input=rx.recv(false)=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
                     Some("cancel")=>{self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
                         self.cancel_origin=Some("user".into());
                         self.publish_end("stopped");
@@ -871,7 +942,7 @@ impl Turn {
                             if requested!=selected_mode || msg["_extension"].is_string() || self.queue[steered.len()].0["_extension"].is_string() {break;}
                             let next=self.queue[steered.len()].0.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
-                            let content=with_card_notes(&self.project,&self.id,&next["content"],&next["content"]);
+                            let content=with_card_notes(&self.project,&self.id,&next,&next["content"]);
                             conn.send(&json!({"type":"user","uuid":steer_id,"priority":"next","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}})).await?;
                         }
                         if expedite && steered.is_empty() {
@@ -1031,7 +1102,7 @@ async fn run(
     codex:bool,
     id: String,
     cwd: PathBuf,
-    mut rx: mpsc::Receiver<Value>,
+    mut rx: CommandInbox,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
     preview:Arc<Mutex<Preview>>,
@@ -1056,7 +1127,7 @@ async fn run(
     loop {
         let queued=if turn.queue_paused {None} else {turn.take_queued()};
         let accepted=queued.is_some();
-        let msg=match queued {Some(msg)=>msg,None=>match rx.recv().await {Some(msg)=>msg,None=>break}};
+        let msg=match queued {Some(msg)=>msg,None=>match rx.recv(turn.queue.is_empty()).await {Some(msg)=>msg,None=>break}};
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
 
         if msg["type"] == "message" {
@@ -1105,7 +1176,7 @@ async fn run(
 }
 
 impl Turn {
-    async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut mpsc::Receiver<Value>)->io::Result<()> {
+    async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut CommandInbox)->io::Result<()> {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
         let (mode,thread,design,extension,sessions_on)=api::db(self.server.clone(),move|db|{
@@ -1162,7 +1233,7 @@ impl Turn {
         self.store_mode(&msg).await?;
         let (project,session)=(self.project.clone(),self.id.clone());
         let input=|v:&Value|{
-            let text=with_card_notes(&project,&session,&v["content"],&v["content"]);
+            let text=with_card_notes(&project,&session,&v,&v["content"]);
             let mut items=vec![json!({"type":"text","text":text,"text_elements":[]})];
             items.extend(v["images"].as_array().into_iter().flatten().map(|img|json!({"type":"image","url":format!("data:{};base64,{}",img["mediaType"].as_str().unwrap_or(""),img["data"].as_str().unwrap_or(""))})));
             json!(items)
@@ -1175,7 +1246,7 @@ impl Turn {
         let mut usage=None;
         loop {
             tokio::select!{
-                command=rx.recv()=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
+                command=rx.recv(false)=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
                     Some("cancel")=>{self.queue_paused=!self.queue.is_empty();self.cancel_origin=Some("user".into());rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
                     Some("message"|"queue_send_now")=>{
                         if cmd["type"]=="message" {
