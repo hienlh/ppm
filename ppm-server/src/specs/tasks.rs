@@ -166,27 +166,13 @@ pub(super) fn start_in_project(
         .as_array()
         .and_then(|v| v.iter().find(|t| t["id"] == id))
         .ok_or_else(|| internal("Invalid task evaluation"))?;
-    let project =
-        Project::open(path.clone().into(), &s.home, name, s.protected.clone())?.confined();
-    let mut hashes = json!({});
-    let mut paths = Vec::new();
-    for file in task["tests"]
+    let hashes = hash_tests(s, name, &path, task)?;
+    let paths = task["tests"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-    {
-        paths.push(file);
-        hashes[file] = match project.file(file) {
-            Ok(mut source) => {
-                let mut hash = Sha256::new();
-                std::io::copy(&mut source, &mut hash).map_err(internal)?;
-                json!(format!("{:x}", hash.finalize()))
-            }
-            Err(Failure(StatusCode::NOT_FOUND, _)) => Value::Null,
-            Err(e) => return Err(e),
-        };
-    }
+        .collect::<Vec<_>>();
     let now = format!("{:.3}", jiff::Timestamp::now());
     let state = &mut input["state"];
     let mut run = json!({"status":"running","startedAt":now,"startHashes":hashes});
@@ -259,20 +245,7 @@ pub(super) fn finish_in_project(
     input["docs"]["tasks"] = decision["doc"].clone();
     let view = handle.block_on(read::view(input.clone()))?;
     if changed {
-        let project = Project::open(path.clone().into(), &s.home, name, s.protected.clone())?;
-        let dir = directory(&directory(&project.directory(".")?, "specs")?, slug)?;
-        let root = PathBuf::from(format!(
-            "/proc/self/fd/{}",
-            std::os::fd::AsRawFd::as_raw_fd(&dir)
-        ));
-        let mut temp = tempfile::NamedTempFile::new_in(&root).map_err(internal)?;
-        let meta = fs::symlink_metadata(root.join("tasks.md")).map_err(internal)?;
-        temp.as_file()
-            .set_permissions(meta.permissions())
-            .map_err(internal)?;
-        temp.write_all(decision["doc"].as_str().unwrap().as_bytes())
-            .map_err(internal)?;
-        temp.persist(root.join("tasks.md")).map_err(internal)?;
+        write_tasks(s, name, &path, slug, decision["doc"].as_str().unwrap())?;
     }
     persist(s, &path, slug, &input["state"])?;
     tx.commit()?;
@@ -280,4 +253,54 @@ pub(super) fn finish_in_project(
         .events
         .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
     Ok(json!({"message":format!("Task {id} done."),"spec":view}))
+}
+
+pub(super) fn hash_tests(
+    s: &Server,
+    name: &str,
+    path: &str,
+    task: &Value,
+) -> Result<Value, Failure> {
+    let project = Project::open(path.into(), &s.home, name, s.protected.clone())?.confined();
+    let mut hashes = json!({});
+    for file in task["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        hashes[file] = match project.file(file) {
+            Ok(mut source) => {
+                let mut hash = Sha256::new();
+                std::io::copy(&mut source, &mut hash).map_err(internal)?;
+                json!(format!("{:x}", hash.finalize()))
+            }
+            Err(Failure(StatusCode::NOT_FOUND, _)) => Value::Null,
+            Err(e) => return Err(e),
+        };
+    }
+    Ok(hashes)
+}
+
+pub(super) fn write_tasks(
+    s: &Server,
+    name: &str,
+    path: &str,
+    slug: &str,
+    doc: &str,
+) -> Result<(), Failure> {
+    let project = Project::open(path.into(), &s.home, name, s.protected.clone())?;
+    let dir = directory(&directory(&project.directory(".")?, "specs")?, slug)?;
+    let root = PathBuf::from(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&dir)
+    ));
+    let mut temp = tempfile::NamedTempFile::new_in(&root).map_err(internal)?;
+    let meta = fs::symlink_metadata(root.join("tasks.md")).map_err(internal)?;
+    temp.as_file()
+        .set_permissions(meta.permissions())
+        .map_err(internal)?;
+    temp.write_all(doc.as_bytes()).map_err(internal)?;
+    temp.persist(root.join("tasks.md")).map_err(internal)?;
+    Ok(())
 }

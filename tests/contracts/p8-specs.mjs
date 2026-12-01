@@ -235,5 +235,36 @@ for(const [port,home,file,sql] of [
     const [,afterBaseline]=await action("suite/check");
     assert.equal(afterBaseline.data.ok,true);
     assert.equal(afterBaseline.data.spec.baseline.output,"baseline");
+    assert.equal((await action("tasks/1/start"))[0],200);
+    const red=()=>action("tasks/1/red");
+    const green=()=>action("tasks/1/green");
+    assert.equal((await red())[0],409);
+    writeFileSync(project+"/check.test.js",'import {test,expect} from "bun:test";import {existsSync} from "node:fs";test("marker exists",()=>expect(existsSync("result.txt")).toBe(true));');
+    if(port===8303){
+        const file=project+"/check.test.js";
+        const original=readFileSync(file,"utf8");
+        writeFileSync(file,original+'\nawait Bun.sleep(800);');
+        const pending=red();
+        let busy=false;
+        for(let i=0;i<80;i++){
+            const current=(await get(thorough))[1].data;
+            if(current.tasks[0].testing?.kind==="red"){busy=true;break;}
+            await Bun.sleep(15);
+        }
+        assert.ok(busy);
+        writeFileSync(file,original);
+        assert.equal((await pending)[0],409);
+        assert.equal((await get(thorough))[1].data.tasks[0].status,"running");
+    }
+    const [redStatus,redResult]=await red();
+    assert.equal(redStatus,200,JSON.stringify(redResult));
+    assert.equal(redResult.data.spec.tasks[0].status,"red");
+    const [stillRed]=await green();
+    assert.equal(stillRed,409);
+    writeFileSync(project+"/result.txt","done");
+    const [greenStatus,greenResult]=await green();
+    assert.equal(greenStatus,200,JSON.stringify(greenResult));
+    assert.equal(greenResult.data.spec.tasks[0].status,"done");
+    assert.equal(greenResult.data.message,"Green: task 1 done. Whole suite: no new failures.");
     console.log("PASS Thorough task approval starts the baseline before suite comparison",port);
 }

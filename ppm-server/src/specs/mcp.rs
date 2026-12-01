@@ -144,6 +144,7 @@ async fn call(
     let start = tool == "task_start";
     let finish = tool == "task_done";
     let suite=tool=="suite_check";
+    let test=match tool {"task_red"=>Some("red"),"task_green"=>Some("green"),_=>None};
     let runner=s.clone();
     let data=api::db(s.clone(),move|db|{
         let path=api::project_path(db,&project)?;
@@ -159,7 +160,7 @@ async fn call(
             Ok(text_result(&format!("Spec \"{title}\" started in {}/ ({}, checks: {}). Next: write {} — the template is already there.",v["folder"].as_str().unwrap(),v["kind"].as_str().unwrap(),v["checks"].as_str().unwrap(),first.as_str().unwrap()),false))
         }else if let Some((slug,task))=bound{
             if suite {return Ok(json!({"suiteProject":project,"slug":slug}));}
-            if start || finish {
+            if start || finish || test.is_some() {
                 let requested=field(&args,"task");
                 let id=if requested.is_empty(){task.as_deref().unwrap_or("")}else{requested};
                 if id.is_empty(){return Ok(text_result(r#"Name the task: {"task": "<number>"}."#,true));}
@@ -175,6 +176,7 @@ async fn call(
                     }
                 }
                     }
+                if let Some(kind)=test {return Ok(json!({"testProject":project,"slug":slug,"id":id,"kind":kind}));}
                 if finish {
                     let result=tasks::finish_in_project(db,&s,&project,&slug,id,field(&args,"summary"))?;
                     return Ok(text_result(result["message"].as_str().unwrap(),false));
@@ -197,6 +199,10 @@ async fn call(
             Ok(input)
         }else{Ok(text_result("This chat is not in Spec mode. Start a spec with spec_create when the user asks for one.",true))}
     }).await?;
+    if let Some(name)=data["testProject"].as_str(){
+        let value=testing::task_check(runner,name.into(),data["slug"].as_str().unwrap().into(),data["id"].as_str().unwrap().into(),data["kind"].as_str().unwrap().into()).await?;
+        return Ok(text_result(value["message"].as_str().unwrap(),false));
+    }
     if let Some(name)=data["suiteProject"].as_str() {
         let result=testing::suite(runner,name.into(),data["slug"].as_str().unwrap().into()).await?;
         return Ok(text_result(result["message"].as_str().unwrap(),result["ok"]!=true));

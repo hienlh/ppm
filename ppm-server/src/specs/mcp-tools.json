@@ -134,6 +134,50 @@
     }
   },
   {
+    "name": "task_red",
+    "title": "Tests fail first",
+    "description": "Thorough: after writing the task's tests (its _Test:_ files) and before the code, PPM runs them and must see them fail on an assertion — a load, import or compile error is not a red. On success the test files are locked: from now on change the code, never the tests.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string",
+          "description": "The top-level task number from tasks.md, e.g. \"2\"."
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "task_green",
+    "title": "Tests pass",
+    "description": "Thorough: after writing the code, PPM runs the task's tests (unchanged since the red) and finishes the task when they pass; then the whole suite is compared with the failures it already had. Fix whatever it reports and call it again.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string",
+          "description": "The top-level task number from tasks.md, e.g. \"2\"."
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "suite_check",
     "title": "Check the whole suite",
     "description": "Thorough: run the whole test suite again after fixing failures it reported. New failures since the baseline hold every further task.",
