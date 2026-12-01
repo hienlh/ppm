@@ -101,8 +101,17 @@ export interface RemoteViewerHost {
   privacyCanBlank: boolean;
   /** Whether the host's pointer can be switched on and off; false hides the toggle. Absent = yes. */
   cursorToggle?: boolean;
+  /** A second line for the stats box: what the host itself reports. Absent = none. */
+  statsExtra?: RemoteViewerStatsExtra | null;
   /** What fixes a host that has no clipboard tool; null when clipboard sync works. */
   clipboardFix: HostFixCommand | null;
   /** Runs a fix command on the host. Only PPM's viewer has a terminal to do it in. */
   onRunCommand?: (command: string) => void;
+}
+
+/** What the host reports about its own stream, shown under the viewer's own figures. */
+export interface RemoteViewerStatsExtra {
+  line: string;
+  /** Written as `data-*` attributes on the box, so a test or a screenshot script can read them. */
+  data: Record<string, string | number>;
 }

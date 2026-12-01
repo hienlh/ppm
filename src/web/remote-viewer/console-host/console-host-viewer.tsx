@@ -14,6 +14,7 @@ import type { QualityChoice } from "../../../shared/remote-desktop-quality";
 import type { Path } from "../transport/sealed-channel-format";
 import { localStoragePinStore, type ServicePinStore } from "../transport/service-key-pins";
 import { useConsoleHostConnection } from "./use-console-host-connection";
+import { consoleStatsExtra } from "./console-host-stats";
 import { ConsoleHostGate } from "./console-host-gate";
 import { ConsoleHostSessionBar } from "./console-host-session-bar";
 import { useClickGuard, useFullscreenKeyboardLock } from "./use-click-guard";
@@ -89,10 +90,12 @@ export function ConsoleHostViewer({
     hostModes: [],
     canResizeHost: false,
     audioReason: caps && !caps.audio ? "The machine has no sound to send." : null,
-    privacyReason: caps && !caps.privacy ? "The black screen is not available on this machine." : null,
+    privacyReason: caps && !caps.privacy ? "The black screen is not available on this machine."
+      : ch.session?.capped ? "Privacy mode needs the machine's full rights. Open Remote Desktop over Tailscale." : null,
     privacyCanBlank: caps?.privacy ?? false,
     cursorToggle: (caps as { cursor?: boolean } | undefined)?.cursor === true,
     clipboardFix: null,
+    statsExtra: consoleStatsExtra(ch.stats, ch.rttMs),
   };
 
   if (ch.transportState !== "session") {

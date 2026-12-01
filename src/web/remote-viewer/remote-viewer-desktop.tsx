@@ -92,6 +92,7 @@ export function RemoteViewerDesktop({
         canvasRef={canvasRef}
         getFrameCount={getFrameCount}
         getTotalBytes={getTotalBytes}
+        extra={host.statsExtra}
       />
       <RemoteDesktopToolbar
         displays={host.display.displays}

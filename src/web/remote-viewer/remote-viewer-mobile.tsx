@@ -291,6 +291,7 @@ export function RemoteViewerMobile({
         canvasRef={canvasRef}
         getFrameCount={getFrameCount}
         getTotalBytes={getTotalBytes}
+        extra={host.statsExtra}
         positionClassName="left-1 top-[calc(env(safe-area-inset-top,0px)+2.75rem)]"
       />
     </div>
