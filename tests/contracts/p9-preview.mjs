@@ -1,0 +1,39 @@
+import assert from "node:assert/strict";
+import {mkdirSync,writeFileSync} from "node:fs";
+import {Database} from "bun:sqlite";
+const clients=[];
+for(const [port,home,file,lookup] of [
+  [process.env.PPM_TS_PORT,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
+  [process.env.PPM_RS_PORT,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+]){
+  assert(home.startsWith("/scratch/"));
+  const db=new Database(home+"/"+file,{readonly:true});
+  const {token}=db.query(lookup).get();
+  db.close();
+  const base="http://127.0.0.1:"+port;
+  const path="/tmp/preview-"+port;
+  mkdirSync(path+"/designs/sample",{recursive:true});
+  writeFileSync(path+"/designs/sample/index.html","<!doctype html><title>Sample</title>");
+  writeFileSync(path+"/designs/sample/page.css","body { color: blue }");
+  const post=(url,body)=>fetch(base+url,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
+  assert((await post("/api/projects",{name:"studio",path})).ok);
+  const mint=await post("/api/design-preview",{projectName:"studio",slug:"sample",purpose:"standalone"});
+  const data=(await mint.json()).data;
+  assert.equal(mint.status,200);
+  assert.match(data.token,/^[a-f0-9-]{36}$/);
+  assert.equal(data.rotated,false);
+  assert.equal(data.url,"/api/design-preview/content/"+data.token+"/sample/index.html");
+  clients.push(async tail=>{
+    const route=tail.replace("TOKEN",data.token);
+    const res=await fetch(base+"/api/design-preview/content/"+route);
+    const headers=["content-type","content-security-policy","x-ppm-gen","x-ppm-instrumented","access-control-allow-origin","referrer-policy","cache-control","x-content-type-options"]
+      .map(k=>res.headers.get(k)?.replaceAll(data.token,"TOKEN").replaceAll(":"+port,"PORT"));
+    return [res.status,headers,headers[0]==="application/json"?await res.json():await res.text()];
+  });
+}
+for(const [tail,status] of [["TOKEN/sample/index.html",200],["TOKEN/sample/page.css",200],["TOKEN/other/index.html",403],["expired/sample/index.html?n=abcdefghijklmnop",404],["expired/sample/page.css",404]]){
+  const [ts,rs]=await Promise.all(clients.map(run=>run(tail)));
+  assert.equal(ts[0],status);
+  assert.deepEqual(rs,ts,tail);
+  console.log("PASS",tail);
+}

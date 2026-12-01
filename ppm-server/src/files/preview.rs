@@ -28,7 +28,7 @@ pub(crate) struct Sessions(Arc<Mutex<VecDeque<(String, PathBuf, Instant)>>>);
 fn denied() -> Failure {
     Failure(StatusCode::FORBIDDEN, "Access denied".into())
 }
-fn allowed(path: &FsPath) -> bool {
+pub(crate) fn allowed(path: &FsPath) -> bool {
     !path
         .components()
         .any(|p| p.as_os_str().to_string_lossy().starts_with('.'))

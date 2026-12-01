@@ -1,0 +1,235 @@
+use crate::{
+    api::{self, bad, Failure, Reply},
+    files::{
+        self,
+        project::{descriptor_path, Project},
+    },
+    Server,
+};
+use axum::{
+    extract::{Path, Query, Request, State},
+    http::{HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Response},
+    Json,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::Read,
+    path::{Path as FsPath, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone)]
+struct Cap {
+    token: String,
+    dir: PathBuf,
+    slug: String,
+    expires: u64,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Tokens(Arc<Mutex<VecDeque<Cap>>>);
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn missing(msg: &str) -> Failure {
+    Failure(StatusCode::NOT_FOUND, msg.into())
+}
+fn denied() -> Failure {
+    Failure(StatusCode::FORBIDDEN, "Access denied".into())
+}
+fn slug_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s != "systems"
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+fn safe_entry(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    s.len() <= 200
+        && (lower.ends_with(".html") || lower.ends_with(".htm"))
+        && s.split('/').all(|v| {
+            !v.is_empty()
+                && !v.starts_with('.')
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+pub(crate) async fn mint(State(s): State<Server>, Json(body): Json<Value>) -> Reply {
+    let name = body["projectName"].as_str().unwrap_or_default();
+    let slug = body["slug"].as_str().unwrap_or_default();
+    let purpose = body["purpose"].as_str().unwrap_or_default();
+    if name.is_empty()
+        || !slug_ok(slug)
+        || !matches!(purpose, "canvas" | "standalone" | "print")
+        || ["token", "entry"]
+            .iter()
+            .any(|k| body.get(*k).is_some_and(|v| !v.is_string()))
+    {
+        return Err(bad(
+            "projectName, a design slug and purpose (canvas, print or standalone) are required",
+        ));
+    }
+    let state = s.clone();
+    api::db(s,move|db|{
+        let slug=body["slug"].as_str().unwrap();
+        let name=body["projectName"].as_str().unwrap();
+        let dir=PathBuf::from(api::project_path(db,name).map_err(|_|missing("Project not found"))?).join("designs").join(slug);
+        let project=Project::open(dir.clone(),&state.home,slug,state.protected.clone()).map_err(|_|missing(&format!("Design not found: {slug}")))?.confined();
+        let manifest=project.file("design.json").ok().and_then(|file|serde_json::from_reader::<_,Value>(file.take(256*1024)).ok()).unwrap_or(Value::Null);
+        let entry=manifest["entry"].as_str().filter(|e|safe_entry(e)).unwrap_or("index.html");
+        let selected=body["entry"].as_str().unwrap_or(entry);
+        if selected!=entry && !(safe_entry(selected) && manifest["variants"].as_array().is_some_and(|vs|vs.iter().any(|v|v["file"]==selected)) && project.file(selected).is_ok()){
+            return Err(missing("That page is not a variant of this design"));
+        }
+        if body["purpose"]!="standalone"{return Err(Failure(StatusCode::NOT_IMPLEMENTED,"This preview purpose is unavailable".into()));}
+        if body.get("token").is_some(){return Err(bad("Only a canvas preview can be refreshed"));}
+        let cap=Cap{token:uuid::Uuid::new_v4().to_string(),dir,slug:slug.into(),expires:now()+600000};
+        let data=json!({"url":format!("/api/design-preview/content/{}/{slug}/{selected}",cap.token),"token":cap.token,"expiresAt":cap.expires,"rotated":false});
+        let mut tokens=state.design_previews.0.lock().unwrap();
+        tokens.retain(|c|c.expires>now());
+        if tokens.len()>=128 {tokens.pop_front();}
+        tokens.push_back(cap);
+        Ok(api::ok(data))
+    }).await
+}
+fn expired(asset: &str, nonce: Option<&String>) -> Response {
+    let lower = asset.to_ascii_lowercase();
+    if !lower.ends_with(".html") && !lower.ends_with(".htm") {
+        return missing("Preview expired; reopen the design").into_response();
+    }
+    let nonce = nonce.filter(|n| {
+        (16..=64).contains(&n.len())
+            && n.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    let nonce = json!(nonce);
+    let html = format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Preview expired</title><script>try{{parent.postMessage({{"ppm":"design-bridge","v":1,"nonce":{nonce},"type":"expired"}},"*")}}catch(e){{}}</script><style>body{{font:14px system-ui,sans-serif;color:#666;display:grid;place-items:center;height:100vh;margin:0}}</style></head><body><p>This preview has expired. Reopening the design refreshes it.</p></body></html>"#
+    );
+    (StatusCode::NOT_FOUND,[("content-security-policy","sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"),("cache-control","no-store"),("referrer-policy","no-referrer"),("x-content-type-options","nosniff")],Html(html)).into_response()
+}
+fn policy(source: &str) -> String {
+    let own = format!("https://{source} http://{source}");
+    let cdns="https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com https://fonts.googleapis.com https://fonts.gstatic.com";
+    format!("sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' {own} {cdns}; style-src 'unsafe-inline' {own} {cdns}; font-src {own} data: {cdns}; img-src {own} data: blob: {cdns}; media-src {own} blob:; connect-src {own}; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'")
+}
+pub(crate) async fn content(
+    State(s): State<Server>,
+    Path((token, asset)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let cap = s
+        .design_previews
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|c| c.token == token && c.expires > now())
+        .cloned();
+    let mut res = match cap {
+        None => expired(&asset, q.get("n")),
+        Some(cap) => serve(s, cap, asset, req)
+            .await
+            .unwrap_or_else(IntoResponse::into_response),
+    };
+    res.headers_mut().insert(
+        "access-control-allow-origin",
+        HeaderValue::from_static("null"),
+    );
+    res
+}
+async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Response, Failure> {
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| {
+            regex::Regex::new(r"(?i)^(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d{1,5})?$")
+                .unwrap()
+                .is_match(h)
+        })
+        .unwrap_or("localhost");
+    let csp = policy(&format!("{host}/api/design-preview/content/{}/", cap.token));
+    let rel = asset
+        .strip_prefix(&format!("{}/", cap.slug))
+        .ok_or_else(denied)?;
+    if rel.starts_with('/')
+        || rel.contains(['\\', ':', '\0'])
+        || !files::preview::allowed(FsPath::new(rel))
+    {
+        return Err(denied());
+    }
+    let name = rel.to_owned();
+    let (file, ext) = tokio::task::spawn_blocking(move || {
+        let root = Project::open(cap.dir.clone(), &s.home, &cap.slug, s.protected)?.confined();
+        let file = root.file(&name)?;
+        let real = std::fs::read_link(descriptor_path(&file)).map_err(|_| denied())?;
+        if !files::preview::allowed(real.strip_prefix(&cap.dir).map_err(|_| denied())?) {
+            return Err(denied());
+        }
+        Ok((
+            file,
+            real.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase(),
+        ))
+    })
+    .await
+    .map_err(|_| missing("Preview asset not found"))?
+    .map_err(|e: Failure| {
+        if e.0 == StatusCode::FORBIDDEN {
+            denied()
+        } else {
+            missing("Preview asset not found")
+        }
+    })?;
+    let mut res = if matches!(ext.as_str(), "html" | "htm" | "css") {
+        let bytes = tokio::task::spawn_blocking(move || {
+            let mut buf = Vec::new();
+            file.take(64 * 1024 * 1024 + 1)
+                .read_to_end(&mut buf)
+                .map(|_| buf)
+        })
+        .await
+        .map_err(|_| missing("Preview asset not found"))?
+        .map_err(|_| missing("Preview asset not found"))?;
+        if bytes.len() > 64 * 1024 * 1024 {
+            return Err(Failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "File too large to preview".into(),
+            ));
+        }
+        let text = String::from_utf8_lossy(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes));
+        let gen = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let mut r = if ext == "css" {
+            ([("content-type", "text/css; charset=utf-8")], bytes).into_response()
+        } else {
+            ([("x-ppm-instrumented", "0")], Html(text.into_owned())).into_response()
+        };
+        r.headers_mut()
+            .insert("x-ppm-gen", HeaderValue::from_str(&gen[..16]).unwrap());
+        r
+    } else {
+        files::raw_response(file, rel, false, req).await?
+    };
+    for (k, v) in [
+        ("content-security-policy", csp.as_str()),
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-content-type-options", "nosniff"),
+    ] {
+        res.headers_mut()
+            .insert(k, HeaderValue::from_str(v).map_err(|_| denied())?);
+    }
+    Ok(res)
+}

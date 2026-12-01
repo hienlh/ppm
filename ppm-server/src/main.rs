@@ -30,6 +30,7 @@ mod import;
 mod storage;
 mod protected;
 mod design_share;
+mod design_preview;
 mod database;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
@@ -73,6 +74,7 @@ pub struct Server {
     usage:chat::usage::Usage,
     players:files::media::Players,
     previews:files::preview::Sessions,
+    design_previews:design_preview::Tokens,
     downloads:files::system::Downloads,
     indexes: files::index::Cache,
     watches: files::watch::Registry,
@@ -165,6 +167,7 @@ async fn run() -> storage::Result<()> {
         usage:Default::default(),
         players:Default::default(),
         previews:Default::default(),
+        design_previews:Default::default(),
         downloads:Default::default(),
         indexes: Default::default(),
         watches: Default::default(),
@@ -178,6 +181,7 @@ async fn run() -> storage::Result<()> {
         .merge(bootstrap::routes())
         .merge(basic::routes())
         .merge(database::routes())
+        .route("/api/design-preview",axum::routing::post(design_preview::mint))
         .merge(journal::routes())
         .merge(notifications::routes())
         .merge(schedules::routes())
@@ -241,6 +245,7 @@ async fn run() -> storage::Result<()> {
         .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .merge(design_share::routes())
+        .route("/api/design-preview/content/{token}/{*asset}",get(design_preview::content))
         .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
