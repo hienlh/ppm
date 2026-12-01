@@ -14,12 +14,13 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::mpsc,
+    sync::{mpsc, Notify},
 };
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const MAX_RECEIVE_BYTES: usize = 64 * 1024 * 1024;
-const INITIAL_WINDOW: u32 = 16 * 1024 * 1024;
+const INITIAL_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+const INITIAL_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 const DEFAULT_FRAME_SIZE: usize = 16384;
 const SERVICE_PREFIX: &str = "/android.emulation.control.EmulatorController/";
 
@@ -33,6 +34,10 @@ const FRAME_GOAWAY: u8 = 0x7;
 const FRAME_WINDOW_UPDATE: u8 = 0x8;
 const FRAME_CONTINUATION: u8 = 0x9;
 
+// HTTP/2 error codes
+const H2_ERR_FLOW_CONTROL: u32 = 0x3;
+const H2_ERR_CANCEL: u32 = 0x8;
+
 // Flags
 const FLAG_END_STREAM: u8 = 0x1;
 const FLAG_ACK: u8 = 0x1;
@@ -40,47 +45,225 @@ const FLAG_END_HEADERS: u8 = 0x4;
 const FLAG_PADDED: u8 = 0x8;
 const FLAG_PRIORITY: u8 = 0x20;
 
-#[derive(Debug, Clone)]
-pub enum StreamItem {
-    Message(Vec<u8>),
-    Error(String),
-    End,
-}
-
 struct StreamSlot {
-    tx: mpsc::UnboundedSender<StreamItem>,
     buf: Vec<u8>,
-    unconsumed_window: u32,
+    read_pos: usize,
+    stream_window: u32,
+    recv_window: i64,
+    unacked_rx_bytes: u32,
     grpc_status: Option<i32>,
     grpc_message: Option<String>,
     http_status: Option<u16>,
-    finished: bool,
+    end_stream: bool,
+    error: Option<String>,
+    closed: bool,
+    notify: Arc<Notify>,
 }
+
+impl StreamSlot {
+    fn new(stream_window: u32) -> Self {
+        Self {
+            buf: Vec::new(),
+            read_pos: 0,
+            stream_window,
+            recv_window: stream_window as i64,
+            unacked_rx_bytes: 0,
+            grpc_status: None,
+            grpc_message: None,
+            http_status: None,
+            end_stream: false,
+            error: None,
+            closed: false,
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn unread_len(&self) -> usize {
+        self.buf.len().saturating_sub(self.read_pos)
+    }
+
+    fn has_complete_message(&self) -> bool {
+        let rem = &self.buf[self.read_pos..];
+        if rem.len() < 5 {
+            return false;
+        }
+        let msg_len = u32::from_be_bytes([rem[1], rem[2], rem[3], rem[4]]) as usize;
+        rem.len() >= 5usize.saturating_add(msg_len)
+    }
+
+    /// Check the next gRPC message header for protocol errors (compression or > 64 MiB)
+    /// as soon as 5 header bytes have arrived.
+    fn check_next_header(&self) -> Result<(), String> {
+        let rem = &self.buf[self.read_pos..];
+        if rem.len() < 5 {
+            return Ok(());
+        }
+        let compressed = rem[0];
+        let msg_len = u32::from_be_bytes([rem[1], rem[2], rem[3], rem[4]]) as usize;
+        if msg_len > MAX_RECEIVE_BYTES {
+            return Err("gRPC message exceeded 64 MiB limit".into());
+        }
+        if compressed != 0 {
+            return Err("compressed gRPC frames not supported".into());
+        }
+        Ok(())
+    }
+
+    fn pop_message(&mut self) -> Result<Option<Vec<u8>>, String> {
+        self.check_next_header()?;
+        let rem = &self.buf[self.read_pos..];
+        if rem.len() < 5 {
+            return Ok(None);
+        }
+        let msg_len = u32::from_be_bytes([rem[1], rem[2], rem[3], rem[4]]) as usize;
+        if rem.len() < 5 + msg_len {
+            return Ok(None);
+        }
+        let msg = rem[5..5 + msg_len].to_vec();
+        self.read_pos += 5 + msg_len;
+        if self.read_pos >= self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+            if self.buf.capacity() > 4 * 1024 * 1024 {
+                self.buf.shrink_to(0);
+            }
+        } else if self.read_pos >= 65_536 && self.read_pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+        Ok(Some(msg))
+    }
+
+    fn terminal_error(&self) -> Option<String> {
+        if let Some(ref e) = self.error {
+            return Some(e.clone());
+        }
+        if let Some(status) = self.grpc_status {
+            if status != 0 {
+                return Some(
+                    self.grpc_message
+                        .clone()
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or_else(|| format!("gRPC error status {status}")),
+                );
+            }
+        } else if let Some(http) = self.http_status {
+            if http != 200 {
+                return Some(format!("gRPC HTTP status {http}"));
+            }
+        }
+        None
+    }
+}
+
+type StreamMap = Arc<Mutex<HashMap<u32, Arc<Mutex<StreamSlot>>>>>;
 
 pub struct EmulatorChannel {
     port: u16,
     token: Option<String>,
     out_tx: mpsc::UnboundedSender<Vec<u8>>,
-    streams: Arc<Mutex<HashMap<u32, StreamSlot>>>,
+    streams: StreamMap,
     next_stream_id: AtomicU32,
     closed: Arc<AtomicBool>,
     peer_max_frame_size: Arc<AtomicU32>,
+    stream_window: u32,
 }
 
 pub struct GrpcStream {
     stream_id: u32,
-    rx: mpsc::UnboundedReceiver<StreamItem>,
+    slot: Arc<Mutex<StreamSlot>>,
+    notify: Arc<Notify>,
     out_tx: mpsc::UnboundedSender<Vec<u8>>,
-    streams: Arc<Mutex<HashMap<u32, StreamSlot>>>,
+    streams: StreamMap,
     cancelled: bool,
 }
 
 impl GrpcStream {
+    /// Bytes currently buffered (unread) for this stream. Useful for diagnostics and tests.
+    #[cfg(test)]
+    pub fn buffered_bytes(&self) -> usize {
+        self.slot.lock().unwrap().unread_len()
+    }
+
     pub async fn next(&mut self) -> Option<Result<Vec<u8>, String>> {
-        match self.rx.recv().await {
-            Some(StreamItem::Message(bytes)) => Some(Ok(bytes)),
-            Some(StreamItem::Error(err)) => Some(Err(err)),
-            Some(StreamItem::End) | None => None,
+        loop {
+            // Register waiter before locking so no concurrent notify_waiters() can be missed.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let (decision, win_inc) = {
+                let mut slot = self.slot.lock().unwrap();
+                match slot.pop_message() {
+                    Ok(Some(msg)) => {
+                        let mut inc = 0u32;
+                        if !slot.end_stream && slot.error.is_none() && !slot.closed {
+                            let half = (slot.stream_window / 2).max(1);
+                            if !slot.has_complete_message() {
+                                // Consumer is caught up (no complete message queued): restore full
+                                // stream window once below half so large single messages never stall.
+                                if slot.recv_window <= half as i64 && slot.unacked_rx_bytes > 0 {
+                                    inc = slot.unacked_rx_bytes;
+                                    slot.unacked_rx_bytes = 0;
+                                    slot.recv_window += inc as i64;
+                                }
+                            } else {
+                                // Complete messages still queued: credit only bytes already consumed.
+                                let unread = slot.unread_len() as u32;
+                                let releasable = slot.unacked_rx_bytes.saturating_sub(unread);
+                                if releasable >= half {
+                                    inc = releasable;
+                                    slot.unacked_rx_bytes -= inc;
+                                    slot.recv_window += inc as i64;
+                                }
+                            }
+                        }
+                        (Some(Ok(msg)), inc)
+                    }
+                    Err(e) => {
+                        slot.error = Some(e.clone());
+                        slot.buf.clear();
+                        slot.read_pos = 0;
+                        (Some(Err(e)), 0)
+                    }
+                    Ok(None) => {
+                        if let Some(err) = slot.terminal_error() {
+                            if slot.error.is_some() || slot.end_stream {
+                                slot.error = None;
+                                slot.grpc_status = Some(0);
+                                slot.http_status = Some(200);
+                                slot.end_stream = true;
+                                (Some(Err(err)), 0)
+                            } else {
+                                (None, 0)
+                            }
+                        } else if slot.end_stream || slot.closed {
+                            (Some(Err(String::new())), 0) // sentinel for EOF handled below
+                        } else {
+                            (None, 0)
+                        }
+                    }
+                }
+            };
+
+            if win_inc > 0 {
+                let _ = self.out_tx.send(build_frame(
+                    FRAME_WINDOW_UPDATE,
+                    0,
+                    self.stream_id,
+                    &win_inc.to_be_bytes(),
+                ));
+            }
+
+            if let Some(res) = decision {
+                return match res {
+                    Ok(msg) => Some(Ok(msg)),
+                    Err(e) if e.is_empty() => None,
+                    Err(e) => Some(Err(e)),
+                };
+            }
+
+            notified.await;
         }
     }
 
@@ -90,12 +273,24 @@ impl GrpcStream {
         }
         self.cancelled = true;
         self.streams.lock().unwrap().remove(&self.stream_id);
-        let _ = self.out_tx.send(build_frame(
-            FRAME_RST_STREAM,
-            0,
-            self.stream_id,
-            &8u32.to_be_bytes(), // CANCEL
-        ));
+        let send_rst = {
+            let mut slot = self.slot.lock().unwrap();
+            let active = !slot.end_stream && slot.error.is_none() && !slot.closed;
+            slot.closed = true;
+            slot.buf.clear();
+            slot.read_pos = 0;
+            slot.buf.shrink_to(0);
+            slot.notify.notify_waiters();
+            active
+        };
+        if send_rst {
+            let _ = self.out_tx.send(build_frame(
+                FRAME_RST_STREAM,
+                0,
+                self.stream_id,
+                &H2_ERR_CANCEL.to_be_bytes(),
+            ));
+        }
     }
 }
 
@@ -107,6 +302,15 @@ impl Drop for GrpcStream {
 
 impl EmulatorChannel {
     pub async fn connect(port: u16, token: Option<String>) -> Result<Arc<Self>, String> {
+        Self::connect_with_stream_window(port, token, INITIAL_STREAM_WINDOW).await
+    }
+
+    pub async fn connect_with_stream_window(
+        port: u16,
+        token: Option<String>,
+        stream_window: u32,
+    ) -> Result<Arc<Self>, String> {
+        let stream_window = stream_window.max(16_384);
         let stream = tokio::time::timeout(
             Duration::from_secs(5),
             TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
@@ -118,22 +322,24 @@ impl EmulatorChannel {
 
         let (mut reader, mut writer) = stream.into_split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let streams = Arc::new(Mutex::new(HashMap::<u32, StreamSlot>::new()));
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let peer_max_frame_size = Arc::new(AtomicU32::new(DEFAULT_FRAME_SIZE as u32));
 
-        // Queue HTTP/2 preface + SETTINGS + connection WINDOW_UPDATE
+        // Queue HTTP/2 preface + SETTINGS + connection WINDOW_UPDATE.
+        // Connection window stays wide (16 MiB) and is replenished independently by the reader
+        // so a single stalled stream cannot block unrelated RPCs on the same connection.
         let mut init = Vec::with_capacity(64);
         init.extend_from_slice(H2_PREFACE);
         let mut settings_payload = Vec::with_capacity(12);
-        // SETTINGS_INITIAL_WINDOW_SIZE (0x4) = INITIAL_WINDOW
+        // SETTINGS_INITIAL_WINDOW_SIZE (0x4) = stream_window (per-stream backpressure budget)
         settings_payload.extend_from_slice(&4u16.to_be_bytes());
-        settings_payload.extend_from_slice(&INITIAL_WINDOW.to_be_bytes());
+        settings_payload.extend_from_slice(&stream_window.to_be_bytes());
         // SETTINGS_MAX_FRAME_SIZE (0x5) = 1 MiB
         settings_payload.extend_from_slice(&5u16.to_be_bytes());
         settings_payload.extend_from_slice(&(1024u32 * 1024u32).to_be_bytes());
         init.extend_from_slice(&build_frame(FRAME_SETTINGS, 0, 0, &settings_payload));
-        let conn_inc = INITIAL_WINDOW.saturating_sub(65535);
+        let conn_inc = INITIAL_CONN_WINDOW.saturating_sub(65535);
         init.extend_from_slice(&build_frame(
             FRAME_WINDOW_UPDATE,
             0,
@@ -229,9 +435,11 @@ impl EmulatorChannel {
                     FRAME_DATA => {
                         let data = strip_data_padding(&payload, flags);
                         let flow_len = payload.len() as u32;
+                        // Connection-level flow control is ALWAYS replenished here regardless of
+                        // individual stream backpressure so unrelated RPCs never stall.
                         if flow_len > 0 {
                             conn_unconsumed = conn_unconsumed.saturating_add(flow_len);
-                            if conn_unconsumed >= INITIAL_WINDOW / 2 {
+                            if conn_unconsumed >= INITIAL_CONN_WINDOW / 2 {
                                 let _ = out_tx_r.send(build_frame(
                                     FRAME_WINDOW_UPDATE,
                                     0,
@@ -242,71 +450,77 @@ impl EmulatorChannel {
                             }
                         }
                         let end_stream = (flags & FLAG_END_STREAM) != 0;
-                        let mut stream_win_inc = 0u32;
-                        {
-                            let mut map = streams_r.lock().unwrap();
-                            if let Some(slot) = map.get_mut(&sid) {
-                                slot.buf.extend_from_slice(data);
-                                if slot.buf.len() > MAX_RECEIVE_BYTES + 16 {
-                                    slot.finished = true;
-                                    let _ = slot.tx.send(StreamItem::Error(
-                                        "gRPC message exceeded 64 MiB limit".into(),
-                                    ));
-                                    map.remove(&sid);
+                        let slot_arc = streams_r.lock().unwrap().get(&sid).cloned();
+                        if let Some(slot_arc) = slot_arc {
+                            let mut stream_win_inc = 0u32;
+                            let mut rst_code: Option<u32> = None;
+                            let mut remove_stream = end_stream;
+                            {
+                                let mut slot = slot_arc.lock().unwrap();
+                                slot.recv_window -= flow_len as i64;
+                                slot.unacked_rx_bytes = slot.unacked_rx_bytes.saturating_add(flow_len);
+                                if slot.recv_window < 0 {
+                                    slot.error = Some("peer violated HTTP/2 stream flow control".into());
+                                    slot.buf.clear();
+                                    slot.read_pos = 0;
+                                    slot.buf.shrink_to(0);
+                                    rst_code = Some(H2_ERR_FLOW_CONTROL);
+                                    remove_stream = true;
                                 } else {
-                                    while slot.buf.len() >= 5 {
-                                        let compressed = slot.buf[0];
-                                        let msg_len = u32::from_be_bytes([
-                                            slot.buf[1],
-                                            slot.buf[2],
-                                            slot.buf[3],
-                                            slot.buf[4],
-                                        ]) as usize;
-                                        if msg_len > MAX_RECEIVE_BYTES {
-                                            slot.finished = true;
-                                            let _ = slot.tx.send(StreamItem::Error(
-                                                "gRPC message exceeded 64 MiB limit".into(),
-                                            ));
-                                            break;
+                                    slot.buf.extend_from_slice(data);
+                                    if slot.unread_len() > MAX_RECEIVE_BYTES + slot.stream_window as usize + 16 {
+                                        slot.error = Some("gRPC message exceeded 64 MiB limit".into());
+                                        slot.buf.clear();
+                                        slot.read_pos = 0;
+                                        slot.buf.shrink_to(0);
+                                        rst_code = Some(H2_ERR_CANCEL);
+                                        remove_stream = true;
+                                    } else if let Err(proto_err) = slot.check_next_header() {
+                                        slot.error = Some(proto_err);
+                                        slot.buf.clear();
+                                        slot.read_pos = 0;
+                                        slot.buf.shrink_to(0);
+                                        rst_code = Some(H2_ERR_CANCEL);
+                                        remove_stream = true;
+                                    } else {
+                                        if end_stream {
+                                            slot.end_stream = true;
+                                        } else if !slot.has_complete_message() {
+                                            // Only replenish in the reader while assembling a single
+                                            // incomplete message (so messages > stream_window complete).
+                                            // As soon as 1 complete message is queued, only
+                                            // GrpcStream::next() replenishes stream window.
+                                            let half = (slot.stream_window / 2).max(1);
+                                            if slot.recv_window <= half as i64
+                                                && slot.unacked_rx_bytes > 0
+                                            {
+                                                stream_win_inc = slot.unacked_rx_bytes;
+                                                slot.unacked_rx_bytes = 0;
+                                                slot.recv_window += stream_win_inc as i64;
+                                            }
                                         }
-                                        if slot.buf.len() < 5 + msg_len {
-                                            break;
-                                        }
-                                        let msg = slot.buf[5..5 + msg_len].to_vec();
-                                        slot.buf.drain(..5 + msg_len);
-                                        if compressed != 0 {
-                                            slot.finished = true;
-                                            let _ = slot.tx.send(StreamItem::Error(
-                                                "compressed gRPC frames not supported".into(),
-                                            ));
-                                            break;
-                                        }
-                                        let _ = slot.tx.send(StreamItem::Message(msg));
-                                    }
-                                    if flow_len > 0 && !end_stream && !slot.finished {
-                                        slot.unconsumed_window =
-                                            slot.unconsumed_window.saturating_add(flow_len);
-                                        if slot.unconsumed_window >= INITIAL_WINDOW / 2 {
-                                            stream_win_inc = slot.unconsumed_window;
-                                            slot.unconsumed_window = 0;
-                                        }
-                                    }
-                                    if slot.finished {
-                                        map.remove(&sid);
-                                    } else if end_stream {
-                                        finish_slot(slot);
-                                        map.remove(&sid);
                                     }
                                 }
+                                slot.notify.notify_waiters();
                             }
-                        }
-                        if stream_win_inc > 0 {
-                            let _ = out_tx_r.send(build_frame(
-                                FRAME_WINDOW_UPDATE,
-                                0,
-                                sid,
-                                &stream_win_inc.to_be_bytes(),
-                            ));
+                            if remove_stream {
+                                streams_r.lock().unwrap().remove(&sid);
+                            }
+                            if let Some(code) = rst_code {
+                                let _ = out_tx_r.send(build_frame(
+                                    FRAME_RST_STREAM,
+                                    0,
+                                    sid,
+                                    &code.to_be_bytes(),
+                                ));
+                            } else if stream_win_inc > 0 {
+                                let _ = out_tx_r.send(build_frame(
+                                    FRAME_WINDOW_UPDATE,
+                                    0,
+                                    sid,
+                                    &stream_win_inc.to_be_bytes(),
+                                ));
+                            }
                         }
                     }
                     FRAME_RST_STREAM => {
@@ -315,18 +529,18 @@ impl EmulatorChannel {
                         } else {
                             0
                         };
-                        if let Some(slot) = streams_r.lock().unwrap().remove(&sid) {
-                            let _ = slot
-                                .tx
-                                .send(StreamItem::Error(format!("stream reset by emulator ({code})")));
+                        if let Some(slot_arc) = streams_r.lock().unwrap().remove(&sid) {
+                            let mut slot = slot_arc.lock().unwrap();
+                            slot.error = Some(format!("stream reset by emulator ({code})"));
+                            slot.notify.notify_waiters();
                         }
                     }
                     FRAME_GOAWAY => {
-                        let mut map = streams_r.lock().unwrap();
-                        for (_, slot) in map.drain() {
-                            let _ = slot
-                                .tx
-                                .send(StreamItem::Error("emulator closed gRPC connection".into()));
+                        let drained: Vec<_> = streams_r.lock().unwrap().drain().collect();
+                        for (_, slot_arc) in drained {
+                            let mut slot = slot_arc.lock().unwrap();
+                            slot.error = Some("emulator closed gRPC connection".into());
+                            slot.notify.notify_waiters();
                         }
                         break;
                     }
@@ -335,11 +549,13 @@ impl EmulatorChannel {
             }
 
             closed_r.store(true, Ordering::SeqCst);
-            let mut map = streams_r.lock().unwrap();
-            for (_, slot) in map.drain() {
-                let _ = slot
-                    .tx
-                    .send(StreamItem::Error("emulator gRPC connection closed".into()));
+            let drained: Vec<_> = streams_r.lock().unwrap().drain().collect();
+            for (_, slot_arc) in drained {
+                let mut slot = slot_arc.lock().unwrap();
+                if slot.error.is_none() && !slot.end_stream {
+                    slot.error = Some("emulator gRPC connection closed".into());
+                }
+                slot.notify.notify_waiters();
             }
         });
 
@@ -351,14 +567,19 @@ impl EmulatorChannel {
             next_stream_id: AtomicU32::new(1),
             closed,
             peer_max_frame_size,
+            stream_window,
         }))
     }
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        let mut map = self.streams.lock().unwrap();
-        for (_, slot) in map.drain() {
-            let _ = slot.tx.send(StreamItem::End);
+        let drained: Vec<_> = self.streams.lock().unwrap().drain().collect();
+        for (_, slot_arc) in drained {
+            let mut slot = slot_arc.lock().unwrap();
+            slot.closed = true;
+            slot.buf.clear();
+            slot.read_pos = 0;
+            slot.notify.notify_waiters();
         }
     }
 
@@ -367,19 +588,9 @@ impl EmulatorChannel {
             return Err("emulator gRPC channel closed".into());
         }
         let sid = self.next_stream_id.fetch_add(2, Ordering::SeqCst);
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.streams.lock().unwrap().insert(
-            sid,
-            StreamSlot {
-                tx,
-                buf: Vec::new(),
-                unconsumed_window: 0,
-                grpc_status: None,
-                grpc_message: None,
-                http_status: None,
-                finished: false,
-            },
-        );
+        let slot = Arc::new(Mutex::new(StreamSlot::new(self.stream_window)));
+        let notify = slot.lock().unwrap().notify.clone();
+        self.streams.lock().unwrap().insert(sid, slot.clone());
 
         let path = format!("{SERVICE_PREFIX}{method}");
         let authority = format!("127.0.0.1:{}", self.port);
@@ -415,7 +626,8 @@ impl EmulatorChannel {
 
         Ok(GrpcStream {
             stream_id: sid,
-            rx,
+            slot,
+            notify,
             out_tx: self.out_tx.clone(),
             streams: self.streams.clone(),
             cancelled: false,
@@ -503,15 +715,20 @@ fn strip_headers_padding_priority(payload: &[u8], flags: u8) -> &[u8] {
 }
 
 fn apply_headers(
-    streams: &Mutex<HashMap<u32, StreamSlot>>,
+    streams: &StreamMap,
     sid: u32,
     headers: &[(String, String)],
     end_stream: bool,
 ) {
-    let mut map = streams.lock().unwrap();
-    let Some(slot) = map.get_mut(&sid) else {
+    let slot_arc = if end_stream {
+        streams.lock().unwrap().remove(&sid)
+    } else {
+        streams.lock().unwrap().get(&sid).cloned()
+    };
+    let Some(slot_arc) = slot_arc else {
         return;
     };
+    let mut slot = slot_arc.lock().unwrap();
     for (k, v) in headers {
         match k.as_str() {
             ":status" => slot.http_status = v.parse().ok(),
@@ -527,32 +744,9 @@ fn apply_headers(
         }
     }
     if end_stream {
-        finish_slot(slot);
-        map.remove(&sid);
+        slot.end_stream = true;
+        slot.notify.notify_waiters();
     }
-}
-
-fn finish_slot(slot: &mut StreamSlot) {
-    slot.finished = true;
-    if let Some(status) = slot.grpc_status {
-        if status != 0 {
-            let msg = slot
-                .grpc_message
-                .clone()
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| format!("gRPC error status {status}"));
-            let _ = slot.tx.send(StreamItem::Error(msg));
-            return;
-        }
-    } else if let Some(http) = slot.http_status {
-        if http != 200 {
-            let _ = slot
-                .tx
-                .send(StreamItem::Error(format!("gRPC HTTP status {http}")));
-            return;
-        }
-    }
-    let _ = slot.tx.send(StreamItem::End);
 }
 
 // -----------------------------------------------------------------------------
@@ -1335,4 +1529,411 @@ pub fn decode_log_message(raw: &[u8]) -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::TcpListener;
+
+    fn push_hpack_literal(out: &mut Vec<u8>, name: &str, value: &str) {
+        out.push(0x00); // Literal Header Field without Indexing — New Name
+        encode_hpack_str(out, name);
+        encode_hpack_str(out, value);
+    }
+
+    fn hpack_resp_headers() -> Vec<u8> {
+        // Indexed :status 200 (0x88) + literal content-type: application/grpc
+        let mut h = vec![0x88];
+        push_hpack_literal(&mut h, "content-type", "application/grpc");
+        h
+    }
+
+    fn hpack_ok_trailers() -> Vec<u8> {
+        let mut h = Vec::new();
+        push_hpack_literal(&mut h, "grpc-status", "0");
+        h
+    }
+
+    fn grpc_frame(proto: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + proto.len());
+        out.push(0u8);
+        out.extend_from_slice(&(proto.len() as u32).to_be_bytes());
+        out.extend_from_slice(proto);
+        out
+    }
+
+    struct FakeH2Stats {
+        stream_bytes_sent: AtomicUsize,
+        paused_notify: Notify,
+        rst_events: Mutex<Vec<(u32, u32)>>,
+        rst_notify: Notify,
+    }
+
+    /// Minimal deterministic HTTP/2 server supporting RFC 7540 per-stream + connection windows,
+    /// `streamScreenshot` (40 x 24 KiB frames), `getScreenshot` (1 x 150 KiB single message),
+    /// `getClipboard` (fast unary RPC), and an optional `ignore_window` misbehaving mode.
+    async fn spawn_fake_h2_server(ignore_window: bool) -> (u16, Arc<FakeH2Stats>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stats = Arc::new(FakeH2Stats {
+            stream_bytes_sent: AtomicUsize::new(0),
+            paused_notify: Notify::new(),
+            rst_events: Mutex::new(Vec::new()),
+            rst_notify: Notify::new(),
+        });
+        let st = stats.clone();
+
+        tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = sock.set_nodelay(true);
+            let (mut reader, mut writer) = sock.into_split();
+
+            let mut preface = [0u8; 24];
+            if reader.read_exact(&mut preface).await.is_err() || &preface != H2_PREFACE {
+                return;
+            }
+            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let _ = tx.send(build_frame(FRAME_SETTINGS, 0, 0, &[]));
+            tokio::spawn(async move {
+                while let Some(buf) = rx.recv().await {
+                    if writer.write_all(&buf).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let conn_win = Arc::new(Mutex::new(65_535i64));
+            let init_stream_win = Arc::new(AtomicU32::new(65_535));
+            let stream_wins: Arc<Mutex<HashMap<u32, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+            let cancelled: Arc<Mutex<std::collections::HashSet<u32>>> =
+                Arc::new(Mutex::new(std::collections::HashSet::new()));
+            let win_notify = Arc::new(Notify::new());
+            let mut hpack = HpackDecoder::new();
+
+            loop {
+                let mut hdr = [0u8; 9];
+                if reader.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                let ftype = hdr[3];
+                let flags = hdr[4];
+                let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+                let mut payload = vec![0u8; len];
+                if len > 0 && reader.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+
+                match ftype {
+                    FRAME_SETTINGS => {
+                        if (flags & FLAG_ACK) == 0 {
+                            let mut i = 0;
+                            while i + 6 <= payload.len() {
+                                let id = u16::from_be_bytes([payload[i], payload[i + 1]]);
+                                let val = u32::from_be_bytes([
+                                    payload[i + 2],
+                                    payload[i + 3],
+                                    payload[i + 4],
+                                    payload[i + 5],
+                                ]);
+                                if id == 4 {
+                                    init_stream_win.store(val, Ordering::SeqCst);
+                                }
+                                i += 6;
+                            }
+                            let _ = tx.send(build_frame(FRAME_SETTINGS, FLAG_ACK, 0, &[]));
+                        }
+                    }
+                    FRAME_WINDOW_UPDATE => {
+                        if payload.len() >= 4 {
+                            let inc = u32::from_be_bytes([
+                                payload[0], payload[1], payload[2], payload[3],
+                            ]) as i64;
+                            if sid == 0 {
+                                *conn_win.lock().unwrap() += inc;
+                            } else if let Some(w) = stream_wins.lock().unwrap().get_mut(&sid) {
+                                *w += inc;
+                            }
+                            win_notify.notify_waiters();
+                        }
+                    }
+                    FRAME_RST_STREAM => {
+                        let code = if payload.len() >= 4 {
+                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        } else {
+                            0
+                        };
+                        cancelled.lock().unwrap().insert(sid);
+                        st.rst_events.lock().unwrap().push((sid, code));
+                        st.rst_notify.notify_waiters();
+                        win_notify.notify_waiters();
+                    }
+                    FRAME_HEADERS => {
+                        let frag = strip_headers_padding_priority(&payload, flags);
+                        let headers = hpack.decode(frag);
+                        let path = headers
+                            .iter()
+                            .find(|(k, _)| k == ":path")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+
+                        if path.ends_with("/getClipboard") {
+                            let mut reply = Vec::new();
+                            pb_write_bytes(&mut reply, 1, b"healthy-unary");
+                            let data = grpc_frame(&reply);
+                            let _ = tx.send(build_frame(
+                                FRAME_HEADERS,
+                                FLAG_END_HEADERS,
+                                sid,
+                                &hpack_resp_headers(),
+                            ));
+                            let _ = tx.send(build_frame(FRAME_DATA, 0, sid, &data));
+                            let _ = tx.send(build_frame(
+                                FRAME_HEADERS,
+                                FLAG_END_HEADERS | FLAG_END_STREAM,
+                                sid,
+                                &hpack_ok_trailers(),
+                            ));
+                        } else if path.ends_with("/getScreenshot") {
+                            // Single 150 KiB message (> 64 KiB stream window) to verify no deadlock.
+                            let init_w = init_stream_win.load(Ordering::SeqCst) as i64;
+                            stream_wins.lock().unwrap().insert(sid, init_w);
+                            let tx_s = tx.clone();
+                            let cw = conn_win.clone();
+                            let sw = stream_wins.clone();
+                            let can = cancelled.clone();
+                            let wn = win_notify.clone();
+                            tokio::spawn(async move {
+                                let _ = tx_s.send(build_frame(
+                                    FRAME_HEADERS,
+                                    FLAG_END_HEADERS,
+                                    sid,
+                                    &hpack_resp_headers(),
+                                ));
+                                let body = vec![0x5au8; 150 * 1024];
+                                let data = grpc_frame(&body);
+                                let mut off = 0usize;
+                                while off < data.len() {
+                                    if can.lock().unwrap().contains(&sid) {
+                                        return;
+                                    }
+                                    let avail = {
+                                        let c = *cw.lock().unwrap();
+                                        let s = *sw.lock().unwrap().get(&sid).unwrap_or(&0);
+                                        c.min(s).max(0) as usize
+                                    };
+                                    if avail == 0 {
+                                        wn.notified().await;
+                                        continue;
+                                    }
+                                    let chunk = (data.len() - off).min(avail).min(16_384);
+                                    *cw.lock().unwrap() -= chunk as i64;
+                                    if let Some(w) = sw.lock().unwrap().get_mut(&sid) {
+                                        *w -= chunk as i64;
+                                    }
+                                    let _ = tx_s.send(build_frame(
+                                        FRAME_DATA,
+                                        0,
+                                        sid,
+                                        &data[off..off + chunk],
+                                    ));
+                                    off += chunk;
+                                }
+                                let _ = tx_s.send(build_frame(
+                                    FRAME_HEADERS,
+                                    FLAG_END_HEADERS | FLAG_END_STREAM,
+                                    sid,
+                                    &hpack_ok_trailers(),
+                                ));
+                            });
+                        } else if path.ends_with("/streamScreenshot") {
+                            let init_w = init_stream_win.load(Ordering::SeqCst) as i64;
+                            stream_wins.lock().unwrap().insert(sid, init_w);
+                            let tx_s = tx.clone();
+                            let cw = conn_win.clone();
+                            let sw = stream_wins.clone();
+                            let can = cancelled.clone();
+                            let wn = win_notify.clone();
+                            let st_s = st.clone();
+                            tokio::spawn(async move {
+                                let _ = tx_s.send(build_frame(
+                                    FRAME_HEADERS,
+                                    FLAG_END_HEADERS,
+                                    sid,
+                                    &hpack_resp_headers(),
+                                ));
+                                for seq in 0u32..40 {
+                                    let mut payload = vec![0x42u8; 24 * 1024];
+                                    payload[..4].copy_from_slice(&seq.to_be_bytes());
+                                    let data = grpc_frame(&payload);
+                                    let mut off = 0usize;
+                                    while off < data.len() {
+                                        if can.lock().unwrap().contains(&sid) {
+                                            return;
+                                        }
+                                        let chunk = if ignore_window {
+                                            (data.len() - off).min(16_384)
+                                        } else {
+                                            let avail = {
+                                                let c = *cw.lock().unwrap();
+                                                let s = *sw.lock().unwrap().get(&sid).unwrap_or(&0);
+                                                c.min(s).max(0) as usize
+                                            };
+                                            if avail == 0 {
+                                                st_s.paused_notify.notify_waiters();
+                                                wn.notified().await;
+                                                continue;
+                                            }
+                                            let c = (data.len() - off).min(avail).min(16_384);
+                                            *cw.lock().unwrap() -= c as i64;
+                                            if let Some(w) = sw.lock().unwrap().get_mut(&sid) {
+                                                *w -= c as i64;
+                                            }
+                                            c
+                                        };
+                                        let _ = tx_s.send(build_frame(
+                                            FRAME_DATA,
+                                            0,
+                                            sid,
+                                            &data[off..off + chunk],
+                                        ));
+                                        st_s.stream_bytes_sent.fetch_add(chunk, Ordering::SeqCst);
+                                        off += chunk;
+                                    }
+                                }
+                                let _ = tx_s.send(build_frame(
+                                    FRAME_HEADERS,
+                                    FLAG_END_HEADERS | FLAG_END_STREAM,
+                                    sid,
+                                    &hpack_ok_trailers(),
+                                ));
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        (port, stats)
+    }
+
+    #[tokio::test]
+    async fn slow_consumer_stream_bounds_backlog_allows_unrelated_rpc_and_recovers_after_cancel() {
+        let (port, stats) = spawn_fake_h2_server(false).await;
+        let window: u32 = 65_536;
+        let ch = EmulatorChannel::connect_with_stream_window(port, None, window)
+            .await
+            .unwrap();
+
+        // Start a 40 x 24 KiB (~960 KiB) stream and deliberately do NOT consume it yet.
+        let paused = stats.paused_notify.notified();
+        tokio::pin!(paused);
+        paused.as_mut().enable();
+        let mut stream = ch.server_stream("streamScreenshot", &[]).unwrap();
+
+        // Wait deterministically until the server's per-stream window hits 0.
+        tokio::time::timeout(Duration::from_secs(2), paused)
+            .await
+            .expect("fake server should pause on stream flow control");
+        // Give the reader loop a brief moment to ingest all in-flight DATA frames.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let sent = stats.stream_bytes_sent.load(Ordering::SeqCst);
+        let buffered = stream.buffered_bytes();
+        assert!(
+            sent <= window as usize,
+            "server must stop at stream window ({window}), sent={sent}"
+        );
+        assert!(
+            buffered <= window as usize,
+            "client backlog must stay bounded by stream window ({window}), buffered={buffered}"
+        );
+
+        // Unrelated unary RPC on the SAME channel must complete without blocking while stream 1 is stalled.
+        let clip = get_clipboard(&ch, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(clip, "healthy-unary");
+
+        // Now consume 4 frames (96 KiB > 64 KiB initial window) — proves consumer-driven WINDOW_UPDATE works.
+        for expected_seq in 0u32..4 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("next frame should arrive once consumer drains")
+                .expect("stream should stay open")
+                .expect("frame ok");
+            assert_eq!(msg.len(), 24 * 1024);
+            let got_seq = u32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]);
+            assert_eq!(got_seq, expected_seq);
+        }
+
+        // Cancel the stalled stream and verify RST_STREAM(CANCEL) + zero retained buffer.
+        let rst = stats.rst_notify.notified();
+        tokio::pin!(rst);
+        rst.as_mut().enable();
+        stream.cancel();
+        assert_eq!(stream.buffered_bytes(), 0);
+        tokio::time::timeout(Duration::from_secs(2), rst)
+            .await
+            .expect("server should receive RST_STREAM");
+        let events = stats.rst_events.lock().unwrap().clone();
+        assert!(
+            events.iter().any(|&(sid, code)| sid == 1 && code == H2_ERR_CANCEL),
+            "expected RST_STREAM(1, CANCEL), got {events:?}"
+        );
+
+        // Subsequent RPC on the same channel remains completely healthy.
+        let clip2 = get_clipboard(&ch, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(clip2, "healthy-unary");
+        ch.close();
+    }
+
+    #[tokio::test]
+    async fn large_single_message_exceeding_stream_window_completes_without_deadlock() {
+        let (port, _stats) = spawn_fake_h2_server(false).await;
+        let ch = EmulatorChannel::connect_with_stream_window(port, None, 65_536)
+            .await
+            .unwrap();
+        let reply = ch
+            .unary("getScreenshot", &[], Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(reply.len(), 150 * 1024);
+        assert!(reply.iter().all(|&b| b == 0x5a));
+        ch.close();
+    }
+
+    #[tokio::test]
+    async fn peer_ignoring_stream_flow_control_is_reset_with_flow_control_error() {
+        let (port, stats) = spawn_fake_h2_server(true).await;
+        let ch = EmulatorChannel::connect_with_stream_window(port, None, 65_536)
+            .await
+            .unwrap();
+        let rst = stats.rst_notify.notified();
+        tokio::pin!(rst);
+        rst.as_mut().enable();
+        let mut stream = ch.server_stream("streamScreenshot", &[]).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), rst)
+            .await
+            .expect("client must reset flow-control violator");
+        let events = stats.rst_events.lock().unwrap().clone();
+        assert!(
+            events
+                .iter()
+                .any(|&(sid, code)| sid == 1 && code == H2_ERR_FLOW_CONTROL),
+            "expected RST_STREAM(1, FLOW_CONTROL_ERROR), got {events:?}"
+        );
+        assert_eq!(stream.buffered_bytes(), 0);
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(err.contains("flow control"), "unexpected error: {err}");
+
+        // Channel itself stays usable for subsequent RPCs.
+        let clip = get_clipboard(&ch, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(clip, "healthy-unary");
+        ch.close();
+    }
 }
