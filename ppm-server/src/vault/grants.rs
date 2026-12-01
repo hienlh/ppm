@@ -167,6 +167,12 @@ impl VaultGrants {
         before - map.len()
     }
 
+    #[allow(dead_code)]
+    pub fn lock_session(&self, session_id: &str) {
+        let mut map = self.grants.lock().unwrap();
+        map.retain(|_, g| !(!is_settings(&g.holder) && g.holder == session_id));
+    }
+
     pub fn list(&self) -> Vec<GrantInfo> {
         let now = now_ms();
         let mut map = self.grants.lock().unwrap();

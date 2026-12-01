@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod files;
 pub mod grants;
 pub mod service;
+pub mod tools;
 
 use crate::{api, storage, Server};
 use axum::{

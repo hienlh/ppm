@@ -23,6 +23,7 @@ pub(crate) struct Access {
     session: String,
     approvals:crate::collab::approvals::Approvals,
     waits:crate::collab::waits::Waits,
+    vault_broker:Arc<crate::vault::broker::VaultUnlockBroker>,
     file: tempfile::NamedTempFile,
 }
 impl Access {
@@ -46,6 +47,7 @@ impl Access {
         if sessions_on {s.sessions_tokens.0.lock().unwrap().insert(sessions_token.clone(), (project.into(), session.into()));}
         Ok(Self {
             session:session.into(),approvals:s.collab_approvals.clone(),waits:s.collab_waits.clone(),
+            vault_broker:s.vault.broker.clone(),
             sessions_token, sessions_url, sessions_store:s.sessions_tokens.clone(),
             tokens: s.spec_tokens.clone(),
             token,
@@ -64,7 +66,7 @@ impl Access {
                "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn sessions_config(&self) -> Value {
-        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status","send_to_session","create_session"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
+        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status","send_to_session","create_session","vault_list","vault_read","vault_propose"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
@@ -74,6 +76,7 @@ impl Drop for Access {
     fn drop(&mut self) {
         self.sessions_store.0.lock().unwrap().remove(&self.sessions_token);
         self.approvals.cancel(&self.session);
+        self.vault_broker.cancel_session(&self.session, "The call was cancelled before the user answered.");
         self.waits.settle(&self.session,None,json!({"replied":false,"reason":"cancelled"}));
         self.tokens.0.lock().unwrap().remove(&self.token);
     }
@@ -112,21 +115,39 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
         "ping" => json!({}),
         method @ ("tools/list" | "tools/call") => {
             let defs: Vec<Value> = serde_json::from_str(if sessions {include_str!("../collab/tools.json")} else {include_str!("mcp-tools.json")}).unwrap();
-            let settings = api::db(s.clone(), |db| {
+            let sess_lookup = session.clone();
+            let settings = api::db(s.clone(), move |db| {
                 let raw: Option<String> = db
                     .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
                         r.get(0)
                     })
                     .optional()?;
-                Ok(serde_json::from_str::<Value>(
-                    raw.as_deref().unwrap_or("{}"),
-                )?)
+                let bound: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?1)",
+                        [&sess_lookup],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                Ok((
+                    serde_json::from_str::<Value>(raw.as_deref().unwrap_or("{}"))?,
+                    bound,
+                ))
             })
             .await;
-            let Ok(ai) = settings else {
+            let Ok((ai, bound)) = settings else {
                 return Json(err(id, -32603, "Internal error")).into_response();
             };
-            let enabled=|name:&str| if sessions {crate::collab::enabled(&ai,name)} else {ai["ppm_tools"][name]!=false};
+            let is_assistant = project == "__assistant__";
+            let enabled=|name:&str| if sessions {
+                if crate::vault::tools::is_vault_tool(name) {
+                    crate::vault::tools::tool_enabled(&ai, name, is_assistant, bound)
+                } else {
+                    crate::collab::enabled(&ai,name)
+                }
+            } else {
+                ai["ppm_tools"][name]!=false
+            };
             if method == "tools/list" {
                 json!({"tools":defs.iter().filter(|d|enabled(d["name"].as_str().unwrap())).collect::<Vec<_>>()})
             } else {
@@ -146,7 +167,13 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
                 } else {
                     let args=params["arguments"].clone();
-                    let result=if sessions {crate::collab::call(s,project,session,tool,args).await} else {call(s,project,session,tool,args).await};
+                    let result=if sessions {
+                        if crate::vault::tools::is_vault_tool(tool) {
+                            crate::vault::tools::call(s,project,session,tool,args).await
+                        } else {
+                            crate::collab::call(s,project,session,tool,args).await
+                        }
+                    } else {call(s,project,session,tool,args).await};
                     match result {
                         Ok(v) => v,
                         Err(Failure(status, reason)) if status.is_client_error() => {

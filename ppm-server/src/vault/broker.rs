@@ -1,19 +1,57 @@
 //! Vault unlock card broker for chat cards (`POST /api/vault/cards/:requestId`,
-//! `GET /api/vault/cards/:requestId/prefill`).
+//! `GET /api/vault/cards/:requestId/prefill`) and live production card requests
+//! from `vault_read` / `vault_propose`.
 use super::crypto::{zero_bytes, LockedTier};
+use super::files::now_ms;
 use super::grants::{VaultGrants, VAULT_WINDOW_MINUTES};
 use super::service::{
-    add_item, is_vault_item_kind, is_vault_tier, read_locked, unlock_sync, UnlockFailure,
-    UnlockResult, VaultError,
+    add_item, get_item_row, is_tier_enabled, is_vault_item_kind, is_vault_tier, list_items_json,
+    read_locked, status_json, unlock_sync, UnlockFailure, UnlockResult, VaultError,
 };
+use crate::{storage, Server};
 use axum::http::StatusCode;
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
-#[allow(dead_code)]
+pub const VAULT_CARD_APPROVAL: &str = "ppm:vault";
+pub const VAULT_CARD_WAIT_MS: u64 = 10 * 60_000;
+const HOUR_MS: i64 = 3_600_000;
+
+fn cards_per_hour(tier: LockedTier) -> usize {
+    match tier {
+        LockedTier::Secure => 10,
+        LockedTier::Sealed => 3,
+    }
+}
+
+fn is_unattended(origin: Option<&str>) -> bool {
+    match origin {
+        None => true,
+        Some(o) => matches!(o, "watch" | "schedule" | "extension" | "delete"),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VaultRequestContext {
+    pub origin: Option<String>,
+    pub session_title: Option<String>,
+    pub assistant: bool,
+}
+
+impl VaultRequestContext {
+    fn requester_json(&self) -> Value {
+        json!({
+            "sessionTitle": self.session_title,
+            "assistant": self.assistant,
+            "fromTelegram": self.origin.as_deref() == Some("telegram"),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CardItem {
     pub id: String,
@@ -21,7 +59,6 @@ pub struct CardItem {
     pub kind: String,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum CardKind {
     ReadSecure {
@@ -38,7 +75,6 @@ pub enum CardKind {
     },
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 pub enum CardOutcome {
     ReadItems {
@@ -46,12 +82,15 @@ pub enum CardOutcome {
         items: Vec<Value>,
     },
     ShownToUser {
+        #[allow(dead_code)]
         id: String,
         name: String,
     },
     Saved(Value),
     Declined(String),
     Cancelled(String),
+    Refused(String),
+    TimedOut(String),
 }
 
 struct PendingCard {
@@ -108,9 +147,34 @@ impl AnswerOutcome {
     }
 }
 
+struct CardCleanup<'a> {
+    broker: &'a VaultUnlockBroker,
+    server: &'a Server,
+    project: &'a str,
+    session_id: &'a str,
+    request_id: String,
+    approved: bool,
+    announced: bool,
+}
+
+impl Drop for CardCleanup<'_> {
+    fn drop(&mut self) {
+        self.broker.pending.lock().unwrap().remove(&self.request_id);
+        if self.announced {
+            self.server.chats.finish_db_card(
+                self.project,
+                self.session_id,
+                &self.request_id,
+                self.approved,
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct VaultUnlockBroker {
     pending: Mutex<HashMap<String, PendingCard>>,
+    shown_at: Mutex<HashMap<String, Vec<(LockedTier, i64)>>>,
 }
 
 impl VaultUnlockBroker {
@@ -126,29 +190,6 @@ impl VaultUnlockBroker {
             .and_then(|p| p.prefill.clone())
     }
 
-    #[cfg(test)]
-    pub fn register_for_test(
-        &self,
-        request_id: String,
-        session_id: String,
-        kind: CardKind,
-        prefill: Option<String>,
-    ) -> oneshot::Receiver<CardOutcome> {
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(
-            request_id,
-            PendingCard {
-                session_id,
-                kind,
-                prefill,
-                answering: false,
-                tx: Some(tx),
-            },
-        );
-        rx
-    }
-
-    #[allow(dead_code)]
     pub fn cancel_session(&self, session_id: &str, message: &str) -> bool {
         let mut map = self.pending.lock().unwrap();
         let key = map
@@ -175,6 +216,331 @@ impl VaultUnlockBroker {
             return true;
         }
         false
+    }
+
+    fn over_limit(&self, session_id: &str, tier: LockedTier) -> bool {
+        let cutoff = now_ms() - HOUR_MS;
+        let mut shown = self.shown_at.lock().unwrap();
+        let list = shown.entry(session_id.to_string()).or_default();
+        list.retain(|(_, at)| *at > cutoff);
+        list.iter().filter(|(t, _)| *t == tier).count() >= cards_per_hour(tier)
+    }
+
+    fn record_shown(&self, session_id: &str, tier: LockedTier) {
+        let mut shown = self.shown_at.lock().unwrap();
+        shown
+            .entry(session_id.to_string())
+            .or_default()
+            .push((tier, now_ms()));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ask(
+        &self,
+        s: &Server,
+        project: &str,
+        session_id: &str,
+        kind: CardKind,
+        input: Value,
+        prefill: Option<String>,
+        rate_tier: Option<LockedTier>,
+    ) -> CardOutcome {
+        if let Some(t) = rate_tier {
+            if self.over_limit(session_id, t) {
+                return CardOutcome::Refused(format!(
+                    "This chat has asked to open the {} tier too often in the last hour; try again later.",
+                    t.as_str()
+                ));
+            }
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.pending.lock().unwrap();
+            if map.values().any(|p| p.session_id == session_id) {
+                return CardOutcome::Refused(
+                    "Another vault card is already waiting in this chat; wait for its answer, then call again."
+                        .into(),
+                );
+            }
+            map.insert(
+                request_id.clone(),
+                PendingCard {
+                    session_id: session_id.to_string(),
+                    kind,
+                    prefill,
+                    answering: false,
+                    tx: Some(tx),
+                },
+            );
+        }
+        let mut guard = CardCleanup {
+            broker: self,
+            server: s,
+            project,
+            session_id,
+            request_id: request_id.clone(),
+            approved: false,
+            announced: false,
+        };
+        let event = json!({
+            "type": "approval_request",
+            "requestId": request_id,
+            "tool": VAULT_CARD_APPROVAL,
+            "input": input,
+        });
+        if !s.chats.offer_card(project, session_id, event) {
+            return CardOutcome::Refused(
+                "This chat is not open in PPM, so the user cannot be asked to unlock the vault."
+                    .into(),
+            );
+        }
+        guard.announced = true;
+        if let Some(t) = rate_tier {
+            self.record_shown(session_id, t);
+        }
+        match tokio::time::timeout(Duration::from_millis(VAULT_CARD_WAIT_MS), rx).await {
+            Ok(Ok(outcome)) => {
+                guard.approved = matches!(
+                    outcome,
+                    CardOutcome::ReadItems { .. }
+                        | CardOutcome::ShownToUser { .. }
+                        | CardOutcome::Saved(_)
+                );
+                outcome
+            }
+            Ok(Err(_)) => {
+                CardOutcome::Cancelled("The call was cancelled before the user answered.".into())
+            }
+            Err(_) => CardOutcome::TimedOut(format!(
+                "The user did not answer within {} minutes.",
+                VAULT_CARD_WAIT_MS / 60_000
+            )),
+        }
+    }
+
+    fn refused_for(
+        db: &Connection,
+        ctx: &VaultRequestContext,
+        tier: LockedTier,
+    ) -> Option<CardOutcome> {
+        if is_unattended(ctx.origin.as_deref()) {
+            return Some(CardOutcome::Refused(
+                "Nobody started this turn, so the vault's locked tiers cannot be opened in it."
+                    .into(),
+            ));
+        }
+        if tier == LockedTier::Secure && ctx.origin.as_deref() == Some("telegram") {
+            return Some(CardOutcome::Refused(
+                "This item can only be opened while the user is using PPM, not from Telegram."
+                    .into(),
+            ));
+        }
+        if !is_tier_enabled(db, tier).unwrap_or(false) {
+            return Some(CardOutcome::Refused(format!(
+                "The {} tier of the vault is not turned on.",
+                tier.as_str()
+            )));
+        }
+        None
+    }
+
+    pub async fn request_secure(
+        &self,
+        s: &Server,
+        project: &str,
+        session_id: &str,
+        requested: Vec<String>,
+        purpose: String,
+        ctx: VaultRequestContext,
+    ) -> CardOutcome {
+        let s2 = s.clone();
+        let prep = tokio::task::spawn_blocking(move || {
+            let db = storage::open_known(&s2.home, Some(s2.db_id)).map_err(|_| ())?;
+            if let Some(refused) = Self::refused_for(&db, &ctx, LockedTier::Secure) {
+                return Ok(Err(refused));
+            }
+            let st = status_json(&db, |_| 0, vec![]).map_err(|_| ())?;
+            let sec_st = &st["tiers"]["secure"];
+            let raw_items = list_items_json(&db, Some("secure")).map_err(|_| ())?;
+            let items: Vec<CardItem> = raw_items
+                .iter()
+                .map(|i| CardItem {
+                    id: i["id"].as_str().unwrap_or("").to_string(),
+                    name: i["name"].as_str().unwrap_or("").to_string(),
+                    kind: i["kind"].as_str().unwrap_or("other").to_string(),
+                })
+                .collect();
+            let items_json: Vec<Value> = items
+                .iter()
+                .map(|i| json!({ "id": i.id, "name": i.name, "kind": i.kind }))
+                .collect();
+            let input = json!({
+                "kind": "read-secure",
+                "requester": ctx.requester_json(),
+                "purpose": purpose,
+                "items": items_json,
+                "requested": requested,
+                "attemptsLeft": sec_st["attemptsLeft"],
+                "lockedUntil": sec_st["lockedUntil"],
+            });
+            Ok::<_, ()>(Ok((items, input)))
+        })
+        .await;
+        let (items, input) = match prep {
+            Ok(Ok(Ok(v))) => v,
+            Ok(Ok(Err(refused))) => return refused,
+            _ => return CardOutcome::Refused("The vault could not complete this.".into()),
+        };
+        self.ask(
+            s,
+            project,
+            session_id,
+            CardKind::ReadSecure { items },
+            input,
+            None,
+            Some(LockedTier::Secure),
+        )
+        .await
+    }
+
+    pub async fn request_sealed(
+        &self,
+        s: &Server,
+        project: &str,
+        session_id: &str,
+        item_id: String,
+        purpose: String,
+        ctx: VaultRequestContext,
+    ) -> CardOutcome {
+        let s2 = s.clone();
+        let prep = tokio::task::spawn_blocking(move || {
+            let db = storage::open_known(&s2.home, Some(s2.db_id)).map_err(|_| ())?;
+            if let Some(refused) = Self::refused_for(&db, &ctx, LockedTier::Sealed) {
+                return Ok(Err(refused));
+            }
+            let Some(row) = get_item_row(&db, &item_id)
+                .map_err(|_| ())?
+                .filter(|r| r.tier == "sealed")
+            else {
+                return Ok(Err(CardOutcome::Refused("No such sealed item.".into())));
+            };
+            let st = status_json(&db, |_| 0, vec![]).map_err(|_| ())?;
+            let seal_st = &st["tiers"]["sealed"];
+            let allow_give_to_ai = ctx.origin.as_deref() != Some("telegram");
+            let item = CardItem {
+                id: row.id,
+                name: row.name,
+                kind: row.kind,
+            };
+            let input = json!({
+                "kind": "read-sealed",
+                "requester": ctx.requester_json(),
+                "purpose": purpose,
+                "item": { "id": item.id, "name": item.name, "kind": item.kind },
+                "allowGiveToAi": allow_give_to_ai,
+                "attemptsLeft": seal_st["attemptsLeft"],
+                "lockedUntil": seal_st["lockedUntil"],
+            });
+            Ok::<_, ()>(Ok((item, allow_give_to_ai, input)))
+        })
+        .await;
+        let (item, allow_give_to_ai, input) = match prep {
+            Ok(Ok(Ok(v))) => v,
+            Ok(Ok(Err(refused))) => return refused,
+            _ => return CardOutcome::Refused("The vault could not complete this.".into()),
+        };
+        self.ask(
+            s,
+            project,
+            session_id,
+            CardKind::ReadSealed {
+                item,
+                allow_give_to_ai,
+            },
+            input,
+            None,
+            Some(LockedTier::Sealed),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_propose(
+        &self,
+        s: &Server,
+        project: &str,
+        session_id: &str,
+        name: String,
+        item_kind: String,
+        suggested_tier: String,
+        value: Option<String>,
+        ctx: VaultRequestContext,
+    ) -> CardOutcome {
+        if is_unattended(ctx.origin.as_deref()) {
+            return CardOutcome::Refused(
+                "Nobody started this turn, so there is no one to confirm saving to the vault."
+                    .into(),
+            );
+        }
+        let s2 = s.clone();
+        let enabled = tokio::task::spawn_blocking(move || {
+            let db = storage::open_known(&s2.home, Some(s2.db_id)).map_err(|_| ())?;
+            let sec = is_tier_enabled(&db, LockedTier::Secure).unwrap_or(false);
+            let seal = is_tier_enabled(&db, LockedTier::Sealed).unwrap_or(false);
+            Ok::<_, ()>((sec, seal))
+        })
+        .await;
+        let (sec_on, seal_on) = match enabled {
+            Ok(Ok(v)) => v,
+            _ => return CardOutcome::Refused("The vault could not complete this.".into()),
+        };
+        let has_prefill = value.as_deref().is_some_and(|v| !v.is_empty());
+        let input = json!({
+            "kind": "propose",
+            "requester": ctx.requester_json(),
+            "name": name,
+            "itemKind": item_kind,
+            "suggestedTier": suggested_tier,
+            "hasPrefill": has_prefill,
+            "enabled": { "secure": sec_on, "sealed": seal_on },
+        });
+        self.ask(
+            s,
+            project,
+            session_id,
+            CardKind::Propose {
+                name,
+                item_kind,
+                suggested_tier,
+            },
+            input,
+            value.filter(|v| !v.is_empty()),
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub fn register_for_test(
+        &self,
+        request_id: String,
+        session_id: String,
+        kind: CardKind,
+        prefill: Option<String>,
+    ) -> oneshot::Receiver<CardOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(
+            request_id,
+            PendingCard {
+                session_id,
+                kind,
+                prefill,
+                answering: false,
+                tx: Some(tx),
+            },
+        );
+        rx
     }
 
     pub async fn answer(

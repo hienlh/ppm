@@ -1,10 +1,11 @@
 // Paired contract fixture for /api/vault (18 routes).
 // Uses synthetic secrets only; never logs or prints any secret value.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { call, check, compare, compareIds, compareSides, finish, HOMES, tokens } from "./basic-lib.mjs";
+import { call, check, compare, compareIds, compareSides, finish, HOMES, PORTS, tokens } from "./basic-lib.mjs";
 
 const HANDLE_A = "vault-test-handle-aaaaaaaaaaaaaaaaaaaaaaaaaa01";
 const HANDLE_B = "vault-test-handle-bbbbbbbbbbbbbbbbbbbbbbbbbb02";
@@ -246,6 +247,173 @@ await compare("unlock with new secure password succeeds", "/api/vault/tiers/secu
   expectStatus: 200,
 });
 
+// 8b. Live production card flow via ppm-sessions MCP (vault_propose, vault_read, prefill, decision, second answer, session cancel)
+const SECRET_PREFILL = "SYNTH-PREFILL-CANARY-4411";
+const SECRET_CANCEL = "SYNTH-CANCEL-CANARY-5522";
+await compare("enable vault tools in AI settings", "/api/settings/ai", "PUT", {
+  ppm_tools: { vault_list: true, vault_read: true, vault_propose: true },
+}, { expectStatus: 200 });
+
+async function runLiveCardFlow(side) {
+  const dir = `/scratch/vault-card-${side}`;
+  mkdirSync(dir, { recursive: true });
+  const proj = await call(side, "/api/projects", "POST", { name: "vaultdemo", path: dir });
+  assert.equal(proj.status, 201);
+  const sess = await call(side, "/api/project/vaultdemo/chat/sessions", "POST", { providerId: "claude", title: "Vault card fixture" });
+  assert.equal(sess.status, 201);
+  const sid = sess.body.data.id;
+
+  const runTurn = (content, onCard) => new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORTS[side]}/ws/project/vaultdemo/chat/${sid}?providerId=claude&token=${encodeURIComponent(tokens[side])}`);
+    const out = { cards: [], toolResults: [], cancelled: false };
+    let started = false;
+    let cardPromise = Promise.resolve();
+    const finishTurn = async () => {
+      await cardPromise;
+      clearTimeout(timer);
+      ws.close();
+      resolve(out);
+    };
+    const timer = setTimeout(() => { ws.close(); reject(Error(`vault card turn timeout on ${side}`)); }, 45000);
+    ws.onmessage = async (e) => {
+      try {
+        const f = JSON.parse(e.data);
+        if (f.type === "session_state" && !started) {
+          started = true;
+          ws.send(JSON.stringify({ type: "message", content, permissionMode: "bypassPermissions", clientMessageId: crypto.randomUUID() }));
+        }
+        if (f.type === "approval_request" && f.tool === "ppm:vault") {
+          out.cards.push(f.input);
+          cardPromise = Promise.resolve(onCard(f, ws, out));
+          await cardPromise;
+        }
+        if (f.type === "tool_result") out.toolResults.push(String(f.output ?? ""));
+        if (f.type === "done" || (out.cancelled && f.type === "phase_changed" && f.phase === "idle")) {
+          await finishTurn();
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        ws.close();
+        reject(err);
+      }
+    };
+    ws.onerror = () => { clearTimeout(timer); reject(Error(`ws error on ${side}`)); };
+  });
+
+  // A: propose -> prefill -> wrong password (403) -> approve (200) -> second answer (404) -> prefill after (404)
+  let proposeChecks = null;
+  const t1 = await runTurn(
+    `VAULTTOOL: ${JSON.stringify({ name: "vault_propose", input: { name: "Card Secret", kind: "other", tier: "secure", value: SECRET_PREFILL } })}`,
+    async (card) => {
+      assert.ok(!JSON.stringify(card).includes(SECRET_PREFILL), `${side}: prefill leaked in WS card`);
+      const pre = await call(side, `/api/vault/cards/${card.requestId}/prefill`, "GET");
+      const badAns = await call(side, `/api/vault/cards/${card.requestId}`, "POST", { approved: true, tier: "secure", password: PW_WRONG });
+      const okAns = await call(side, `/api/vault/cards/${card.requestId}`, "POST", { approved: true, tier: "secure", password: PW_SECURE_2 });
+      const secondAns = await call(side, `/api/vault/cards/${card.requestId}`, "POST", { approved: true, tier: "secure", password: PW_SECURE_2 });
+      const preAfter = await call(side, `/api/vault/cards/${card.requestId}/prefill`, "GET");
+      proposeChecks = {
+        prefillStatus: pre.status,
+        prefillMatches: pre.body?.data?.value === SECRET_PREFILL,
+        badStatus: badAns.status,
+        badError: badAns.body?.error,
+        okStatus: okAns.status,
+        okBody: okAns.body,
+        secondStatus: secondAns.status,
+        secondError: secondAns.body?.error,
+        preAfterStatus: preAfter.status,
+        preAfterError: preAfter.body?.error,
+      };
+    },
+  );
+  const savedItems = await call(side, "/api/vault/items", "GET");
+  const cardItem = savedItems.body.data.find((i) => i.name === "Card Secret");
+  assert.ok(cardItem, `${side}: proposed item saved`);
+  const rev = await call(side, `/api/vault/items/${cardItem.id}/reveal`, "POST", { password: PW_SECURE_2 });
+  assert.equal(rev.body?.data?.value, SECRET_PREFILL);
+
+  // B: vault_read -> decline -> second answer 404
+  let declineChecks = null;
+  const t2 = await runTurn(
+    `VAULTTOOL: ${JSON.stringify({ name: "vault_read", input: { items: [cardItem.id], purpose: "Verify decline path" } })}`,
+    async (card) => {
+      const dec = await call(side, `/api/vault/cards/${card.requestId}`, "POST", { approved: false });
+      const dec2 = await call(side, `/api/vault/cards/${card.requestId}`, "POST", { approved: false });
+      declineChecks = {
+        kind: card.input.kind,
+        decStatus: dec.status,
+        decBody: dec.body,
+        dec2Status: dec2.status,
+        dec2Error: dec2.body?.error,
+      };
+    },
+  );
+
+  // C: propose -> prefill -> WS cancel -> card cancelled (prefill 404, answer 404)
+  let cancelChecks = null;
+  await runTurn(
+    `VAULTTOOL: ${JSON.stringify({ name: "vault_propose", input: { name: "Cancelled Secret", kind: "other", tier: "secure", value: SECRET_CANCEL } })}`,
+    async (card, ws, out) => {
+      const preBefore = await call(side, `/api/vault/cards/${card.requestId}/prefill`, "GET");
+      out.cancelled = true;
+      ws.send(JSON.stringify({ type: "cancel" }));
+      let preAfter;
+      for (let i = 0; i < 40; i++) {
+        preAfter = await call(side, `/api/vault/cards/${card.requestId}/prefill`, "GET");
+        if (preAfter.status === 404) break;
+        await Bun.sleep(50);
+      }
+      const ansAfter = await call(side, `/api/vault/cards/${card.requestId}`, "POST", { approved: true, tier: "secure", password: PW_SECURE_2 });
+      cancelChecks = {
+        preBeforeStatus: preBefore.status,
+        preBeforeMatches: preBefore.body?.data?.value === SECRET_CANCEL,
+        preAfterStatus: preAfter.status,
+        ansAfterStatus: ansAfter.status,
+        ansAfterError: ansAfter.body?.error,
+      };
+    },
+  );
+
+  return {
+    proposeCard: t1.cards[0],
+    proposeChecks,
+    proposeResult: t1.toolResults.map((s) => s.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "UUID")),
+    declineChecks,
+    declineResult: t2.toolResults,
+    cancelChecks,
+  };
+}
+
+const [liveTs, liveRs] = [await runLiveCardFlow("ts"), await runLiveCardFlow("rs")];
+assert.deepEqual(liveRs, liveTs);
+check("live card flow (propose, prefill, approve, second answer, decline, cancel) TS==Rust", true, "matched");
+
+// Snapshot TS-created encrypted secure item + attachment BEFORE section 10 deletes secure tier (for section 13 interop)
+const SECRET_INTEROP = "SYNTH-INTEROP-CANARY-6633";
+const NOTE_INTEROP = "SYNTH-INTEROP-NOTE-7744";
+const tsInteropItem = await call("ts", "/api/vault/items", "POST", {
+  tier: "secure", name: "TS Interop Secret", kind: "other", value: SECRET_INTEROP, note: NOTE_INTEROP, password: PW_SECURE_2,
+});
+assert.equal(tsInteropItem.status, 200);
+const tsInteropId = tsInteropItem.body.data.id;
+const tsInteropAtt = await call("ts", `/api/vault/items/${tsInteropId}/files`, "POST", makeForm(PNG_BYTES, "interop.png", { label: "TS Photo", password: PW_SECURE_2 }));
+assert.equal(tsInteropAtt.status, 200);
+const tsInteropAttId = tsInteropAtt.body.data.id;
+let interopSnapshot;
+{
+  const tsDb = new Database(join(HOMES.ts, "ppm.db"), { readonly: true });
+  try {
+    const keyRow = tsDb.query("SELECT * FROM vault_keys WHERE tier = 'secure'").get();
+    const itemRow = tsDb.query("SELECT * FROM vault_items WHERE id = ?").get(tsInteropId);
+    const attRow = tsDb.query("SELECT * FROM vault_attachments WHERE id = ?").get(tsInteropAttId);
+    const binBytes = readFileSync(join(HOMES.ts, "vault-files", `${attRow.file_id}.bin`));
+    interopSnapshot = { keyRow, itemRow, attRow, binBytes };
+  } finally {
+    tsDb.close();
+  }
+}
+// Remove the temporary interop item from TS so TS and Rust item counts stay identical for sections 9-12
+assert.equal((await call("ts", `/api/vault/items/${tsInteropId}/delete`, "POST", { password: PW_SECURE_2 })).status, 200);
+
 // 9. Lockout on sealed tier (3 free tries; note cross-tier check used 1 already? No, changePassword failed on sealed match AFTER recordFailure(sealed)!)
 // Check current status and drain remaining attempts on sealed until locked out.
 const [stTs] = [await call("ts", "/api/vault/status")];
@@ -262,13 +430,14 @@ await compare("delete invalid tier", "/api/vault/tiers/public/delete", "POST", {
 await compare("delete secure wrong password", "/api/vault/tiers/secure/delete", "POST", { password: PW_WRONG }, { expectStatus: 403 });
 await compare("delete secure tier", "/api/vault/tiers/secure/delete", "POST", { password: PW_SECURE_2 }, { normalize: normStatus, expectStatus: 200 });
 await compare("unlock disabled secure tier", "/api/vault/tiers/secure/unlock", "POST", { password: PW_SECURE_2, handle: HANDLE_A }, { expectStatus: 409 });
+await compare("re-enable secure while sealed locked out refused", "/api/vault/tiers/secure/enable", "POST", { password: PW_SECURE_2 }, { normalize: normRetry, expectStatus: 423 });
 
 // 11. Card endpoints (not waiting -> 404)
 await compare("card answer missing", "/api/vault/cards/nonexistent-card-id", "POST", { approved: false }, { expectStatus: 404 });
 await compare("card prefill missing", "/api/vault/cards/nonexistent-card-id/prefill", "GET", undefined, { expectStatus: 404 });
 
 // 12. Redaction & encryption-at-rest checks
-const allSecrets = [PW_SECURE, PW_SECURE_2, PW_SEALED, SECRET_SEC_1, SECRET_SEC_2, SECRET_SEAL_1, NOTE_SEC_1];
+const allSecrets = [PW_SECURE, PW_SECURE_2, PW_SEALED, SECRET_SEC_1, SECRET_SEC_2, SECRET_SEAL_1, NOTE_SEC_1, SECRET_PREFILL, SECRET_CANCEL, SECRET_INTEROP, NOTE_INTEROP];
 const [itemsTs, itemsRs] = await compare("final items list", "/api/vault/items", "GET", undefined, { normalize: normItemsResp, expectStatus: 200 });
 const [statusTs, statusRs] = await compare("final status", "/api/vault/status", "GET", undefined, { normalize: normStatus, expectStatus: 200 });
 const surfaces = [
@@ -286,9 +455,34 @@ for (const [side, file] of [["ts", "ppm.db"], ["rs", "ppm-rs.db"]]) {
   const db = new Database(join(HOMES[side], file), { readonly: true });
   const rows = db.query("SELECT tier, value_plain, ciphertext FROM vault_items WHERE tier <> 'public'").all();
   db.close();
-  check(`${side} locked rows have no plaintext`, rows.every((r) => r.value_plain === null && r.ciphertext != null), `${side} count=${rows.length}`);
+  check(`${side} locked rows have no plaintext`, rows.every((r) => r.value_plain === null && r.ciphertext != null && !Buffer.from(r.ciphertext).includes(Buffer.from(SECRET_PREFILL))), `${side} count=${rows.length}`);
   const rawDb = readFileSync(join(HOMES[side], file));
-  check(`${side} db binary contains no locked secret`, !rawDb.includes(Buffer.from(SECRET_SEAL_1)), side);
+  const neverInChat = [SECRET_SEAL_1, SECRET_SEC_1, SECRET_SEC_2, NOTE_SEC_1, PW_SECURE, PW_SECURE_2, PW_SEALED];
+  check(`${side} db binary contains no vault secret or password`, neverInChat.every((s) => !rawDb.includes(Buffer.from(s))), side);
 }
+
+// 13. Interop: TS-created encrypted vault key, item, and attachment opened by Rust
+{
+  const { keyRow, itemRow, attRow, binBytes } = interopSnapshot;
+  const rsDb = new Database(join(HOMES.rs, "ppm-rs.db"));
+  try {
+    rsDb.query("INSERT INTO vault_keys (tier, kdf, kdf_params, salt, dek_nonce, wrapped_dek, created_at, failed_attempts, locked_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(keyRow.tier, keyRow.kdf, keyRow.kdf_params, keyRow.salt, keyRow.dek_nonce, keyRow.wrapped_dek, keyRow.created_at, keyRow.failed_attempts, keyRow.locked_until);
+    rsDb.query("INSERT INTO vault_items (id, tier, name, kind, value_plain, ciphertext, nonce, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(itemRow.id, itemRow.tier, itemRow.name, itemRow.kind, itemRow.value_plain, itemRow.ciphertext, itemRow.nonce, itemRow.created_at, itemRow.updated_at);
+    rsDb.query("INSERT INTO vault_attachments (id, item_id, tier, label, mime, size, file_id, meta_nonce, meta_ciphertext, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(attRow.id, attRow.item_id, attRow.tier, attRow.label, attRow.mime, attRow.size, attRow.file_id, attRow.meta_nonce, attRow.meta_ciphertext, attRow.created_at, attRow.updated_at);
+    mkdirSync(join(HOMES.rs, "vault-files"), { recursive: true });
+    await Bun.write(join(HOMES.rs, "vault-files", `${attRow.file_id}.bin`), binBytes);
+  } finally {
+    rsDb.close();
+  }
+}
+
+const rsRevealInterop = await call("rs", `/api/vault/items/${tsInteropId}/reveal`, "POST", { password: PW_SECURE_2 });
+check("Rust decrypts TS-created encrypted vault item", rsRevealInterop.status === 200 && rsRevealInterop.body?.data?.value === SECRET_INTEROP && rsRevealInterop.body?.data?.note === NOTE_INTEROP, rsRevealInterop.status);
+const rsFileInterop = await call("rs", `/api/vault/files/${tsInteropAttId}/content`, "POST", { password: PW_SECURE_2 }, { binary: true });
+const pngSha = createHash("sha256").update(PNG_BYTES).digest("hex");
+check("Rust decrypts TS-created encrypted vault file", rsFileInterop.status === 200 && rsFileInterop.body?.sha256 === pngSha && rsFileInterop.headers["content-disposition"] === "inline; filename*=UTF-8''interop.png", rsFileInterop.status);
 
 finish("p10-vault");

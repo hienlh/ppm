@@ -168,5 +168,52 @@
       "readOnlyHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "vault_list",
+    "description": "List the items in the user's PPM vault: id, tier, name and kind, never a value. Tiers: `public` (read freely), `secure` (the user unlocks it on a card in PPM) and `sealed` (one item per card; shown to the user unless they give it to you). An item may list `files` (photos or PDFs): only the user can open those, in PPM; you cannot read them.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "vault_read",
+    "description": "Read items from the user's PPM vault. One tier per call. Public items come back at once. Secure items show the user a card where they tick which items to give you and type the vault password; sealed items take exactly one item per call and by default are only shown to the user, not to you. Ask only for what the task needs, say why in `purpose`, and never repeat a value back unless the user needs to see it, never write one into the notebook, a file or another chat.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1,
+          "maxItems": 20,
+          "description": "Item ids (or exact names) from vault_list, all of one tier."
+        },
+        "purpose": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Why you need them, shown to the user on the card."
+        }
+      },
+      "required": ["items", "purpose"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "vault_propose",
+    "description": "Propose saving an item to the user's PPM vault. The user picks the tier, can change the name and value, and confirms with that tier's password. Only pass `value` if the user already gave it to you in this chat: it is shown masked, with a note that it is in the chat's history. Never put a secret in the name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 120 },
+        "kind": { "type": "string", "enum": ["ni_number", "address", "passport", "other"] },
+        "tier": { "type": "string", "enum": ["public", "secure", "sealed"], "description": "Your suggestion; the user decides." },
+        "value": { "type": "string", "maxLength": 8000 }
+      },
+      "required": ["name", "kind"],
+      "additionalProperties": false
+    }
   }
 ]
