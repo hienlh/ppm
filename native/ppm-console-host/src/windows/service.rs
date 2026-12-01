@@ -11,6 +11,7 @@ use super::net::{self, NetConfig};
 use super::admin_pipe;
 use super::pipes::{self, SDDL_CONTROL};
 use super::relay_pipe;
+use super::tunnel_files::TunnelFiles;
 use super::worker_link;
 use crate::config::{Codec, InstallPaths, Mode, SpikeConfig, CONTROL_PIPE, SERVICE_NAME};
 use crate::control_api;
@@ -21,7 +22,7 @@ use crate::ui_package::{UiPackage, UiSlot};
 use crate::credential_store::{load_or_create_static_key, CredentialStore};
 use crate::expiry::{run_deadline, unix_now, unix_now_ms};
 use crate::gatekeeper::{Gatekeeper, StateFiles};
-use crate::handshake_server::ServiceIdentity;
+use crate::handshake_server::{ServiceIdentity, TunnelDoor};
 use crate::lifecycle::{run_until_stopped, StopReason, StopSignal};
 use crate::path_lockout::Lockouts;
 use crate::protocol::CaptureMethod;
@@ -101,6 +102,17 @@ pub fn run(signal: &StopSignal, launched: bool) -> StopReason {
         Ok(g) => Arc::new(g),
         Err(e) => return stop(signal, StopReason::Fatal(e)),
     };
+    // The tunnel door, if an administrator set one up. Files that fail their checks keep it closed.
+    let tunnel_files = Arc::new(TunnelFiles::installed(&paths));
+    match tunnel_files.load() {
+        Ok(Some(s)) => {
+            log::line(&format!("tunnel door: {} with {}", s.hostname, if s.full { "full rights" } else { "the signed-in user's rights" }));
+            let origin = s.origin();
+            gate.set_tunnel(Some(TunnelDoor { rp_id: s.hostname, origin, full: s.full }));
+        }
+        Ok(None) => {}
+        Err(e) => log::line(&format!("tunnel door closed: {e}")),
+    }
     match deadline {
         Some(d) => log::line(&format!(
             "started v{} (test install); this run ends at {d} (in {} s); install expires at {}",
@@ -147,7 +159,8 @@ pub fn run(signal: &StopSignal, launched: bool) -> StopReason {
         log::line("the relay through PPM is off in config.json");
     }
     let g = gate.clone();
-    std::thread::spawn(move || admin_pipe::serve(admin_pipe::ADMIN_PIPE, admin_pipe::SDDL_ADMIN, g, Arc::new(|l: &str| log::line(l))));
+    let t = tunnel_files.clone();
+    std::thread::spawn(move || admin_pipe::serve(admin_pipe::ADMIN_PIPE, admin_pipe::SDDL_ADMIN, g, Some(t), Arc::new(|l: &str| log::line(l))));
     let (h, s, g) = (hub.clone(), signal.clone(), gate.clone());
     let port = cfg.port;
     let ui = ui.clone();

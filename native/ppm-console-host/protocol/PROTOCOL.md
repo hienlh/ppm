@@ -283,7 +283,12 @@ A bare `off` line (earlier clients) still turns the service off. `ppm-console-ho
 
 **Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,
 `{"cmd":"enroll-code","path":"direct|relay|tunnel"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
-`{"cmd":"reopen","path":"direct|relay|tunnel"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`), only when the
+`{"cmd":"reopen","path":"direct|relay|tunnel"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`),
+`{"cmd":"set-tunnel","hostname","tunnelId","ppmOrigins":["https://…"],"full":false,"credentials":"<cloudflared credentials JSON>"}`
+(answered `{"ok":true,"hostname","full"}`; checks the hostname (not `*.ts.net`, not `*.trycloudflare.com`), the tunnel id,
+the origins and that the credentials belong to that tunnel, then writes `ProgramData\PPM Console Host\tunnel\` with its own
+DACL and opens the tunnel door at once; `full` defaults to false, the signed-in user's rights) or `{"cmd":"clear-tunnel"}`
+(closes the door and removes that folder). The credentials never appear in a reply or the log. All only when the
 caller is an elevated administrator (the DACL admits SYSTEM and Administrators; the service also impersonates the
 caller and checks). Used by the installer and `ppm-console-host.exe enroll-code <direct|relay>`. PPM has no
 reason to open it.

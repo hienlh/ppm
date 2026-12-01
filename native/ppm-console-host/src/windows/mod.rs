@@ -23,6 +23,7 @@ pub mod sas;
 pub mod service;
 pub mod session;
 pub mod tailscale_pipe;
+pub mod tunnel_files;
 pub mod worker;
 pub mod worker_link;
 pub mod ws_link;

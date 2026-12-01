@@ -1,5 +1,5 @@
-//! The admin door: issues enrollment codes and reopens a locked path, nothing a normal user may
-//! ask for. Kept apart from
+//! The admin door: issues enrollment codes, reopens a locked path and sets up or removes the tunnel
+//! door (`set-tunnel`, `clear-tunnel`), nothing a normal user may ask for. Kept apart from
 //! the control pipe (which every signed-in user may open to turn the service off) so that pipe's
 //! narrow list stays narrow.
 //!
@@ -10,12 +10,16 @@
 //!   membership and an elevated token. If PPM could ask without a UAC prompt, so could anything
 //!   else running as the user.
 //!
-//! Codes go back to the calling process only, never to a file and never to the log.
+//! Codes go back to the calling process only, never to a file and never to the log. Tunnel
+//! credentials go to their protected file only, never to the log or the reply.
 
 use super::pipes::{create_server_sized, wait_for_client, Direction};
 use crate::expiry::unix_now_ms;
 use crate::gatekeeper::Gatekeeper;
+use super::tunnel_files::TunnelFiles;
 use crate::handshake::{format_code, Path};
+use crate::handshake_server::TunnelDoor;
+use crate::tunnel_config::TunnelSettings;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
@@ -32,7 +36,9 @@ use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 pub const ADMIN_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin";
 pub const SDDL_ADMIN: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
-const MAX_REQUEST: usize = 512;
+/// Room for `set-tunnel`, whose request carries cloudflared's credentials file.
+const MAX_REQUEST: usize = 8192;
+const HELP: &str = "commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay|tunnel\"}, {\"cmd\":\"set-tunnel\",\"hostname\",\"tunnelId\",\"ppmOrigins\",\"full\",\"credentials\"}, {\"cmd\":\"clear-tunnel\"}";
 
 /// Whether the client of `pipe` is an administrator running elevated. Must be called after a read:
 /// Windows lets a pipe server impersonate only once the client has written.
@@ -97,18 +103,12 @@ fn read_request(pipe: &mut File) -> Option<String> {
 }
 
 /// What one request gets back. `None` from the check means it could not be made: refused too.
-pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper, log: &dyn Fn(&str)) -> String {
+pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper, tunnel: Option<&TunnelFiles>, log: &dyn Fn(&str)) -> String {
     let refuse = |why: &str| serde_json::json!({"ok": false, "error": why}).to_string();
-    let parsed = serde_json::from_str::<serde_json::Value>(request).ok();
-    let path = match parsed.as_ref().map(|v| &v["path"]) {
-        Some(p) if p == "direct" => Path::Direct,
-        Some(p) if p == "relay" => Path::Relay,
-        Some(p) if p == "tunnel" => Path::Tunnel,
-        _ => return refuse("commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay|tunnel\"}"),
-    };
-    let cmd = parsed.as_ref().and_then(|v| v["cmd"].as_str()).unwrap_or("").to_string();
-    if cmd != "enroll-code" && cmd != "reopen" {
-        return refuse("commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay|tunnel\"}");
+    let Some(v) = serde_json::from_str::<serde_json::Value>(request).ok() else { return refuse(HELP) };
+    let cmd = v["cmd"].as_str().unwrap_or("").to_string();
+    if !["enroll-code", "reopen", "set-tunnel", "clear-tunnel"].contains(&cmd.as_str()) {
+        return refuse(HELP);
     }
     match caller_ok {
         Ok(true) => {}
@@ -121,6 +121,16 @@ pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper,
             return refuse("could not check the caller");
         }
     }
+    if cmd == "set-tunnel" || cmd == "clear-tunnel" {
+        let Some(files) = tunnel else { return refuse("the tunnel door cannot be set up in this mode") };
+        return tunnel_command(&cmd, &v, files, gate, log);
+    }
+    let path = match v["path"].as_str() {
+        Some("direct") => Path::Direct,
+        Some("relay") => Path::Relay,
+        Some("tunnel") => Path::Tunnel,
+        _ => return refuse(HELP),
+    };
     if cmd == "reopen" {
         gate.reopen(path, log);
         return serde_json::json!({"ok": true, "path": path, "reopened": true}).to_string();
@@ -130,17 +140,45 @@ pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper,
     serde_json::json!({"ok": true, "path": path, "code": format_code(&code.code), "expiresAt": code.expires_at_ms}).to_string()
 }
 
-fn handle(mut pipe: File, gate: &Gatekeeper, log: &dyn Fn(&str)) {
+/// `set-tunnel` and `clear-tunnel`, for an elevated administrator already checked.
+fn tunnel_command(cmd: &str, v: &serde_json::Value, files: &TunnelFiles, gate: &Gatekeeper, log: &dyn Fn(&str)) -> String {
+    let refuse = |why: &str| serde_json::json!({"ok": false, "error": why}).to_string();
+    if cmd == "clear-tunnel" {
+        gate.set_tunnel(None);
+        return match files.clear() {
+            Ok(()) => {
+                log("admin pipe: the tunnel door was removed");
+                serde_json::json!({"ok": true, "tunnel": null}).to_string()
+            }
+            Err(e) => refuse(&e),
+        };
+    }
+    let settings: TunnelSettings = match serde_json::from_value(v.clone()) {
+        Ok(s) => s,
+        Err(_) => return refuse("set-tunnel needs hostname, tunnelId and ppmOrigins (full is optional)"),
+    };
+    let Some(credentials) = v["credentials"].as_str() else { return refuse("set-tunnel needs the credentials file's contents") };
+    if let Err(e) = files.save(&settings, credentials.as_bytes()) {
+        return refuse(&e);
+    }
+    let origin = settings.origin();
+    gate.set_tunnel(Some(TunnelDoor { rp_id: settings.hostname.clone(), origin, full: settings.full }));
+    let rights = if settings.full { "full rights" } else { "the signed-in user's rights" };
+    log(&format!("admin pipe: the tunnel door is now {} with {rights}", settings.hostname));
+    serde_json::json!({"ok": true, "hostname": settings.hostname, "full": settings.full}).to_string()
+}
+
+fn handle(mut pipe: File, gate: &Gatekeeper, tunnel: Option<&TunnelFiles>, log: &dyn Fn(&str)) {
     let Some(request) = read_request(&mut pipe) else { return };
     let caller = client_is_elevated_admin(&pipe);
-    let reply = answer(&request, caller, gate, log);
+    let reply = answer(&request, caller, gate, tunnel, log);
     let _ = pipe.write_all(format!("{reply}\n").as_bytes());
     let _ = pipe.flush();
 }
 
 /// Serve the admin pipe until the process ends. A name already taken means someone else holds it:
 /// never serve under it.
-pub fn serve(name: &str, sddl: &str, gate: Arc<Gatekeeper>, log: Arc<dyn Fn(&str) + Send + Sync>) {
+pub fn serve(name: &str, sddl: &str, gate: Arc<Gatekeeper>, tunnel: Option<Arc<TunnelFiles>>, log: Arc<dyn Fn(&str) + Send + Sync>) {
     let mut first = true;
     loop {
         let pipe = match create_server_sized(name, sddl, Direction::Duplex, first, 4, 4096) {
@@ -158,15 +196,20 @@ pub fn serve(name: &str, sddl: &str, gate: Arc<Gatekeeper>, log: Arc<dyn Fn(&str
         if wait_for_client(&pipe).is_err() {
             continue;
         }
-        let (gate, log) = (gate.clone(), log.clone());
-        std::thread::spawn(move || handle(pipe, &gate, &*log));
+        let (gate, log, tunnel) = (gate.clone(), log.clone(), tunnel.clone());
+        std::thread::spawn(move || handle(pipe, &gate, tunnel.as_deref(), &*log));
     }
 }
 
-/// Client side, for `ppm-console-host.exe enroll-code|reopen <direct|relay>` in an elevated shell.
+/// Client side, for `ppm-console-host.exe enroll-code|reopen <direct|relay|tunnel>` in an elevated shell.
 pub fn request(name: &str, cmd: &str, path: &str) -> Result<String, String> {
+    request_json(name, &serde_json::json!({"cmd": cmd, "path": path}))
+}
+
+/// Client side: one request line, one reply line.
+pub fn request_json(name: &str, req: &serde_json::Value) -> Result<String, String> {
     let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(name).map_err(|e| format!("open the admin pipe (elevated shell? service running?): {e}"))?;
-    pipe.write_all(format!("{}\n", serde_json::json!({"cmd": cmd, "path": path})).as_bytes()).map_err(|e| e.to_string())?;
+    pipe.write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut reply = String::new();
     let mut buf = [0u8; 512];
     while !reply.contains('\n') {
@@ -232,7 +275,7 @@ mod tests {
         let g2 = g.clone();
         std::thread::spawn(move || {
             wait_for_client(&first).unwrap();
-            handle(first, &g2, &|_| {});
+            handle(first, &g2, None, &|_| {});
         });
         std::thread::sleep(Duration::from_millis(100));
         let reply: serde_json::Value = serde_json::from_str(&request(&name, "enroll-code", "relay").unwrap()).unwrap();
@@ -243,18 +286,46 @@ mod tests {
     #[test]
     fn answers_issue_codes_only_for_an_elevated_admin_and_only_for_the_one_command() {
         let g = gate();
-        let ok: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"enroll-code","path":"relay"}"#, Ok(true), &g, &|_| {})).unwrap();
+        let ok: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"enroll-code","path":"relay"}"#, Ok(true), &g, None, &|_| {})).unwrap();
         assert_eq!((ok["ok"].as_bool(), ok["path"].as_str()), (Some(true), Some("relay")));
         assert_eq!(ok["code"].as_str().unwrap().len(), 14, "XXXX-XXXX-XXXX");
-        let no: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"enroll-code","path":"relay"}"#, Ok(false), &g, &|_| {})).unwrap();
+        let no: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"enroll-code","path":"relay"}"#, Ok(false), &g, None, &|_| {})).unwrap();
         assert_eq!(no["ok"], false);
-        let broken: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"enroll-code","path":"relay"}"#, Err("x".into()), &g, &|_| {})).unwrap();
+        let broken: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"enroll-code","path":"relay"}"#, Err("x".into()), &g, None, &|_| {})).unwrap();
         assert_eq!(broken["ok"], false);
-        let other: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"off","path":"relay"}"#, Ok(true), &g, &|_| {})).unwrap();
+        let other: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"off","path":"relay"}"#, Ok(true), &g, None, &|_| {})).unwrap();
         assert_eq!(other["ok"], false);
-        let reopen: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"reopen","path":"direct"}"#, Ok(true), &g, &|_| {})).unwrap();
+        let reopen: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"reopen","path":"direct"}"#, Ok(true), &g, None, &|_| {})).unwrap();
         assert_eq!(reopen["reopened"], true);
-        let reopen_no: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"reopen","path":"direct"}"#, Ok(false), &g, &|_| {})).unwrap();
+        let reopen_no: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"reopen","path":"direct"}"#, Ok(false), &g, None, &|_| {})).unwrap();
         assert_eq!(reopen_no["ok"], false, "reopening needs an elevated administrator too");
+    }
+
+    #[test]
+    fn set_tunnel_saves_the_door_and_never_echoes_the_credentials() {
+        let g = gate();
+        let mut n = [0u8; 8];
+        getrandom::getrandom(&mut n).unwrap();
+        let hex: String = n.iter().map(|b| format!("{b:02x}")).collect();
+        let product = std::env::temp_dir().join(format!("ppm-console-host-admin-tunnel-{hex}"));
+        std::fs::create_dir_all(&product).unwrap();
+        let files = TunnelFiles { dir: product.join("tunnel"), product_dir: product.clone(), hardened: false };
+        let secret = "s".repeat(44);
+        let creds = format!(r#"{{"AccountTag":"acct","TunnelSecret":"{secret}","TunnelID":"0f2b6a8e-3c4d-4e5f-8a9b-0c1d2e3f4a5b"}}"#);
+        let req = serde_json::json!({"cmd":"set-tunnel","hostname":"console.example.com","tunnelId":"0f2b6a8e-3c4d-4e5f-8a9b-0c1d2e3f4a5b","ppmOrigins":["https://ppm.example.com"],"credentials":creds}).to_string();
+        let logged = std::sync::Mutex::new(String::new());
+        let log = |l: &str| logged.lock().unwrap().push_str(l);
+        let no = answer(&req, Ok(false), &g, Some(&files), &log);
+        assert!(no.contains("\"ok\":false") && !files.dir.exists(), "{no}");
+        let reply = answer(&req, Ok(true), &g, Some(&files), &log);
+        let r: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!((r["ok"].as_bool(), r["hostname"].as_str(), r["full"].as_bool()), (Some(true), Some("console.example.com"), Some(false)));
+        assert!(!reply.contains(&secret) && !logged.lock().unwrap().contains(&secret), "the secret stays in its file");
+        assert!(logged.lock().unwrap().contains("signed-in user's rights"));
+        assert_eq!(files.load().unwrap().unwrap().hostname, "console.example.com");
+        let cleared: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"clear-tunnel"}"#, Ok(true), &g, Some(&files), &log)).unwrap();
+        assert_eq!(cleared["ok"], true);
+        assert!(!files.dir.exists());
+        let _ = std::fs::remove_dir_all(&product);
     }
 }
