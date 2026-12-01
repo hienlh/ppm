@@ -1,6 +1,6 @@
 //! What PPM keeps about a chat beside its conversation: title, pin, archive, tag, unread mark, and deleting it.
 use super::{announce_list, json_body, not_found};
-use crate::api::{bad, db, ok, project_path, Failure, Reply};
+use crate::api::{bad, chat_project_path, db, ok, Failure, Reply};
 use crate::Server;
 use axum::{
     body::Bytes,
@@ -41,14 +41,24 @@ fn is_uuid(id: &str) -> bool {
 
 /// The row id a session is known by here: its own, or the one whose Codex/Antigravity/Cursor provider id it names.
 fn row_id(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool, String)>> {
-    c.query_row(
-        "SELECT s.id, c.id IS NOT NULL, s.project
+    if let Some(found) = c
+        .query_row(
+            "SELECT s.id, c.id IS NOT NULL, coalesce(s.project, '__assistant__')
          FROM chat_sessions s
          LEFT JOIN codex_sessions c ON c.id=s.id
          LEFT JOIN antigravity_sessions a ON a.id=s.id
          LEFT JOIN cursor_sessions u ON u.id=s.id
          WHERE s.id=?1 OR c.thread_id=?1 OR a.acp_id=?1 OR u.cli_id=?1
          LIMIT 1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    {
+        return Ok(Some(found));
+    }
+    c.query_row(
+        "SELECT id, provider='codex', '__assistant__' FROM assistant_sessions WHERE id=?1 LIMIT 1",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
@@ -61,14 +71,16 @@ fn title_of(c: &Connection, id: &str) -> Option<String> {
         .ok()
         .flatten()
         .or_else(|| c.query_row("SELECT title FROM chat_sessions WHERE id=?1", [id], |r| r.get(0)).optional().ok().flatten())
+        .or_else(|| c.query_row("SELECT title FROM assistant_sessions WHERE id=?1", [id], |r| r.get(0)).optional().ok().flatten())
 }
 
 async fn rename(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
     let events = s.clone();
     let project = name.clone();
     let renamed_id = id.clone();
+    let home = s.home.clone();
     let (reply, renamed) = db(s, move |c| {
-        let path = project_path(c, &name)?;
+        let path = chat_project_path(c, &home, &name)?;
         let body = json_body(&body).map_err(server_error)?;
         let title = match &body["title"] {
             Value::String(t) if !t.trim().is_empty() => t.trim().to_owned(),
@@ -79,8 +91,18 @@ async fn rename(State(s): State<Server>, Path((name, id)): Path<(String, String)
         c.execute("INSERT INTO session_titles(session_id,title) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title", params![id, title])?;
         let known = row_id(c, &id)?;
         match &known {
-            Some((row, _, _)) => {
+            Some((row, codex, owner)) => {
+                if owner != &name && !codex {
+                    return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("Session {id} not found in project directory for {path}")));
+                }
+                let in_chat: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)", [row], |r| r.get(0))?;
+                if owner == "__assistant__" && !in_chat && !codex {
+                    return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("Session {id} not found in project directory for {path}")));
+                }
                 c.execute("UPDATE chat_sessions SET title=?1 WHERE id=?2", params![title, row])?;
+                if owner == "__assistant__" && name == "__assistant__" {
+                    c.execute("UPDATE assistant_sessions SET title=?1 WHERE id=?2", params![title, row])?;
+                }
             }
             None if !is_uuid(&id) => return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("Invalid sessionId: {id}"))),
             None => return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("Session {id} not found in project directory for {path}"))),
@@ -103,8 +125,9 @@ async fn unpin(State(s): State<Server>, Path((name, id)): Path<(String, String)>
 async fn set_pin(s: Server, name: String, id: String, pinned: bool) -> Reply {
     let events = s.clone();
     let project = name.clone();
+    let home = s.home.clone();
     let reply = db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         if pinned {
             c.execute("INSERT INTO session_pins(session_id,pinned_at) VALUES(?1,strftime('%Y-%m-%d %H:%M:%S','now')) ON CONFLICT(session_id) DO UPDATE SET pinned_at=excluded.pinned_at", [&id])?;
         } else {
@@ -118,8 +141,9 @@ async fn set_pin(s: Server, name: String, id: String, pinned: bool) -> Reply {
 }
 
 async fn archive(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
+    let home = s.home.clone();
     db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         let body = json_body(&body).unwrap_or(json!({}));
         let state = match &body["state"] {
             Value::String(t) if t == "archived" || t == "kept" => Some(t.clone()),
@@ -145,8 +169,9 @@ fn clear_unread(c: &Connection, id: &str) -> rusqlite::Result<()> {
 }
 
 async fn unread_list(State(s): State<Server>, Path(name): Path<String>) -> Reply {
+    let home = s.home.clone();
     db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         let mut st = c.prepare("SELECT session_id,count,type,project,title FROM session_unread WHERE count>0")?;
         let rows = st
             .query_map([], |r| {
@@ -168,8 +193,9 @@ async fn unread_list(State(s): State<Server>, Path(name): Path<String>) -> Reply
 
 async fn read(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
     let events = s.clone();
+    let home = s.home.clone();
     let reply = db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         clear_unread(c, &id)?;
         Ok((ok(json!({"id":id,"unreadCount":0})), id))
     })
@@ -180,8 +206,9 @@ async fn read(State(s): State<Server>, Path((name, id)): Path<(String, String)>)
 
 async fn mark_unread(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
     let events = s.clone();
+    let home = s.home.clone();
     let (reply, project, title) = db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         let body = json_body(&body).unwrap_or(json!({}));
         let project = body["projectName"].as_str().unwrap_or("").to_owned();
         let title = title_of(c, &id);
@@ -236,8 +263,9 @@ fn put_tag(c: &Connection, id: &str, tag: Option<i64>, project: &str) -> rusqlit
 async fn set_tag(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
     let events = s.clone();
     let project = name.clone();
+    let home = s.home.clone();
     let reply = db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         let body = json_body(&body).map_err(server_error)?;
         let tag = match &body["tagId"] {
             Value::Number(_) => body["tagId"].clone(),
@@ -257,8 +285,9 @@ async fn set_tag(State(s): State<Server>, Path((name, id)): Path<(String, String
 async fn clear_tag(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
     let events = s.clone();
     let project = name.clone();
+    let home = s.home.clone();
     let reply = db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         put_tag(c, &id, None, &name)?;
         Ok(ok(json!({"id":id,"tagId":Value::Null})))
     })
@@ -270,8 +299,9 @@ async fn clear_tag(State(s): State<Server>, Path((name, id)): Path<(String, Stri
 async fn bulk_tag(State(s): State<Server>, Path(name): Path<String>, body: Bytes) -> Reply {
     let events = s.clone();
     let project = name.clone();
+    let home = s.home.clone();
     let reply = db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         let body = json_body(&body).map_err(server_error)?;
         let ids = body["sessionIds"].as_array().filter(|a| !a.is_empty()).ok_or_else(|| bad("sessionIds array required"))?;
         if ids.len() > 100 {
@@ -299,8 +329,9 @@ async fn bulk_tag(State(s): State<Server>, Path(name): Path<String>, body: Bytes
 
 async fn running(State(s): State<Server>, Path(name): Path<String>) -> Reply {
     let chats = s.chats.clone();
+    let home = s.home.clone();
     db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         Ok(ok(json!(chats.running(Some(&name)))))
     })
     .await
@@ -351,6 +382,9 @@ pub(crate) fn delete_session(c: &Connection, tabs: &crate::tab_tools::Tokens, pr
 }
 
 async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Reply {
+    if name == crate::assistant::sessions::PROJECT {
+        return crate::assistant::sessions::remove(s, id, raw).await;
+    }
     let q = super::query_first(raw.as_deref());
     let events = s.clone();
     let project = name.clone();
@@ -370,8 +404,9 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
         }
     }
     let tabs = s.tab_tokens.clone();
+    let home = s.home.clone();
     let (reply, deleted_ids, manager_projects, org_projects) = db(s, move |c| {
-        let path = project_path(c, &name).map_err(|e| Failure(StatusCode::NOT_FOUND, e.1))?;
+        let path = chat_project_path(c, &home, &name).map_err(|e| Failure(StatusCode::NOT_FOUND, e.1))?;
         if let Some((_, _, owner)) = row_id(c, &id)? {
             if owner != name {
                 return Err(not_found("Session not found"));
@@ -417,8 +452,9 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
     let project = name.clone();
     let running: Vec<String> = s.chats.running(Some(&name)).into_iter().filter_map(|v| v["sessionId"].as_str().map(str::to_owned)).collect();
     let tabs = s.tab_tokens.clone();
+    let home = s.home.clone();
     let (reply, deleted_ids) = db(s, move |c| {
-        let path = project_path(c, &name)?;
+        let path = chat_project_path(c, &home, &name)?;
         let provider = q.get("providerId").map(String::as_str).unwrap_or("claude").to_owned();
         let days = super::parse_int_prefix(q.get("olderThanDays").map(String::as_str).unwrap_or("0")).unwrap_or(0);
         if days < 1 {
@@ -426,11 +462,12 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
         }
         let mut st = c.prepare(
             "SELECT s.id, coalesce(x.thread_id,s.id), julianday('now') - julianday(s.created) FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id
-             WHERE s.project=?1 AND ?2=CASE WHEN x.id IS NULL THEN 'claude' ELSE 'codex' END
+             WHERE coalesce(s.project,'__assistant__')=?1 AND ?2=CASE WHEN x.id IS NULL THEN 'claude' ELSE 'codex' END
                AND NOT EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id IN (s.id, x.thread_id))
                AND NOT EXISTS(SELECT 1 FROM chat_branches b WHERE b.parent=s.id OR b.parent=x.thread_id)
                AND NOT EXISTS(SELECT 1 FROM manager_chats m WHERE m.session_id IN (s.id, x.thread_id))
-               AND NOT EXISTS(SELECT 1 FROM org_members o WHERE o.session_id IN (s.id, x.thread_id))",
+               AND NOT EXISTS(SELECT 1 FROM org_members o WHERE o.session_id IN (s.id, x.thread_id))
+               AND NOT EXISTS(SELECT 1 FROM assistant_main am WHERE am.session_id IN (s.id, x.thread_id))",
         )?;
         let old = st
             .query_map(params![name, provider], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?)))?

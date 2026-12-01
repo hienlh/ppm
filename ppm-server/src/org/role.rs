@@ -11,13 +11,15 @@ pub(crate) struct Role {
     pub rules: Option<String>,
     department_id: Option<String>,
     key: String,
-    superior: String,
+    superior: Option<String>,
+    created_by_kind: &'static str,
+    created_by_id: String,
 }
 
 const OFF: &str = "The agent org chart is turned off in PPM, so this did nothing. The user turns it on in the tour's new-features step.";
 
 impl Role {
-    pub fn parse(db: &Connection, name: &str, parent: &str, raw: &Value) -> Result<Self, Failure> {
+    pub fn parse(db: &Connection, name: &str, parent: &str, is_assistant: bool, raw: &Value) -> Result<Self, Failure> {
         if !enabled(db)? {
             return Err(api::bad(OFF));
         }
@@ -105,21 +107,36 @@ impl Role {
             rules,
             department_id,
             key,
-            superior: parent.into(),
+            superior: if is_assistant { None } else { Some(parent.into()) },
+            created_by_kind: if is_assistant { "assistant" } else { "session" },
+            created_by_id: parent.into(),
         };
         role.check(db, name, "An agent cannot be created")?;
-        let manager = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=? AND session_id=?)",
-            params![role.key, parent],
-            |r| r.get::<_, bool>(0),
-        )?;
-        role.reports_to = if manager {
-            "The project's manager chat".into()
+        role.reports_to = if is_assistant {
+            let has_manager = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",
+                [&role.key],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if has_manager {
+                "The project's manager chat".into()
+            } else {
+                "PPM Assistant".into()
+            }
         } else {
-            members::row(db, parent)?["title"]
-                .as_str()
-                .unwrap_or("")
-                .into()
+            let manager = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=? AND session_id=?)",
+                params![role.key, parent],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if manager {
+                "The project's manager chat".into()
+            } else {
+                members::row(db, parent)?["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .into()
+            }
         };
         Ok(role)
     }
@@ -128,7 +145,7 @@ impl Role {
             return Err(api::bad(OFF));
         }
         members::capacity(db, &self.key, name)
-            .and_then(|_| members::superior(db, &self.key, "", Some(self.superior.clone())))
+            .and_then(|_| members::superior(db, &self.key, "", self.superior.clone()))
             .and_then(|_| members::department(db, &self.key, self.department_id.clone()))
             .map(|_| ())
             .map_err(|e| api::bad(format!("{prefix}: {}.", e.1)))
@@ -143,7 +160,7 @@ impl Role {
         self.check(db, project, "The agent was not created")?;
         let now = jiff::Timestamp::now().as_millisecond();
         db.execute(
-            "INSERT INTO org_members VALUES(?,?,?,?,?,?,?,'session',?,?,?,NULL)",
+            "INSERT INTO org_members VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)",
             params![
                 child,
                 provider,
@@ -152,7 +169,8 @@ impl Role {
                 self.icon,
                 self.superior,
                 self.department_id,
-                self.superior,
+                self.created_by_kind,
+                self.created_by_id,
                 now,
                 now
             ],

@@ -40,7 +40,7 @@ fn checked_id(db: &Connection, kind: &str, id: &str) -> Result<String, Failure> 
         _ => {
             let session = db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND thread_id IS NOT NULL", [id], |r| r.get::<_,String>(0)).optional()?.unwrap_or_else(||id.to_owned());
             let agent:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM org_members WHERE session_id=?1 AND archived_at IS NULL UNION ALL SELECT 1 FROM manager_chats WHERE session_id=?1)",[&session],|r|r.get(0))?;
-            if agent || (kind=="reports" && db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?) {
+            if agent || (kind=="reports" && db.query_row("SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1)",[&session],|r|r.get::<_,bool>(0))?) {
                 return Ok(session);
             }
             return Err(missing(if kind=="self" {"Only an agent or a manager chat has rules of its own"} else {"Only an agent, a manager or the PPM Assistant holds rules for those who report to it"}));

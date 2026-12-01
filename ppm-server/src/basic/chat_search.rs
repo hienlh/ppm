@@ -6,7 +6,7 @@
 use super::appearance::{js_trim, utf16_len};
 use super::chat_misc::transcript_of;
 use super::{parse_int_prefix, query_first};
-use crate::api::{db, ok, project_path, Reply};
+use crate::api::{chat_project_path, db, ok, Reply};
 use crate::Server;
 use axum::{
     extract::{Path, RawQuery, State},
@@ -308,12 +308,12 @@ fn first_prompt(path: &std::path::Path) -> String {
     "Chat".into()
 }
 
-fn sessions_of(c: &Connection, name: &str) -> rusqlite::Result<Vec<SessionInfo>> {
-    let mut stmt = c.prepare("SELECT s.id, s.created, x.id IS NOT NULL FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id WHERE s.project=?1 ORDER BY s.rowid")?;
+fn sessions_of(c: &Connection, home: &std::path::Path, name: &str) -> rusqlite::Result<Vec<SessionInfo>> {
+    let mut stmt = c.prepare("SELECT s.id, s.created, x.id IS NOT NULL FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id WHERE coalesce(s.project,'__assistant__')=?1 ORDER BY s.rowid")?;
     let rows = stmt.query_map([name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
     let mut out = Vec::new();
     for (id, created, codex) in rows {
-        let (transcript, _, _) = transcript_of(c, &id)?;
+        let (transcript, _, _) = transcript_of(c, home, &id)?;
         let file = transcript.file.filter(|_| transcript.exists);
         // The reference lists what has a conversation on disk: a chat that never ran is not there to find.
         let Some(path) = file.as_ref() else { continue };
@@ -336,9 +336,10 @@ async fn search(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw)
     let query = js_trim(q.get("q").map(String::as_str).unwrap_or("")).to_string();
     let limit = results_page_limit(q.get("limit"));
     let server = s.clone();
+    let home = s.home.clone();
     let (project, sessions, pinned, tags, designs) = db(s.clone(), move |c| {
-        let path = project_path(c, &name)?;
-        let sessions = sessions_of(c, &name)?;
+        let path = chat_project_path(c, &home, &name)?;
+        let sessions = sessions_of(c, &home, &name)?;
         let pinned: HashSet<String> = c.prepare("SELECT session_id FROM session_pins")?.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
         let mut tags: HashMap<String, Value> = HashMap::new();
         let mut stmt = c.prepare("SELECT st.session_id, t.id, t.name, t.color FROM session_tags st JOIN project_tags t ON t.id=st.tag_id")?;

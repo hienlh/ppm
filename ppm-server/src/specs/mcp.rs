@@ -109,9 +109,19 @@ impl Access {
             }
         }
     }
+    pub(crate) fn has_specs(&self) -> bool {
+        self.specs_on
+    }
+    pub(crate) fn has_sessions(&self) -> bool {
+        self.sessions_on
+    }
     pub(crate) fn configure_child(&self, cmd: &mut tokio::process::Command) {
-        cmd.env("PPM_SESSIONS_MCP_TOKEN", &self.sessions_token);
-        cmd.env("PPM_SPECS_MCP_TOKEN", &self.token);
+        if self.sessions_on {
+            cmd.env("PPM_SESSIONS_MCP_TOKEN", &self.sessions_token);
+        }
+        if self.specs_on {
+            cmd.env("PPM_SPECS_MCP_TOKEN", &self.token);
+        }
     }
     pub(crate) fn configure_cursor_child(&self, cmd: &mut tokio::process::Command) {
         if self.specs_on {

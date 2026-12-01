@@ -10,6 +10,9 @@ Bun.serve({hostname:"127.0.0.1", port:8295, fetch:() => Response.json({
   // The text of each "tell the manager now" wake the synthetic API received, from its header to the end of the message.
   wakes:api.prompts.filter(p=>p.includes("PPM Tasks — You asked PPM to tell you now")).map(p=>p.slice(p.indexOf("PPM Tasks — You asked PPM to tell you now"))),
   rulesChecks:api.prompts.filter(p=>p.includes("Approved rules (JSON string):")).length,
+  bgBlockedHits:api.prompts.filter(p=>p.includes("bg-blocked-marker")).length,
+  attendedQuietHits:api.prompts.filter(p=>p.includes("attended-quiet-ok")).length,
+  attendedSecretHits:api.prompts.filter(p=>p.includes("attended-secret-approved")).length,
   redacted:api.prompts.some(p=>p.includes("api_key=[REDACTED]")),
   leaked:api.prompts.some(p=>p.includes("fixture-secret-marker"))
 })});

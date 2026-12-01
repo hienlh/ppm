@@ -150,9 +150,16 @@ impl Chats {
     }
     /// Who opened the chat's running turn, as the server saw its first message; `None` when no turn runs.
     pub(crate) fn turn_origin(&self,project:&str,id:&str)->Option<crate::assistant::full_mode::TurnOrigin>{
-        let h=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned()?;
-        let origin=h.preview.lock().unwrap().origin;
-        origin
+        if let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned(){
+            return h.preview.lock().unwrap().origin;
+        }
+        let prefix=format!("{project}/");
+        let handles:Vec<Handle>=self.0.lock().unwrap().iter().filter(|(k,_)|k.starts_with(&prefix)).map(|(_,h)|h.clone()).collect();
+        for h in handles{
+            let p=h.preview.lock().unwrap();
+            if p.canonical.as_deref()==Some(id){return p.origin;}
+        }
+        None
     }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
@@ -715,16 +722,27 @@ impl Turn {
     }
     fn publish_user_message(&self,msg:&Value){
         use crate::assistant::{full_mode::TurnOrigin,telegram::ports::{self,Lifecycle}};
+        let origin=TurnOrigin::of_message(msg);
+        let canonical=self.server.chats.canonical_of(&self.id);
         {
             // The device that typed the message is where the Assistant's screen tools and any chat's tab tools open things.
-            let canonical=self.server.chats.canonical_of(&self.id);
             self.server.devices.note_sender(&canonical,msg["_deviceSocket"].as_u64(),false);
+        }
+        if origin.is_user(){
+            let mut preview=self.preview.lock().unwrap();
+            if preview.origin==Some(TurnOrigin::Watch){
+                preview.origin=Some(origin);
+            }
+            drop(preview);
+            if self.project=="__assistant__"{
+                self.server.collab_send_guards.user_wrote(&self.server,&[&self.id,&canonical]);
+            }
         }
         if let Some(ports)=ports::get(){
             let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
             let _=ports.lifecycle.send(Lifecycle::UserMessage{
                 session_id,text:msg["content"].as_str().unwrap_or_default().into(),
-                origin:TurnOrigin::of_message(msg).channel().into(),
+                origin:origin.channel().into(),
                 image_count:msg["images"].as_array().map_or(0,Vec::len),
                 project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
             });
@@ -898,9 +916,9 @@ impl Turn {
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let id=self.id.clone();
         let project=self.project.clone();
-        let (provider,recovery_on,design,binding,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
+        let (provider,assistant_model,recovery_on,design,binding,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
-            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),coalesce((SELECT title FROM assistant_sessions WHERE id=?1),'New Chat'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
             if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()))}
             let blocked=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=? AND closed)",[&id],|r|r.get::<_,bool>(0))?;
@@ -908,12 +926,22 @@ impl Turn {
             db.execute("DELETE FROM chat_turn_stops WHERE id=?",[&id])?;
             let raw:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
+            let assistant_model = if project == "__assistant__" {
+                let aset = crate::assistant::settings::current(db)?;
+                aset["providers"]["claude"]["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let raw:Option<String>=db.query_row("SELECT binding FROM extension_sessions WHERE id=? AND bindable AND NOT closed",[&id],|r|r.get(0)).optional()?;
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
             let ext_bound=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let sessions_on=crate::collab::any_enabled(&ai) || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound);
-            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,sessions_on,crate::tab_tools::any_on(&ai)))
+            Ok((ai["providers"]["claude"].clone(),assistant_model,ai["resume_recovery"]!=false,design,binding,sessions_on,crate::tab_tools::any_on(&ai)))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
@@ -930,7 +958,14 @@ impl Turn {
         let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
         let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
         self.state.lock().unwrap()["turnStop"]=Value::Null;
-        self.preview.lock().unwrap().model=Some(msg["model"].as_str().or(provider["model"].as_str()).unwrap_or("claude-opus-5-5").to_owned());
+        let chosen_model = msg["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(assistant_model.as_deref())
+            .or_else(|| provider["model"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("claude-opus-5-5");
+        self.preview.lock().unwrap().model=Some(chosen_model.to_owned());
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
         if !msg["content"].as_str().unwrap_or("").trim_start().starts_with('/') {
             crate::org::check_manager_rules(&self.server, &self.id).await;
@@ -972,15 +1007,17 @@ impl Turn {
             "--permission-mode",
             mode,
             "--model",
-            msg["model"].as_str().or(provider["model"].as_str()).unwrap_or("claude-opus-5-5"),
+            chosen_model,
         ];
         let extension_access=if binding["toolsets"].as_array().is_some_and(|v|!v.is_empty()){
             Some(crate::extensions::mcp::Access::new(&self.server,&self.id,binding["extensionId"].as_str().ok_or_else(||io::Error::other("Invalid extension binding"))?,if msg["_extension"].is_string(){"extension"}else{"ws"})?)
         }else{None};
-        let spec_access = if !restricted && !design && binding.is_null() {
+        let spec_access = if restricted {
+            Some(crate::specs::mcp::Access::new_scoped(&self.server,&self.project,&self.id,false,true)?)
+        } else if !design && binding.is_null() {
             Some(crate::specs::mcp::Access::new(&self.server,&self.project,&self.id,sessions_on)?)
         } else { None };
-        let db_access = if spec_access.is_some() { crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await? } else {None};
+        let db_access = if spec_access.as_ref().is_some_and(|a| a.has_specs()) { crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await? } else {None};
         let design_access=if design && !restricted && binding.is_null(){Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{args.extend(["--mcp-config",access.path(),"--allowedTools","mcp__ppm-design__design_check","--append-system-prompt",&access.instructions]);}
         if let Some(access)=&db_access{args.extend(["--mcp-config",access.path()]);}
@@ -1582,13 +1619,29 @@ impl Turn {
     async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut CommandInbox)->io::Result<()> {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
-        let (mode,thread,design,extension,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
+        let (mode,default_model,default_effort,thread,design,extension,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
+            let codex_model = |v: Option<&str>| -> Option<String> {
+                v.map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.to_ascii_lowercase().starts_with("claude"))
+                    .map(str::to_owned)
+            };
+            let (assistant_model, assistant_effort) = if project == "__assistant__" {
+                let aset = crate::assistant::settings::current(db)?;
+                (
+                    codex_model(aset["providers"]["codex"]["model"].as_str()),
+                    aset["providers"]["codex"]["effort"].as_str().map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned),
+                )
+            } else {
+                (None, None)
+            };
+            let default_model = assistant_model.or_else(|| codex_model(ai["providers"]["codex"]["model"].as_str()));
+            let default_effort = assistant_effort.or_else(|| ai["providers"]["codex"]["effort"].as_str().map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned));
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__'))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,crate::collab::any_enabled(&ai),crate::tab_tools::any_on(&ai)))
+            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),default_model,default_effort,thread,design,extension,crate::collab::any_enabled(&ai),crate::tab_tools::any_on(&ai)))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
@@ -1599,16 +1652,18 @@ impl Turn {
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
-        let spec_access = if !design && !extension && self.project != "__assistant__" {
+        let spec_access = if self.project == "__assistant__" {
+            Some(crate::specs::mcp::Access::new_scoped(&self.server, &self.project, &self.id, false, true)?)
+        } else if !design && !extension {
             Some(crate::specs::mcp::Access::new(&self.server, &self.project, &self.id,sessions_on)?)
         } else { None };
         if let Some(access) = &spec_access {
-            if sessions_on {params["config"]["mcp_servers.ppm_sessions"] = access.sessions_config();}
-            params["config"]["mcp_servers.ppm_specs"] = access.thread_config();
+            if access.has_sessions() {params["config"]["mcp_servers.ppm_sessions"] = access.sessions_config();}
+            if access.has_specs() {params["config"]["mcp_servers.ppm_specs"] = access.thread_config();}
         }
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
         if let Some(access)=&assistant_access{params["config"]["mcp_servers.ppm_assistant"]=access.config();}
-        let db_access = if spec_access.is_some() {crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await?} else {None};
+        let db_access = if spec_access.as_ref().is_some_and(|a| a.has_specs()) {crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await?} else {None};
         if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
         let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
@@ -1622,10 +1677,16 @@ impl Turn {
         }
         let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
-        if msg["model"].is_string(){params["model"]=msg["model"].clone();}
+        let chosen_model = msg["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.to_ascii_lowercase().starts_with("claude"))
+            .map(str::to_owned)
+            .or(default_model);
+        if let Some(m) = &chosen_model {params["model"]=json!(m);}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
         let response=rpc.request(method,params.clone()).await?;
-        self.preview.lock().unwrap().model=msg["model"].as_str().or(response["model"].as_str()).map(str::to_owned);
+        self.preview.lock().unwrap().model=chosen_model.clone().or_else(||response["model"].as_str().map(str::to_owned));
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
         if self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
@@ -1633,7 +1694,7 @@ impl Turn {
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
             api::db(self.server.clone(),move|db|{
                 let tx=db.transaction()?;
-                tx.execute("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now'))",rusqlite::params![id,project])?;
+                tx.execute("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),coalesce((SELECT title FROM assistant_sessions WHERE id=?1),'New Chat'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",rusqlite::params![id,project])?;
                 let owner:String=tx.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
                 if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
                 tx.execute("INSERT INTO codex_sessions VALUES (?,?) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id",rusqlite::params![id,target])?;
@@ -1653,7 +1714,20 @@ impl Turn {
         // error (then `true`), which the reference treats the same way.
         let mut refusal=None::<(Value,bool)>;
         let mut turn=String::new();
-        match rpc.request("turn/start",json!({"threadId":canonical,"input":input(&msg)})).await{
+        let mut turn_params = json!({"threadId":canonical,"input":input(&msg)});
+        if let Some(m) = &chosen_model {
+            turn_params["model"] = json!(m);
+        }
+        let chosen_effort = msg["effort"]
+            .as_str()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned)
+            .or(default_effort);
+        if let Some(e) = chosen_effort {
+            turn_params["effort"] = json!(e);
+        }
+        match rpc.request("turn/start",turn_params).await{
             Ok(start)=>{
                 turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
                 self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));

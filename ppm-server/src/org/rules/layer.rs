@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn chat_label(db: &Connection, id: &str) -> rusqlite::Result<String> {
-    db.query_row("SELECT CASE WHEN EXISTS(SELECT 1 FROM assistant_sessions WHERE id=?1) THEN 'the PPM Assistant' ELSE coalesce((SELECT title FROM org_members WHERE session_id=?1),(SELECT title FROM session_titles WHERE session_id=?1),'another chat') END",[id],|r|r.get(0))
+    db.query_row("SELECT CASE WHEN EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1) THEN 'the PPM Assistant' ELSE coalesce((SELECT title FROM org_members WHERE session_id=?1),(SELECT title FROM session_titles WHERE session_id=?1),'another chat') END",[id],|r|r.get(0))
 }
 
 pub(super) fn count_lines(text: &str) -> usize {

@@ -381,11 +381,15 @@ pub(crate) fn available() -> Value {
     json!(rows)
 }
 async fn providers(State(s): State<Server>, Path(project): Path<String>) -> api::Reply {
-    api::db(s, move |db| api::project_path(db, &project)).await?;
+    let home = s.home.clone();
+    api::db(s, move |db| api::chat_project_path(db, &home, &project)).await?;
     Ok(api::ok(available()))
 }
 async fn prepare(State(s): State<Server>, Path(name): Path<String>, body: Bytes) -> api::Reply {
     let input: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let home = s.home.clone();
+    let check_name = name.clone();
+    api::db(s.clone(), move |db| api::chat_project_path(db, &home, &check_name)).await?;
     let ai = api::db(s.clone(), config_for_prepare).await?;
     let mut settings = json!({"default_provider":ai["default_provider"],"new_chat_provider_mode":ai["new_chat_provider_mode"],"providers":{}});
     for (id, provider) in ai["providers"].as_object().into_iter().flatten() {
@@ -416,7 +420,11 @@ async fn prepare(State(s): State<Server>, Path(name): Path<String>, body: Bytes)
     {
         return Err(api::bad(format!("Provider \"{provider}\" not found")));
     }
-    let tags = api::tags(State(s.clone()), Path(name.clone())).await?;
+    let tags_data = if name == crate::assistant::sessions::PROJECT {
+        json!({"tags":[],"counts":{},"defaultTagId":null})
+    } else {
+        api::tags(State(s.clone()), Path(name.clone())).await?.0["data"].clone()
+    };
     let draft =
         super::drafts::load(State(s.clone()), Path((name.clone(), "__new__".to_owned()))).await?;
     let q = HashMap::from([("providerId".into(), provider.to_owned())]);
@@ -432,7 +440,7 @@ async fn prepare(State(s): State<Server>, Path(name): Path<String>, body: Bytes)
     Ok(api::ok(
         json!({"settings":settings,"providers":providers,"providerId":provider,"resolvedProviderId":resolved,
         "pickedAccount":picked,"usage":null,
-        "draft":draft.0["data"],"tags":tags.0["data"],"slash":slash}),
+        "draft":draft.0["data"],"tags":tags_data,"slash":slash}),
     ))
 }
 fn config_for_prepare(db: &mut rusqlite::Connection) -> Result<Value, api::Failure> {

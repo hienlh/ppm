@@ -30,9 +30,17 @@ fn refuse(message: &str) -> BindingError {
     BindingError(StatusCode::BAD_REQUEST, message.into())
 }
 
-/// The id a session goes by now.
-pub fn current(_db: &Connection, id: &str) -> String {
-    id.to_owned()
+/// The id a session goes by now (its migrated Codex thread id when renamed, else itself).
+pub fn current(db: &Connection, id: &str) -> String {
+    db.query_row(
+        "SELECT thread_id FROM codex_sessions WHERE id=?1 AND thread_id IS NOT NULL",
+        [id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| id.to_owned())
 }
 
 /// Providers that can run an Assistant session.
@@ -43,7 +51,12 @@ pub fn supports_assistant(provider: &str) -> bool {
 }
 
 fn assistant_provider(db: &Connection, session: &str) -> rusqlite::Result<Option<String>> {
-    db.query_row("SELECT provider FROM assistant_sessions WHERE id=?", [session], |r| r.get(0)).optional()
+    db.query_row(
+        "SELECT a.provider FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1 LIMIT 1",
+        [session],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 /// The chat's session while it still is one, else None. A deleted session loses its Assistant mark.
@@ -99,6 +112,34 @@ pub fn chats_bound_to(db: &Connection, session: &str) -> rusqlite::Result<Vec<St
     let mut stmt = db.prepare("SELECT telegram_chat_id, session_id FROM assistant_telegram_bindings ORDER BY updated_at DESC")?;
     let all = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(all.into_iter().filter(|(_, s)| current(db, s) == target).map(|(c, _)| c).collect())
+}
+
+/// The main session moved: every chat bound to `previous` now follows `new_main`. Chats on
+/// one-off sessions stay put. Returns `(chat_id, new_main, provider_id)` for announcement.
+pub fn follow_main_session(
+    db: &Connection,
+    previous: &str,
+    new_main: &str,
+    now: i64,
+) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let moved = chats_bound_to(db, previous)?;
+    let next_id = current(db, new_main);
+    if moved.is_empty() || current(db, previous) == next_id {
+        return Ok(Vec::new());
+    }
+    let Some(provider_id) = assistant_provider(db, &next_id)?.or(assistant_provider(db, new_main)?) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(moved.len());
+    for chat_id in moved {
+        db.execute(
+            "INSERT INTO assistant_telegram_bindings(telegram_chat_id,session_id,provider_id,updated_at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(telegram_chat_id) DO UPDATE SET session_id=excluded.session_id,provider_id=excluded.provider_id,updated_at=excluded.updated_at",
+            params![chat_id, next_id, provider_id, now],
+        )?;
+        out.push((chat_id, next_id.clone(), provider_id.clone()));
+    }
+    Ok(out)
 }
 
 pub fn announce(s: &crate::Server, chat_id: &str, session_id: Option<&str>, provider_id: Option<&str>) {

@@ -1,0 +1,809 @@
+//! Guards for PPM Assistant → manager chat messages (`assistant-send-guards.ts`,
+//! `assistant-send-guards-live.ts`, and `budgetEventCard` in `assistant-event-cards.ts`):
+//!
+//! - Duplicate-body drop (1 hour per Assistant/manager pair, attended or unattended).
+//! - Secret check (`redact_secrets`): attended shows a card; unattended is refused outright.
+//! - Unattended quiet hours, rolling hourly (6) / daily (20) budgets, per-pair limit, and a
+//!   persisted pause (`assistant_budget_state` settings row) lifted only when the user writes.
+//! - RAII claims (`BodyClaim` and `BudgetClaim`) release automatically on any refusal or failed
+//!   delivery unless `.keep()` is called after delivery succeeds.
+use crate::{
+    api,
+    assistant::{
+        card_store,
+        quiet_hours::{in_quiet, Quiet},
+        restart_news::RESTART_SOURCE_NAME,
+    },
+    notifications, Server,
+};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
+
+pub(crate) const BUDGET_STATE_ROW: &str = "assistant_budget_state";
+pub(crate) const UNATTENDED_SENDS_PER_HOUR: usize = 6;
+pub(crate) const UNATTENDED_SENDS_PER_DAY: usize = 20;
+pub(crate) const DUPLICATE_WINDOW_MS: i64 = 60 * 60_000;
+const HOUR_MS: i64 = 60 * 60_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+pub(crate) const QUIET_HOURS_REFUSAL: &str = "Quiet hours: nothing PPM started on its own may reach a manager chat now, so nothing was sent. Report to the user instead; they read it when quiet hours end.";
+pub(crate) const PAUSED_REFUSAL: &str = "Refused: PPM Assistant has paused messaging manager chats on its own until the user replies. Tell the user what you wanted to ask.";
+pub(crate) const DUPLICATE_REFUSAL: &str = "Already sent: the same message went to this manager chat within the last hour, so it was not sent again.";
+pub(crate) const SECRET_REFUSAL: &str = "Refused: the message looks like it holds a secret (a key, a token or a password), and nobody is here to approve it. Tell the user instead, without the secret.";
+pub(crate) const UNATTENDED_MANAGERS_ONLY: &str = "Refused without asking the user: PPM started this turn on its own to report news, so nothing that changes data or needs approval runs in it. Tell the user what you would do and let them ask for it. In such a turn you may only ask a project's manager chat for status.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BudgetHit {
+    Hour,
+    Day,
+    Pair,
+}
+
+impl BudgetHit {
+    fn refusal_phrase(self) -> &'static str {
+        match self {
+            Self::Hour => "its 6 messages an hour",
+            Self::Day => "its 20 messages a day",
+            Self::Pair => "the limit of messages to one manager chat",
+        }
+    }
+    fn card_reason(self) -> &'static str {
+        match self {
+            Self::Hour => "it used its hourly allowance of messages it sends on its own",
+            Self::Day => "it used its daily allowance of messages it sends on its own",
+            Self::Pair => "it sent one manager chat as many messages on its own as allowed",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReserveError {
+    pub(crate) reason: Option<BudgetHit>,
+    pub(crate) message: String,
+    pub(crate) paused_now: bool,
+}
+
+pub(crate) fn looks_like_secret(raw: &str) -> bool {
+    crate::assistant::telegram::redact::redact_secrets(raw).1 > 0
+}
+
+fn pair_key(assistant: &str, manager: &str) -> String {
+    format!("{assistant} {manager}")
+}
+
+fn hash_body(text: &str) -> [u8; 32] {
+    Sha256::digest(text.trim().as_bytes()).into()
+}
+
+fn system_now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+type PersistFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default)]
+struct State {
+    loaded: bool,
+    sends: HashMap<String, Vec<i64>>,
+    paused: HashSet<String>,
+    pairs: HashMap<String, usize>,
+    recent: HashMap<String, Vec<([u8; 32], i64)>>,
+}
+
+impl State {
+    fn load_json(&mut self, raw: Option<&str>) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let Some(raw) = raw else { return };
+        let Ok(v) = serde_json::from_str::<Value>(raw) else { return };
+        if v["version"].as_i64() != Some(1) {
+            return;
+        }
+        if let Some(obj) = v["sends"].as_object() {
+            for (id, list) in obj {
+                if let Some(arr) = list.as_array() {
+                    let times: Vec<i64> = arr.iter().filter_map(Value::as_i64).collect();
+                    if !times.is_empty() {
+                        self.sends.insert(id.clone(), times);
+                    }
+                }
+            }
+        }
+        if let Some(arr) = v["paused"].as_array() {
+            for id in arr.iter().filter_map(Value::as_str) {
+                self.paused.insert(id.to_owned());
+            }
+        }
+        if let Some(obj) = v["pairs"].as_object() {
+            for (key, n) in obj {
+                if let Some(n) = n.as_u64().filter(|&n| n > 0) {
+                    self.pairs.insert(key.clone(), n as usize);
+                }
+            }
+        }
+    }
+
+    fn serialize(&self, now: i64) -> String {
+        let mut sends = serde_json::Map::new();
+        for (id, list) in &self.sends {
+            let kept: Vec<Value> = list
+                .iter()
+                .copied()
+                .filter(|&t| now - t < DAY_MS)
+                .map(Value::from)
+                .collect();
+            if !kept.is_empty() {
+                sends.insert(id.clone(), Value::Array(kept));
+            }
+        }
+        let mut pairs = serde_json::Map::new();
+        for (key, &n) in &self.pairs {
+            if n > 0 {
+                pairs.insert(key.clone(), Value::from(n as u64));
+            }
+        }
+        let mut paused: Vec<&String> = self.paused.iter().collect();
+        paused.sort();
+        json!({
+            "version": 1,
+            "sends": sends,
+            "paused": paused,
+            "pairs": pairs,
+        })
+        .to_string()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AssistantSendGuards {
+    state: Arc<Mutex<State>>,
+    clock: Clock,
+}
+
+impl Default for AssistantSendGuards {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State::default())),
+            clock: Arc::new(system_now_ms),
+        }
+    }
+}
+
+pub(crate) struct BodyClaim {
+    state: Arc<Mutex<State>>,
+    key: String,
+    hash: [u8; 32],
+    at: i64,
+    kept: bool,
+}
+
+impl BodyClaim {
+    pub(crate) fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for BodyClaim {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        if let Some(list) = st.recent.get_mut(&self.key) {
+            if let Some(pos) = list.iter().rposition(|(h, t)| *h == self.hash && *t == self.at) {
+                list.remove(pos);
+            }
+            if list.is_empty() {
+                st.recent.remove(&self.key);
+            }
+        }
+    }
+}
+
+pub(crate) struct BudgetClaim {
+    state: Arc<Mutex<State>>,
+    clock: Clock,
+    assistant: String,
+    pair: String,
+    at: i64,
+    persist: PersistFn,
+    kept: bool,
+}
+
+impl BudgetClaim {
+    pub(crate) fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for BudgetClaim {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        // Hold the state lock across durable persistence so rollback never overwrites a newer mutation.
+        let mut st = self.state.lock().unwrap();
+        if let Some(list) = st.sends.get_mut(&self.assistant) {
+            if let Some(pos) = list.iter().rposition(|&t| t == self.at) {
+                list.remove(pos);
+            }
+        }
+        if let Some(n) = st.pairs.get_mut(&self.pair) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.pairs.remove(&self.pair);
+            }
+        }
+        let serialized = st.serialize((self.clock)());
+        (self.persist)(&serialized);
+    }
+}
+
+fn read_budget_row(s: &Server) -> Option<String> {
+    let db = crate::storage::open_known(&s.home, Some(s.db_id)).ok()?;
+    db.query_row("SELECT value FROM settings WHERE key=?1", [BUDGET_STATE_ROW], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+fn write_budget_row(s: &Server, json_text: &str) {
+    if let Ok(db) = crate::storage::open_known(&s.home, Some(s.db_id)) {
+        let _ = db.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [BUDGET_STATE_ROW, json_text],
+        );
+    }
+}
+
+fn persist_for(s: &Server) -> PersistFn {
+    let server = s.clone();
+    Arc::new(move |json_text: &str| write_budget_row(&server, json_text))
+}
+
+fn carrying_urgent_restart_for_project(assistant: &str, manager_project: &str) -> bool {
+    let Some(started) = crate::assistant::startup::started() else { return false };
+    let items = started.queue.carried_items(assistant, RESTART_SOURCE_NAME);
+    items.iter().any(|item| {
+        if !item.urgent {
+            return false;
+        }
+        let Some(restart) = item.news.as_ref().and_then(|n| n.get("restart")) else {
+            return false;
+        };
+        ["chats", "background"].iter().any(|k| {
+            restart[k]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c["projectName"].as_str() == Some(manager_project)))
+        })
+    })
+}
+
+/// Whether quiet hours currently hold an unattended message from `assistant` to a manager of `manager_project`.
+/// Fails closed (`true`) if settings cannot be read, matching TS `assistant-send-guards.ts`.
+pub(crate) fn quiet_now(s: &Server, assistant: &str, manager_project: &str, now_ms: i64) -> bool {
+    if carrying_urgent_restart_for_project(assistant, manager_project) {
+        return false;
+    }
+    let Ok(db) = crate::storage::open_known(&s.home, Some(s.db_id)) else {
+        return true;
+    };
+    let settings = notifications::read(&db, "assistant").unwrap_or(Value::Null);
+    let quiet = Quiet::from_settings(&settings);
+    in_quiet(now_ms, &quiet, settings["timezone"].as_str())
+}
+
+impl AssistantSendGuards {
+    #[cfg(test)]
+    pub(crate) fn with_clock(clock: Clock) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State::default())),
+            clock,
+        }
+    }
+
+    pub(crate) fn claim_body(&self, assistant: &str, manager: &str, body: &str) -> Option<BodyClaim> {
+        let now = (self.clock)();
+        let key = pair_key(assistant, manager);
+        let hash = hash_body(body);
+        let mut st = self.state.lock().unwrap();
+        let list = st.recent.entry(key.clone()).or_default();
+        list.retain(|&(_, at)| now - at < DUPLICATE_WINDOW_MS);
+        if list.iter().any(|&(h, _)| h == hash) {
+            return None;
+        }
+        list.push((hash, now));
+        Some(BodyClaim {
+            state: self.state.clone(),
+            key,
+            hash,
+            at: now,
+            kept: false,
+        })
+    }
+
+    fn reserve_with(
+        &self,
+        assistant: &str,
+        manager: &str,
+        pair_limit: usize,
+        quiet: bool,
+        load: impl FnOnce() -> Option<String>,
+        persist: PersistFn,
+    ) -> Result<BudgetClaim, ReserveError> {
+        if quiet {
+            return Err(ReserveError {
+                reason: None,
+                message: QUIET_HOURS_REFUSAL.into(),
+                paused_now: false,
+            });
+        }
+        let now = (self.clock)();
+        let key = pair_key(assistant, manager);
+        // Keep the state lock held across `persist` so durable writes strictly follow mutation order.
+        let mut st = self.state.lock().unwrap();
+        if !st.loaded {
+            let raw = load();
+            st.load_json(raw.as_deref());
+        }
+        let (in_hour, in_day) = {
+            let list = st.sends.entry(assistant.to_owned()).or_default();
+            list.retain(|&t| now - t < DAY_MS);
+            (list.iter().filter(|&&t| now - t < HOUR_MS).count(), list.len())
+        };
+        if st.paused.contains(assistant) {
+            return Err(ReserveError {
+                reason: None,
+                message: PAUSED_REFUSAL.into(),
+                paused_now: false,
+            });
+        }
+        let in_pair = st.pairs.get(&key).copied().unwrap_or(0);
+        let hit = if in_hour >= UNATTENDED_SENDS_PER_HOUR {
+            Some(BudgetHit::Hour)
+        } else if in_day >= UNATTENDED_SENDS_PER_DAY {
+            Some(BudgetHit::Day)
+        } else if in_pair >= pair_limit {
+            Some(BudgetHit::Pair)
+        } else {
+            None
+        };
+        let (result, serialized) = if let Some(reason) = hit {
+            st.paused.insert(assistant.to_owned());
+            let serialized = st.serialize(now);
+            (
+                Err(ReserveError {
+                    reason: Some(reason),
+                    message: format!(
+                        "Refused: PPM Assistant has used {} on its own and is paused until the user replies. Tell the user what you wanted to ask.",
+                        reason.refusal_phrase()
+                    ),
+                    paused_now: true,
+                }),
+                serialized,
+            )
+        } else {
+            st.sends.entry(assistant.to_owned()).or_default().push(now);
+            *st.pairs.entry(key.clone()).or_insert(0) += 1;
+            let serialized = st.serialize(now);
+            (
+                Ok(BudgetClaim {
+                    state: self.state.clone(),
+                    clock: self.clock.clone(),
+                    assistant: assistant.to_owned(),
+                    pair: key,
+                    at: now,
+                    persist: persist.clone(),
+                    kept: false,
+                }),
+                serialized,
+            )
+        };
+        persist(&serialized);
+        result
+    }
+
+    pub(crate) fn reserve_unattended(
+        &self,
+        s: &Server,
+        assistant: &str,
+        manager: &str,
+        manager_project: &str,
+        pair_limit: usize,
+    ) -> Result<BudgetClaim, ReserveError> {
+        let now = (self.clock)();
+        let quiet = quiet_now(s, assistant, manager_project, now);
+        self.reserve_with(
+            assistant,
+            manager,
+            pair_limit,
+            quiet,
+            || read_budget_row(s),
+            persist_for(s),
+        )
+    }
+
+    fn user_wrote_with(
+        &self,
+        session_ids: &[&str],
+        load: impl FnOnce() -> Option<String>,
+        persist: PersistFn,
+    ) -> Vec<String> {
+        let now = (self.clock)();
+        // Keep the state lock held across `persist` so a resume cannot be overwritten by an older snapshot.
+        let mut st = self.state.lock().unwrap();
+        if !st.loaded {
+            let raw = load();
+            st.load_json(raw.as_deref());
+        }
+        let mut changed = false;
+        let before_pairs = st.pairs.len();
+        st.pairs.retain(|k, _| !k.split(' ').any(|part| session_ids.contains(&part)));
+        if st.pairs.len() != before_pairs {
+            changed = true;
+        }
+        let mut resumed = Vec::new();
+        for &id in session_ids {
+            if st.paused.remove(id) {
+                resumed.push(id.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            let json_text = st.serialize(now);
+            persist(&json_text);
+        }
+        resumed
+    }
+
+    /// Called synchronously when the user sends a WS or Telegram message in an Assistant chat:
+    /// resets pair counts and lifts any pause immediately in memory & DB, and resolves open budget cards.
+    pub(crate) fn user_wrote(&self, s: &Server, session_ids: &[&str]) {
+        let resumed = self.user_wrote_with(session_ids, || read_budget_row(s), persist_for(s));
+        if resumed.is_empty() {
+            return;
+        }
+        let server = s.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                resolve_budget_cards(&server, &resumed).await;
+            });
+        }
+    }
+}
+
+/// Creates and announces an open `budget` card when an unattended send hits a budget limit
+/// (matching TS `budgetEventCard` in `assistant-event-cards.ts`).
+pub(crate) async fn record_budget_card(s: &Server, session_id: &str, reason: BudgetHit) {
+    let sid = session_id.to_owned();
+    let now = system_now_ms();
+    let body = format!(
+        "It stopped because {}. It will message them again after you next write to it.",
+        reason.card_reason()
+    );
+    let created = api::db(s.clone(), move |db| {
+        let existing: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assistant_cards WHERE kind='budget' AND status='open' AND json_extract(payload_json,'$.assistantSessionId')=?1)",
+            [&sid],
+            |r| r.get(0),
+        )?;
+        if existing {
+            return Ok(None);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let payload = json!({"assistantSessionId": sid}).to_string();
+        db.execute(
+            "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,outbound,created_at,updated_at) VALUES(?1,'budget',NULL,NULL,'PPM Assistant paused messaging manager chats',?2,?3,'open','pending',?4,?4)",
+            params![id, body, payload, now],
+        )?;
+        Ok(card_store::read(db, &id)?)
+    })
+    .await;
+    if let Ok(Some(card)) = created {
+        card_store::announce(s, &card, true, "created").await;
+    }
+}
+
+async fn resolve_budget_cards(s: &Server, session_ids: &[String]) {
+    let ids = session_ids.to_vec();
+    let now = system_now_ms();
+    let answer = json!({"by":"user","channel":"ppm","at":now,"note":"Resumed when you wrote"});
+    let resolved = api::db(s.clone(), move |db| {
+        let mut out = Vec::new();
+        for sid in &ids {
+            let mut stmt = db.prepare(
+                "SELECT id FROM assistant_cards WHERE kind='budget' AND status='open' AND json_extract(payload_json,'$.assistantSessionId')=?1",
+            )?;
+            let card_ids: Vec<String> = stmt
+                .query_map([sid], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            drop(stmt);
+            for cid in card_ids {
+                let moved = card_store::cas(db, &cid, "open", "resolved", Some(&answer), now)?;
+                if moved.ok {
+                    if let Some(card) = moved.card {
+                        out.push((card, moved.waiting_moved));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await;
+    if let Ok(cards) = resolved {
+        for (card, waiting_moved) in cards {
+            card_store::announce(s, &card, waiting_moved, "changed").await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    fn fake_clock(start: i64) -> (Arc<AtomicI64>, Clock) {
+        let cell = Arc::new(AtomicI64::new(start));
+        let c = cell.clone();
+        (cell, Arc::new(move || c.load(Ordering::SeqCst)))
+    }
+
+    fn store() -> (Arc<Mutex<Option<String>>>, PersistFn) {
+        let cell: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let c = cell.clone();
+        (cell, Arc::new(move |s: &str| *c.lock().unwrap() = Some(s.to_owned())))
+    }
+
+    #[test]
+    fn duplicate_body_window_and_release() {
+        let (t, clk) = fake_clock(1_000_000);
+        let g = AssistantSendGuards::with_clock(clk);
+        {
+            let claim = g.claim_body("a1", "m1", "  status check  ").expect("first claim");
+            assert!(g.claim_body("a1", "m1", "status check").is_none());
+            // Drop without keep releases immediately.
+            drop(claim);
+        }
+        let kept = g.claim_body("a1", "m1", "status check").expect("reclaimed after drop");
+        kept.keep();
+        assert!(g.claim_body("a1", "m1", "status check").is_none());
+        t.fetch_add(DUPLICATE_WINDOW_MS, Ordering::SeqCst);
+        g.claim_body("a1", "m1", "status check").expect("expired after 1h").keep();
+    }
+
+    #[test]
+    fn quiet_hours_holds_without_pausing_or_spending_budget() {
+        let (_, clk) = fake_clock(1_000_000);
+        let (saved, persist) = store();
+        let g = AssistantSendGuards::with_clock(clk);
+        let err = g
+            .reserve_with("a1", "m1", 2, true, || None, persist.clone())
+            .err()
+            .unwrap();
+        assert_eq!(err.message, QUIET_HOURS_REFUSAL);
+        assert!(!err.paused_now);
+        assert!(saved.lock().unwrap().is_none());
+        // Once quiet hours end, full pair budget is still intact.
+        g.reserve_with("a1", "m1", 2, false, || None, persist.clone()).unwrap().keep();
+        g.reserve_with("a1", "m1", 2, false, || None, persist).unwrap().keep();
+    }
+
+    #[test]
+    fn pair_limit_pauses_persists_and_user_wrote_resumes_keeping_hour_counts() {
+        let (t, clk) = fake_clock(10_000_000);
+        let (saved, persist) = store();
+        let g = AssistantSendGuards::with_clock(clk.clone());
+        // Reserve 2 (pair limit 2), rollback one, then spend both.
+        let rolled = g.reserve_with("a1", "m1", 2, false, || None, persist.clone()).unwrap();
+        drop(rolled);
+        g.reserve_with("a1", "m1", 2, false, || None, persist.clone()).unwrap().keep();
+        g.reserve_with("a1", "m1", 2, false, || None, persist.clone()).unwrap().keep();
+        let hit = g.reserve_with("a1", "m1", 2, false, || None, persist.clone()).err().unwrap();
+        assert_eq!(hit.reason, Some(BudgetHit::Pair));
+        assert!(hit.paused_now);
+        assert!(hit.message.contains("the limit of messages to one manager chat"));
+        // Subsequent send gets PAUSED_REFUSAL.
+        let again = g.reserve_with("a1", "m1", 2, false, || None, persist.clone()).err().unwrap();
+        assert_eq!(again.message, PAUSED_REFUSAL);
+        assert!(!again.paused_now);
+        // Reloaded instance remembers pause & pair counts across restart.
+        let reloaded = AssistantSendGuards::with_clock(clk);
+        let persisted = saved.lock().unwrap().clone();
+        let after_restart = reloaded
+            .reserve_with("a1", "m1", 2, false, || persisted.clone(), persist.clone())
+            .err()
+            .unwrap();
+        assert_eq!(after_restart.message, PAUSED_REFUSAL);
+        // User writes: lifts pause and resets pair count, but keeps the 2 hourly sends!
+        let resumed = reloaded.user_wrote_with(&["a1"], || None, persist.clone());
+        assert_eq!(resumed, vec!["a1".to_owned()]);
+        // Now 4 more sends reach UNATTENDED_SENDS_PER_HOUR (2 + 4 = 6); the 7th pauses on Hour!
+        for _ in 0..4 {
+            t.fetch_add(1_000, Ordering::SeqCst);
+            reloaded.reserve_with("a1", "m1", 10, false, || None, persist.clone()).unwrap().keep();
+        }
+        let hour_hit = reloaded.reserve_with("a1", "m1", 10, false, || None, persist.clone()).err().unwrap();
+        assert_eq!(hour_hit.reason, Some(BudgetHit::Hour));
+        assert!(hour_hit.paused_now);
+        assert!(hour_hit.message.contains("its 6 messages an hour"));
+    }
+
+    #[test]
+    fn daily_limit_pauses_at_twenty() {
+        let (t, clk) = fake_clock(100_000_000);
+        let (_, persist) = store();
+        let g = AssistantSendGuards::with_clock(clk);
+        for i in 0..UNATTENDED_SENDS_PER_DAY {
+            if i > 0 && i % UNATTENDED_SENDS_PER_HOUR == 0 {
+                t.fetch_add(HOUR_MS + 1_000, Ordering::SeqCst);
+            }
+            g.reserve_with("a1", "m1", 50, false, || None, persist.clone()).unwrap().keep();
+        }
+        t.fetch_add(HOUR_MS + 1_000, Ordering::SeqCst);
+        let day_hit = g.reserve_with("a1", "m1", 50, false, || None, persist).err().unwrap();
+        assert_eq!(day_hit.reason, Some(BudgetHit::Day));
+        assert!(day_hit.paused_now);
+        assert!(day_hit.message.contains("its 20 messages a day"));
+    }
+
+    #[test]
+    fn secret_detection_matches_redactor() {
+        assert!(looks_like_secret("use key sk-fixture01234567890123456789"));
+        assert!(looks_like_secret("password=fixture_value_123"));
+        assert!(!looks_like_secret("Please check the build status for alpha."));
+    }
+
+    fn sqlite_store() -> (tempfile::NamedTempFile, std::path::PathBuf) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        (file, path)
+    }
+
+    fn sqlite_write(path: &std::path::Path, json_text: &str) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [BUDGET_STATE_ROW, json_text],
+        )
+        .unwrap();
+    }
+
+    fn sqlite_read(path: &std::path::Path) -> Option<String> {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.query_row("SELECT value FROM settings WHERE key=?1", [BUDGET_STATE_ROW], |r| r.get(0))
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn concurrent_pause_and_resume_persist_in_mutation_order() {
+        let (_tmp, db_path) = sqlite_store();
+        let (_, clk) = fake_clock(50_000_000);
+        let g = AssistantSendGuards::with_clock(clk.clone());
+        let instant: PersistFn = {
+            let p = db_path.clone();
+            Arc::new(move |s: &str| sqlite_write(&p, s))
+        };
+        // Exhaust pair limit (1) for a1 so the next reserve pauses a1.
+        g.reserve_with("a1", "m1", 1, false, || sqlite_read(&db_path), instant.clone())
+            .unwrap()
+            .keep();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let delayed: PersistFn = {
+            let p = db_path.clone();
+            Arc::new(move |s: &str| {
+                let _ = entered_tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                sqlite_write(&p, s);
+            })
+        };
+
+        let g1 = g.clone();
+        let p1 = db_path.clone();
+        let t1 = std::thread::spawn(move || {
+            let err = g1
+                .reserve_with("a1", "m1", 1, false, || sqlite_read(&p1), delayed)
+                .err()
+                .unwrap();
+            assert_eq!(err.reason, Some(BudgetHit::Pair));
+            assert!(err.paused_now);
+        });
+
+        // Wait until t1 is inside its delayed persist after pausing a1, then run user_wrote on t2.
+        entered_rx.recv().unwrap();
+        let g2 = g.clone();
+        let p2 = db_path.clone();
+        let instant2 = instant.clone();
+        let t2 = std::thread::spawn(move || {
+            let resumed = g2.user_wrote_with(&["a1"], || sqlite_read(&p2), instant2);
+            assert_eq!(resumed, vec!["a1".to_owned()]);
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // Reload from SQLite after both threads finish: resume MUST win (not overwritten by delayed pause).
+        let reloaded = AssistantSendGuards::with_clock(clk);
+        reloaded
+            .reserve_with("a1", "m1", 1, false, || sqlite_read(&db_path), instant)
+            .expect("reloaded state must reflect resume, not stale pause snapshot")
+            .keep();
+    }
+
+    #[test]
+    fn concurrent_rollback_and_pause_persist_in_mutation_order() {
+        let (_tmp, db_path) = sqlite_store();
+        let (_, clk) = fake_clock(60_000_000);
+        let g = AssistantSendGuards::with_clock(clk.clone());
+        let instant: PersistFn = {
+            let p = db_path.clone();
+            Arc::new(move |s: &str| sqlite_write(&p, s))
+        };
+
+        // Pre-fill a2 to pair limit (1) so a2's next reserve pauses a2.
+        g.reserve_with("a2", "m2", 1, false, || sqlite_read(&db_path), instant.clone())
+            .unwrap()
+            .keep();
+
+        // Reserve a1 with a persist callback that delays only on the second call (Drop rollback).
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delayed_on_drop: PersistFn = {
+            let p = db_path.clone();
+            let cc = call_count.clone();
+            Arc::new(move |s: &str| {
+                if cc.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let _ = entered_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                sqlite_write(&p, s);
+            })
+        };
+        let claim = g
+            .reserve_with("a1", "m1", 2, false, || sqlite_read(&db_path), delayed_on_drop)
+            .unwrap();
+
+        // Thread 1 drops `claim` (rollback) with delayed persist.
+        let t1 = std::thread::spawn(move || drop(claim));
+        entered_rx.recv().unwrap();
+
+        // Thread 2 pauses a2 immediately once allowed to mutate.
+        let g2 = g.clone();
+        let p2 = db_path.clone();
+        let instant2 = instant.clone();
+        let t2 = std::thread::spawn(move || {
+            let err = g2
+                .reserve_with("a2", "m2", 1, false, || sqlite_read(&p2), instant2)
+                .err()
+                .unwrap();
+            assert_eq!(err.reason, Some(BudgetHit::Pair));
+            assert!(err.paused_now);
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // Reload from SQLite: a2 MUST stay paused (not lost to stale rollback snapshot), and a1's rolled-back send MUST be gone.
+        let reloaded = AssistantSendGuards::with_clock(clk);
+        let a2_err = reloaded
+            .reserve_with("a2", "m2", 1, false, || sqlite_read(&db_path), instant.clone())
+            .err()
+            .unwrap();
+        assert_eq!(a2_err.message, PAUSED_REFUSAL);
+        let persisted: Value = serde_json::from_str(&sqlite_read(&db_path).unwrap()).unwrap();
+        assert!(persisted["sends"].get("a1").is_none(), "rolled-back a1 send must be absent: {persisted}");
+    }
+}

@@ -11,8 +11,9 @@ pub fn routes() -> Router<Server> {
     Router::new().route("/api/project/{name}/chat/sessions/{id}/links", get(links))
 }
 async fn links(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
+    let home = s.home.clone();
     api::db(s,move|db| {
-        api::project_path(db,&name)?;
+        api::chat_project_path(db,&home,&name)?;
         if !(8..=64).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) {
             return Err(api::bad("Invalid session id"));
         }

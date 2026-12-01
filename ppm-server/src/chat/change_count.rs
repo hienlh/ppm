@@ -28,9 +28,10 @@ async fn count(
     State(server): State<Server>,
     Path((name, id)): Path<(String, String)>,
 ) -> api::Reply {
+    let home = server.home.clone();
     let root = server.home.join("session-baselines");
     api::db(server, move |db| {
-        api::project_path(db, &name)?;
+        api::chat_project_path(db, &home, &name)?;
         if !valid(&id) {
             return Err(api::bad("Invalid session id"));
         }

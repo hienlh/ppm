@@ -300,6 +300,26 @@ pub(crate) fn project_path(c: &rusqlite::Connection, name: &str) -> std::result:
     .ok_or_else(|| missing(name))
 }
 
+pub(crate) fn assistant_work_dir(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("assistant/ppm")
+}
+
+/// Resolves a project's folder for `/api/project/:name/chat/*` routes only: the virtual
+/// `__assistant__` project maps to `<home>/assistant/ppm` here and nowhere else.
+pub(crate) fn chat_project_path(
+    c: &rusqlite::Connection,
+    home: &std::path::Path,
+    name: &str,
+) -> std::result::Result<String, Failure> {
+    if name == crate::assistant::sessions::PROJECT {
+        let dir = assistant_work_dir(home);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return Ok(dir.to_string_lossy().into_owned());
+    }
+    project_path(c, name)
+}
+
 pub async fn repos(State(s): State<Server>, Path(name): Path<String>) -> Reply {
     db(s, move |c| {
         let path = project_path(c, &name)?;

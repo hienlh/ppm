@@ -4,7 +4,7 @@ use super::jsonl_parse::{parse, Msg, Options};
 use super::settings_config::{js_number, js_string};
 use super::turns::{prompt_text_of, scan, session_file};
 use super::{query_first, resolve};
-use crate::api::{db, ok, project_path, Failure, Reply};
+use crate::api::{chat_project_path, db, ok, Failure, Reply};
 use crate::Server;
 use axum::{
     extract::{Path, RawQuery, State},
@@ -198,9 +198,10 @@ fn aggregate(messages: &[Msg]) -> Vec<Value> {
 }
 
 async fn tasks(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+    let home = s.home.clone();
     let found = db(s, move |c| {
-        project_path(c, &name)?;
-        Ok(transcript_of(c, &id)?)
+        chat_project_path(c, &home, &name)?;
+        Ok(transcript_of(c, &home, &id)?)
     })
     .await?;
     let (transcript, _, _) = found;
@@ -249,7 +250,8 @@ fn is_real_prompt_message(m: &Value) -> bool {
 
 async fn pre_compact(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw): RawQuery) -> Reply {
     let q = query_first(raw.as_deref());
-    let project = db(s, move |c| project_path(c, &name)).await?;
+    let home = s.home.clone();
+    let project = db(s, move |c| chat_project_path(c, &home, &name)).await?;
     let jsonl = q.get("jsonlPath").cloned().unwrap_or_default();
     if jsonl.is_empty() {
         return Err(Failure(StatusCode::BAD_REQUEST, "jsonlPath query param required".into()));
@@ -308,6 +310,7 @@ async fn pre_compact(State(s): State<Server>, Path(name): Path<String>, RawQuery
 
 /// What fills the chat's context window is asked of its live Claude process; with none there is nothing to say.
 async fn context_usage(State(s): State<Server>, Path((name, _id)): Path<(String, String)>) -> Result<Json<Value>, Failure> {
-    db(s, move |c| project_path(c, &name)).await?;
+    let home = s.home.clone();
+    db(s, move |c| chat_project_path(c, &home, &name)).await?;
     Ok(ok(json!({"usage": null})))
 }

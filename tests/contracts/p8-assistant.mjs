@@ -518,6 +518,203 @@ for (const [port,home,file,query] of [
       assert.equal((await acctApi("DELETE","/"+acc1))[0],200);
       assert.equal((await acctApi("DELETE","/"+acc2))[0],200);
     }
+
+    // 6. Virtual project __assistant__: create/list/resume/migrate/delete, main-session adoption &
+    // replacement (Telegram follow), Org reporting lines, ordinary-project & provider config isolation.
+    {
+      const apiRaw=async(method,path,body)=>{
+        const res=await fetch(base+path,{method,headers:{...headers,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
+        const text=await res.text();
+        try{return [res.status,JSON.parse(text)];}catch{throw new Error("Non-JSON "+res.status+" for "+method+" "+path+" on "+port+": "+text.slice(0,200));}
+      };
+      // (a) Creation & project-name reservation checks.
+      for(const [label,path,body] of [
+        ["assistant false in virtual","project/__assistant__/chat/sessions",{providerId:"claude",assistant:false}],
+        ["assistant true in ordinary","project/managed/chat/sessions",{providerId:"claude",assistant:true}],
+        ["design in virtual","project/__assistant__/chat/sessions",{providerId:"claude",designSlug:"home"}],
+        ["mock in virtual","project/__assistant__/chat/sessions",{providerId:"mock"}],
+        ["register reserved name","projects",{name:"__assistant__",path:folder}],
+        ["rename to reserved name","projects/managed",{name:"__assistant__"}],
+      ]){
+        const [st,res]=await apiRaw(label.startsWith("rename")?"PATCH":"POST",path,body);
+        assert.equal(st,400,label+": "+JSON.stringify(res));
+        transcript.push(["virtual-guard",label,st,res.error]);
+      }
+
+      // (b) Non-chat routes on __assistant__ must 404 identically to an unknown project; chat routes work.
+      for(const sub of ["files/tree","files/list","git/status","tags","workspace","designs","specs","specs/by-session/"+first.id,"git/repos"]){
+        const [st,res]=await apiRaw("GET","project/__assistant__/"+sub);
+        assert.equal(st,404,sub+": "+JSON.stringify(res));
+        transcript.push(["virtual-404",sub.startsWith("specs/by-session/")?"specs/by-session/<id>":sub,st,res.error]);
+      }
+      const [provSt,provRes]=await apiRaw("GET","project/__assistant__/chat/providers");
+      assert.equal(provSt,200);
+      assert.ok(provRes.data.some(p=>p.id==="claude" && p.supportsAssistantSessions===true));
+      assert.ok(provRes.data.some(p=>p.id==="codex" && p.supportsAssistantSessions===true));
+      const [prepSt,prepRes]=await apiRaw("POST","project/__assistant__/chat/prepare",{skipPick:true});
+      assert.equal(prepSt,200);
+      assert.deepEqual(prepRes.data.tags,{tags:[],counts:{},defaultTagId:null});
+      transcript.push(["virtual-chat-meta",provSt,prepSt,prepRes.data.tags]);
+
+      // (c) Provider configuration isolation: ordinary ai.providers.codex vs assistant.providers.codex.
+      const aiCur=(await apiRaw("GET","settings/ai"))[1].data;
+      assert.equal((await apiRaw("PUT","settings/ai",{
+        ...aiCur,
+        providers:{
+          ...aiCur.providers,
+          codex:{type:"cli",cli_command:"codex",permission_mode:"bypassPermissions",model:"ordinary-codex-model",effort:"low"},
+        },
+      }))[0],200);
+      const asstCur=(await request("GET","settings")).data.settings;
+      transcript.pop();
+      assert.equal((await apiRaw("PUT","assistant/settings",{
+        ...asstCur,
+        mcp_servers:[],
+        providers:{
+          claude:{model:"claude-opus-5-5",effort:"high"},
+          codex:{model:"assistant-codex-model",effort:"high"},
+        },
+      }))[0],200);
+
+      // (d) Create Claude & Codex Assistant sessions; unstarted ones do not appear in list.
+      const aClaude1=await makeAssistant("claude");
+      const aClaude2=await makeAssistant("claude");
+      const aCodex=await makeAssistant("codex");
+      const listBeforeCodex=(await apiRaw("GET","project/__assistant__/chat/sessions?providerId=codex"))[1].data.sessions;
+      assert.ok(!listBeforeCodex.some(s=>s.id===aCodex.id));
+
+      // Run Claude turn + resume on a second WS connection.
+      const runWs=async(proj,sid,prov,payload)=>{
+        const sock=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/"+proj+"/chat/"+sid+"?providerId="+prov+"&token="+encodeURIComponent(token));
+        let migrated=null;
+        const errors=[];
+        await new Promise((resolve,reject)=>{
+          const timer=setTimeout(()=>reject(new Error("ws timeout "+proj+"/"+sid+" on "+port)),15000);
+          let sent=false;
+          sock.onerror=e=>{clearTimeout(timer);reject(e);};
+          sock.onmessage=e=>{
+            const f=JSON.parse(e.data);
+            if(f.type==="session_migrated")migrated=f.newSessionId;
+            if(f.type==="error")errors.push(f.message);
+            if(f.type==="session_state" && !sent){
+              sent=true;
+              sock.send(JSON.stringify({type:"message",clientMessageId:crypto.randomUUID(),...payload}));
+            }else if(sent && f.type==="done"){clearTimeout(timer);resolve();}
+          };
+        }).finally(()=>sock.close());
+        assert.deepEqual(errors,[],"ws turn errors on "+port+" "+proj+"/"+sid);
+        return migrated;
+      };
+      await runWs("__assistant__",aClaude1.id,"claude",{content:"Hello Assistant Claude"});
+      assert.equal((await apiRaw("PATCH","project/__assistant__/chat/sessions/"+aClaude1.id,{title:"Claude Assistant Desk"}))[0],200);
+      const claudeList1=(await apiRaw("GET","project/__assistant__/chat/sessions?providerId=claude"))[1].data.sessions;
+      const claudeMsgs1=(await apiRaw("GET","project/__assistant__/chat/sessions/"+aClaude1.id+"/messages?providerId=claude"))[1].data.messages;
+      assert.ok(claudeList1.some(s=>s.id===aClaude1.id && s.title==="Claude Assistant Desk"),"started Claude Assistant session listed on "+port+" id="+aClaude1.id+" list="+JSON.stringify(claudeList1)+" debug="+JSON.stringify((await apiRaw("GET","project/__assistant__/chat/sessions/"+aClaude1.id+"/debug"))[1]));
+      assert.ok(!claudeList1.some(s=>s.id===aClaude2.id),"unstarted Claude Assistant session not listed");
+      assert.ok(claudeMsgs1.length>=2);
+      await runWs("__assistant__",aClaude1.id,"claude",{content:"Resume Assistant Claude"});
+      const claudeMsgs2=(await apiRaw("GET","project/__assistant__/chat/sessions/"+aClaude1.id+"/messages?providerId=claude"))[1].data.messages;
+      assert.ok(claudeMsgs2.length>claudeMsgs1.length,"resumed Claude Assistant session appended turn");
+      assert.equal((await apiRaw("PUT","project/__assistant__/chat/sessions/"+aClaude1.id+"/pin"))[0],200);
+      assert.equal((await apiRaw("GET","project/__assistant__/chat/sessions?providerId=claude"))[1].data.sessions.find(s=>s.id===aClaude1.id).pinned,true);
+      assert.equal((await apiRaw("DELETE","project/__assistant__/chat/sessions/"+aClaude1.id+"/pin"))[0],200);
+      transcript.push(["virtual-claude-lifecycle",claudeMsgs2.length>claudeMsgs1.length]);
+
+      // Run Codex turn -> migration -> provider config isolation check -> list -> messages -> resume -> rename.
+      const migratedId=await runWs("__assistant__",aCodex.id,"codex",{content:"assistant lifecycle fixture",permissionMode:"bypassPermissions"});
+      assert.ok(migratedId && migratedId!==aCodex.id,"Codex Assistant session migrated");
+      const codexStart=JSON.parse(readFileSync(home+"/assistant/ppm/assistant-codex-start.json","utf8"));
+      assert.equal(codexStart.sandbox,"read-only");
+      assert.equal(codexStart.approvalPolicy,"untrusted");
+      assert.equal(codexStart.model,"assistant-codex-model");
+      assert.equal(codexStart.effort,"high");
+      assert.ok(codexStart.mcpServers.includes("mcp_servers.ppm_assistant"));
+      assert.ok(codexStart.mcpServers.includes("mcp_servers.ppm_sessions"));
+      for(const forbidden of ["mcp_servers.ppm_specs","mcp_servers.ppm_db","mcp_servers.ppm_design","mcp_servers.ppm_tabs"]){
+        assert.ok(!codexStart.mcpServers.includes(forbidden),forbidden);
+      }
+      transcript.push(["virtual-codex-isolation",codexStart.sandbox,codexStart.approvalPolicy,codexStart.model,codexStart.effort]);
+      const codexList=(await apiRaw("GET","project/__assistant__/chat/sessions?providerId=codex"))[1].data.sessions;
+      assert.ok(codexList.some(s=>s.id===migratedId),"migrated Codex Assistant session listed");
+      const allVirtual=(await apiRaw("GET","project/__assistant__/chat/sessions"))[1].data.sessions;
+      assert.ok(allVirtual.some(s=>s.id===aClaude1.id) && allVirtual.some(s=>s.id===migratedId),"unfiltered list includes both Claude and Codex");
+      const codexMsgs1=(await apiRaw("GET","project/__assistant__/chat/sessions/"+migratedId+"/messages?providerId=codex"))[1].data.messages;
+      assert.deepEqual(codexMsgs1.map(m=>m.content),["assistant lifecycle fixture","assistant codex ok"]);
+      await runWs("__assistant__",migratedId,"codex",{content:"assistant resume fixture"});
+      assert.equal(readFileSync(home+"/assistant/ppm/resumed-turn-thread","utf8"),migratedId);
+      if(file==="ppm-rs.db")assert.equal(readFileSync(home+"/assistant/ppm/resumed-thread","utf8"),migratedId);
+      const codexMsgs2=(await apiRaw("GET","project/__assistant__/chat/sessions/"+migratedId+"/messages?providerId=codex"))[1].data.messages;
+      assert.deepEqual(codexMsgs2.map(m=>m.content),["assistant lifecycle fixture","assistant codex ok","assistant resume fixture","assistant codex resumed"]);
+      assert.equal((await apiRaw("PATCH","project/__assistant__/chat/sessions/"+migratedId,{title:"Renamed Codex Desk"}))[0],200);
+      assert.equal((await apiRaw("GET","project/__assistant__/chat/sessions?providerId=codex"))[1].data.sessions.find(s=>s.id===migratedId).title,"Renamed Codex Desk");
+      const [mainCodexSt,mainCodexRes]=await apiRaw("PUT","assistant/main-session",{sessionId:migratedId});
+      assert.equal(mainCodexSt,400);
+      assert.equal(mainCodexRes.error,"The main session runs on Claude for now");
+      transcript.push(["virtual-codex-migrated",codexMsgs2.length,mainCodexRes.error]);
+
+      // (e) Main-session adoption, replacement (Telegram follow vs one-off stay), and Org reporting lines.
+      assert.equal((await apiRaw("GET","assistant/main-session"))[1].data.main.sessionId,aClaude1.id);
+      const tgDb=new Database(home+"/"+file);
+      tgDb.query("INSERT OR REPLACE INTO clawbot_paired_chats(telegram_chat_id,telegram_user_id,display_name,status,created_at,approved_at) VALUES('10001','10001','Follow','approved',1000,1000),('10002','10002','OneOff','approved',1001,1001)").run();
+      tgDb.close();
+      assert.equal((await apiRaw("POST","assistant/telegram/bind",{chatId:"10001",sessionId:aClaude1.id}))[0],200);
+      assert.equal((await apiRaw("POST","assistant/telegram/bind",{chatId:"10002",sessionId:migratedId}))[0],200);
+      const gws=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
+      await new Promise((resolve,reject)=>{gws.onopen=resolve;gws.onerror=reject;});
+      const gevents=[];
+      gws.onmessage=e=>gevents.push(JSON.parse(e.data));
+      assert.equal((await apiRaw("PUT","assistant/main-session",{sessionId:aClaude2.id}))[0],200);
+      for(let i=0;i<100 && !(gevents.some(e=>e.type==="assistant:main_session_changed" && e.sessionId===aClaude2.id) && gevents.some(e=>e.type==="assistant:telegram_binding_changed" && e.chatId==="10001" && e.sessionId===aClaude2.id));i++)await Bun.sleep(10);
+      gws.close();
+      const tgChats=(await apiRaw("GET","assistant/telegram"))[1].data.chats;
+      assert.equal(tgChats.find(b=>b.chatId==="10001").sessionId,aClaude2.id,"main-bound Telegram chat followed replacement");
+      assert.equal(tgChats.find(b=>b.chatId==="10002").sessionId,migratedId,"one-off Telegram chat stayed on Codex session");
+      transcript.push(["main-replace-telegram-follow",true,true]);
+
+      // Org reporting lines: Assistant -> Manager -> Org member + reports layer.
+      assert.equal((await apiRaw("PUT","org/settings",{enabled:true}))[0],200);
+      const orgWorker=(await post("project/managed/chat/sessions",{providerId:"claude",title:"Org Worker"})).id;
+      assert.equal((await apiRaw("POST","org/members",{project:"managed",sessionId:orgWorker,title:"Worker",providerId:"claude"}))[0],201);
+      const orgChart1=(await apiRaw("GET","org"))[1].data;
+      assert.equal(orgChart1.assistant.sessionId,aClaude2.id);
+      const managedOrg=orgChart1.projects.find(p=>p.name==="managed");
+      assert.ok(managedOrg.manager && managedOrg.members.some(m=>m.sessionId===orgWorker && m.reportsTo?.kind==="manager" && m.reportsTo?.sessionId===managedOrg.manager.sessionId));
+      assert.equal((await apiRaw("PUT","org/rules/layer",{kind:"reports",id:aClaude2.id,text:"- Report status concisely."}))[0],200);
+      const merged1=(await apiRaw("GET","org/rules/merged?session="+managedOrg.manager.sessionId))[1].data.view;
+      assert.ok(merged1.text.includes("Report status concisely.") && merged1.layers.some(l=>l.scope?.kind==="reports" && l.scope?.id===aClaude2.id));
+      assert.equal((await apiRaw("PUT","assistant/main-session",{sessionId:aClaude1.id}))[0],200);
+      assert.equal((await apiRaw("GET","org"))[1].data.assistant.sessionId,aClaude1.id);
+      const tgChatsAfter=(await apiRaw("GET","assistant/telegram"))[1].data.chats;
+      assert.equal(tgChatsAfter.find(b=>b.chatId==="10001").sessionId,aClaude1.id);
+      transcript.push(["org-reporting-lines",true,true]);
+
+      // (f) Cross-project rename, delete & WS isolation, then clean deletion of migrated Codex & main Claude Assistant sessions.
+      assert.equal((await apiRaw("PATCH","project/managed/chat/sessions/"+aClaude1.id,{title:"Stolen title"}))[0],500);
+      assert.equal((await apiRaw("DELETE","project/managed/chat/sessions/"+aClaude1.id))[0],404);
+      assert.equal((await apiRaw("DELETE","project/__assistant__/chat/sessions/"+createdManager.sessionId))[0],404);
+      const expectWsReject=async(proj,sid)=>new Promise((resolve,reject)=>{
+        const bad=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/"+proj+"/chat/"+sid+"?providerId=claude&token="+encodeURIComponent(token));
+        const timer=setTimeout(()=>{bad.close();reject(new Error("expected ws reject for "+proj+"/"+sid));},5000);
+        bad.onerror=()=>{clearTimeout(timer);resolve("rejected");};
+        bad.onclose=()=>{clearTimeout(timer);resolve("closed");};
+        bad.onmessage=e=>{
+          const f=JSON.parse(e.data);
+          if(f.type==="session_state"){clearTimeout(timer);bad.close();reject(new Error("cross-project ws unexpectedly connected: "+proj+"/"+sid));}
+        };
+      });
+      await expectWsReject("managed",aClaude1.id);
+      await expectWsReject("__assistant__",createdManager.sessionId);
+
+      assert.deepEqual(await apiRaw("DELETE","project/__assistant__/chat/sessions/"+migratedId+"?providerId=codex"),[200,{ok:true,data:{deleted:migratedId}}]);
+      const [afterDelCodexSt,afterDelCodexRes]=await apiRaw("PUT","assistant/main-session",{sessionId:migratedId});
+      assert.equal(afterDelCodexSt,400);
+      assert.equal(afterDelCodexRes.error,"Not a PPM Assistant session");
+
+      assert.deepEqual(await apiRaw("DELETE","project/__assistant__/chat/sessions/"+aClaude1.id+"?providerId=claude"),[200,{ok:true,data:{deleted:aClaude1.id}}]);
+      assert.equal((await apiRaw("GET","assistant/main-session"))[1].data.main,null);
+      assert.ok(!(await apiRaw("GET","project/__assistant__/chat/sessions?providerId=claude"))[1].data.sessions.some(s=>s.id===aClaude1.id));
+      transcript.push(["virtual-delete-and-cross-isolation",afterDelCodexRes.error,true]);
+    }
   }
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;

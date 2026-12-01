@@ -92,7 +92,8 @@ async fn read(
     Path(project): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> api::Reply {
-    api::db(s.clone(), move |db| api::project_path(db, &project)).await?;
+    let home = s.home.clone();
+    api::db(s.clone(), move |db| api::chat_project_path(db, &home, &project)).await?;
     if q.get("providerId").is_some_and(|v| v == "codex") {
         let forced = q.get("refresh").is_some_and(|v| !v.is_empty());
         let _guard = s.usage.refresh.lock().await;

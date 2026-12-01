@@ -13,7 +13,8 @@ pub fn routes() -> Router<Server> {
     )
 }
 async fn models(State(s): State<Server>, Path(name): Path<String>) -> api::Reply {
-    let path = api::db(s, move |db| api::project_path(db, &name)).await?;
+    let home = s.home.clone();
+    let path = api::db(s, move |db| api::chat_project_path(db, &home, &name)).await?;
     // A provider the server does not offer is not found, as for any other provider id.
     if !super::prepare::available().as_array().is_some_and(|rows| rows.iter().any(|r| r["id"] == "codex")) {
         return Err(api::Failure(axum::http::StatusCode::NOT_FOUND, "Provider \"codex\" not found".into()));

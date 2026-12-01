@@ -18,8 +18,9 @@ pub fn routes() -> Router<Server> {
     )
 }
 pub(super) async fn load(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
+    let home = s.home.clone();
     api::db(s,move|db| {
-        let path=api::project_path(db,&name)?;
+        let path=api::chat_project_path(db,&home,&name)?;
         let draft=db.query_row("SELECT content,attachments,voice,updated_at FROM chat_drafts WHERE project_path=? AND session_id=?",[path,id],|r|{
             let voice=r.get::<_,Option<String>>(2)?.and_then(|v|serde_json::from_str::<Value>(&v).ok());
             Ok(json!({"content":r.get::<_,String>(0)?,"attachments":r.get::<_,String>(1)?,"voice":voice,"updatedAt":r.get::<_,String>(3)?}))
@@ -33,7 +34,8 @@ async fn save(
     body: Bytes,
 ) -> api::Reply {
     let input: Value = serde_json::from_slice(&body)?;
-    let path = api::db(s.clone(), move |db| api::project_path(db, &name)).await?;
+    let home = s.home.clone();
+    let path = api::db(s.clone(), move |db| api::chat_project_path(db, &home, &name)).await?;
     let failure = || {
         api::Failure(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -73,8 +75,9 @@ async fn save(
     }).await
 }
 async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
+    let home = s.home.clone();
     api::db(s, move |db| {
-        let path = api::project_path(db, &name)?;
+        let path = api::chat_project_path(db, &home, &name)?;
         db.execute(
             "DELETE FROM chat_drafts WHERE project_path=? AND session_id=?",
             [path, id],

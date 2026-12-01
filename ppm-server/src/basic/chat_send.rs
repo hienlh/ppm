@@ -2,7 +2,7 @@
 //! accepted; the turn itself runs on, and `GET …/messages` or `/sessions/running` shows it.
 use super::appearance::utf16_len;
 use super::{json_body, not_found};
-use crate::api::{bad, db, project_path, Failure};
+use crate::api::{assistant_work_dir, bad, chat_project_path, db, Failure};
 use crate::Server;
 use axum::{
     body::Bytes,
@@ -91,15 +91,29 @@ async fn send(State(s): State<Server>, Path((name, raw_id)): Path<(String, Strin
     let (path, row) = {
         let id = raw_id.clone();
         let name = name.clone();
+        let home = s.home.clone();
         db(s.clone(), move |c| {
-            let path = project_path(c, &name)?;
-            let row: Option<(String, String, bool)> = c
+            let path = chat_project_path(c, &home, &name)?;
+            let assistant_path = assistant_work_dir(&home).to_string_lossy().into_owned();
+            let row: Option<(String, String, bool, String)> = c
                 .query_row(
-                    "SELECT s.id, p.path, x.id IS NOT NULL FROM chat_sessions s JOIN projects p ON p.name=s.project LEFT JOIN codex_sessions x ON x.id=s.id WHERE s.id=?1 OR x.thread_id=?1 LIMIT 1",
-                    [&id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    "SELECT s.id, coalesce(p.path,?2), x.id IS NOT NULL, coalesce(s.project,'__assistant__')
+                     FROM chat_sessions s LEFT JOIN projects p ON p.name=s.project LEFT JOIN codex_sessions x ON x.id=s.id
+                     WHERE s.id=?1 OR x.thread_id=?1 LIMIT 1",
+                    rusqlite::params![id, assistant_path],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
-                .optional()?;
+                .optional()?
+                .or_else(|| {
+                    c.query_row(
+                        "SELECT id, ?2, provider='codex', '__assistant__' FROM assistant_sessions WHERE id=?1 LIMIT 1",
+                        rusqlite::params![id, assistant_path],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
             Ok((path, row))
         })
         .await?
@@ -108,7 +122,7 @@ async fn send(State(s): State<Server>, Path((name, raw_id)): Path<(String, Strin
     if let Some(message) = invalid(body) {
         return Err(bad(message));
     }
-    let Some((id, owner_path, codex)) = row else { return Err(not_found("Session not found")) };
+    let Some((id, owner_path, codex, project)) = row else { return Err(not_found("Session not found")) };
     if owner_path != path {
         return Err(bad("Session belongs to a different project"));
     }
@@ -125,11 +139,6 @@ async fn send(State(s): State<Server>, Path((name, raw_id)): Path<(String, Strin
             message.insert(key.into(), v.clone());
         }
     }
-    let project = db(s.clone(), {
-        let id = id.clone();
-        move |c| Ok(c.query_row("SELECT project FROM chat_sessions WHERE id=?1", [&id], |r| r.get::<_, String>(0))?)
-    })
-    .await?;
     let queued = crate::chat::headless::send_rest(s, project, id.clone(), codex, Value::Object(message)).await?;
     Ok((StatusCode::ACCEPTED, crate::api::ok(json!({"sessionId": id, "queued": queued}))))
 }
