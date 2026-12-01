@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.27.0-beta.1] - 2026-12-01
+
+- **Update channels and lighter idle chats**: choose Stable or Beta in Settings → General, and a chat left quiet for 10 minutes now frees its memory.
+
 ## [0.26.52] - 2026-12-01
 
 ### Changed
