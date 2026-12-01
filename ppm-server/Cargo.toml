@@ -47,4 +47,5 @@ mysql_async = { version = "0.37", default-features = false, features = ["default
 tokio-postgres-rustls = { version = "0.14", features = ["ring", "webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
+x509-cert = { version = "0.2", default-features = false }
 webpki-roots = "1"

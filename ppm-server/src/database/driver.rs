@@ -4,7 +4,7 @@ use super::{
     tls::{self, Files, Verify},
     url::{self, Engine, Parse, Parts},
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -97,6 +97,17 @@ pub(crate) fn pg_error(e: &tokio_postgres::Error, target: &str) -> DriverError {
             sqlstate: Some(code.to_string()),
         };
     }
+    if let Some(n) = tls::node_tls_error(e) {
+        return DriverError { message: n.message, code_line: Some(format!("Code: {}", n.code)), hint: None, sqlstate: None };
+    }
+    if e.to_string().contains("TLS handshake") && std::iter::successors(std::error::Error::source(e), |s| s.source()).any(|s| s.to_string().contains("does not support TLS")) {
+        return DriverError {
+            message: "Client network socket disconnected before secure TLS connection was established".into(),
+            code_line: Some("Code: ECONNRESET".into()),
+            hint: None,
+            sqlstate: None,
+        };
+    }
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(s) = source {
         if let Some(io) = s.downcast_ref::<std::io::Error>() {
@@ -121,18 +132,40 @@ pub(crate) fn my_error(e: &mysql_async::Error, target: &str) -> DriverError {
                 sqlstate: Some(s.state.clone()),
             }
         }
-        mysql_async::Error::Io(mysql_async::IoError::Io(io)) => io_error(io, target),
-        other => DriverError::plain(other.to_string()),
+        mysql_async::Error::Driver(mysql_async::DriverError::NoClientSslFlagFromServer) => DriverError {
+            message: "Server does not support secure connection".into(),
+            code_line: Some("Code: HANDSHAKE_NO_SSL_SUPPORT".into()),
+            hint: None,
+            sqlstate: None,
+        },
+        other => {
+            if let Some(n) = tls::node_tls_error(other) {
+                return DriverError { message: n.message, code_line: Some("Code: HANDSHAKE_SSL_ERROR".into()), hint: None, sqlstate: None };
+            }
+            match other {
+                mysql_async::Error::Io(mysql_async::IoError::Io(io)) => io_error(io, target),
+                _ => DriverError::plain(other.to_string()),
+            }
+        }
     }
 }
 
-/// The hint Details puts first for the failures whose message does not say what to try.
+/// A failure to read the SSL tab's files, worded and coded the way the pinned server's is.
+fn tls_config_error(engine: &Engine, message: String) -> DriverError {
+    let code = (message == tls::NO_PEM_BLOCK).then(|| if *engine == Engine::Postgres { "Code: ERR_BORINGSSL" } else { "Code: HANDSHAKE_SSL_ERROR" });
+    DriverError { message, code_line: code.map(String::from), hint: None, sqlstate: None }
+}
+
+/// The hint Details puts first for the failures whose message does not say what to try (the pinned server's `errorHint`).
 fn add_hint(mut e: DriverError) -> DriverError {
     let m = e.message.to_lowercase();
-    if m.contains("before secure tls connection was established") || m.contains("server does not support ssl") || m.contains("does not support tls") {
+    if e.code_line.as_deref() == Some("Code: HANDSHAKE_NO_SSL_SUPPORT") || m.contains("before secure tls connection was established") {
         e.hint = Some("The server does not accept an encrypted connection. Turn off SSL for this connection, or enable SSL on the server.".into());
-    } else if m.contains("unknownissuer") || m.contains("unknown issuer") || m.contains("notvalidforname") || m.contains("certificate") && (m.contains("invalid") || m.contains("expired") || m.contains("not valid")) {
-        e.hint = Some("The server's certificate was not accepted. Give PPM the certificate of the authority that signed it, or use sslmode=verify-ca to skip only the host name check.".into());
+    } else if ["self signed certificate", "self-signed certificate", "unable to verify the first certificate", "unable to get local issuer certificate", "certificate has expired", "does not match certificate's altnames"]
+        .iter()
+        .any(|p| m.contains(p))
+    {
+        e.hint = Some("The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.".into());
     }
     e
 }
@@ -325,7 +358,7 @@ async fn connect_pg(t: &Target, address: &str, readonly: bool) -> Result<(tokio_
         }
         Some((required, verify)) => {
             c.ssl_mode(if required { SslMode::Require } else { SslMode::Prefer });
-            let config = tls::client_config(verify, &t.files).map_err(DriverError::plain)?;
+            let config = tls::client_config(verify, &t.files).map_err(|m| tls_config_error(&t.engine, m))?;
             let connector = tokio_postgres_rustls::MakeRustlsConnect::new(config);
             let (client, conn) = c.connect(connector.clone()).await.map_err(|e| add_hint(pg_error(&e, address)))?;
             drive(conn, notices.clone());
@@ -367,16 +400,9 @@ async fn connect_my(t: &Target, address: &str, readonly: bool) -> Result<mysql_a
         None => None,
     };
     if let Some(verify) = mode {
-        let mut ssl = mysql_async::SslOpts::default();
-        if let Some(ca) = &t.files.ca {
-            ssl = ssl.with_root_certs(vec![std::path::PathBuf::from(ca).into()]);
-        }
-        match verify {
-            Verify::None => ssl = ssl.with_danger_accept_invalid_certs(true),
-            Verify::Chain => ssl = ssl.with_danger_skip_domain_validation(true),
-            Verify::Full => {}
-        }
-        b = b.ssl_opts(Some(ssl));
+        // The same verifier as PostgreSQL's (the vendored mysql_async takes a ready rustls config).
+        let config = tls::client_config(verify, &t.files).map_err(|m| tls_config_error(&t.engine, m))?;
+        b = b.ssl_opts(Some(mysql_async::SslOpts::default().with_rustls_config(Some(Arc::new(config)))));
     }
     let mut init = vec!["SET NAMES utf8mb4".to_string()];
     if readonly {

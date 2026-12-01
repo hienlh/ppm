@@ -12,3 +12,5 @@ codegen-units = 1
 # some pops. See vendor/html5ever/PPM-PATCH.md.
 [patch.crates-io]
 html5ever = { path = "vendor/html5ever" }
+# Vendored mysql_async 0.37.1 that accepts a ready rustls config (marked PPM-PATCH); see vendor/mysql_async/PPM-PATCH.md.
+mysql_async = { path = "vendor/mysql_async" }

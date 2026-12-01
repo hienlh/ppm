@@ -1,0 +1,7724 @@
+{
+  "engine": "mysql",
+  "suite": "tls",
+  "image": "mysql:8.4",
+  "steps": [
+    {
+      "label": "off | 127.0.0.1 | ca=none | ssl-mode=(absent)",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-1"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-1"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "off | 127.0.0.1 | ca=none | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-2"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-2"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "off | 127.0.0.1 | ca=none | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-3"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-3"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "off | 127.0.0.1 | ca=none | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server does not accept an encrypted connection. Turn off SSL for this connection, or enable SSL on the server.\nCode: HANDSHAKE_NO_SSL_SUPPORT\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=REQUIRED\nChecked from the PPM host (<hostname>).",
+              "error": "Server does not support secure connection",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "off | 127.0.0.1 | ca=none | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server does not accept an encrypted connection. Turn off SSL for this connection, or enable SSL on the server.\nCode: HANDSHAKE_NO_SSL_SUPPORT\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nChecked from the PPM host (<hostname>).",
+              "error": "Server does not support secure connection",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "off | 127.0.0.1 | ca=none | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server does not accept an encrypted connection. Turn off SSL for this connection, or enable SSL on the server.\nCode: HANDSHAKE_NO_SSL_SUPPORT\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nChecked from the PPM host (<hostname>).",
+              "error": "Server does not support secure connection",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | ssl-mode=(absent)",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-7"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-7"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-8"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-8"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-9"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-9"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-10"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate in certificate chain",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate in certificate chain",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | ssl-mode=(absent)",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-13"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-13"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-14"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-14"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-15"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-15"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-16"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-17"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-18"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | ssl-mode=(absent)",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-19"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-19"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-20"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-20"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-21"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-21"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-22"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nSSL files: CA certificate <certs>/ca2.pem\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate in certificate chain",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/ca2.pem\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate in certificate chain",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=none | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "none",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: localhost:<port> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate in certificate chain",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=none | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "none",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: localhost:<port> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate in certificate chain",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=ca | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "localhost:<port>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-27"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=ca | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "localhost:<port>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-28"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=ca2 | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "ca2",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: localhost:<port> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nSSL files: CA certificate <certs>/ca2.pem\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate in certificate chain",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=ca2 | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "ca2",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: localhost:<port> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/ca2.pem\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate in certificate chain",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | ssl-mode=(absent)",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-31"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-31"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-32"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-32"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-33"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-33"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-34"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "unsupported certificate purpose",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "unsupported certificate purpose",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | ssl-mode=(absent)",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-37"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-37"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-38"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-38"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-39"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-39"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-40"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-41"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Hostname/IP does not match certificate's altnames: IP: 127.0.0.1 is not in the cert's list: ",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | localhost | ca=ca | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "localhost",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "localhost:<port>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-43"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | localhost | ca=ca | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "localhost",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "localhost:<port>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-44"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | ssl-mode=(absent)",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-45"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-45"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-46"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-46"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-47"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-47"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-48"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-49"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Hostname/IP does not match certificate's altnames: IP: 127.0.0.1 is not in the cert's list: 10.9.8.7",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | ssl-mode=(absent)",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-51"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-51"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-52"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-52"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-53"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-53"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-54"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "certificate has expired",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "certificate has expired",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | ssl-mode=(absent)",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-57"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-57"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-58"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-58"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-59"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-59"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-60"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | ssl-mode=(absent)",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-63"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-63"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-64"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-64"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-65"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-65"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-66"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-67"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-68"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | ssl-mode=(absent)",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-69"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-69"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-70"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-70"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-71"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-71"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-72"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-73"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-74"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | ssl-mode=(absent)",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-75"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-75"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-76"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-76"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-77"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-77"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-78"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-79"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/selfsigned-wronghost.crt\nChecked from the PPM host (<hostname>).",
+              "error": "Hostname/IP does not match certificate's altnames: IP: 127.0.0.1 is not in the cert's list: 10.9.8.7",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | ssl-mode=(absent)",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-81"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-81"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-82"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-82"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-83"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-83"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-84"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | ssl-mode=(absent)",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-87"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-87"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-88"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-88"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-89"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-89"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-90"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nSSL files: CA certificate <certs>/selfsigned-expired.crt\nChecked from the PPM host (<hostname>).",
+              "error": "certificate has expired",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/selfsigned-expired.crt\nChecked from the PPM host (<hostname>).",
+              "error": "certificate has expired",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | ssl-mode=(absent)",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-93"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-93"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | ssl-mode=DISABLED",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "ssl-mode": "DISABLED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-94"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-94"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-95"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-95"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-96"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-97"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-98"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=disable",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-99"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-99"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=disabled",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "disabled"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-100"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-100"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=false",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "false"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-101"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-101"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=0",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "0"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-102"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-102"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=prefer",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-103"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-103"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=preferred",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "preferred"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-104"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-104"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=require",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-105"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=no-verify",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "no-verify"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-106"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=true",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "true"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-107"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=1",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "1"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-108"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=verify-ca",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-109"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=verify_ca",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "verify_ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-110"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-111"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=verify-identity",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "verify-identity"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-112"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=verify_identity",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "verify_identity"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-113"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=bogus",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "bogus"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (MySQL)\nUser: root\nSSL: ssl-mode=bogus\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Unknown ssl-mode \"bogus\" — use disabled, required, verify_ca or verify_identity",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "spelling | ssl-mode=",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": ""
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (MySQL)\nUser: root\nSSL: ssl-mode=\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Unknown ssl-mode \"\" — use disabled, required, verify_ca or verify_identity",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "spelling | sslmode=required",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "required"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-116"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-117"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=bogus",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "bogus"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (MySQL)\nUser: root\nSSL: sslmode=bogus\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Unknown sslmode \"bogus\" — use disabled, required, verify_ca or verify_identity",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "spelling | sslMode=REQUIRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-119"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslMode=VERIFY_CA",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-120"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl=true",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "true"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-121"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-122"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl=0",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "0"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-123"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-123"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl=bogus",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "bogus"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (MySQL)\nUser: root\nSSL: ssl=bogus\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Unknown ssl \"bogus\" — use disabled, required, verify_ca or verify_identity",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file missing | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "missing",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-125"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-125"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "ca file missing | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "missing",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (MySQL)\nUser: root\nSSL: ssl-mode=REQUIRED\nSSL files: CA certificate <certs>/absent.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Cannot read the CA certificate <certs>/absent.pem: no such file on the PPM host",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file missing | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "missing",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nSSL files: CA certificate <certs>/absent.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Cannot read the CA certificate <certs>/absent.pem: no such file on the PPM host",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file missing | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "missing",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/absent.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Cannot read the CA certificate <certs>/absent.pem: no such file on the PPM host",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file garbage | ssl-mode=PREFERRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "garbage",
+        "ssl-mode": "PREFERRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-129"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-129"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "ca file garbage | ssl-mode=REQUIRED",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "garbage",
+        "ssl-mode": "REQUIRED"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=REQUIRED\nSSL files: CA certificate <certs>/not-pem.pem\nChecked from the PPM host (<hostname>).",
+              "error": "BoringSSL error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file garbage | ssl-mode=VERIFY_CA",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "garbage",
+        "ssl-mode": "VERIFY_CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_CA\nSSL files: CA certificate <certs>/not-pem.pem\nChecked from the PPM host (<hostname>).",
+              "error": "BoringSSL error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file garbage | ssl-mode=VERIFY_IDENTITY",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "garbage",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/not-pem.pem\nChecked from the PPM host (<hostname>).",
+              "error": "BoringSSL error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file missing | ssl-mode=(absent)",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "missing",
+        "ssl-mode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-133"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-133"
+            ],
+            "sslRequest": false
+          }
+        ]
+      }
+    }
+  ]
+}
