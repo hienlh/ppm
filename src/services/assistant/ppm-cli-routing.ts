@@ -77,6 +77,8 @@ const DIRECT_ALLOWED = [
   // `db run` and `db query` run SQL on the user's own database, not PPM's data.
   "db list", "db tables", "db schema", "db data", "db query", "db run",
   "schedule list", "schedule runs",
+  // The Console Host's own control pipe: read its state or switch it off, no PPM data.
+  "console-host status", "console-host off",
 ];
 
 export const CLI_COMMAND_ROUTING: Readonly<Record<string, CliRouting>> = Object.freeze({
