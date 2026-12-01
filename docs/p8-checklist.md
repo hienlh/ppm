@@ -8,5 +8,5 @@ At commit `468d994`, the spec fixture covers creation, slug collisions, listing 
 - [ ] **Sessions collaboration and sessions MCP**. Verify session lookup, handoff, message delivery, and cross-project ownership using fixture sessions.
 - [ ] **Assistant and assistant MCP**. Verify the assistant chat lifecycle, tool permissions, approvals, and recovery with fixture providers.
 - [ ] **Notifications**. Connect enabled extension delivery to push, Telegram, and ntfy. Exercise the dispatcher with disposable receivers.
-- [ ] **Schedules**. Verify create, edit, disable, timed execution, idempotency, and restart recovery against fixture sessions.
+- [ ] **Schedules**. Prompt schedules are built and paired with the reference (create, edit, disable, run-now, a real-minute tick, owners, restart recovery); see [p8-schedules.md](p8-schedules.md). Open: session and script kinds, owner backfill, import/export/logs/state, Codex schedules, notification delivery through the dispatcher.
 - [ ] **Phase gate**. Re-run the existing task, journal, memory, team, group chat, AI resource, card file, and spec contracts. Demonstrate task handoff, a journal update observed by a second client, a timed run, and a group reply. Run journal E2E and selected assistant/task E2E. Record the tested commit and results.

@@ -43,11 +43,6 @@
     }
   },
   {
-    "route": "/api/schedules",
-    "phase": 8,
-    "data": []
-  },
-  {
     "route": "/api/org",
     "phase": 8,
     "data": {

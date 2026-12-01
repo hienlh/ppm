@@ -88,6 +88,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
     if known.is_none() {
         db.execute_batch(include_str!("tasks/schema.sql"))?;
         db.execute_batch(include_str!("group_chat/schema.sql"))?;
+        db.execute_batch(include_str!("schedules/schema.sql"))?;
     }
     Ok(db)
 }

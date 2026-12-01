@@ -5,12 +5,12 @@ use croner::{parser::{CronParser, Seconds}, Cron};
 
 /// Patterns croner-rust takes and the reference refuses or reads differently. A pattern the two
 /// would not read alike is refused here: the reference stores `?` as the day it was saved on, reads
-/// `5L` as a plain Friday and refuses `W`, `+` and padded spacing. Listed as gaps in docs/p8-schedules.md.
+/// `5L` as a plain Friday and refuses `W`, `+` and spaces around the pattern. Listed as gaps in docs/p8-schedules.md.
 fn unsupported(expr: &str) -> Option<&'static str> {
-    if expr.is_empty() || expr != expr.split_whitespace().collect::<Vec<_>>().join(" ") {
-        return Some("a pattern has single spaces between fields and none around it");
+    if expr.is_empty() || expr != expr.trim() {
+        return Some("a pattern has no spaces around it");
     }
-    let fields: Vec<String> = expr.split(' ').map(|f| f.to_uppercase()).collect();
+    let fields: Vec<String> = expr.split_whitespace().map(|f| f.to_uppercase()).collect();
     let (dom, dow) = match fields.len() {
         5 => (2, 4),
         6 => (3, 5),
@@ -39,7 +39,7 @@ pub fn parse(expr: &str) -> Result<Cron, String> {
     CronParser::builder()
         .seconds(Seconds::Optional)
         .build()
-        .parse(expr)
+        .parse(&expr.split_whitespace().collect::<Vec<_>>().join(" "))
         .map_err(|e| e.to_string())
 }
 

@@ -30,6 +30,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    schedules:schedules::Scheduler,
     group_runs:group_chat::engine::Runs,
     memory_install:memory::install::Installer,
     team_outbound:teams::OutboundCache,
@@ -110,6 +111,7 @@ async fn run() -> storage::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
+        schedules:Default::default(),
         group_runs:Default::default(),
         memory_install:Default::default(),
         team_outbound:Default::default(),
@@ -145,6 +147,7 @@ async fn run() -> storage::Result<()> {
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(journal::routes())
+        .merge(schedules::routes())
         .merge(teams::routes())
         .merge(tasks::routes())
         .merge(group_chat::routes())
@@ -213,6 +216,7 @@ async fn run() -> storage::Result<()> {
         }))).with_state(state);
     let listener = tokio::net::TcpListener::bind(address).await?;
     tokio::spawn(journal::schedule((*root).clone()));
+    tokio::spawn(schedules::serve((*root).clone()));
     axum::serve(listener, app).await?;
     Ok(())
 }
