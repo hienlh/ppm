@@ -11,7 +11,7 @@ pub struct Chat {
 
 fn rows(db: &Connection) -> rusqlite::Result<Vec<Chat>> {
     let mut stmt = db.prepare(
-        "SELECT telegram_chat_id, telegram_user_id, display_name FROM clawbot_paired_chats WHERE status='approved' ORDER BY created_at DESC",
+        "SELECT telegram_chat_id, telegram_user_id, display_name FROM clawbot_paired_chats WHERE status='approved' ORDER BY created_at DESC, id",
     )?;
     let all = stmt
         .query_map([], |r| {

@@ -3,6 +3,10 @@
 //! Telegram". Only connected private chats are listed or accepted.
 pub mod access;
 pub mod binding;
+pub mod bots;
+pub mod bridge;
+pub mod connect;
+pub mod settings;
 
 use crate::{
     api::{self, Failure, Reply},
@@ -13,6 +17,7 @@ use serde_json::{json, Value};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .merge(settings::routes())
         .route("/api/assistant/telegram", get(status))
         .route("/api/assistant/telegram/legacy-memories", get(legacy_memories))
         .route("/api/assistant/telegram/bind", post(bind))
