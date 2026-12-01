@@ -47,9 +47,32 @@ pub(super) async fn list(
         Ok((path, names))
     })
     .await?;
+    let provider = q.get("providerId").map(String::as_str).unwrap_or("claude");
     let mut items: Vec<Value> = serde_json::from_str(include_str!("builtin-commands.json"))?;
-    let disk = if q.get("providerId").is_some_and(|v| v == "codex") {
+    let disk = if provider == "codex" {
         super::codex_catalog::skills(path.as_ref(),&s).await
+    } else if provider == "antigravity" {
+        let p_db = path.clone();
+        let agy_cmds = api::db(s.clone(), move |db| {
+            Ok(crate::antigravity::models::agy_slash_items(db, &p_db))
+        })
+        .await?;
+        match agy_cmds {
+            Some(list) => list,
+            None => {
+                let project = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    super::definitions::discover(project.as_ref(), &s.home, &s.protected)
+                })
+                .await
+                .map_err(|_| {
+                    api::Failure(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "Skill discovery failed".into(),
+                    )
+                })?
+            }
+        }
     } else {
         let project = path.clone();
         tokio::task::spawn_blocking(move || {
@@ -63,7 +86,7 @@ pub(super) async fn list(
             )
         })?
     };
-    if q.get("providerId").is_some_and(|v| v == "codex") {
+    if provider == "codex" || provider == "antigravity" {
         items.retain(|i| i["handler"] != "sdk" && i["name"] != "btw");
     } else if let Ok(Ok(Value::Array(commands))) =
         tokio::time::timeout(Duration::from_secs(20), cli_commands(path.as_ref())).await
@@ -83,7 +106,7 @@ pub(super) async fn list(
             items.push(item);
         }
     }
-    if q.get("providerId").is_some_and(|v|v=="codex"){let mut skills=disk;skills.append(&mut items);items=skills;}else{items.extend(disk);}
+    if provider == "codex" || provider == "antigravity" {let mut skills=disk;skills.append(&mut items);items=skills;}else{items.extend(disk);}
     if let Some(query) = q.get("q").filter(|q| !q.is_empty()) {
         let mut search = Vec::new();
         let q = query

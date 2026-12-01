@@ -195,6 +195,9 @@ pub(crate) fn bind(
     provider: &str,
     id: &str,
 ) -> Result<(), api::Failure> {
+    if provider == "antigravity" {
+        return crate::antigravity::bind_session_account(db, session, id);
+    }
     let account = store::account(db, provider, id)?
         .ok_or_else(|| api::bad("That account no longer exists."))?;
     if account["status"] == "disabled" {

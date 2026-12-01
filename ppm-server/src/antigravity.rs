@@ -19,8 +19,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod acp;
 pub mod connection;
+pub mod history;
 mod login;
+pub mod models;
 pub mod usage;
 
 pub const DEFAULT_ACCOUNT_ID: &str = "default";
@@ -527,4 +530,145 @@ pub async fn panel_usage(
         ambient = usage::refresh_usage(s, usage::AMBIENT_ACCOUNT_KEY).await;
     }
     ambient
+}
+
+pub(crate) fn bind_session_account(
+    db: &Connection,
+    session_id: &str,
+    account_id: &str,
+) -> Result<(), api::Failure> {
+    let account = get_account(db, account_id)?
+        .ok_or_else(|| api::bad("That account no longer exists."))?;
+    if account["status"] == "disabled" {
+        return Err(api::bad("That account is switched off."));
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO managed_session_accounts(session, provider, account) VALUES (?1, 'antigravity', ?2)",
+        rusqlite::params![session_id, account_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) async fn resolve_account_for_session(
+    s: &Server,
+    session_id: &str,
+    brain_dir: Option<&FsPath>,
+) -> Option<Value> {
+    static NEXT_SESSION: AtomicUsize = AtomicUsize::new(0);
+    let sid = session_id.to_owned();
+    let brain = brain_dir.map(FsPath::to_path_buf);
+    let (rows, strategy, sticky, brain_match) = api::db(s.clone(), move |db| {
+        let rows = accounts(db)?;
+        let strategy = settings_store::get(db, "ai")?
+            .and_then(|v| {
+                v.pointer("/providers/antigravity/account_strategy")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "round-robin".into());
+        let brain_match = brain.as_ref().and_then(|b| {
+            rows.iter().find(|acc| {
+                acc["home"]
+                    .as_str()
+                    .filter(|h| !h.is_empty())
+                    .is_some_and(|h| b.starts_with(FsPath::new(h)))
+            })
+        }).cloned();
+        if let Some(ref acc) = brain_match {
+            if let Some(aid) = acc["id"].as_str() {
+                let _ = db.execute(
+                    "INSERT OR REPLACE INTO managed_session_accounts(session, provider, account) VALUES (?1, 'antigravity', ?2)",
+                    rusqlite::params![sid, aid],
+                );
+            }
+        }
+        let sticky: Option<String> = db
+            .query_row(
+                "SELECT account FROM managed_session_accounts WHERE provider='antigravity' AND session=?1",
+                [&sid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok((rows, strategy, sticky, brain_match))
+    })
+    .await
+    .ok()?;
+
+    if brain_match.is_some() {
+        return brain_match;
+    }
+
+    if let Some(sticky_id) = sticky {
+        if let Some(acc) = rows.iter().find(|r| {
+            r["id"] == sticky_id
+                && r["status"] != "disabled"
+                && !is_auth_failed(&s.home, &sticky_id)
+        }) {
+            return Some(acc.clone());
+        }
+    }
+
+    let servable: Vec<Value> = rows
+        .iter()
+        .filter(|r| {
+            r["status"] != "disabled"
+                && r["id"]
+                    .as_str()
+                    .is_some_and(|id| !is_auth_failed(&s.home, id))
+        })
+        .cloned()
+        .collect();
+    if servable.is_empty() {
+        return None;
+    }
+    let picked = if servable.len() == 1 {
+        servable[0].clone()
+    } else {
+        let usages = all_account_usages(s, &rows).await;
+        let mut ranked: Vec<(Value, f64)> = servable
+            .into_iter()
+            .map(|row| {
+                let level = usage_level(row["id"].as_str().and_then(|id| usages.get(id)));
+                (row, level)
+            })
+            .collect();
+        if ranked
+            .iter()
+            .any(|(_, v)| !v.is_finite() || *v < FIVE_HOUR_SKIP_THRESHOLD)
+        {
+            ranked.retain(|(_, v)| !v.is_finite() || *v < FIVE_HOUR_SKIP_THRESHOLD);
+        }
+        if ranked.len() == 1 {
+            ranked[0].0.clone()
+        } else {
+            match strategy.as_str() {
+                "fill-first" => ranked[0].0.clone(),
+                "lowest-usage" => {
+                    let mut best = &ranked[0];
+                    for item in &ranked[1..] {
+                        if item.1 < best.1 {
+                            best = item;
+                        }
+                    }
+                    best.0.clone()
+                }
+                _ => ranked[NEXT_SESSION.fetch_add(1, Ordering::Relaxed) % ranked.len()]
+                    .0
+                    .clone(),
+            }
+        }
+    };
+
+    if let Some(aid) = picked["id"].as_str().map(str::to_owned) {
+        let sid = session_id.to_owned();
+        let _ = api::db(s.clone(), move |db| {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO managed_session_accounts(session, provider, account) VALUES (?1, 'antigravity', ?2)",
+                rusqlite::params![sid, aid],
+            );
+            Ok(())
+        })
+        .await;
+    }
+    Some(picked)
 }

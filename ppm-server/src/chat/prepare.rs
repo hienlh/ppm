@@ -365,6 +365,9 @@ pub(crate) fn available() -> Value {
             rows.push(json!({"id":id,"name":name,"supportsDesignInstructions":true,"supportsAssistantSessions":true}));
         }
     }
+    if crate::antigravity::connection::is_available(None) {
+        rows.push(json!({"id":"antigravity","name":"Antigravity","supportsDesignInstructions":false,"supportsAssistantSessions":false}));
+    }
     json!(rows)
 }
 async fn providers(State(s): State<Server>, Path(project): Path<String>) -> api::Reply {
