@@ -42,6 +42,8 @@ const externalPipes = process.env.PPM_CH_EXTERNAL_PIPES?.trim();
 const pipePrefix = externalPipes
   || (process.platform === "win32" ? String.raw`\\.\pipe\ppm-e2e-console-host-${process.pid}` : join(ppmHome, "ch"));
 process.env.PPM_CONSOLE_HOST_TEST_PIPES = pipePrefix;
+// The stand-in pipes are honoured only in a test run; this fixture is one.
+process.env.NODE_ENV = "test";
 
 // Where a file sent from the viewer lands: the scratch home's Downloads, which every platform's
 // known-folder lookup falls back to.

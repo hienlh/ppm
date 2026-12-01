@@ -14,7 +14,7 @@ import {
   turnConsoleHostOff,
 } from "../../../src/services/console-host/console-host-status.ts";
 import { readPathStats, recordPathUsed } from "../../../src/services/console-host/console-host-path-stats.ts";
-import { consoleHostPipes } from "../../../src/services/console-host/console-host-pipes.ts";
+import { consoleHostPipes, isConsoleHostTestRun } from "../../../src/services/console-host/console-host-pipes.ts";
 
 let seq = 0;
 const pipePath = () => {
@@ -148,13 +148,26 @@ describe("status", () => {
 
 describe("pipe locations", () => {
   test("only Windows has a service unless a stand-in is named", () => {
-    expect(consoleHostPipes({}, "linux").supported).toBe(false);
+    expect(consoleHostPipes({}, "linux", false).supported).toBe(false);
     expect(consoleHostPipes({}, "win32")).toEqual({
       supported: true,
       relay: String.raw`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-relay`,
       control: String.raw`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-control`,
     });
-    expect(consoleHostPipes({ PPM_CONSOLE_HOST_TEST_PIPES: "/tmp/x" }, "linux")).toEqual({ supported: true, relay: "/tmp/x-relay", control: "/tmp/x-control" });
+    expect(consoleHostPipes({ PPM_CONSOLE_HOST_TEST_PIPES: "/tmp/x" }, "linux", true)).toEqual({ supported: true, relay: "/tmp/x-relay", control: "/tmp/x-control" });
+  });
+  test("outside a test run the stand-in pipes are ignored: the protected names are used", () => {
+    const real = consoleHostPipes({ PPM_CONSOLE_HOST_TEST_PIPES: String.raw`\\.\pipe\anyone-can-make-this` }, "win32", false);
+    expect(real.relay).toBe(String.raw`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-relay`);
+    expect(real.control).toBe(String.raw`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-control`);
+    // Nor does it make a Linux or macOS machine look like it has a service.
+    expect(consoleHostPipes({ PPM_CONSOLE_HOST_TEST_PIPES: "/tmp/x" }, "linux", false).supported).toBe(false);
+  });
+  test("a test run is NODE_ENV=test from source, never a release binary", () => {
+    expect(isConsoleHostTestRun({ NODE_ENV: "test" }, false)).toBe(true);
+    expect(isConsoleHostTestRun({ NODE_ENV: "test" }, true)).toBe(false);
+    expect(isConsoleHostTestRun({}, false)).toBe(false);
+    expect(isConsoleHostTestRun({ NODE_ENV: "production" }, false)).toBe(false);
   });
 });
 
