@@ -25,7 +25,9 @@ export function ConsoleHostBar({ label, menu, filesOpen, onFilesOpenChange, onCl
 }) {
   const [restartOpen, setRestartOpen] = useState(false);
   return (
-    <div className="flex h-7 shrink-0 items-center pt-[env(safe-area-inset-top,0px)] box-content gap-2 border-b border-white/10 bg-neutral-900 px-2 text-[11.5px] text-white/80" data-testid="console-host-bar">
+    // `max-md:pr-10`: on a phone the app's BETA ribbon sits in the top-right 40px square (app.tsx),
+    // so the close button stays on the right, just clear of it.
+    <div className="flex h-7 shrink-0 items-center pt-[env(safe-area-inset-top,0px)] box-content gap-2 border-b border-white/10 bg-neutral-900 px-2 max-md:pr-10 text-[11.5px] text-white/80" data-testid="console-host-bar">
       <span className="min-w-0 flex-1 truncate">{label}</span>
       {menu && <DropdownMenu>
         <DropdownMenuTrigger

@@ -138,6 +138,11 @@ try {
         await page.frameLocator('[data-testid="console-host-frame"]').getByText(/^box \d+ x \d+$/).waitFor({ timeout: 10000 });
         const close = page.locator('[data-testid="console-host-close"]');
         assert.equal(Math.round((await close.boundingBox()).height), 22, "close button height on a phone");
+        // The app's BETA ribbon owns the top-right 40px square on a phone (app.tsx); the X stays right of everything else, clear of it.
+        const closeBox = await close.boundingBox();
+        assert.ok(closeBox.x + closeBox.width <= width - 40, `close button clear of the BETA ribbon (right edge ${Math.round(closeBox.x + closeBox.width)})`);
+        const moreBox = await page.locator('[data-testid="console-host-more"]').boundingBox();
+        assert.ok(closeBox.x > moreBox.x, "the X is the rightmost control");
         assert.equal(Math.round((await page.locator('[data-testid="console-host-more"]').boundingBox()).height), 22, "… height on a phone");
         await shot(page, "phone-service-page-390");
         await close.click();
