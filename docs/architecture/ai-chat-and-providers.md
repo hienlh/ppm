@@ -1341,14 +1341,44 @@ as **Smart** and is the default for new installs.
    reset`…), money, secrets (credential files, also inside pipes and `$(…)`, secret stores,
    `$…_TOKEN`), or **permissions**: anything that changes what an AI may do (`ppm chat mode`,
    `ppm config set`, `ppm projects settings set`, PPM's approval and permission routes, `ppm.db`).
+   A delete of a folder the same command made with `mktemp -d`, or of a path strictly inside the OS
+   temp folder (every chat's scratchpad is in it), is scratch, not destructive, unless it is the
+   project itself, holds it or lies inside it (a project checked out under temp keeps its `.git`
+   history), and `~` is never read as a relative path. The command's own
+   variables are filled in where it assigns each exactly once (`shell-temp-paths.ts`), and one PPM
+   cannot pin down still counts as outside. A `PPM_HOME` set the same way makes `ppm …` and
+   `sqlite3 …/ppm.db` an isolated test, not a permission change; the real `~/.ppm`, `ppm.db` and
+   `PPM_LIVE_HOME` still ask. A secret file named only in a listing, an existence test or a search
+   pattern (`ls ~/.ppm`, `Test-Path .env.test`, `grep "\.env"`) is not read, so it does not count.
+   A GraphQL query through `gh api` and a comment or reply on a pull request or an issue
+   (`pulls/<n>/comments…`, `issues/<n>/comments`, the same comments `gh pr comment` and `gh issue
+   comment` post) are not writes to people; a mutation is, and so is opening an issue. PowerShell commands are split without bash's backslash escapes.
    A `cd` earlier in the command moves the folder deletes are judged from, and `bash -c`/`eval` are
    read as commands of their own. MCP inputs are searched for SQL that deletes, messaging hosts and
-   PPM's permission routes; only PPM's own servers, by exact name, are trusted. Asks in every mode,
-   Bypass included. A remembered rule of kind `hard_limit` waives exactly those categories for
+   PPM's permission routes; only PPM's own servers, by exact name, are trusted. Asks in Smart, Ask
+   and Plan; in Bypass only while Settings → Approvals → **Always-ask limits also in Bypass** is on
+   (`hard_limits_in_bypass`, off by default, `hard-limits-in-bypass.ts`). Off, Bypass is what it was
+   before Smart approvals: no hard-limit check, no judge, no card from this pipeline. A remembered rule of kind `hard_limit` waives exactly those categories for
    **exactly that command** (or that tool with exactly those arguments) in that project: a waiver for
    `kubectl apply -f staging.yaml` never covers production. Nothing waives a message to people, whose
    card shows the exact draft, or a permission change.
 2. **Read-only** (`read-only-tools.ts`, plus the Assistant's `classifyBashCommand`): runs in every mode.
+   Shell commands also get Smart's own, wider read-only check (`smart-shell-readonly.ts`, run after
+   the synchronous step because PowerShell is parsed by its own parser): the PPM Assistant's
+   PowerShell and bash judges under `policy: "smart"`, which judge side effects only. On top of the
+   Assistant's rule it accepts a leading `Set-Location` into the project (the new working folder),
+   the reflection members (`$j.PSObject.Properties.Name`, but not in a script that fetches
+   processes, services or CIM/WMI objects, where reflection reaches a command line), `Select-String`
+   after a pipe, a wildcard read whose folder is inside the project, program arguments built from a
+   string with a literal start (`"origin/develop:$f"`) or an array of literal words, `$LASTEXITCODE`,
+   `git fetch` (no `:` refspec, no `ext::`, a short flag list), `git grep` (not `-O`), `merge-base`,
+   `rev-list`, `ls-tree`, `describe`, `show-ref`, `for-each-ref`, `cat-file`, `name-rev`, `tag
+   --list`, and gh's `pr view|list|diff|checks|status`, `issue view|list|status`, `run view|list`,
+   `repo view`. Path containment, the credential members, every write, `&`, `cmd` and every other
+   program stay as strict as the Assistant's. A command that only looks read-only (a variable as a
+   program argument, which could hold a flag) is not run on that alone, but a judge that timed out
+   or could not be reached is then no reason for a card. Corpus: `tests/unit/services/readonly-shell/
+   smart-powershell-corpus.ts`, the real Nxsys commands of 30/11/2026.
    Tools that act only through calls of their own, each checked (`Agent`, `Skill`, `SendMessage` to
    one of the chat's own agents), count as read-only here. In the message heuristic, a script's
    command-line words still count (`python slack_api.py send …`), but inline code (`python -c`,
@@ -1371,7 +1401,13 @@ typed in the chat, browser or Telegram, never another AI's) and the project's ag
 changes only its instructions. Verdicts are cached in memory for 30 minutes per project, strictness,
 hash of the project's rules and **exact call** (`judge-cache.ts`: the whole command and its folder,
 the edited files, a tool's every argument); anything coarser let one verdict approve a riskier
-variant (`--env staging` vs `--env production`). Any error, timeout (45 s: each judgement starts a Claude CLI, 12-14 s on a busy machine, and 4 of the first 8 judgements under 0.26.50 hit the old 20 s) or malformed answer shows the card
+variant (`--env staging` vs `--env production`). The judge runs with thinking off on a warm one-shot (`completeOnceWarm`, `claude-one-shot-spare.ts`):
+a CLI started ahead, waiting for its one prompt, replaced as it is taken and stopped after 2 minutes
+idle. Its latency is traced on every `smart_judgement` (`ms`) and logged. The request it reads is a
+person's latest words, else the message that started the turn labelled by who sent it (another chat,
+a schedule); a missing request is never by itself a reason to ask. Any error, timeout (45 s: each
+judgement used to start a Claude CLI, 12-14 s on a busy machine, and 4 of the first 8 judgements
+under 0.26.50 hit the old 20 s) or malformed answer shows the card
 and is not cached. A hard limit the judge names asks,
 and may be waived like a rule-found one. An allow answers the provider and puts an "AI-approved" mark
 under the tool card (`auto_approved` with `source: "judge"`, `ai-approved-mark.tsx`), traced as
@@ -1383,15 +1419,26 @@ retention limits (Settings → Storage) bound how long that lasts.
 
 **Claude.** Outside Bypass the permission hook lets only `READ_ONLY_TOOLS` without a hard limit through
 on its own and sends the rest to the pipeline (this fixed acceptEdits asking before every Edit/Write).
-In Bypass a hook of its own (`hardLimit` in `buildToolHooks`, appended after the file-write and shell
-hooks, forwarded to warm spares) asks only about hard limits; any other Claude request reaching the
-pipeline in Bypass is unexpected and gets a card.
+In Bypass, while the switch is on when the CLI starts, a hook of its own (`hardLimit` in
+`buildToolHooks`, appended after the file-write and shell hooks, forwarded to warm spares) asks only
+about hard limits; it stands aside if the switch is turned off mid-chat, and with the switch off no
+such hook is installed at all. Any other Claude request reaching the pipeline in Bypass is
+unexpected and gets a card.
 
-**Codex.** Same rules. Every mode but Plan is `untrusted` (Smart `workspace-write`, Ask `read-only`,
-Bypass `danger-full-access`), so every command outside codex's own trusted read-only set reaches the
-pipeline; `on-request` would let the model run anything inside its sandbox unasked, hard limits
-included. In Bypass the pipeline runs those without a hard limit at once (`bypassAsksForEverything`);
-PPM's side of that round trip measured p50 0.01 ms, p95 6 ms. The user's own MCP servers are set to
+**What can still show a card in Bypass with the switch off:** Claude's own questions
+(`AskUserQuestion`, `ExitPlanMode`); PPM's own tool cards (`db_execute`, the vault's password cards,
+the PPM Assistant's own cards); session-collaboration cards (creating a chat, the
+pair limit, giving a chat more rights, raising a chat to Bypass through `ppm chat mode` or the mode
+tool); and an MCP approval a Codex server asks for itself in the user's own config. The heavy-command
+gate may still hold or refuse a shell command while memory is low; that is not a card.
+
+**Codex.** Same rules. Smart (`workspace-write`) and Ask (`read-only`) are `untrusted`, so every
+command outside codex's own trusted read-only set reaches the pipeline; `on-request` would let the
+model run anything inside its sandbox unasked, hard limits included. Bypass is `danger-full-access`
+with `never`, as before Smart approvals, and the user's MCP servers are left as they set them
+(`isUncheckedBypass`); with the switch on when the app-server starts it is `untrusted` instead, and
+the pipeline runs commands without a hard limit at once (`bypassAsksForEverything`; PPM's side of
+that round trip measured p50 0.01 ms, p95 6 ms). Outside unchecked Bypass the user's own MCP servers are set to
 ask (`userServersPromptConfig`, names from `config/read`) and MCP approvals reach the pipeline for
 every session. A Codex that cannot report its config, or one naming a server PPM cannot address,
 refuses the chat with that reason (`CodexMcpConfigUnreadableError`), as an Assistant session is

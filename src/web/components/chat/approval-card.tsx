@@ -168,7 +168,7 @@ export function ApprovalCard({
         <div className="rounded-md border border-error/40 bg-error/10 px-2.5 py-1.5 text-xs text-text" data-hard-limits="">
           <p className="font-medium text-error">Always asks: {approval.hardLimits.map((h) => HARD_LIMIT_LABELS[h.category]).join(", ")}</p>
           <p className="text-text-secondary">
-            {approval.hardLimits.map((h) => h.reason).join("; ")}. This asks in every mode, Bypass included
+            {approval.hardLimits.map((h) => h.reason).join("; ")}. This always asks, whatever the chat's mode
             {approval.hardLimits.some((h) => h.category === "message") ? ", and is never remembered." : "."}
           </p>
         </div>

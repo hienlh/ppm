@@ -9,6 +9,7 @@ import {
 import { readSessionMessages } from "./claude-transcript-tail.ts";
 import { query } from "./claude-cli-process-group.ts";
 import { claudeHardLimits } from "../services/smart-approval/smart-approval-context.ts";
+import { hardLimitsInBypass } from "../services/smart-approval/hard-limits-in-bypass.ts";
 import { allowedToolsFor, assistantDisallowedTools, assistantMcpServers, buildModelQueryOptions, CLAUDE_SETTING_SOURCES, buildSystemPromptOption, buildToolHooks, CLAUDE_DB_TOOLS, CLAUDE_SESSION_COLLAB_TOOLS, CLAUDE_TAB_TOOLS, dbToolsMcpServers, designMcpServers, extensionMcpServers, fileWriteTarget, moveMcpServersToConfigFile, preToolUseDecision, READ_ONLY_TOOLS, sessionCollabMcpServers, shellHookCall, tabToolsMcpServers, withSessionTokenMasked } from "./claude-agent-sdk-query-options.ts";
 import { SESSION_COLLAB_MCP_PATH, sessionCollabMcpAccessFor } from "../services/session-collab/session-collab-tokens.ts";
 import { localServerBaseUrl } from "../services/server-listen-address.ts";
@@ -1070,13 +1071,50 @@ export class ClaudeAgentSdkProvider implements AIProvider {
    * account and the rotation is left alone. The body lives in `claude-complete-once.ts`.
    */
   async completeOnce(input: OneShotInput): Promise<OneShotResult> {
+    return claudeCompleteOnce(input, this.oneShotContext());
+  }
+
+  private oneShotContext() {
     const providerConfig = this.getProviderConfig();
     const cliExecutablePath = resolveCliExecutablePath((providerConfig as { cli_command?: string }).cli_command);
-    return claudeCompleteOnce(input, {
-      buildEnv: (account) => this.buildQueryEnv(undefined, account),
+    return {
+      buildEnv: (account: AccountWithTokens | null) => this.buildQueryEnv(undefined, account),
       cliExecutablePath,
       useNode: needsNodeInterpreter(process.platform, cliExecutablePath),
-    });
+    };
+  }
+
+  /** The warm one-shot a call with the same model and system prompt can take (`claude-one-shot-spare.ts`). */
+  private oneShotSpare: import("./claude-one-shot-spare.ts").OneShotSpare | null = null;
+
+  /**
+   * `completeOnce` for a caller that asks often with the same options (Smart approvals' judge):
+   * it takes the warm spare when one is ready, and starts the next spare as it goes, so the call
+   * after it does not wait for a CLI to boot. A spare that fails to answer falls back to a cold run.
+   */
+  async completeOnceWarm(input: OneShotInput): Promise<OneShotResult> {
+    const { spareKey, startOneShotSpare } = await import("./claude-one-shot-spare.ts");
+    const key = spareKey(input);
+    const spare = this.oneShotSpare;
+    this.oneShotSpare = null;
+    const ctx = this.oneShotContext();
+    const { prompt: _prompt, signal: _signal, ...template } = input;
+    // The next call's spare starts now, beside this one, so a burst of calls stays warm.
+    startOneShotSpare(template, ctx).then((next) => {
+      if (this.oneShotSpare) this.oneShotSpare.dispose();
+      this.oneShotSpare = next;
+    }).catch((e) => log.warn(`could not start a warm Claude one-shot: ${(e as Error).message}`));
+    if (spare && spare.key === key && spare.usable()) {
+      try {
+        return await spare.take(input.prompt, input.timeoutMs ?? 90_000);
+      } catch (e) {
+        if ((e as { code?: string }).code === "TIMEOUT") throw e;
+        log.warn(`warm Claude one-shot failed, running cold: ${(e as Error).message}`);
+      }
+    } else {
+      spare?.dispose();
+    }
+    return claudeCompleteOnce(input, ctx);
   }
 
   /**
@@ -1534,20 +1572,23 @@ export class ClaudeAgentSdkProvider implements AIProvider {
     };
 
     /**
-     * Bypass mode's one check: a call that hits a hard limit asks (through the same pipeline, where
-     * a remembered waiver may still allow it); everything else runs as Bypass always has. An
-     * extension's or the Assistant's policy never runs in Bypass, so neither reaches here.
+     * Bypass mode's one check, only while the user has "Always-ask limits also in Bypass" on: a
+     * call that hits a hard limit asks (through the same pipeline, where a remembered waiver may
+     * still allow it); everything else runs as Bypass always has. With the switch off (the default)
+     * no hook is installed and Bypass asks for nothing; turned off mid-chat, the hook stands aside.
+     * An extension's or the Assistant's policy never runs in Bypass, so neither reaches here.
      */
+    const limitsInBypass = isBypass && hardLimitsInBypass();
     const hardLimitHook = async (hookInput: any) => {
       const toolName = hookInput?.tool_name as string | undefined;
-      if (!toolName || toolName === "AskUserQuestion") return {};
+      if (!toolName || toolName === "AskUserQuestion" || !hardLimitsInBypass()) return {};
       if (claudeHardLimits(toolName, hookInput?.tool_input, meta.projectPath, hookInput?.cwd).length === 0) return {};
       const result = await waitForApproval(toolName, hookInput?.tool_input);
       return result.approved ? preToolUseDecision("allow") : preToolUseDecision("deny", "User denied tool execution");
     };
     const queryHooks = buildToolHooks({
       isBypass, preToolUse: preToolUseHook, fileWrite: fileWriteHook, shellCommand: shellCommandHook,
-      userPromptSubmit: userPromptSubmitHook, heavyGate: heavyCommandGateHook, ...(isBypass ? { hardLimit: hardLimitHook } : {}),
+      userPromptSubmit: userPromptSubmitHook, heavyGate: heavyCommandGateHook, ...(limitsInBypass ? { hardLimit: hardLimitHook } : {}),
     });
 
     let assistantContent = "";

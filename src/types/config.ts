@@ -117,6 +117,12 @@ export interface PpmConfig {
    */
   smart_approvals?: { enabled?: boolean };
   /**
+   * Whether the always-ask limits also ask in Bypass (Settings → Approvals). Off by default: Bypass
+   * runs every tool with no card, as before Smart approvals. A key of its own, because the two
+   * writers of `smart_approvals` replace that whole object.
+   */
+  hard_limits_in_bypass?: boolean;
+  /**
    * The agent org chart (`services/org/`): off until the user turns it on. The team itself lives
    * in `org_members` and `org_departments`; this is only the switch.
    */

@@ -1,6 +1,6 @@
 /**
- * Settings → Approvals: the kinds of request the user chose to have approved without a card, and
- * the one switch for the whole feature. A rule is made only by pressing "Allow & remember" on a
+ * Settings → Approvals: the kinds of request the user chose to have approved without a card, the
+ * one switch for the whole feature, and whether the always-ask limits also ask in Bypass. A rule is made only by pressing "Allow & remember" on a
  * card; here it can only be read and removed. Turning the feature off keeps the rules but stops
  * every one of them and takes the button off every card.
  */
@@ -76,6 +76,17 @@ export function RememberedApprovalsSection() {
           checked={state?.enabled ?? false}
           disabled={busy || !state}
           onChange={(enabled) => void run(() => api.put("/api/approval-rules/enabled", { enabled }))}
+        />
+      </div>
+      <div className="rounded-lg border border-border" data-testid="hard-limits-in-bypass">
+        <SwitchRow
+          label="Always-ask limits also in Bypass"
+          note={state?.hardLimitsInBypass
+            ? "On: in Bypass, messages to other people, production, hard-to-undo deletes, money, secrets and permission changes still ask. Applies to a chat from its next start."
+            : "Off: Bypass runs every tool with no card. The limits still ask in Smart and Ask."}
+          checked={state?.hardLimitsInBypass ?? false}
+          disabled={busy || !state}
+          onChange={(enabled) => void run(() => api.put("/api/approval-rules/hard-limits-in-bypass", { enabled }))}
         />
       </div>
       {error && <p role="alert" className="text-sm text-error">{error}</p>}

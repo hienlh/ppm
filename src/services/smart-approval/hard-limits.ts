@@ -75,7 +75,7 @@ function toolHardLimits(tool: string, input: Record<string, unknown>): HardLimit
 /** Every hard limit the call hits, one per category, in a stable order. */
 export function hardLimitsOf(call: SmartCall, ctx: HardLimitContext = {}): HardLimitHit[] {
   const hits = call.kind === "shell"
-    ? shellHardLimits(call.command, { projectRoot: ctx.projectRoot, cwd: call.cwd ?? ctx.cwd })
+    ? shellHardLimits(call.command, { projectRoot: ctx.projectRoot, cwd: call.cwd ?? ctx.cwd, powershell: call.tool === "PowerShell" })
     : call.kind === "tool" ? toolHardLimits(call.tool, call.input) : [];
   const prod = call.kind === "tool" && isPpmServer(mcpParts(call.tool)?.server) ? null : namesProduction(callText(call), ctx.production);
   if (prod && !hits.some((h) => h.category === "production")) hits.push({ category: "production", reason: `it names production (${prod})` });

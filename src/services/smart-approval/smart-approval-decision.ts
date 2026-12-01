@@ -5,7 +5,9 @@ import type { SmartFacts } from "./smart-classifier.ts";
  * What one call that would ask gets, from the fixed rules and the chat's mode, before remembered
  * rules and the judge:
  *
- * - a hard limit asks in every mode, Bypass included (a remembered waiver may still allow it);
+ * - a hard limit asks in every mode that reaches here (a remembered waiver may still allow it).
+ *   Bypass reaches here only while "Always-ask limits also in Bypass" is on (`hard-limits-in-bypass.ts`);
+ *   off, the default, Bypass asks for nothing, as before Smart approvals;
  * - a read-only call runs in every mode;
  * - Bypass runs everything else. Claude asks the pipeline in Bypass only about hard limits, so any
  *   other Claude request here is unexpected and gets a card; Codex brings every untrusted command and

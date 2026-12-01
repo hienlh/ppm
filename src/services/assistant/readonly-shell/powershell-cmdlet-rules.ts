@@ -68,7 +68,7 @@ function judgeEventFilter(bound: BoundArgs): Refusal {
   return idsNamed ? null : "Get-WinEvent without a literal event Id";
 }
 
-export function judgeCmdletRules(spec: CmdletSpec, bound: BoundArgs, previous: readonly string[]): Refusal {
+export function judgeCmdletRules(spec: CmdletSpec, bound: BoundArgs, previous: readonly string[], smart = false): Refusal {
   switch (spec.name) {
     case "Get-CimInstance":
       return judgeCimClass(bound, "classname");
@@ -91,6 +91,8 @@ export function judgeCmdletRules(spec: CmdletSpec, bound: BoundArgs, previous: r
       const pathGiven = bound.has("path") || bound.has("literalpath");
       if (previous.length === 0) return null;
       if (pathGiven) return "Select-String given both pipeline input and a path";
+      // Smart judges side effects only: searching what the pipeline hands on reads, whatever it is.
+      if (smart) return null;
       const last = previous[previous.length - 1]!;
       return TEXT_PRODUCERS.has(last) || last.startsWith("native:") ? null : "Select-String after a command that may hand it files to read";
     }

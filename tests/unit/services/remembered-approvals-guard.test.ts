@@ -12,6 +12,9 @@ import { configWriteRefusal } from "../../../src/services/config-write-guard.ts"
 import { createApprovalRuleRoutes } from "../../../src/server/routes/approval-rules.ts";
 import { createRememberedApprovals } from "../../../src/services/remembered-approvals/remembered-approvals.service.ts";
 import { getDb } from "../../../src/services/db.service.ts";
+import { configService } from "../../../src/services/config.service.ts";
+import { hardLimitsInBypass } from "../../../src/services/smart-approval/hard-limits-in-bypass.ts";
+import { refusedSetting } from "../../../src/services/assistant-settings-tools/settings-catalog-refused.ts";
 
 const SRC = join(import.meta.dir, "../../../src");
 
@@ -58,9 +61,9 @@ describe("the routes", () => {
   it("list the rules and the switch, flip the switch, and remove one rule", async () => {
     let enabled = false;
     const service = createRememberedApprovals({ now: () => 5, enabled: () => enabled, setEnabled: (on) => { enabled = on; }, changed: () => {} });
-    const routes = createApprovalRuleRoutes(service);
+    const routes = createApprovalRuleRoutes(service, { get: () => false, set: () => {} });
     const json = async (res: Response) => ((await res.json()) as { data: any }).data;
-    expect(await json(await routes.request("/"))).toEqual({ enabled: false, rules: [] });
+    expect(await json(await routes.request("/"))).toEqual({ enabled: false, rules: [], hardLimitsInBypass: false });
     const put = await routes.request("/enabled", { method: "PUT", body: JSON.stringify({ enabled: true }), headers: { "content-type": "application/json" } });
     expect(await json(put)).toEqual({ enabled: true });
     const req = { tool: "Bash", input: { command: "git status" }, projectPath: "/p/app", projectName: "app" };
@@ -70,5 +73,35 @@ describe("the routes", () => {
     expect((await routes.request(`/${rule.id}`, { method: "DELETE" })).status).toBe(404);
     expect(service.list()).toEqual([]);
     expect((await routes.request("/enabled", { method: "PUT", body: "{}", headers: { "content-type": "application/json" } })).status).toBe(400);
+  });
+
+  it("read and flip the always-ask switch for Bypass, off by default", async () => {
+    let on = false;
+    const routes = createApprovalRuleRoutes(createRememberedApprovals({ now: () => 1, enabled: () => true, setEnabled: () => {} }), { get: () => on, set: (v) => { on = v; } });
+    const json = async (res: Response) => ((await res.json()) as { data: any }).data;
+    expect((await json(await routes.request("/"))).hardLimitsInBypass).toBe(false);
+    const put = (body: string) => routes.request("/hard-limits-in-bypass", { method: "PUT", body, headers: { "content-type": "application/json" } });
+    expect(await json(await put(JSON.stringify({ enabled: true })))).toEqual({ hardLimitsInBypass: true });
+    expect((await json(await routes.request("/"))).hardLimitsInBypass).toBe(true);
+    expect((await put(JSON.stringify({ enabled: "yes" }))).status).toBe(400);
+    expect(on).toBe(true);
+  });
+
+  it("reads the switch as off when it was never set", () => {
+    expect(hardLimitsInBypass()).toBe(configService.get("hard_limits_in_bypass") === true);
+    const config = (configService as any).config;
+    const before = config.hard_limits_in_bypass;
+    try {
+      delete config.hard_limits_in_bypass;
+      expect(hardLimitsInBypass()).toBe(false);
+    } finally {
+      config.hard_limits_in_bypass = before;
+    }
+  });
+
+  it("keeps the Bypass switch from `config set` and from the Assistant's settings tools", () => {
+    expect(configWriteRefusal("hard_limits_in_bypass", { aiChat: true })).toContain("Settings → Approvals");
+    expect(configWriteRefusal("hard_limits_in_bypass", { aiChat: false })).toContain("Settings → Approvals");
+    expect(refusedSetting("hard_limits_in_bypass")?.category).toBe("approvals");
   });
 });

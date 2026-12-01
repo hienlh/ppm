@@ -31,6 +31,8 @@ const DEDICATED: readonly { pattern: string; where: string }[] = [
   { pattern: "projects", where: "`ppm projects`" },
   // Approving without a card is the user's to turn on, on a screen: never from a command an AI can run.
   { pattern: "remembered_approvals", where: "PPM's Settings → Approvals" },
+  // Whether Bypass still asks about the always-ask limits: the same, on that screen only.
+  { pattern: "hard_limits_in_bypass", where: "PPM's Settings → Approvals" },
   // Kept off the generic setter; the switch has its own route, behind PPM's auth like every other.
   { pattern: "agent_org", where: "PPM's new-features step (or `PUT /api/org/settings`)" },
 ];

@@ -11,6 +11,7 @@ import { classifyPowerShellCommand } from "../../../../src/services/assistant/re
 import { inspectTree, type PsNode, type PsParseReply, type PsValue } from "../../../../src/services/assistant/readonly-shell/powershell-ast-types.ts";
 import { createCorpusFixture, type CorpusFixture } from "./adversarial-bash-corpus.ts";
 import { POWERSHELL_CORPUS, TRACE_SCRIPTS, materialize, powerShellCorpusContext, type PsCorpusCase } from "./adversarial-powershell-corpus.ts";
+import { SMART_POWERSHELL_CORPUS } from "./smart-powershell-corpus.ts";
 
 const recorded = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "powershell-asts", "corpus.json"), "utf8")) as {
   psVersion: string;
@@ -58,6 +59,24 @@ describe("adversarial corpus on recorded trees", () => {
 
   it("gives every verdict a reason", () => {
     for (const c of POWERSHELL_CORPUS) expect(judgeCase(c).reason.length).toBeGreaterThan(0);
+  });
+});
+
+describe("Smart approvals' wider rule", () => {
+  it("lets the reads Smart chats really ran through, and still stops every action", () => {
+    expect(SMART_POWERSHELL_CORPUS.length).toBeGreaterThanOrEqual(20);
+    const wrong = SMART_POWERSHELL_CORPUS.map((c) => ({ c, v: judgeCase(c) }))
+      .filter(({ c, v }) => v.verdict !== c.expected)
+      .map(({ c, v }) => `${JSON.stringify(c.script)} (${c.why}): expected ${c.expected}, got ${v.verdict} — ${v.reason}`);
+    expect(wrong).toEqual([]);
+  });
+
+  it("leaves the PPM Assistant's rule as strict as it was for everything Smart alone allows", () => {
+    const smartOnly = SMART_POWERSHELL_CORPUS.filter((c) => c.expected === "readonly" && /Set-Location|git (fetch|grep|tag)|PSObject|gh pr|\*/.test(c.script));
+    expect(smartOnly.length).toBeGreaterThanOrEqual(7);
+    for (const c of smartOnly) {
+      expect({ why: c.why, v: judgeCase({ ...c, ctx: (f) => ({ cwd: f.proj }) }).verdict }).toEqual({ why: c.why, v: "ask" });
+    }
   });
 });
 

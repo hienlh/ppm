@@ -11,12 +11,17 @@ export interface CodexPermission {
   approvalPolicy: AskForApproval;
 }
 
+/**
+ * Full access, with the always-ask limits on (Settings → Approvals → "Always-ask limits also in
+ * Bypass"): `untrusted` rather than `never`, so codex brings every command outside its trusted
+ * read-only set to PPM, which answers at once unless the command hits a hard limit (a message to
+ * people, production, a hard-to-recover delete, money, secrets), as it does for Claude.
+ */
+const BYPASS_WITH_LIMITS: CodexPermission = { sandbox: "danger-full-access", approvalPolicy: "untrusted" };
+
 const MAP: Record<string, CodexPermission> = {
-  // Full access. `untrusted` rather than `never`, so codex brings every command outside its
-  // trusted read-only set to PPM, which answers at once unless the command hits a Smart hard limit
-  // (a message to people, production, a hard-to-recover delete, money, secrets): those ask in
-  // every mode, Bypass included, as they do for Claude.
-  bypassPermissions: { sandbox: "danger-full-access", approvalPolicy: "untrusted" },
+  // Full access, nothing asked: Bypass as it always was, unless the limits above are turned on.
+  bypassPermissions: { sandbox: "danger-full-access", approvalPolicy: "never" },
   // Smart: workspace writes allowed, and every command outside codex's trusted read-only set comes
   // to PPM, which runs it at once, asks the judge or shows a card by the same rules as Claude's.
   // `on-request` would let the model run anything inside the sandbox unasked, hard limits included
@@ -74,9 +79,20 @@ export function assistantTurnPolicy(writableRoots: readonly string[] | null): { 
     : { approvalPolicy: ASSISTANT_PERMISSION.approvalPolicy, sandboxPolicy: { type: "readOnly" } };
 }
 
-/** Pure map from PPM permissionMode → codex {sandbox, approvalPolicy}. Unknown → bypass. */
-export function permissionModeToCodex(mode?: string, opts?: { designSession?: boolean; assistantSession?: boolean }): CodexPermission {
+/**
+ * Pure map from PPM permissionMode → codex {sandbox, approvalPolicy}. Unknown → bypass.
+ * `hardLimitsInBypass`: the user's switch; Bypass then brings commands to PPM for the limits.
+ */
+export function permissionModeToCodex(
+  mode?: string, opts?: { designSession?: boolean; assistantSession?: boolean; hardLimitsInBypass?: boolean },
+): CodexPermission {
   if (opts?.assistantSession) return ASSISTANT_PERMISSION;
   if (opts?.designSession && mode === "acceptEdits") return DESIGN_ACCEPT_EDITS;
-  return (mode && MAP[mode]) || MAP.bypassPermissions!;
+  const permission = (mode && MAP[mode]) || MAP.bypassPermissions!;
+  return permission === MAP.bypassPermissions && opts?.hardLimitsInBypass ? BYPASS_WITH_LIMITS : permission;
+}
+
+/** Bypass with nothing checked: codex asks PPM for nothing, so the user's MCP servers are left as they set them. */
+export function isUncheckedBypass(permission: CodexPermission): boolean {
+  return permission.sandbox === "danger-full-access" && permission.approvalPolicy === "never";
 }

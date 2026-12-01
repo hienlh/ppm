@@ -9,7 +9,7 @@ export {
  * Bounded by anything that cannot be part of a file name, so `cat .env|`, `@.env` and `$(cat .env)`
  * name it too.
  */
-export const SECRET_PATH = /(^|[^\w.-])(\.env(?!\.(example|sample|template|dist)\b)(\.[\w-]+)?|\.ssh[/\\]|\.aws[/\\]|\.gnupg[/\\]|\.kube[/\\]config|\.docker[/\\]config\.json|\.npmrc|\.netrc|\.pgpass|\.git-credentials|id_rsa|id_ed25519|id_ecdsa|(?<=[/\\])\.?credentials(\.json)?|secrets?\.(json|ya?ml|toml|env)|[\w-]+\.(pem|p12|pfx|kdbx)|\.ppm[/\\]|ppm(\.dev)?\.db|\.credentials\.json|\.codex[/\\]auth\.json|\.cloudflared[/\\])($|[^\w.-])/i;
+export const SECRET_PATH = /(?<!process)(^|[^\w.-])(\.env(?!\.(example|sample|template|dist)\b)(\.[\w-]+)?|\.ssh[/\\]|\.aws[/\\]|\.gnupg[/\\]|\.kube[/\\]config|\.docker[/\\]config\.json|\.npmrc|\.netrc|\.pgpass|\.git-credentials|id_rsa|id_ed25519|id_ecdsa|(?<=[/\\])\.?credentials(\.json)?|secrets?\.(json|ya?ml|toml|env)|[\w-]+\.(pem|p12|pfx|kdbx)|\.ppm[/\\]|ppm(\.dev)?\.db|\.credentials\.json|\.codex[/\\]auth\.json|\.cloudflared[/\\])($|[^\w.-])/i;
 
 /**
  * `$GITHUB_TOKEN`, `${API_KEY}`, `$env:AWS_SECRET_ACCESS_KEY`. The secret word has to be a whole part

@@ -131,8 +131,27 @@ export const PIPE_FILTERS: ReadonlySet<string> = new Set(["head", "tail", "wc", 
 
 type Judge = (args: readonly string[], ctx: ReadonlyShellContext) => ShellVerdict;
 
+/**
+ * gh's read commands, under Smart approvals only (the PPM Assistant asks for gh: it reaches the
+ * network as the user). Viewing, listing and diffing pull requests, issues, runs and the repo.
+ */
+const GH_READS: Readonly<Record<string, RegExp>> = {
+  pr: /^(view|list|diff|checks|status)$/,
+  issue: /^(view|list|status)$/,
+  run: /^(view|list)$/,
+  repo: /^view$/,
+};
+
+function judgeGhArgv(args: readonly string[], ctx: ReadonlyShellContext): ShellVerdict {
+  if (ctx.policy !== "smart") return ask("gh is not a program PPM knows to only read");
+  const [sub = "", verb = ""] = args;
+  if (!Object.hasOwn(GH_READS, sub) || !GH_READS[sub]!.test(verb)) return ask(`gh ${sub} ${verb} is not a command PPM knows to only read`.trim());
+  return readonly(`gh ${sub} ${verb} only reads`);
+}
+
 const CUSTOM: Readonly<Record<string, Judge>> = {
   git: judgeGitArgv,
+  gh: judgeGhArgv,
   find: judgeFindArgv,
   ps: judgePsArgv,
   sqlite3: judgeSqlite3Argv,

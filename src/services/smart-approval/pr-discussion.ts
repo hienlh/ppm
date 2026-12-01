@@ -17,6 +17,9 @@ function isPrDiscussionCommand(command: string): boolean {
   if (commands.length !== 1) return false;
   const [prog, sub, verb] = commands[0]!;
   if (prog !== "gh") return false;
+  // `gh api … repos/o/r/pulls/12/comments/34/replies`, `…/issues/12/comments`: the same comments,
+  // through the API. Creating an issue (`repos/o/r/issues`) is not one of them.
+  if (sub === "api") return commands[0]!.slice(2).some((a) => /(^|\/)(pulls|issues)\/\d+\/comments(\/\d+\/replies)?$|(^|\/)pulls\/comments\/\d+\/replies$/.test(a));
   return (sub === "pr" && /^(create|comment|review|edit)$/.test(verb ?? "")) || (sub === "issue" && verb === "comment");
 }
 

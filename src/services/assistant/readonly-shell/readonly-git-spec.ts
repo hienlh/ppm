@@ -109,6 +109,11 @@ export function judgeGitArgv(args: readonly string[], ctx: ReadonlyShellContext)
     dir = args[++i]!;
   }
   const sub = args[i];
+  if (sub === "fetch" && ctx.policy === "smart") return judgeSmartFetch(args.slice(i + 1), dir, ctx);
+  if (sub && ctx.policy === "smart" && Object.hasOwn(SMART_READS, sub)) {
+    const refusal = SMART_READS[sub]!(args.slice(i + 1));
+    return refusal ? ask(`git ${sub}: ${refusal}`) : judgeRepository(dir, ctx);
+  }
   if (!sub || !Object.hasOwn(SUBCOMMANDS, sub)) return ask(`git ${sub ?? ""} is not a subcommand PPM knows to only read`.trim());
   const spec = SUBCOMMANDS[sub]!;
   const result = parseArgv(args.slice(i + 1), spec);
@@ -121,6 +126,43 @@ export function judgeGitArgv(args: readonly string[], ctx: ReadonlyShellContext)
   if (leaving !== undefined) return ask(`git ${sub} was given ${leaving}, which may point outside the repository`);
   return judgeRepository(dir, ctx);
 }
+
+/**
+ * `git fetch` under Smart approvals: it only adds objects and moves remote-tracking refs inside
+ * `.git`. A refspec naming a local ref (`main:main`), a transport that runs a program (`ext::`)
+ * and every flag outside a short list (`--upload-pack` runs a program) still ask.
+ */
+const FETCH_FLAGS = new Set(["-q", "--quiet", "-v", "--verbose", "--all", "-p", "--prune", "--tags", "--no-tags", "--multiple", "--no-recurse-submodules"]);
+
+function judgeSmartFetch(args: readonly string[], dir: string | null, ctx: ReadonlyShellContext): ShellVerdict {
+  for (const arg of args) {
+    if (arg.startsWith("-")) {
+      if (!FETCH_FLAGS.has(arg)) return ask(`git fetch ${arg} is not an option PPM knows to only read`);
+      continue;
+    }
+    if (arg.includes(":") || arg.includes("::")) return ask(`git fetch ${arg} may write a local ref or use a transport that runs a program`);
+  }
+  return judgeRepository(dir, ctx);
+}
+
+/**
+ * Read-only subcommands Smart approvals accept beyond the Assistant's list, each with what would
+ * make it act: a refusal reason, or null. None writes a file or starts a program except `grep -O`
+ * (opens matches in a pager program) and a `tag` that is not a listing.
+ */
+const SMART_READS: Readonly<Record<string, (args: readonly string[]) => string | null>> = {
+  grep: (a) => (a.some((x) => /^(-O|--open-files-in-pager)/.test(x)) ? "-O opens the matches in a program" : null),
+  "merge-base": () => null,
+  "rev-list": () => null,
+  "ls-tree": () => null,
+  describe: () => null,
+  "show-ref": () => null,
+  "for-each-ref": () => null,
+  "cat-file": () => null,
+  "name-rev": () => null,
+  tag: (a) => (a.some((x) => x === "-l" || x === "--list") && !a.some((x) => /^(-d|--delete|-a|--annotate|-s|--sign|-f|--force|-m|--message|-F|--file|-u)/.test(x))
+    ? null : "a tag that is not a listing creates or deletes one"),
+};
 
 /** The folder git runs in and the repository it would find from there, both walked whole. */
 function judgeRepository(dir: string | null, ctx: ReadonlyShellContext): ShellVerdict {

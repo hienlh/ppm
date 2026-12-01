@@ -5,7 +5,8 @@
 // 1. The upgrade question, unanswered on an install in use: Turn on moves an Ask chat to Smart.
 // 2. The mode picker names Smart.
 // 3. Project menu → Permissions: strictness and production words.
-// 4. Bypass: a release command still asks, with the "Always asks" banner.
+// 4. Bypass: a release runs with no card by default; Settings → Approvals → "Always-ask limits also
+//    in Bypass" turned on, it asks, with the "Always asks" banner.
 // 5. Smart: an in-between call the judge allows runs, marked "AI-approved" with its reason.
 // Desktop 1440 and phone 390 for each.
 //
@@ -173,14 +174,50 @@ try {
   await shot(mobile, "phone-390-project-permissions");
   record("Permissions saves strictness and production words and hosts");
 
-  // 4. Bypass: a release command still asks. The new chat has no mode of its own: the project's Bypass.
+  // 4a. Bypass by default: no card at all, as before Smart. The new chat has no mode of its own: the
+  // project's Bypass.
+  const quietChat = await newChat("Quiet release chat");
+  await openChat(quietChat, "Quiet release chat");
+  await api("/__cards-test/script", { method: "POST", body: JSON.stringify({ ops: [
+    { tool: "Bash", approval: true, input: { command: "npm publish --access public" }, output: "published" },
+  ] }) });
+  await page.goto(`${web}/project/${NAME}`);
+  const composer = page.locator('textarea[aria-label="Message"]:visible').first();
+  await composer.waitFor({ timeout: 30000 });
+  assert.equal((await api("/api/approval-rules")).data.hardLimitsInBypass, false, "off by default");
+  const answersBefore = (await api("/__cards-test/approvals")).answers.length;
+  await composer.fill("publish the package");
+  await composer.press("Enter");
+  await page.getByText(/Turn \d+: done\./).first().waitFor({ timeout: 30000 });
+  assert.equal(await page.locator("[data-approval-request]").count(), 0, "no card in Bypass while the switch is off");
+  assert.equal((await api("/__cards-test/approvals")).answers.length, answersBefore, "nothing was asked");
+  record("in Bypass a release runs with no card while the always-ask switch is off");
+
+  // 4b. Settings → Approvals: the switch, off then on (desktop 1440 and phone 390).
+  await page.goto(`${web}/project/${NAME}?openSettings=approvals`);
+  const bypassRow = page.locator('[data-testid="hard-limits-in-bypass"]:visible').first();
+  await bypassRow.waitFor({ timeout: 30000 });
+  await page.waitForTimeout(300);
+  await shot(page, "desktop-1440-approvals-bypass-switch-off");
+  await bypassRow.getByRole("switch").click();
+  await until("switch on", async () => (await api("/api/approval-rules")).data.hardLimitsInBypass === true);
+  await bypassRow.getByText(/^On: in Bypass/).waitFor({ timeout: 10000 });
+  await page.waitForTimeout(300);
+  await shot(page, "desktop-1440-approvals-bypass-switch-on");
+  // Close the Settings window (it would otherwise come back over the chat after the next load).
+  const titleBar = page.getByLabel("Settings title bar");
+  await titleBar.focus();
+  await titleBar.press("Escape");
+  await bypassRow.waitFor({ state: "detached", timeout: 10000 });
+  record("Settings → Approvals turns the always-ask limits on for Bypass");
+
+  // 4c. With the switch on, a release in Bypass asks, with the "Always asks" banner.
   const releaseChat = await newChat("Release chat");
   await openChat(releaseChat, "Release chat");
   await api("/__cards-test/script", { method: "POST", body: JSON.stringify({ ops: [
     { tool: "Bash", approval: true, input: { command: "npm publish --access public" }, output: "published" },
   ] }) });
   await page.goto(`${web}/project/${NAME}`);
-  const composer = page.locator('textarea[aria-label="Message"]:visible').first();
   await composer.waitFor({ timeout: 30000 });
   await composer.fill("publish the package");
   await composer.press("Enter");
@@ -191,14 +228,24 @@ try {
   await shot(page, "desktop-1440-bypass-hard-limit-card");
   // The phone keeps tabs of its own: open the release chat from its chat list.
   await mobile.goto(`${web}/project/${NAME}`);
-  await mobile.locator("text=Release chat").locator("visible=true").first().click({ timeout: 30000 });
+  await mobile.getByText("Release chat", { exact: true }).locator("visible=true").first().click({ timeout: 30000 });
   await mobile.locator("[data-hard-limits]").waitFor({ timeout: 30000 });
   await mobile.locator("[data-hard-limits]").scrollIntoViewIfNeeded();
   await mobile.waitForTimeout(300);
   await shot(mobile, "phone-390-bypass-hard-limit-card");
   await page.locator("[data-approval-request]").getByRole("button", { name: "Deny" }).click();
   await until("release denied", async () => (await api("/__cards-test/approvals")).answers.some((a) => !a.approved));
-  record("in Bypass a release still asks, with the Always asks banner");
+  record("with the switch on, a release in Bypass asks, with the Always asks banner");
+
+  // The switch on a phone: Settings opens as a tab of its own there.
+  await mobile.goto(`${web}/project/${NAME}?openSettings=approvals`);
+  const mobileRow = mobile.locator('[data-testid="hard-limits-in-bypass"]:visible').first();
+  await mobileRow.waitFor({ timeout: 30000 });
+  await mobileRow.scrollIntoViewIfNeeded();
+  await mobileRow.getByText(/^On: in Bypass/).waitFor({ timeout: 10000 });
+  await mobile.waitForTimeout(300);
+  await shot(mobile, "phone-390-approvals-bypass-switch-on");
+  record("the phone shows the switch in Settings → Approvals");
 
   // 5. Smart: the judge allows a lint run; the card is marked AI-approved.
   const lintChat = await newChat("Lint chat");

@@ -2,6 +2,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { baseName, simpleCommands } from "./shell-words.ts";
 import type { HardLimitHit } from "./hard-limit-types.ts";
 import { SECRET_PATH, SECRET_ENV_REF } from "./hard-limit-types.ts";
+import { expandWord, insideTemp, shellVariables, type ShellVar } from "./shell-temp-paths.ts";
 import {
   CLOUD, CLOUD_DELETE, CLOUD_SPEND, DELETE_PROGRAMS, DEPLOY, ENV_FLAG, MAIL_PROGRAMS, MESSAGE_HOSTS, MESSAGE_WORDS,
   NESTED_FLAG, NESTED_SHELLS, PPM_DB_FILE, PPM_PERMISSION_ROUTES, PRODUCTION_ARG, PROTECTED_BRANCH, PUBLISHERS,
@@ -21,6 +22,59 @@ const MAX_NESTING = 3;
 const INTERPRETERS = /^(python3?|py|node|bun|deno|ruby|php|perl|pwsh|powershell|bash|sh|zsh)$/;
 const GLOB = /[*?[{]/;
 const has = (words: string[], re: RegExp): boolean => words.some((w) => re.test(w));
+
+/** Commands that only list a folder or test that a path exists: naming a secret file there reads none of it. */
+const LIST_ONLY = new Set(["ls", "dir", "test-path", "get-childitem", "gci", "stat", "test", "[", "tree", "which", "where"]);
+/** Searches whose first plain argument (or `-e`/`-Pattern` value) is a pattern, not a file to read. */
+const SEARCHES = new Set(["grep", "egrep", "fgrep", "rg", "findstr", "select-string", "sls"]);
+
+/** The words of a command that may name a file it reads: a search's pattern and a listing's paths are not. */
+function readWords(prog: string, args: string[]): string[] {
+  if (LIST_ONLY.has(prog)) return [];
+  if (!SEARCHES.has(prog)) return args;
+  const out: string[] = [];
+  let patternSeen = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (/^(-e|--regexp|-pattern)$/i.test(a)) { i++; patternSeen = true; continue; }
+    if (a.startsWith("-")) { out.push(a); continue; }
+    if (!patternSeen) { patternSeen = true; continue; }
+    out.push(a);
+  }
+  return out;
+}
+
+/** Whether a word, with the command's own variables filled in, points into a temporary folder. */
+function pointsToTemp(word: string, vars: Map<string, ShellVar>): boolean {
+  const expanded = expandWord(word, vars);
+  if (!expanded) return false;
+  return "temp" in expanded || insideTemp(expanded.text);
+}
+
+/** Whether `PPM_HOME` is, for this command, a fresh temporary folder: an isolated test, never the live one. */
+function isolatedPpmHome(vars: Map<string, ShellVar>): boolean {
+  const home = vars.get("PPM_HOME") ?? vars.get("ppm_home");
+  if (!home) return false;
+  return home.kind === "temp" || (home.kind === "path" && insideTemp(home.value));
+}
+
+/**
+ * Whether `target`, from `base`, is scratch: strictly inside a temporary folder, and neither the
+ * project nor anything holding it or inside it (a project can itself live under temp: a test
+ * checkout, a throwaway worktree, whose `.git` is still its history). `~` is never relative.
+ */
+function scratchPath(target: string, base: string | null, projectRoot: string | undefined): boolean {
+  if (/^~([/\\]|$)/.test(target)) return false;
+  const abs = isAbsolute(target) || /^\/[a-zA-Z]\//.test(target) ? target : base === null ? null : resolve(base, target);
+  if (!abs || !insideTemp(abs)) return false;
+  if (!projectRoot) return true;
+  const fold = (p: string) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+  const down = relative(fold(projectRoot), fold(abs));
+  const up = relative(fold(abs), fold(projectRoot));
+  const inside = down === "" || (!down.startsWith("..") && !isAbsolute(down));
+  const holds = !up.startsWith("..") && !isAbsolute(up);
+  return !inside && !holds;
+}
 
 /** Whether deleting `target` from `base` (null: a folder PPM lost track of) could reach outside the project. */
 function deletesOutside(target: string, base: string | null, projectRoot: string | undefined): boolean {
@@ -50,22 +104,26 @@ function gitArgs(words: string[]): string[] {
   return words.slice(i);
 }
 
-export function shellHardLimits(command: string, ctx: { projectRoot?: string; cwd?: string }, depth = 0): HardLimitHit[] {
+export function shellHardLimits(command: string, ctx: { projectRoot?: string; cwd?: string; powershell?: boolean }, depth = 0): HardLimitHit[] {
   const hits: HardLimitHit[] = [];
   const add = (category: HardLimitHit["category"], reason: string) => {
     if (!hits.some((h) => h.category === category)) hits.push({ category, reason });
   };
   if (MESSAGE_HOSTS.test(command)) add("message", "it calls a messaging service");
   if (SQL_DESTRUCTIVE.test(command)) add("destructive", "it drops, truncates or deletes from a table");
-  if (SECRET_PATH.test(command)) add("secrets", "it names a file that holds secrets");
+  const vars = shellVariables(command);
   if (SECRET_ENV_REF.test(command)) add("secrets", "it reads a secret from the environment");
   if (PPM_PERMISSION_ROUTES.test(command)) add("permissions", "it calls PPM's own approval or permission settings");
   let base: string | null = ctx.cwd ?? ctx.projectRoot ?? process.cwd();
 
-  for (const words of simpleCommands(command)) {
+  for (const words of simpleCommands(command, { powershell: ctx.powershell })) {
     const [prog = "", sub = "", ...rest] = words;
     const args = words.slice(1);
     const joined = words.join(" ");
+    // A file that holds secrets, named where the command reads or copies it; not in a listing, an
+    // existence test or a search pattern, and not a copy under a temporary folder of this command's.
+    const named = [prog, ...readWords(prog, args)].filter((w) => !pointsToTemp(w, vars));
+    if (named.some((w) => SECRET_PATH.test(` ${w} `))) add("secrets", "it names a file that holds secrets");
 
     if (/^(cd|pushd|chdir|set-location|sl)$/.test(prog)) {
       const to = args.find((a) => !a.startsWith("-"));
@@ -102,7 +160,12 @@ export function shellHardLimits(command: string, ctx: { projectRoot?: string; cw
       // them run. Opening an issue is still a message to other people.
       if (sub === "issue" && rest[0] === "create") add("message", "gh issue create writes where other people read it");
       const writes = (has(args, /^(-X|--method)$/) && has(args, /^(POST|PATCH|PUT|DELETE)$/i)) || has(args, /^(-f|-F|--field|--raw-field|--input)$|^--(raw-)?field=/);
-      if (sub === "api" && writes) add("message", "gh api writes to GitHub");
+      // A GraphQL query sends its fields with -f/-F and changes nothing; a mutation does.
+      const graphqlRead = rest[0] === "graphql" && !/\bmutation\b/i.test(joined);
+      // A comment or a reply on a pull request or an issue: the user chose not to be asked about those,
+      // and through the API it is the same comment `gh issue comment` posts. Opening an issue asks.
+      const prComment = rest.some((a) => /(^|\/)(pulls|issues)\/\d+\/comments(\/\d+\/replies)?$|(^|\/)pulls\/comments\/\d+\/replies$/.test(a));
+      if (sub === "api" && writes && !graphqlRead && !prComment) add("message", "gh api writes to GitHub");
       if (sub === "release" && rest[0] === "create") add("production", "gh release create publishes a release");
       if ((sub === "repo" || sub === "release") && rest[0] === "delete") add("destructive", `gh ${sub} delete cannot be undone`);
       if (sub === "auth" && rest[0] === "token") add("secrets", "gh auth token prints a GitHub token");
@@ -139,9 +202,18 @@ export function shellHardLimits(command: string, ctx: { projectRoot?: string; cw
       if (gsub === "credential" && grest[0] === "fill") add("secrets", "git credential fill prints a stored password");
     }
     if (DELETE_PROGRAMS.has(prog)) {
-      // cmd's own switches (`del /q`, `rd /s`) are not paths.
+      // cmd's own switches (`del /q`, `rd /s`) are not paths. A target the command made with
+      // `mktemp -d`, or one inside a temporary folder (a chat's scratchpad, the OS temp folder), is
+      // scratch; a variable it cannot pin down still counts as outside.
       const targets = args.filter((a) => !a.startsWith("-") && !/^\/[a-z]$/i.test(a));
-      if (targets.length === 0 || targets.some((t) => deletesOutside(t, base, ctx.projectRoot))) add("destructive", `${prog} deletes outside the project or its history`);
+      const outside = targets.filter((t) => {
+        const expanded = expandWord(t, vars);
+        if (!expanded) return true;
+        if ("temp" in expanded) return false;
+        if (scratchPath(expanded.text, base, ctx.projectRoot)) return false;
+        return deletesOutside(expanded.text, base, ctx.projectRoot);
+      });
+      if (targets.length === 0 || outside.length > 0) add("destructive", `${prog} deletes outside the project or its history`);
     }
     if (prog === "find" && (args.includes("-delete") || args.some((a, i) => /^-(exec|execdir|ok)$/.test(a) && DELETE_PROGRAMS.has(baseName(args[i + 1] ?? ""))))) {
       const starts = args.slice(0, Math.max(0, args.findIndex((a) => /^[-(!]/.test(a))));
@@ -168,12 +240,13 @@ export function shellHardLimits(command: string, ctx: { projectRoot?: string; cw
     if (prog === "stripe" && args.some((a) => /^(charges|payment_intents|invoices|refunds|payouts|transfers)$/.test(a))) add("money", "stripe moves money");
 
     // What an AI may do: PPM's own CLI and database.
-    if (prog === "ppm" && ((sub === "chat" && rest[0] === "mode") || (sub === "config" && /^(set|unset|reset|import|edit)$/.test(rest[0] ?? ""))
+    // An isolated test (`PPM_HOME=$(mktemp -d)`) changes a scratch PPM, never what an AI may do.
+    if (prog === "ppm" && !isolatedPpmHome(vars) && ((sub === "chat" && rest[0] === "mode") || (sub === "config" && /^(set|unset|reset|import|edit)$/.test(rest[0] ?? ""))
       || (/^projects?$/.test(sub) && rest.includes("settings") && rest.some((a) => /^(set|unset|patch|reset)$/.test(a)))
       || has(args, /approval|permission/i))) {
       add("permissions", `ppm ${sub} changes what an AI may do`);
     }
-    if (/^sqlite3?$/.test(prog) && PPM_DB_FILE.test(joined)) add("permissions", "it opens PPM's own database");
+    if (/^sqlite3?$/.test(prog) && args.some((a) => PPM_DB_FILE.test(a) && !pointsToTemp(a, vars))) add("permissions", "it opens PPM's own database");
   }
   return hits;
 }

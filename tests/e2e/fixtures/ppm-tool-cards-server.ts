@@ -8,6 +8,7 @@
  */
 import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { hardLimitsInBypass } from "../../../src/services/smart-approval/hard-limits-in-bypass.ts";
 
 const canonical = (path: string) => realpathSync(path).replace(/\\/g, "/").toLowerCase();
 const ppmHome = process.env.PPM_HOME, sandboxHome = process.env.HOME;
@@ -138,7 +139,10 @@ class ToolCardsMock extends MockProvider {
       const use = { type: "tool_use", tool: op.tool, input: op.input, toolUseId } as ChatEvent;
       events.push(use);
       yield use;
-      if (op.approval) {
+      // As the real provider: in Bypass, Claude asks PPM nothing unless "Always-ask limits also in
+      // Bypass" is on, when its hook brings a call to the same pipeline.
+      const bypass = opts?.permissionMode === "bypassPermissions";
+      if (op.approval && (!bypass || hardLimitsInBypass())) {
         const requestId = `ap-${crypto.randomUUID()}`;
         const approved = new Promise<boolean>((done) => approvalWaits.set(requestId, { tool: op.tool, done }));
         yield { type: "approval_request", requestId, tool: op.tool, input: op.input } as ChatEvent;
