@@ -1,40 +1,49 @@
 //! The developer mode's screen: pictures from a generator (a test pattern, or the developer's own
 //! desktop), a surface a test script sets, and input that is **reported, never injected**. The
 //! developer mode runs on a working PC; a viewer under test must not click on its owner's desktop.
+//!
+//! Pictures go through the same encoder choice as the real worker (H.264 when the machine's
+//! encoder works, JPEG otherwise), so a viewer is tested against real H.264.
 
 use crate::input_approval::Approval;
+use crate::picture_encoder::{OpenH264, PictureEncoder};
 use crate::protocol::InputEvent;
+use crate::quality::{ratio_and_fps, Choice, DEFAULT_TIER};
 use crate::session_loop::{Screen, ScreenView};
 use crate::surface::SurfaceKind;
-use std::sync::{Arc, Mutex};
+use crate::video_feed::{Pending, VideoFeed};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Makes one picture: `(jpeg, width, height)`.
+/// Makes one picture: `(bgra, width, height)`.
 pub type FrameSource = Box<dyn Fn(u64, SurfaceKind) -> Option<(Vec<u8>, u32, u32)> + Send + Sync>;
 pub type Report = Box<dyn Fn(&str) + Send + Sync>;
-
-const FRAME_EVERY: Duration = Duration::from_millis(200);
 
 struct State {
     surface: SurfaceKind,
     surface_version: u64,
-    frame: Option<Arc<Vec<u8>>>,
-    frame_seq: u64,
+    feed: VideoFeed,
+    pictures: u64,
     size: (u32, u32),
     last_frame: Option<Instant>,
     streaming: bool,
+    encoder: PictureEncoder,
 }
 
 pub struct DevScreen {
     state: Mutex<State>,
     source: FrameSource,
     report: Report,
+    codecs: Vec<&'static str>,
 }
 
 impl DevScreen {
-    pub fn new(surface: SurfaceKind, source: FrameSource, report: Report) -> Self {
-        let state = State { surface, surface_version: 1, frame: None, frame_seq: 0, size: (0, 0), last_frame: None, streaming: false };
-        Self { state: Mutex::new(state), source, report }
+    /// `open_h264: None` sends JPEG only.
+    pub fn new(surface: SurfaceKind, source: FrameSource, report: Report, open_h264: Option<OpenH264>) -> Self {
+        let codecs = if open_h264.is_some() { vec!["h264", "jpeg"] } else { vec!["jpeg"] };
+        let (ratio, fps) = ratio_and_fps(Choice::Tier(DEFAULT_TIER));
+        let state = State { surface, surface_version: 1, feed: VideoFeed::default(), pictures: 0, size: (0, 0), last_frame: None, streaming: false, encoder: PictureEncoder::new(open_h264, ratio, fps) };
+        Self { state: Mutex::new(state), source, report, codecs }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -47,11 +56,12 @@ impl DevScreen {
         st.surface = surface;
         st.surface_version += 1;
         st.last_frame = None;
+        st.encoder.request_keyframe();
     }
 }
 
-/// A 640x360 test pattern: a band per surface kind and a block that moves with each frame, so a
-/// viewer under test can tell frames and surfaces apart.
+/// A 640x360 BGRA test pattern: a band per surface kind and a block that moves with each frame,
+/// so a viewer under test can tell frames and surfaces apart.
 pub fn test_pattern(seq: u64, surface: SurfaceKind) -> Option<(Vec<u8>, u32, u32)> {
     let (w, h) = (640u32, 360u32);
     let band = match surface {
@@ -64,32 +74,65 @@ pub fn test_pattern(seq: u64, surface: SurfaceKind) -> Option<(Vec<u8>, u32, u32
         SurfaceKind::Unknown => [0, 0, 0],
     };
     let block_x = (seq * 16 % (w as u64 - 64)) as u32;
-    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         for x in 0..w {
-            let px = if y < 48 { band } else if (block_x..block_x + 64).contains(&x) && (150..214).contains(&y) { [240, 240, 240] } else { [(x / 3) as u8, (y / 2) as u8, 90] };
-            rgb.extend_from_slice(&px);
+            let [r, g, b] = if y < 48 { band } else if (block_x..block_x + 64).contains(&x) && (150..214).contains(&y) { [240, 240, 240] } else { [(x / 3) as u8, (y / 2) as u8, 90] };
+            bgra.extend_from_slice(&[b, g, r, 255]);
         }
     }
-    let mut out = Vec::new();
-    jpeg_encoder::Encoder::new(&mut out, 70).encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).ok()?;
-    Some((out, w, h))
+    Some((bgra, w, h))
 }
 
 impl Screen for DevScreen {
     fn view(&self) -> ScreenView {
         let mut st = self.lock();
-        let due = st.streaming && st.last_frame.is_none_or(|t| t.elapsed() >= FRAME_EVERY);
+        let every = Duration::from_millis(1000 / st.encoder.fps().max(1) as u64);
+        let due = st.streaming && st.last_frame.is_none_or(|t| t.elapsed() >= every);
         if due {
             st.last_frame = Some(Instant::now());
-            if let Some((jpeg, w, h)) = (self.source)(st.frame_seq + 1, st.surface) {
-                st.frame = Some(Arc::new(jpeg));
-                st.frame_seq += 1;
+            if let Some((bgra, w, h)) = (self.source)(st.pictures + 1, st.surface) {
+                st.pictures += 1;
                 st.size = (w, h);
+                let (units, note) = st.encoder.encode(&bgra, w, h);
+                for u in units {
+                    st.feed.push(u);
+                }
+                if let Some(note) = note {
+                    (self.report)(&format!(r#"{{"event":"log","line":{}}}"#, serde_json::to_string(&note).unwrap_or_default()));
+                }
             }
         }
         let desktop = if matches!(st.surface, SurfaceKind::None | SurfaceKind::Elevated) { "Default" } else { "Winlogon" };
-        ScreenView { surface: st.surface, desktop: Some(desktop.into()), surface_version: st.surface_version, frame: st.frame.clone(), frame_seq: st.frame_seq, width: st.size.0, height: st.size.1, instance: st.surface_version, refused: 0, refused_target: 0, refused_image: String::new() }
+        ScreenView {
+            surface: st.surface,
+            desktop: Some(desktop.into()),
+            surface_version: st.surface_version,
+            video_seq: st.feed.last(),
+            encoder: st.encoder.name(),
+            width: st.size.0,
+            height: st.size.1,
+            instance: st.surface_version,
+            refused: 0,
+            refused_target: 0,
+            refused_image: String::new(),
+        }
+    }
+
+    fn video_since(&self, seen: u64) -> Pending {
+        self.lock().feed.since(seen)
+    }
+
+    fn keyframe(&self) {
+        self.lock().encoder.request_keyframe();
+    }
+
+    fn quality(&self, ratio: f64, fps: u32) {
+        self.lock().encoder.set_quality(ratio, fps);
+    }
+
+    fn codecs(&self) -> Vec<&'static str> {
+        self.codecs.clone()
     }
 
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {
@@ -113,28 +156,38 @@ impl Screen for DevScreen {
     }
 
     fn streaming(&self, on: bool) {
-        self.lock().streaming = on;
+        let mut st = self.lock();
+        st.streaming = on;
+        if on {
+            st.encoder.request_keyframe();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_header::VideoCodec;
+    use std::sync::Arc;
 
     #[test]
-    fn the_test_pattern_is_a_jpeg_of_the_stated_size() {
-        let (jpeg, w, h) = test_pattern(3, SurfaceKind::Uac).unwrap();
+    fn the_test_pattern_is_bgra_of_the_stated_size() {
+        let (bgra, w, h) = test_pattern(3, SurfaceKind::Uac).unwrap();
         assert_eq!((w, h), (640, 360));
-        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(bgra.len(), 640 * 360 * 4);
     }
 
     #[test]
-    fn input_is_reported_and_surfaces_switch_on_request() {
+    fn input_is_reported_surfaces_switch_and_jpeg_only_sends_jpeg() {
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let s2 = seen.clone();
-        let screen = DevScreen::new(SurfaceKind::Lock, Box::new(test_pattern), Box::new(move |l| s2.lock().unwrap().push(l.to_string())));
+        let screen = DevScreen::new(SurfaceKind::Lock, Box::new(test_pattern), Box::new(move |l| s2.lock().unwrap().push(l.to_string())), None);
+        assert_eq!(screen.codecs(), vec!["jpeg"]);
         screen.streaming(true);
-        assert_eq!(screen.view().frame_seq, 1);
+        assert_eq!(screen.view().video_seq, 1);
+        let p = screen.video_since(0);
+        assert_eq!((p.units[0].1.codec, p.units[0].1.key), (VideoCodec::Jpeg, true));
+        assert_eq!(&p.units[0].1.data[..2], &[0xFF, 0xD8]);
         screen.input(InputEvent::Key { code: "KeyA".into(), down: true }, None);
         screen.set_surface(SurfaceKind::Uac);
         let v = screen.view();

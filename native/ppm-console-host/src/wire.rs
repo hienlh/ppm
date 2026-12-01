@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const KIND_REPORT: u8 = 1;
+/// One encoded picture, as [crate::video_feed::VideoUnit::to_wire] lays it out.
 pub const KIND_FRAME: u8 = 2;
 pub const KIND_COMMAND: u8 = 10;
-/// A 4K BGRA frame is ~33 MB raw but we only ever carry JPEG; 16 MB is a generous ceiling.
+/// A 4K BGRA frame is ~33 MB raw but only encoded pictures cross; 16 MB is a generous ceiling.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Worker to service.
@@ -39,6 +40,8 @@ pub enum WorkerReport {
         #[serde(default)]
         image: String,
     },
+    /// What is encoding the pictures now (`stats.encoder`).
+    Encoder { name: String },
 }
 
 /// Service to worker.
@@ -52,6 +55,10 @@ pub enum WorkerCommand {
     /// A relay input: inject only if what the worker sees right before injecting still matches the
     /// approval it was decided under (`input_approval::allowed`).
     BoundInput { ev: InputEvent, approval: Approval },
+    /// The next picture must decode on its own.
+    Keyframe,
+    /// Bitrate ratio (times the base bitrate of the capture size) and frame rate, from `quality`.
+    Quality { ratio: f64, fps: u32 },
 }
 
 impl<'de> Deserialize<'de> for SurfaceKind {

@@ -1,9 +1,10 @@
 //! What the service knows about the worker right now, shared between the thread that reads the
-//! worker's pipe and the thread serving the viewer. Only the latest frame is kept: a slow viewer
-//! skips frames instead of queueing them.
+//! worker's pipe and the thread serving the viewer. Encoded pictures wait in a short ordered queue
+//! (an H.264 delta frame needs every frame before it); the session decides what to skip.
 
 use crate::protocol::{CaptureMethod, ServerMsg};
 use crate::surface::SurfaceKind;
+use crate::video_feed::{Pending, VideoFeed, VideoUnit};
 use crate::wire::{self, WorkerCommand, KIND_COMMAND};
 use std::fs::File;
 use std::sync::{Arc, Condvar, Mutex};
@@ -16,8 +17,9 @@ pub struct Snapshot {
     pub surface_version: u64,
     pub capture: Option<ServerMsg>,
     pub capture_version: u64,
-    pub frame: Option<Arc<Vec<u8>>>,
-    pub frame_seq: u64,
+    /// Number of the newest picture in the queue.
+    pub video_seq: u64,
+    pub encoder: String,
     /// Which appearance of the surface (see `input_approval`).
     pub surface_instance: u64,
     /// Bound inputs the worker refused so far, and the elevated process the last one aimed at.
@@ -28,9 +30,12 @@ pub struct Snapshot {
 
 struct Inner {
     snap: Snapshot,
+    feed: VideoFeed,
     down: Option<File>,
     streaming: bool,
     method: CaptureMethod,
+    /// The session's encoder settings, handed again to a worker that replaces the last one.
+    quality: Option<(f64, u32)>,
     /// Which worker the hub listens to. Reports from a replaced worker carry an older number and
     /// are ignored, so its last surface or frame can never stand in for the new worker's.
     generation: u64,
@@ -49,14 +54,14 @@ impl Hub {
             surface_version: 0,
             capture: None,
             capture_version: 0,
-            frame: None,
-            frame_seq: 0,
+            video_seq: 0,
+            encoder: "none".into(),
             surface_instance: 0,
             refused: 0,
             refused_target: 0,
             refused_image: String::new(),
         };
-        let inner = Inner { snap, down: None, streaming: false, method, generation: 0 };
+        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
     }
 
@@ -72,14 +77,14 @@ impl Hub {
         self.lock().snap.clone()
     }
 
-    /// Wait up to `timeout` for anything to change after `seen` (surface, capture or frame versions).
+    /// Wait up to `timeout` for anything to change after `seen` (surface, capture or picture numbers).
     pub fn wait_change(&self, seen: (u64, u64, u64), timeout: Duration) -> Snapshot {
         let guard = self.lock();
         let (guard, _) = self
             .inner
             .1
             .wait_timeout_while(guard, timeout, |i| {
-                (i.snap.surface_version, i.snap.capture_version, i.snap.frame_seq) == seen
+                (i.snap.surface_version, i.snap.capture_version, i.snap.video_seq) == seen
             })
             .unwrap_or_else(|e| e.into_inner());
         guard.snap.clone()
@@ -90,6 +95,9 @@ impl Hub {
     pub fn attach_worker(&self, mut down: File) -> u64 {
         let mut inner = self.lock();
         let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Capture(inner.method));
+        if let Some((ratio, fps)) = inner.quality {
+            let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Quality { ratio, fps });
+        }
         let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Stream(inner.streaming));
         inner.down = Some(down);
         inner.generation += 1;
@@ -104,7 +112,7 @@ impl Hub {
         inner.snap.surface = SurfaceKind::Unknown;
         inner.snap.desktop = None;
         inner.snap.surface_version += 1;
-        inner.snap.frame = None;
+        inner.feed.clear();
         drop(inner);
         self.changed();
     }
@@ -116,6 +124,9 @@ impl Hub {
         }
         if let WorkerCommand::Stream(on) = cmd {
             inner.streaming = *on;
+        }
+        if let WorkerCommand::Quality { ratio, fps } = cmd {
+            inner.quality = Some((*ratio, *fps));
         }
         if let Some(down) = inner.down.as_mut() {
             if wire::write_json(down, KIND_COMMAND, cmd).is_err() {
@@ -138,7 +149,7 @@ impl Hub {
         inner.snap.surface_instance = instance;
         inner.snap.surface_version += 1;
         if !kind.is_served() {
-            inner.snap.frame = None;
+            inner.feed.clear();
         }
         drop(inner);
         self.changed();
@@ -166,14 +177,24 @@ impl Hub {
         }
     }
 
-    pub fn set_frame(&self, generation: u64, jpeg: Vec<u8>) {
+    pub fn push_video(&self, generation: u64, unit: VideoUnit) {
         let mut inner = self.lock();
         if inner.generation != generation || !inner.snap.surface.is_served() {
             return;
         }
-        inner.snap.frame = Some(Arc::new(jpeg));
-        inner.snap.frame_seq += 1;
+        inner.snap.video_seq = inner.feed.push(unit);
         drop(inner);
         self.changed();
+    }
+
+    pub fn video_since(&self, seen: u64) -> Pending {
+        self.lock().feed.since(seen)
+    }
+
+    pub fn set_encoder(&self, generation: u64, name: String) {
+        let mut inner = self.lock();
+        if inner.generation == generation {
+            inner.snap.encoder = name;
+        }
     }
 }

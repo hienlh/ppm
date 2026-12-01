@@ -40,6 +40,8 @@ struct Options {
     tls: Option<(PathBuf, PathBuf)>,
     desktop: bool,
     surface: SurfaceKind,
+    /// False: JPEG only, for a viewer that does not decode H.264 yet.
+    h264: bool,
 }
 
 fn surface_named(s: &str) -> Option<SurfaceKind> {
@@ -56,7 +58,7 @@ fn surface_named(s: &str) -> Option<SurfaceKind> {
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
-    let mut o = Options { port: 9444, state: PathBuf::new(), ui: None, pipe: DEV_PIPE.into(), tls: None, desktop: false, surface: SurfaceKind::None };
+    let mut o = Options { port: 9444, state: PathBuf::new(), ui: None, pipe: DEV_PIPE.into(), tls: None, desktop: false, surface: SurfaceKind::None, h264: true };
     let (mut cert, mut key) = (None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -70,6 +72,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--key" => key = Some(PathBuf::from(val()?)),
             "--screen" => o.desktop = match val()?.as_str() { "desktop" => true, "synthetic" => false, other => return Err(format!("--screen {other}")) },
             "--surface" => o.surface = surface_named(&val()?).ok_or("unknown --surface")?,
+            "--codec" => o.h264 = match val()?.as_str() { "h264" => true, "jpeg" => false, other => return Err(format!("--codec {other}")) },
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -96,9 +99,7 @@ fn emit(line: &str) {
 fn desktop_frames() -> FrameSource {
     Box::new(|_, _| {
         let f = capture_gdi().ok()?;
-        let mut out = Vec::new();
-        jpeg_encoder::Encoder::new(&mut out, 60).encode(&f.bgra, f.width as u16, f.height as u16, jpeg_encoder::ColorType::Bgra).ok()?;
-        Some((out, f.width, f.height))
+        Some((f.bgra, f.width, f.height))
     })
 }
 
@@ -180,7 +181,7 @@ pub fn run(args: &[String]) -> i32 {
     let opts = match parse(args) {
         Ok(o) => Arc::new(o),
         Err(e) => {
-            eprintln!("dev: {e}\nusage: dev --state <dir> [--port 9444] [--ui <dir>] [--pipe <name>] [--cert <pem> --key <pem>] [--screen synthetic|desktop] [--surface desktop|login|lock|uac|elevated|secure]");
+            eprintln!("dev: {e}\nusage: dev --state <dir> [--port 9444] [--ui <dir>] [--pipe <name>] [--cert <pem> --key <pem>] [--screen synthetic|desktop] [--surface desktop|login|lock|uac|elevated|secure] [--codec h264|jpeg]");
             return 2;
         }
     };
@@ -212,7 +213,8 @@ pub fn run(args: &[String]) -> i32 {
     let identity = ServiceIdentity { static_key, direct_rp_id: "localhost".into(), direct_origin: origin.clone(), machine_name: "DEV".into(), core_version: env!("CARGO_PKG_VERSION").into(), relay_enabled: true, allow_localhost_relay: true };
     let gate = Arc::new(Gatekeeper::new(identity, credentials, lockouts, Some(files), Box::new(|b: &mut [u8]| getrandom::getrandom(b).expect("system randomness"))));
     let source = if opts.desktop { desktop_frames() } else { Box::new(test_pattern) as FrameSource };
-    let screen = Arc::new(DevScreen::new(opts.surface, source, Box::new(|l: &str| emit(l))));
+    let open_h264 = opts.h264.then(super::h264_mft::opener);
+    let screen = Arc::new(DevScreen::new(opts.surface, source, Box::new(|l: &str| emit(l)), open_h264));
     let listener = match TcpListener::bind(("127.0.0.1", opts.port)) {
         Ok(l) => l,
         Err(e) => {

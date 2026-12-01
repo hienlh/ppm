@@ -1,11 +1,12 @@
-//! The worker's hub as the session loop's [`Screen`]: the latest surface and picture, and the way
-//! back to the console for input and Ctrl+Alt+Del.
+//! The worker's hub as the session loop's [`Screen`]: the latest surface, the queue of encoded
+//! pictures, and the way back to the console for input, Ctrl+Alt+Del and encoder settings.
 
 use super::hub::Hub;
 use super::sas;
 use crate::input_approval::Approval;
 use crate::protocol::{InputEvent, ServerMsg};
 use crate::session_loop::{Screen, ScreenView};
+use crate::video_feed::Pending;
 use crate::wire::WorkerCommand;
 
 impl Screen for Hub {
@@ -19,8 +20,8 @@ impl Screen for Hub {
             surface: snap.surface,
             desktop: snap.desktop,
             surface_version: snap.surface_version,
-            frame: snap.frame,
-            frame_seq: snap.frame_seq,
+            video_seq: snap.video_seq,
+            encoder: snap.encoder,
             width,
             height,
             instance: snap.surface_instance,
@@ -28,6 +29,24 @@ impl Screen for Hub {
             refused_target: snap.refused_target,
             refused_image: snap.refused_image,
         }
+    }
+
+    fn video_since(&self, seen: u64) -> Pending {
+        Hub::video_since(self, seen)
+    }
+
+    fn keyframe(&self) {
+        self.send(&WorkerCommand::Keyframe);
+    }
+
+    fn quality(&self, ratio: f64, fps: u32) {
+        self.send(&WorkerCommand::Quality { ratio, fps });
+    }
+
+    /// The worker sends H.264 and falls back to JPEG if the machine's encoder fails; the video
+    /// header says which, picture by picture.
+    fn codecs(&self) -> Vec<&'static str> {
+        vec!["h264", "jpeg"]
     }
 
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {

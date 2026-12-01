@@ -11,6 +11,8 @@ use super::pipes::{open_client, Direction};
 use super::session::{session_locked, user_signed_in};
 use crate::protocol::{Button, CaptureMethod, InputEvent};
 use crate::input_approval::{allowed, Approval, Seen};
+use crate::picture_encoder::PictureEncoder;
+use crate::quality::{ratio_and_fps, Choice, DEFAULT_TIER};
 use crate::surface::{classify, Observation, SurfaceKind, LOCK_CURTAIN_IMAGE};
 use crate::wire::{self, WorkerCommand, WorkerReport, KIND_COMMAND, KIND_FRAME, KIND_REPORT};
 use std::fs::File;
@@ -25,7 +27,6 @@ extern "system" {
 }
 
 const OBSERVE_EVERY: Duration = Duration::from_millis(250);
-const JPEG_QUALITY: u8 = 70;
 
 struct State {
     up: File,
@@ -43,6 +44,8 @@ struct State {
     last_frame: Vec<u8>,
     last_rect: (i32, i32, u32, u32),
     last_capture_report: Option<WorkerReport>,
+    encoder: PictureEncoder,
+    reported_encoder: String,
     next_frame: Instant,
     dropped_input: u64,
     /// What this worker has pressed and not yet released, so it can let go of exactly that.
@@ -98,6 +101,11 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         last_frame: Vec::new(),
         last_rect: (0, 0, 0, 0),
         last_capture_report: None,
+        encoder: {
+            let (ratio, fps) = ratio_and_fps(Choice::Tier(DEFAULT_TIER));
+            PictureEncoder::new(Some(super::h264_mft::opener()), ratio, fps)
+        },
+        reported_encoder: String::new(),
         next_frame: Instant::now(),
         dropped_input: 0,
         pressed_keys: Vec::new(),
@@ -122,7 +130,8 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         }
         if st.streaming && st.surface.is_served() && Instant::now() >= st.next_frame {
             st.capture_and_send();
-            st.next_frame = Instant::now() + Duration::from_millis(1000 / st.surface.max_fps() as u64);
+            let fps = st.surface.max_fps().min(st.encoder.fps()).max(1);
+            st.next_frame = Instant::now() + Duration::from_millis(1000 / fps as u64);
         }
     }
 }
@@ -144,6 +153,8 @@ impl State {
             WorkerCommand::Stream(on) => {
                 self.streaming = on;
                 self.last_frame.clear();
+                // A viewer that just started watching needs a picture it can decode on its own.
+                self.encoder.request_keyframe();
                 self.release_pressed();
                 if self.dropped_input > 0 {
                     let n = self.dropped_input;
@@ -155,7 +166,10 @@ impl State {
                 self.method = method;
                 self.dup = None;
                 self.last_frame.clear();
+                self.encoder.request_keyframe();
             }
+            WorkerCommand::Keyframe => self.encoder.request_keyframe(),
+            WorkerCommand::Quality { ratio, fps } => self.encoder.set_quality(ratio, fps),
             WorkerCommand::Input(ev) => self.inject(ev),
             WorkerCommand::BoundInput { ev, approval } => self.inject_bound(ev, approval),
         }
@@ -302,6 +316,7 @@ impl State {
     fn on_desktop_switch(&mut self) {
         self.dup = None;
         self.last_frame.clear();
+        self.encoder.request_keyframe();
         self.release_pressed();
     }
 
@@ -371,6 +386,7 @@ impl State {
             if kind != self.surface {
                 self.release_pressed();
                 self.last_frame.clear();
+                self.encoder.request_keyframe();
             }
             self.reported_once = true;
             self.surface = kind;
@@ -408,21 +424,24 @@ impl State {
             self.last_capture_report = Some(report);
         }
         let Ok(Some(frame)) = frame else { return };
-        if frame.bgra == self.last_frame {
+        // An unchanged screen sends nothing (the viewer keeps its last picture), unless a key frame
+        // is owed: a viewer that just joined or reset its decoder needs one even on a still screen.
+        if frame.bgra == self.last_frame && !self.encoder.key_pending() {
             return;
         }
-        let mut jpeg = Vec::new();
-        let encoded = jpeg_encoder::Encoder::new(&mut jpeg, JPEG_QUALITY).encode(
-            &frame.bgra,
-            frame.width as u16,
-            frame.height as u16,
-            jpeg_encoder::ColorType::Bgra,
-        );
-        if encoded.is_err() {
-            return;
+        let (units, note) = self.encoder.encode(&frame.bgra, frame.width, frame.height);
+        if let Some(note) = note {
+            self.log(&note);
+        }
+        let name = self.encoder.name();
+        if name != self.reported_encoder {
+            self.reported_encoder = name.clone();
+            self.send_report(&WorkerReport::Encoder { name });
         }
         self.last_rect = (frame.left, frame.top, frame.width, frame.height);
         self.last_frame = frame.bgra;
-        let _ = wire::write_message(&mut self.up, KIND_FRAME, &jpeg);
+        for unit in units {
+            let _ = wire::write_message(&mut self.up, KIND_FRAME, &unit.to_wire());
+        }
     }
 }

@@ -8,17 +8,15 @@
 
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
+use crate::picture_encoder::{H264Backend, OpenH264};
 use windows::core::{Interface, GUID, PWSTR};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
 
-pub struct EncodedFrame {
-    /// One Annex-B access unit.
-    pub data: Vec<u8>,
-    pub key: bool,
-}
+pub use crate::picture_encoder::EncodedFrame;
+
 
 pub struct H264Encoder {
     activate: IMFActivate,
@@ -123,6 +121,9 @@ impl H264Encoder {
                     Err(e) => errors.push(format!("{name}: {e}")),
                 }
             }
+        }
+        unsafe {
+            let _ = MFShutdown();
         }
         Err(if errors.is_empty() { "no H.264 encoder MFT on this machine".into() } else { errors.join("; ") })
     }
@@ -243,6 +244,7 @@ impl H264Encoder {
 
     /// Encode one NV12 picture. Returns what the encoder produced for it (normally one access unit).
     pub fn encode(&mut self, nv12: &[u8], force_key: bool) -> Result<Vec<EncodedFrame>, String> {
+        join_mta();
         if force_key {
             if let Some(c) = &self.codec {
                 set_codec_value(c, &CODECAPI_AVEncVideoForceKeyFrame, CodecValue::U32(1));
@@ -280,11 +282,47 @@ impl H264Encoder {
     }
 }
 
+/// The encoder's objects live in the multithreaded apartment, so any thread of that apartment may
+/// call them; a thread that has not joined it yet joins once here.
+fn join_mta() {
+    thread_local!(static JOINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    JOINED.with(|j| {
+        if !j.get() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            j.set(true);
+        }
+    });
+}
+
+// SAFETY: created in the multithreaded apartment (`open` joins it) and only ever used by one thread
+// at a time (`&mut self`); every thread that calls it joins the same apartment first.
+unsafe impl Send for H264Encoder {}
+
+impl H264Backend for H264Encoder {
+    fn encode(&mut self, nv12: &[u8], force_key: bool) -> Result<Vec<EncodedFrame>, String> {
+        H264Encoder::encode(self, nv12, force_key)
+    }
+    fn set_bitrate(&mut self, kbps: u32) {
+        H264Encoder::set_bitrate(self, kbps)
+    }
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+}
+
+/// The machine's preferred encoder (hardware first), for [`crate::picture_encoder::PictureEncoder`].
+pub fn opener() -> OpenH264 {
+    Box::new(|w, h, fps, kbps| H264Encoder::open(w, h, fps, kbps, false).map(|e| Box::new(e) as Box<dyn H264Backend>))
+}
+
 impl Drop for H264Encoder {
     fn drop(&mut self) {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.activate.ShutdownObject();
+            let _ = MFShutdown();
         }
     }
 }

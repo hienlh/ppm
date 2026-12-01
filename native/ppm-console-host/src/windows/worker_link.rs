@@ -8,6 +8,7 @@ use super::pipes::{create_server, open_client, wait_for_client, Direction, SDDL_
 use super::session::{console_session, spawn_worker, Worker};
 use crate::lifecycle::{StopReason, StopSignal};
 use crate::protocol::ServerMsg;
+use crate::video_feed::VideoUnit;
 use crate::wire::{self, WorkerReport, KIND_FRAME, KIND_REPORT};
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
@@ -73,7 +74,10 @@ fn start(session: u32, exe: &PathBuf) -> Result<(Worker, File, File), String> {
 fn read_reports(mut up: File, hub: Hub, generation: u64) {
     while let Ok((kind, payload)) = wire::read_message(&mut up) {
         match kind {
-            KIND_FRAME => hub.set_frame(generation, payload),
+            KIND_FRAME => match VideoUnit::from_wire(payload) {
+                Ok(unit) => hub.push_video(generation, unit),
+                Err(e) => log::line(&format!("worker sent an unreadable picture: {e}")),
+            },
             KIND_REPORT => match serde_json::from_slice::<WorkerReport>(&payload) {
                 Ok(WorkerReport::Surface { kind, desktop, detail, instance }) => {
                     log::line(&format!(
@@ -90,6 +94,10 @@ fn read_reports(mut up: File, hub: Hub, generation: u64) {
                 }
                 Ok(WorkerReport::Log { line }) => log::line(&format!("worker: {line}")),
                 Ok(WorkerReport::Refused { target, image }) => hub.note_refused(generation, target, image),
+                Ok(WorkerReport::Encoder { name }) => {
+                    log::line(&format!("encoder: {name}"));
+                    hub.set_encoder(generation, name);
+                }
                 Err(e) => log::line(&format!("worker sent an unreadable report: {e}")),
             },
             _ => {}

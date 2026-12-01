@@ -75,13 +75,27 @@ pub fn tier_ratio(tier: &str) -> Option<f64> {
     table().tiers.get(tier).map(|t| t.ratio)
 }
 
-pub fn target(choice: Choice, width: u32, height: u32) -> Target {
+/// The tier the service starts every session on.
+pub const DEFAULT_TIER: &str = "balanced";
+
+/// The bitrate ratio and frame rate of a choice: what the session hands the worker, which knows
+/// the capture size the ratio applies to.
+pub fn ratio_and_fps(choice: Choice) -> (f64, u32) {
     let c = &table().custom;
-    let (ratio, fps) = match choice {
+    match choice {
         Choice::Tier(t) => (tier_ratio(t).unwrap_or(0.67), table().default_fps),
         Choice::Custom { percent, fps } => (custom_ratio(percent.clamp(c.min_percent, c.max_more_percent)), fps.clamp(c.min_fps, c.max_fps)),
-    };
-    Target { kbps: ((base_bitrate_kbps(width, height) as f64 * ratio).round() as u32).max(1), fps }
+    }
+}
+
+/// `ratio` times the base bitrate of the size; never below 1 kbps.
+pub fn kbps_for(ratio: f64, width: u32, height: u32) -> u32 {
+    ((base_bitrate_kbps(width, height) as f64 * ratio).round() as u32).max(1)
+}
+
+pub fn target(choice: Choice, width: u32, height: u32) -> Target {
+    let (ratio, fps) = ratio_and_fps(choice);
+    Target { kbps: kbps_for(ratio, width, height), fps }
 }
 
 #[cfg(test)]

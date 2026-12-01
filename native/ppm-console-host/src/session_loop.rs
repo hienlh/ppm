@@ -8,19 +8,29 @@ use crate::handshake::Path;
 use crate::handshake_checks::{b64, unb64};
 use crate::input_approval::Approval;
 use crate::limits::InputLimiter;
-use crate::media_header::{VideoCodec, VideoHeader, VIDEO_FLAG_KEY, VIDEO_FLAG_RESET};
+use crate::media_header::{VideoHeader, VIDEO_FLAG_KEY, VIDEO_FLAG_RESET};
 use crate::protocol;
+use crate::quality::{ratio_and_fps, Choice, DEFAULT_TIER};
 use crate::sealed_frame::{KIND_CONTROL, KIND_VIDEO, MAX_VIEWER_FRAME};
 use crate::service_messages::*;
 use crate::session_policy::Decision;
 use crate::surface::SurfaceKind;
-use crate::viewer_messages::{parse_viewer, Button, InputEvent, ViewerMsg};
-use std::sync::Arc;
+use crate::video_feed::Pending;
+use crate::video_pacer::VideoPacer;
+use crate::viewer_messages::{parse_viewer, Button, InputEvent, QualityTier, ViewerMsg};
 use std::time::Duration;
 
 /// What the console looks like right now, and how to act on it.
 pub trait Screen {
     fn view(&self) -> ScreenView;
+    /// Encoded pictures after number `seen`, in order.
+    fn video_since(&self, seen: u64) -> Pending;
+    /// The next picture must decode on its own.
+    fn keyframe(&self);
+    /// Bitrate ratio and frame rate for the encoder (`quality`).
+    fn quality(&self, ratio: f64, fps: u32);
+    /// The codecs this screen may send (`caps.codecs`).
+    fn codecs(&self) -> Vec<&'static str>;
     /// `approval`: a relay input, injected only if the console still matches it at that moment.
     fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>);
     fn sas(&self) -> Result<(), String>;
@@ -32,9 +42,10 @@ pub struct ScreenView {
     pub surface: SurfaceKind,
     pub desktop: Option<String>,
     pub surface_version: u64,
-    /// The latest JPEG of the whole console.
-    pub frame: Option<Arc<Vec<u8>>>,
-    pub frame_seq: u64,
+    /// Number of the newest encoded picture.
+    pub video_seq: u64,
+    /// What encodes the pictures (`stats.encoder`).
+    pub encoder: String,
     pub width: u32,
     pub height: u32,
     /// Which appearance of the surface (see `input_approval`).
@@ -100,9 +111,28 @@ pub fn run(link: &mut dyn FrameLink, mut g: Grant, gate: &Gatekeeper, screen: &d
     reason
 }
 
+fn tier_name(t: QualityTier) -> &'static str {
+    match t {
+        QualityTier::Best => "best",
+        QualityTier::Balanced => "balanced",
+        QualityTier::Low => "low",
+    }
+}
+
+/// Applies a quality choice and returns the state to report.
+fn apply_quality(screen: &dyn Screen, choice: Choice) -> QualityState {
+    let (ratio, fps) = ratio_and_fps(choice);
+    screen.quality(ratio, fps);
+    match choice {
+        Choice::Tier(t) => QualityState { tier: Some(t), percent: None, fps },
+        Choice::Custom { percent, .. } => QualityState { tier: None, percent: Some(percent), fps },
+    }
+}
+
 fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> ByeReason {
     let view = screen.view();
     let path = g.path;
+    let quality = apply_quality(screen, Choice::Tier(DEFAULT_TIER));
     let session = ServiceMsg::Session {
         session_id: g.session_id.clone(),
         path,
@@ -110,8 +140,8 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         control: gate.control(g),
         displays: displays(&view),
         display: 0,
-        caps: Caps { codecs: vec!["jpeg"], audio: false, clipboard: false, privacy: false, sas: true, enroll_code: path == Path::Direct, confirm: path == Path::Relay },
-        quality: QualityState { tier: None, percent: None, fps: view.surface.max_fps() },
+        caps: Caps { codecs: screen.codecs(), audio: false, clipboard: false, privacy: false, sas: true, enroll_code: path == Path::Direct, confirm: path == Path::Relay },
+        quality,
         expires_at: gate.expires_at_ms(g),
         core_version: gate.core_version(),
         ui_version: None,
@@ -123,7 +153,10 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     }
     screen.streaming(true);
     let mut limiter = InputLimiter::new();
-    let (mut seen_surface, mut seen_frame, mut video_seq) = (u64::MAX, 0u64, 0u32);
+    let mut seen_surface = u64::MAX;
+    let mut pacer = VideoPacer::new(view.video_seq, clock());
+    // The desktop the pictures come from; a change resets the viewer's decoder on a key frame.
+    let mut scene: Option<(SurfaceKind, Option<String>)> = None;
     // The same reason on the same surface is not repeated within BLOCKED_EVERY_MS; a new surface always is.
     let mut last_blocked: Option<(BlockedReason, SurfaceKind, u64)> = None;
     let mut last_kind = (view.surface, view.instance);
@@ -155,24 +188,40 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             last_kind = (v.surface, v.instance);
             gate.note_surface(out.g, v.surface, v.instance);
         }
-        let mut reset = false;
         if v.surface_version != seen_surface {
             seen_surface = v.surface_version;
-            reset = true;
             if !out.msg(&ServiceMsg::Surface { kind: v.surface.to_wire(), desktop: v.desktop.clone() }) {
                 return ByeReason::Closed;
             }
+            let now_scene = (v.surface, v.desktop.clone());
+            if scene.as_ref() != Some(&now_scene) {
+                // Starting to stream already asked for a key frame; only a later change asks again.
+                if scene.is_some() {
+                    screen.keyframe();
+                }
+                scene = Some(now_scene);
+                pacer.surface_changed();
+            }
         }
-        if v.frame_seq != seen_frame && v.surface.is_served() {
-            if let Some(jpeg) = &v.frame {
-                seen_frame = v.frame_seq;
-                let flags = VIDEO_FLAG_KEY | if reset { VIDEO_FLAG_RESET } else { 0 };
-                let h = VideoHeader { codec: VideoCodec::Jpeg, flags, display: 0, seq: video_seq, ts_us: now * 1000, width: v.width.min(u16::MAX as u32) as u16, height: v.height.min(u16::MAX as u32) as u16 };
-                video_seq = video_seq.wrapping_add(1);
-                let f = out.g.sealer.seal(KIND_VIDEO, &[&h.encode()[..], jpeg].concat()).expect("video is sealed");
+        if v.surface.is_served() {
+            let plan = pacer.plan(screen.video_since(pacer.seen()), now);
+            if plan.ask_keyframe {
+                screen.keyframe();
+            }
+            for s in plan.send {
+                let flags = if s.unit.key { VIDEO_FLAG_KEY } else { 0 } | if s.reset { VIDEO_FLAG_RESET } else { 0 };
+                let h = VideoHeader { codec: s.unit.codec, flags, display: 0, seq: s.seq, ts_us: now * 1000, width: s.unit.width.min(u16::MAX as u32) as u16, height: s.unit.height.min(u16::MAX as u32) as u16 };
+                let f = out.g.sealer.seal(KIND_VIDEO, &[&h.encode()[..], &s.unit.data[..]].concat()).expect("video is sealed");
                 if out.link.send(&f).is_err() {
                     return ByeReason::Closed;
                 }
+                pacer.sent(s.seq, &s.unit, now);
+            }
+        }
+        if let Some(st) = pacer.stats(now) {
+            let m = ServiceMsg::Stats { fps: st.fps, kbps: st.kbps, encoder: v.encoder.clone(), width: st.width, height: st.height, queue_ms: st.queue_ms, dropped: st.dropped };
+            if !out.msg(&m) {
+                return ByeReason::Closed;
             }
         }
         let frame = match out.link.recv(POLL) {
@@ -252,7 +301,17 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             }
             ViewerMsg::EnrollCodeRequest {} => blocked(&mut out, BlockedReason::NeedsDirect),
             // Not built yet in this core: answered honestly rather than pretended.
-            ViewerMsg::Quality { .. } | ViewerMsg::Display { .. } | ViewerMsg::Audio { .. } | ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} | ViewerMsg::Privacy { .. } => {
+            ViewerMsg::Quality { tier, percent, fps } => {
+                // `viewer_messages` already checked that exactly one of tier/percent is set.
+                let choice = match (tier, percent) {
+                    (Some(t), _) => Choice::Tier(tier_name(*t)),
+                    (None, Some(p)) => Choice::Custom { percent: *p, fps: fps.unwrap_or(30) },
+                    (None, None) => Choice::Tier(DEFAULT_TIER),
+                };
+                let state = apply_quality(screen, choice);
+                out.msg(&ServiceMsg::Quality(state));
+            }
+            ViewerMsg::Display { .. } | ViewerMsg::Audio { .. } | ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} | ViewerMsg::Privacy { .. } => {
                 blocked(&mut out, BlockedReason::Unsupported)
             }
             ViewerMsg::ConfirmBegin {} => {
@@ -283,7 +342,11 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                     }
                 }
             }
-            ViewerMsg::Ack { .. } | ViewerMsg::Keyframe {} => {}
+            ViewerMsg::Ack { seq } => pacer.ack(*seq),
+            ViewerMsg::Keyframe {} => {
+                pacer.keyframe_requested();
+                screen.keyframe();
+            }
             ViewerMsg::Hello { .. } | ViewerMsg::Auth { .. } | ViewerMsg::EnrollBegin { .. } | ViewerMsg::EnrollFinish { .. } | ViewerMsg::Resume { .. } => {
                 log("closing the viewer: handshake message inside a session");
                 out.msg(&ServiceMsg::Bye { reason: ByeReason::Protocol });

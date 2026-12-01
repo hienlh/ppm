@@ -189,7 +189,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `clipboard{text}` | Paste into the host, ≤ 1 MB, normal desktop only |
 | `clipboard-pull` | Ask for the host clipboard (answered by `clipboard{text}`) |
 | `privacy{on}` | Black screen at the machine |
-| `ack{seq}` | Last video `seq` drawn; drives congestion control |
+| `ack{seq}` | Last video `seq` drawn; drives congestion control (see How the service sends video). A viewer that never acks is never treated as congested |
 | `keyframe` | Ask for a keyframe (decoder reset) |
 | `ping{n}` | Answered by `pong{n}` |
 | `enroll-code-request` | Direct sessions only: get a relay enrollment code |
@@ -223,6 +223,20 @@ or display changed, reset the decoder) · `display u16` (index into `displays`) 
 (service monotonic µs) · `width u16` · `height u16` · `reserved u32 = 0`. H.264 payload is **one complete
 Annex-B access unit** (all slices of the picture); a key frame carries SPS/PPS. Configure WebCodecs with
 `optimizeForLatency`.
+
+#### How the service sends video
+
+- `caps.codecs` lists what may arrive (`["h264","jpeg"]` on the service). H.264 is the normal case;
+  if the machine's encoder fails the service switches to JPEG for good and the header's `codec` says
+  so, picture by picture. `stats.encoder` names what is encoding (the GPU's MFT, Microsoft's software
+  MFT, or `jpeg`).
+- The stream starts on a key frame, and the picture carrying `reset` is always a key frame. An
+  unchanged screen sends nothing; the viewer keeps its last picture. `keyframe` gets one at once.
+- A session starts on the `balanced` tier (shown in `session.quality`). `quality` changes the
+  bitrate and frame rate while running; the resolution is always the display's own.
+- Congestion: once the viewer's oldest undrawn picture has been more than 1 s old for 1 s, the
+  service sends nothing until the viewer catches up (oldest undrawn under 300 ms), then restarts on a
+  fresh key frame. Shorter delays drop nothing. Skipped pictures are counted in `stats.dropped`.
 
 Audio header, 16 bytes: `codec u8` (1 = Opus, 48 kHz) · `channels u8` · `reserved u16 = 0` · `seq u32` ·
 `tsUs u64`, then one Opus packet (20 ms), no container. Decode with WebCodecs `AudioDecoder`.
@@ -280,6 +294,7 @@ target\release\ppm-console-host-spike.exe dev --state <empty temp folder> [optio
 | `--cert <pem> --key <pem>` | none | TLS instead of plain HTTP |
 | `--screen synthetic\|desktop` | synthetic | 640x360 test pattern (a coloured band per surface, a moving block), or your own desktop by GDI |
 | `--surface <kind>` | desktop | Starting surface: desktop, login, lock, uac, elevated, secure |
+| `--codec h264\|jpeg` | h264 | Pictures as real H.264 from this PC's encoder (JPEG if it fails), or JPEG only for a viewer that does not decode H.264 yet |
 
 - **Origin and passkeys.** Without TLS the page is `http://localhost:<port>`. `localhost` is a secure
   context, so WebAuthn (with Chromium's virtual authenticator) and WebCrypto work, with **rpId

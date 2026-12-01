@@ -13,10 +13,12 @@ use ppm_console_host::handshake_server::ServiceIdentity;
 use ppm_console_host::input_approval::Approval;
 use ppm_console_host::path_lockout::Lockouts;
 use ppm_console_host::protocol;
-use ppm_console_host::sealed_frame::{parse_plain_frame, KIND_CONTROL};
+use ppm_console_host::sealed_frame::{parse_plain_frame, KIND_CONTROL, KIND_VIDEO};
 use ppm_console_host::service_messages::ByeReason;
 use ppm_console_host::session_loop::{self, Screen, ScreenView};
 use ppm_console_host::surface::SurfaceKind;
+use ppm_console_host::media_header::VideoCodec;
+use ppm_console_host::video_feed::{Pending, VideoFeed, VideoUnit};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,12 +38,15 @@ struct FakeScreen {
     instance: Mutex<u64>,
     refused_target: Mutex<u64>,
     refused: Mutex<u64>,
+    feed: Mutex<VideoFeed>,
+    keyframes: Mutex<u32>,
+    quality: Mutex<Vec<(f64, u32)>>,
 }
 
 impl Screen for FakeScreen {
     fn view(&self) -> ScreenView {
         let surface = *self.surface.lock().unwrap();
-        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, frame: Some(Arc::new(vec![0xFF, 0xD8])), frame_seq: 1, width: 1920, height: 1080, instance: *self.instance.lock().unwrap(), refused: *self.refused.lock().unwrap(), refused_target: *self.refused_target.lock().unwrap(), refused_image: "taskmgr.exe".into() }
+        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, video_seq: self.feed.lock().unwrap().last(), encoder: "fake".into(), width: 1920, height: 1080, instance: *self.instance.lock().unwrap(), refused: *self.refused.lock().unwrap(), refused_target: *self.refused_target.lock().unwrap(), refused_image: "taskmgr.exe".into() }
     }
     fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>) {
         if !matches!(ev, protocol::InputEvent::ReleaseAll) {
@@ -52,10 +57,33 @@ impl Screen for FakeScreen {
     fn sas(&self) -> Result<(), String> {
         Ok(())
     }
-    fn streaming(&self, _on: bool) {}
+    /// Like a real encoder, starting to stream begins with a key frame.
+    fn streaming(&self, on: bool) {
+        if on {
+            self.push(true);
+        }
+    }
+    fn video_since(&self, seen: u64) -> Pending {
+        self.feed.lock().unwrap().since(seen)
+    }
+    /// The fake encoder answers a key frame request with one at once.
+    fn keyframe(&self) {
+        *self.keyframes.lock().unwrap() += 1;
+        self.push(true);
+    }
+    fn quality(&self, ratio: f64, fps: u32) {
+        self.quality.lock().unwrap().push((ratio, fps));
+    }
+    fn codecs(&self) -> Vec<&'static str> {
+        vec!["h264", "jpeg"]
+    }
 }
 
 impl FakeScreen {
+    fn push(&self, key: bool) {
+        self.feed.lock().unwrap().push(VideoUnit { codec: VideoCodec::H264, key, width: 1920, height: 1080, data: vec![0, 0, 0, 1, if key { 0x65 } else { 0x41 }] });
+    }
+
     fn presses(&self) -> usize {
         self.inputs.lock().unwrap().iter().filter(|e| !matches!(e, protocol::InputEvent::ReleaseAll)).count()
     }
@@ -72,7 +100,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
 
     fn now(&self) -> u64 {
@@ -345,4 +373,51 @@ fn a_direct_session_can_hand_out_a_relay_code_that_works_once() {
     let begin = json!({"t":"enroll-begin","codeProof":b64(&code_client_proof(&code_key(&code, &th), &th)),"rpId":RELAY_RP,"origin":RELAY_ORIGIN});
     r.send(&rv.seal(&begin)).unwrap();
     next(&mut r, &mut rv, "enroll-options");
+}
+
+/// The next video frame: `(codec, flags, seq, payload)`.
+fn next_video(link: &mut MemoryLink, v: &mut Viewer) -> (u8, u8, u32, Vec<u8>) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        if let Some(f) = link.recv(Duration::from_millis(50)).unwrap() {
+            let (kind, pt) = v.open_any(&f);
+            if kind == KIND_VIDEO {
+                return (pt[0], pt[1], u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]), pt[24..].to_vec());
+            }
+        }
+    }
+    panic!("no video within 5 s");
+}
+
+#[test]
+fn video_starts_on_a_reset_key_frame_and_quality_keyframe_and_stats_work() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Direct, Some("nPHONE"), 1, &Authenticator::new(1));
+    assert_eq!(session["caps"]["codecs"], json!(["h264", "jpeg"]));
+    assert_eq!(session["quality"], json!({"tier": "balanced", "fps": 30}));
+    assert_eq!(w.screen.quality.lock().unwrap()[0], (0.67, 30), "the encoder starts on the balanced tier");
+
+    let (codec, flags, seq, data) = next_video(&mut link, &mut v);
+    assert_eq!((codec, flags, seq), (2, 0x03, 0), "first picture: H.264, key frame, decoder reset");
+    assert_eq!(data[4], 0x65);
+    w.screen.push(false);
+    let (codec, flags, seq, _) = next_video(&mut link, &mut v);
+    assert_eq!((codec, flags, seq), (2, 0x00, 1), "then deltas, numbered on");
+
+    link.send(&v.seal(&json!({"t":"quality","tier":"best"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "quality"), json!({"t":"quality","tier":"best","fps":30}));
+    assert_eq!(*w.screen.quality.lock().unwrap().last().unwrap(), (1.5, 30));
+    link.send(&v.seal(&json!({"t":"quality","percent":100,"fps":60}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "quality"), json!({"t":"quality","percent":100,"fps":60}));
+    assert_eq!(*w.screen.quality.lock().unwrap().last().unwrap(), (2.0, 60), "100% is ratio 2.0");
+
+    let before = *w.screen.keyframes.lock().unwrap();
+    link.send(&v.seal(&json!({"t":"keyframe"}))).unwrap();
+    let (_, flags, _, _) = next_video(&mut link, &mut v);
+    assert_eq!(flags & 0x01, 0x01, "a key frame follows the request");
+    assert!(*w.screen.keyframes.lock().unwrap() > before);
+
+    link.send(&v.seal(&json!({"t":"ack","seq":2}))).unwrap();
+    let stats = next(&mut link, &mut v, "stats");
+    assert_eq!((stats["encoder"].as_str(), stats["width"].as_u64()), (Some("fake"), Some(1920)));
 }
