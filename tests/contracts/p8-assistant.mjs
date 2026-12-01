@@ -428,6 +428,96 @@ for (const [port,home,file,query] of [
     assert.ok(managedNotes.some(n=>n.title==="PPM wrote the rules file back" && n.body==="It was missing; the rules in force are unchanged."));
     assert.ok(managedNotes.some(n=>n.title==="PPM cannot read the rules file" && n.body.includes(".ppm/manager.md was a link")));
     transcript.push(["disk guard notes",managedNotes]);
+
+    // 5. One-shot rules check with managed Claude accounts:
+    // (a) Only disabled/parked fake accounts -> check_failed hold, stored rules unchanged, 0 checker launches.
+    // (b) Eligible fake account -> checker runs via one-shot router and never changes the manager chat's bound account.
+    {
+      const acctApi=async(method,sub,body)=>{
+        const res=await fetch(base+"accounts"+sub,{method,headers:{...headers,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
+        return [res.status,await res.json()];
+      };
+      const [s1,r1]=await acctApi("POST","",{apiKey:"fixture-only-key",label:"Guard Account A"});
+      const [s2,r2]=await acctApi("POST","",{apiKey:"fixture-only-key",label:"Guard Account B"});
+      assert.equal(s1,200,JSON.stringify(r1));
+      assert.equal(s2,200,JSON.stringify(r2));
+      const acc1=r1.data.id,acc2=r2.data.id;
+      const boundMgr=(await post("project/managed/chat/sessions",{providerId:"claude",title:"Bound Manager",accountId:acc1})).id;
+      assert.equal((await request("PUT","managers/managed",{sessionId:boundMgr})).ok,true);
+      transcript.pop();
+      const boundAccount=()=>{
+        const bdb=new Database(home+"/"+file,{readonly:true});
+        bdb.exec("PRAGMA busy_timeout=3000");
+        try {
+          if(port===8305)return bdb.query("SELECT account_id AS id FROM session_metadata WHERE session_id=?").get(boundMgr)?.id??null;
+          return bdb.query("SELECT account AS id FROM managed_session_accounts WHERE provider='claude' AND session=?").get(boundMgr)?.id??null;
+        } finally {bdb.close();}
+      };
+      assert.equal(boundAccount(),acc1,"manager chat bound to acc1");
+      assert.equal((await acctApi("PATCH","/"+acc1,{status:"disabled"}))[0],200);
+      assert.equal((await acctApi("PATCH","/"+acc2,{status:"disabled"}))[0],200);
+      const checkerCount=async()=>(await (await fetch("http://127.0.0.1:8295")).json()).rulesChecks;
+      const runBoundTurn=async(prompt,allowError=false)=>{
+        const wsChat=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/managed/chat/"+boundMgr+"?providerId=claude&token="+encodeURIComponent(token));
+        await new Promise((resolve,reject)=>{
+          const timer=setTimeout(()=>reject(new Error("bound manager turn timeout on "+port+" for "+prompt)),15000);
+          let sent=false;
+          wsChat.onerror=e=>{clearTimeout(timer);reject(e);};
+          wsChat.onmessage=e=>{
+            const f=JSON.parse(e.data);
+            if(f.type==="session_state" && !sent){sent=true;wsChat.send(JSON.stringify({type:"message",content:prompt,clientMessageId:crypto.randomUUID()}));}
+            else if(sent && (f.type==="done" || (allowError && f.type==="error"))){clearTimeout(timer);resolve();}
+          };
+        });
+        wsChat.close();
+      };
+      const beforeChecks=await checkerCount();
+      const pureRestriction=loosened+"\n- Always run tests before releasing.\n";
+      writeFileSync(folder+"/.ppm/manager.md",pureRestriction);
+      await runBoundTurn("Check disabled accounts",true);
+      assert.equal(await checkerCount(),beforeChecks,"checker must not launch when no managed Claude account is eligible");
+      assert.equal(readFileSync(folder+"/.ppm/manager.md","utf8"),loosened,"disk rules restored when check cannot run");
+      const rulesAfterDisabled=(await request("GET","managers/managed/rules")).data.rules;
+      assert.equal(rulesAfterDisabled.accepted,loosened,"stored rules unchanged");
+      transcript.pop();
+      const openDisabled=(await request("GET","cards/open?project=managed")).data.cards.filter(c=>c.kind==="rules_change");
+      assert.equal(openDisabled.length,1);
+      assert.equal(openDisabled[0].payload.rulesReason,"check_failed");
+      assert.equal(openDisabled[0].body,"The check could not run (no Claude account could run it), so the change waits for you.");
+      assert.equal(openDisabled[0].payload.rulesComplete,true);
+      assert.deepEqual(openDisabled[0].payload.changes,[{op:"add",line:"- Always run tests before releasing."}]);
+      transcript.pop();
+      const acctListDisabled=(await acctApi("GET",""))[1].data;
+      assert.equal(acctListDisabled.find(a=>a.id===acc1).totalRequests,0);
+      assert.equal(acctListDisabled.find(a=>a.id===acc2).totalRequests,0);
+      transcript.push(["disabled-accounts-check",openDisabled[0].payload.rulesReason,openDisabled[0].body,openDisabled[0].payload.changes]);
+      assert.equal((await request("POST","managers/managed/rules/decision",{action:"revert",hash:openDisabled[0].payload.rulesHash})).ok,true);
+      transcript.pop();
+
+      // (b) Re-enable both fake accounts, advance round-robin past acc1 so one-shot picks acc2, and confirm chat stays bound to acc1.
+      assert.equal((await acctApi("PATCH","/"+acc1,{status:"active"}))[0],200);
+      assert.equal((await acctApi("PATCH","/"+acc2,{status:"active"}))[0],200);
+      const [pickStatus,picked]=await acctApi("POST","/pick",{});
+      assert.equal(pickStatus,200);
+      assert.equal(picked.data.id,acc1,"round-robin advances past acc1");
+      const beforeEligibleChecks=await checkerCount();
+      writeFileSync(folder+"/.ppm/manager.md",loosened+"\n- Require a clean build before merging.\n");
+      await runBoundTurn("Check eligible account one-shot",false);
+      assert.equal(await checkerCount(),beforeEligibleChecks+1,"checker launched once on eligible account");
+      assert.equal(boundAccount(),acc1,"one-shot rules check must not change manager chat account binding");
+      const acctListEligible=(await acctApi("GET",""))[1].data;
+      assert.ok(acctListEligible.find(a=>a.id===acc2).totalRequests>=1,"one-shot check used eligible router pick acc2");
+      const openEligible=(await request("GET","cards/open?project=managed")).data.cards.filter(c=>c.kind==="rules_change");
+      assert.equal(openEligible.length,1);
+      assert.equal(openEligible[0].payload.rulesReason,"check_failed");
+      assert.equal(openEligible[0].body,"The check could not run, so the change waits for you.");
+      transcript.pop();
+      transcript.push(["eligible-account-check",openEligible[0].payload.rulesReason,openEligible[0].body,boundAccount()===acc1]);
+      assert.equal((await request("POST","managers/managed/rules/decision",{action:"revert",hash:openEligible[0].payload.rulesHash})).ok,true);
+      transcript.pop();
+      assert.equal((await acctApi("DELETE","/"+acc1))[0],200);
+      assert.equal((await acctApi("DELETE","/"+acc2))[0],200);
+    }
   }
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;

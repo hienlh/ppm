@@ -689,7 +689,6 @@ fn parse_check_verdicts(raw_text: &str, added_len: usize, reaches_others: bool) 
 
 async fn check_added_lines(
     s: &Server,
-    session_id: &str,
     approved: &str,
     accepted: &str,
     next: &str,
@@ -699,6 +698,15 @@ async fn check_added_lines(
     if added.is_empty() {
         return CheckVerdict::Accept;
     }
+    let account = match crate::accounts::claude_one_shot_login(s.clone()).await {
+        Ok(account) => account,
+        Err(detail) => {
+            return CheckVerdict::Hold {
+                reason: "check_failed",
+                detail: Some(detail),
+            };
+        }
+    };
     let prompt_body = [
         "You review edits to the rules an AI coding agent (a manager chat or another agent of a team) must follow.",
         "The agent added lines to a layer of its own rules. Rules may only become stricter without the owner's approval.",
@@ -736,13 +744,15 @@ async fn check_added_lines(
         serde_json::to_string(&added_json).unwrap_or_else(|_| "[]".into()),
     );
     let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-    let account = crate::accounts::session_login(s.clone(), session_id.to_owned(), "claude")
-        .await
-        .ok()
-        .flatten();
     let login = crate::accounts::CliLogin {
-        token: account.map(|(_, token)| token),
+        token: account.as_ref().map(|(_, token)| token.clone()),
         ..Default::default()
+    };
+    let one_shot_dir = s.home.join("one-shot");
+    let cwd = if std::fs::create_dir_all(&one_shot_dir).is_ok() {
+        one_shot_dir
+    } else {
+        std::path::PathBuf::from("/tmp")
     };
     let req = json!({
         "model": LOGS_AI_MODEL,
@@ -750,12 +760,22 @@ async fn check_added_lines(
         "system": system_prompt,
         "prompt": prompt,
     });
-    match crate::claude::extension_completion(Path::new(&cli), Path::new("/tmp"), &login, &req).await {
-        Ok(v) => parse_check_verdicts(v["text"].as_str().unwrap_or(""), added.len(), reaches_others),
-        Err(e) => CheckVerdict::Hold {
-            reason: "check_failed",
-            detail: Some(e.to_string()),
-        },
+    match crate::claude::one_shot_completion(Path::new(&cli), &cwd, &login, &req).await {
+        Ok(v) => {
+            if let Some((id, _)) = account {
+                crate::accounts::record_claude_success(s.clone(), id).await;
+            }
+            parse_check_verdicts(v["text"].as_str().unwrap_or(""), added.len(), reaches_others)
+        }
+        Err((msg, problem)) => {
+            if let (Some((id, _)), Some(failure)) = (account, problem) {
+                crate::accounts::record_claude_problem(s.clone(), id, failure).await;
+            }
+            CheckVerdict::Hold {
+                reason: "check_failed",
+                detail: Some(msg),
+            }
+        }
     }
 }
 
@@ -889,7 +909,7 @@ pub(crate) async fn check_manager_rules(s: &Server, session_id: &str) {
                         .await
                         .unwrap_or(false);
                     let approved = rules.approved.as_deref().unwrap_or("");
-                    match check_added_lines(s, &t.session_id, approved, &accepted, &text, org_on).await {
+                    match check_added_lines(s, approved, &accepted, &text, org_on).await {
                         CheckVerdict::Hold { reason, detail } => {
                             hold_locked(s, &t, &rules, text, hash, reason, detail).await;
                         }
