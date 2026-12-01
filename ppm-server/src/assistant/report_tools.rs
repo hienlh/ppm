@@ -12,7 +12,7 @@ use super::{
 use crate::{
     api::{self, Failure},
     card_files::stage::{
-        discard_staged_files, stage_report_files, start_smooth_copies, CardFile,
+        discard_staged_files, stage_report_files, start_smooth_copies, CardFile, StagedFiles,
         REPORT_FILES_MAX, REPORT_FILE_PATH_MAX,
     },
     mcp_http::text_result,
@@ -20,14 +20,20 @@ use crate::{
     Server,
 };
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    fs::OpenOptions,
+    io::Read,
     path::Path,
     sync::LazyLock,
+    time::Duration,
 };
+
+pub const SHOT_META_MAX_BYTES: u64 = 64 * 1024;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const NOT_A_MANAGER: &str =
     "Only a project's manager chat can report to PPM Assistant. Answer the user in this chat instead.";
@@ -263,6 +269,7 @@ pub fn is_reporting_manager(db: &Connection, session_id: &str) -> rusqlite::Resu
     )
 }
 
+#[derive(Clone)]
 struct ManagerRow {
     session_id: String,
     project_key: String,
@@ -652,6 +659,27 @@ fn resolve_project_task(
     Ok(json!({"taskId": id, "ref": reference, "title": title}))
 }
 
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
 fn read_shot(home: &Path, id: &str, project_path: &str) -> Option<Value> {
     if id.len() != 32
         || !id
@@ -661,7 +689,7 @@ fn read_shot(home: &Path, id: &str, project_path: &str) -> Option<Value> {
         return None;
     }
     let dir = home.join("design-shots");
-    let raw = std::fs::read(dir.join(format!("{id}.json"))).ok()?;
+    let raw = read_bounded_regular_file(&dir.join(format!("{id}.json")), SHOT_META_MAX_BYTES)?;
     let meta: Value = serde_json::from_slice(&raw).ok()?;
     if meta["id"].as_str() != Some(id) {
         return None;
@@ -673,7 +701,10 @@ fn read_shot(home: &Path, id: &str, project_path: &str) -> Option<Value> {
     {
         return None;
     }
-    if !dir.join(format!("{id}.png")).is_file() {
+    if !std::fs::symlink_metadata(dir.join(format!("{id}.png")))
+        .ok()
+        .is_some_and(|m| m.is_file())
+    {
         return None;
     }
     if meta["projectPath"].as_str() != Some(project_path) {
@@ -845,7 +876,7 @@ fn open_cards_of_manager(
 }
 
 fn withdraw_cards_in_db(
-    db: &mut Connection,
+    tx: &Transaction<'_>,
     session_id: &str,
     project_key: &str,
     turn_id: Option<&str>,
@@ -855,11 +886,11 @@ fn withdraw_cards_in_db(
     now: i64,
     dry_run: bool,
 ) -> rusqlite::Result<(Vec<WithdrawItem>, Vec<(Value, bool)>)> {
-    let mut used = withdrawn_count(db, session_id, turn_id, now - WITHDRAW_FALLBACK_WINDOW_MS)?;
+    let mut used = withdrawn_count(tx, session_id, turn_id, now - WITHDRAW_FALLBACK_WINDOW_MS)?;
     let mut results = Vec::new();
     let mut announced = Vec::new();
     for reference in refs {
-        let card = match find_card_by_ref(db, reference) {
+        let card = match find_card_by_ref(tx, reference) {
             Ok(c) => c,
             Err(outcome) => {
                 results.push(WithdrawItem {
@@ -944,7 +975,7 @@ fn withdraw_cards_in_db(
             "note": note,
             "withdrawn": withdrawn,
         });
-        let moved = card_store::cas(db, &cid, "open", "dismissed", Some(&answer), now)?;
+        let moved = card_store::cas_in(tx, &cid, "open", "dismissed", Some(&answer), now)?;
         if !moved.ok {
             results.push(WithdrawItem {
                 reference: reference.clone(),
@@ -1151,455 +1182,625 @@ pub(crate) async fn call_report(
     let now = jiff::Timestamp::now().as_millisecond();
     let home = s.home.clone();
 
-    struct Outcome {
-        ok: bool,
-        body: String,
-        taken_files: HashSet<String>,
-        announcements: Vec<(Value, bool, &'static str)>,
-    }
-
     let staged_by_path: HashMap<String, Result<CardFile, String>> = staged
         .as_ref()
         .map(|st| st.by_path.clone())
         .unwrap_or_default();
 
-    let outcome = api::db(s.clone(), move |db| {
-        let mut taken_files = HashSet::new();
-        let mut announcements: Vec<(Value, bool, &'static str)> = Vec::new();
-        let fail = |msg: String| {
-            Ok(Outcome {
-                ok: false,
-                body: msg,
-                taken_files: HashSet::new(),
-                announcements: Vec::new(),
-            })
-        };
-
-        let withdrawing = args.contains_key("supersedes") || args.contains_key("task");
-        if withdrawing && !withdraw_enabled {
-            return fail(WITHDRAW_OFF_NOTE.into());
-        }
-
-        let about_task = if let Some(raw_task) = args.get("task").and_then(Value::as_str) {
-            match resolve_project_task(db, &caller.project_key, &caller.project_name, raw_task) {
-                Ok(t) => Some(t),
-                Err(e) => return fail(e),
-            }
-        } else {
-            None
-        };
-
-        let mut replaces: Vec<Value> = Vec::new();
-        if withdraw_enabled {
-            if let Some(sup) = args.get("supersedes") {
-                if let Ok(refs) = withdraw_refs(Some(sup), "supersedes") {
-                    let (preview, _) = withdraw_cards_in_db(
-                        db,
-                        &caller.session_id,
-                        &caller.project_key,
-                        turn_id.as_deref(),
-                        &refs,
-                        "preview",
-                        None,
-                        now,
-                        true,
-                    )?;
-                    for item in preview {
-                        if item.outcome == "withdrawn" {
-                            if let Some((id, title, _)) = item.card {
-                                replaces.push(json!({"id": id, "title": title}));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let finish = |db: &mut Connection,
-                      card_id: String,
-                      kind: String,
-                      title: String,
-                      mut note: Option<String>,
-                      created: bool,
-                      taken_files: HashSet<String>,
-                      mut announcements: Vec<(Value, bool, &'static str)>|
-         -> Result<Outcome, Failure> {
-            let mut withdrawn_json: Option<Vec<Value>> = None;
-            if withdraw_enabled {
-                let mut notes = Vec::new();
-                if let Some(n) = note.take() {
-                    notes.push(n);
-                }
-                if let Some(sup) = args.get("supersedes") {
-                    if let Ok(refs) = withdraw_refs(Some(sup), "supersedes") {
-                        let filtered: Vec<String> =
-                            refs.into_iter().filter(|r| r != &card_id).collect();
-                        let reason_str = withdraw_reason(Some(&json!(format!("Replaced by \"{title}\""))))
-                            .unwrap_or_else(|_| "Replaced".into());
-                        let (items, anns) = withdraw_cards_in_db(
-                            db,
-                            &caller.session_id,
-                            &caller.project_key,
-                            turn_id.as_deref(),
-                            &filtered,
-                            &reason_str,
-                            Some((&card_id, &title)),
-                            now,
-                            false,
-                        )?;
-                        for (c, moved) in anns {
-                            announcements.push((c, moved, "changed"));
-                        }
-                        if !items.is_empty() {
-                            notes.push(format!("Cards it replaces:\n{}", describe_withdrawals(&items)));
-                        }
-                        let replaced: Vec<Value> = items
-                            .iter()
-                            .filter(|w| w.outcome == "withdrawn")
-                            .filter_map(|w| w.card.as_ref().map(|(id, t, _)| json!({"id": id, "title": t})))
-                            .collect();
-                        if !created && !replaced.is_empty() {
-                            if let Some(existing) = card_store::read(db, &card_id)? {
-                                if existing["status"] == "open" {
-                                    let mut payload = existing["payload"].clone();
-                                    if !payload.is_object() {
-                                        payload = json!({});
-                                    }
-                                    let mut known = payload["supersedes"]
-                                        .as_array()
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    for r in replaced {
-                                        if !known.iter().any(|k| k["id"] == r["id"]) {
-                                            known.push(r);
-                                        }
-                                    }
-                                    payload["supersedes"] = Value::Array(known);
-                                    if let Some(pn) = existing["projectName"].as_str() {
-                                        payload["projectName"] = json!(pn);
-                                    }
-                                    db.execute(
-                                        "UPDATE assistant_cards SET payload_json=?, updated_at=? WHERE id=? AND status='open'",
-                                        params![payload.to_string(), now, card_id],
-                                    )?;
-                                    if let Some(after) = card_store::read(db, &card_id)? {
-                                        announcements.push((after, false, "changed"));
-                                    }
-                                }
-                            }
-                        }
-                        withdrawn_json = Some(
-                            items
-                                .iter()
-                                .map(|w| {
-                                    json!({
-                                        "card": w.card.as_ref().map(|(id, _, _)| id.as_str()).unwrap_or(&w.reference),
-                                        "outcome": w.outcome
-                                    })
-                                })
-                                .collect(),
-                        );
-                    }
-                }
-                let others = open_cards_of_manager(db, &caller.project_key, Some(&card_id))?;
-                if !others.is_empty() {
-                    notes.push(format!(
-                        "Your other cards still waiting on the user:\n{}\nIf this card replaces any of them, or the user has handled one, withdraw it with report_withdraw (`superseded_by` this card when it replaces it).",
-                        describe_open_cards(&others, now, 10)
-                    ));
-                }
-                if !notes.is_empty() {
-                    note = Some(notes.join("\n\n"));
-                }
-            }
-            let mut out = json!({"cardId": card_id, "kind": kind});
-            if let Some(n) = note {
-                out["note"] = json!(n);
-            }
-            if let Some(w) = withdrawn_json {
-                out["withdrawn"] = Value::Array(w);
-            }
-            Ok(Outcome {
-                ok: true,
-                body: out.to_string(),
-                taken_files,
-                announcements,
-            })
-        };
-
-        if let Some((chat_card, inferred)) = chat_card_for(db, &caller, &args)? {
-            let note = if inferred {
-                format!("{CHAT_CARD_NOTE} {CHAT_CARD_INFERRED_NOTE}")
-            } else {
-                CHAT_CARD_NOTE.into()
-            };
-            return finish(
-                db,
-                chat_card["id"].as_str().unwrap_or("").to_owned(),
-                chat_card["kind"].as_str().unwrap_or("").to_owned(),
-                chat_card["title"].as_str().unwrap_or("").to_owned(),
-                Some(note),
-                false,
-                taken_files,
-                announcements,
-            );
-        }
-
-        let title = clean_card_title(args["title"].as_str().unwrap_or(""), "Report");
-        let mut kind = requested.to_owned();
-        let mut note: Option<String> = None;
-
-        if requested == "urgent" {
-            let ws = quiet_window_start(db, now);
-            let since = ws.unwrap_or(now - HOUR_MS);
-            let same_urgent: Option<Value> = db
-                .query_row(
-                    "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
-                      WHERE c.status='open' AND c.kind='urgent' AND c.session_id=?1 AND c.title=?2 AND c.created_at>=?3
-                      ORDER BY c.created_at DESC LIMIT 1",
-                    params![caller.session_id, title, since],
-                    super::cards::render,
-                )
-                .optional()?;
-            if let Some(same) = same_urgent {
-                return finish(
-                    db,
-                    same["id"].as_str().unwrap_or("").to_owned(),
-                    "urgent".into(),
-                    same["title"].as_str().unwrap_or("").to_owned(),
-                    Some("The same urgent report is already on the user's card.".into()),
-                    false,
-                    taken_files,
-                    announcements,
-                );
-            }
-            if let Some(start) = ws {
-                let count: i64 = db.query_row(
-                    "SELECT COUNT(*) FROM assistant_cards WHERE session_id=?1 AND kind='urgent' AND created_at>=?2",
-                    params![caller.session_id, start],
-                    |r| r.get(0),
-                )?;
-                if count >= URGENT_PER_MANAGER_PER_QUIET_WINDOW {
-                    kind = "needs_decision".into();
-                    note = Some("Quiet hours: this chat already raised its urgent reports for tonight, so this one waits as a decision for the morning.".into());
-                }
-            }
-        }
-
-        let mut images: Option<Vec<Value>> = None;
-        if let Some(raw_imgs) = args.get("images").and_then(Value::as_array) {
-            let mut list = Vec::new();
-            let mut seen = HashSet::new();
-            for item in raw_imgs {
-                let id = item.as_str().unwrap_or("");
-                if !seen.insert(id.to_owned()) {
-                    continue;
-                }
-                let Some(shot) = read_shot(&home, id, &caller.project_path) else {
-                    return fail(format!(
-                        "\"{}\" is not a screenshot of this project's designs (they last seven days); take one with design_screenshot.",
-                        prefix(id, 40)
-                    ));
-                };
-                list.push(shot);
-            }
-            if !list.is_empty() {
-                images = Some(list);
-            }
-        }
-
-        let mut files: Option<Vec<CardFile>> = None;
-        if !file_paths.is_empty() {
-            let mut list = Vec::new();
-            let mut seen = HashSet::new();
-            for p in &file_paths {
-                let found = match staged_by_path.get(p) {
-                    Some(Ok(f)) => f.clone(),
-                    Some(Err(err)) => return fail(err.clone()),
-                    None => return fail("That file was not checked.".into()),
-                };
-                if seen.insert(found.id.clone()) {
-                    list.push(found);
-                }
-            }
-            if !list.is_empty() {
-                files = Some(list);
-            }
-        }
-
-        let draft = args.get("draft").and_then(Value::as_object).map(|d| {
-            let to = neutral(d["to"].as_str().unwrap_or("").trim_matches(js_space));
-            let text = neutral(d["text"].as_str().unwrap_or(""));
-            let sha = draft_sha256(&to, &text);
-            json!({"to": to, "text": text, "sha256": sha})
-        });
-
-        let options = args.get("options").and_then(Value::as_array).map(|arr| {
-            arr.iter()
-                .map(|item| {
-                    let id = item["id"].as_str().unwrap_or("");
-                    let label = clean_option_label(item["label"].as_str().unwrap_or(""));
-                    let mut obj = json!({"id": id, "label": label});
-                    if let Some(desc) = item.get("description").and_then(Value::as_str) {
-                        let cleaned = clean_card_body(desc, CARD_OPTION_DESCRIPTION_MAX);
-                        if !cleaned.is_empty() {
-                            obj["description"] = json!(cleaned);
-                        }
-                    }
-                    obj
-                })
-                .collect::<Vec<_>>()
-        });
-
-        let choices_in_text = options.is_none()
-            && (kind == "needs_decision" || kind == "urgent")
-            && lists_choices_in_text(&format!(
-                "{}\n{}",
-                args.get("title").and_then(Value::as_str).unwrap_or(""),
-                args.get("body").and_then(Value::as_str).unwrap_or("")
-            ));
-
-        let body = args
-            .get("body")
-            .and_then(Value::as_str)
-            .map(|b| clean_card_body(b, REPORT_BODY_MAX))
-            .unwrap_or_default();
-
-        let mut payload = Map::new();
-        if let Some(d) = draft {
-            payload.insert("draft".into(), d);
-        }
-        if let Some(ref opts) = options {
-            payload.insert("options".into(), Value::Array(opts.clone()));
-        }
-        if let Some(imgs) = images {
-            payload.insert("images".into(), Value::Array(imgs));
-        }
-        if let Some(ref fs) = files {
-            payload.insert("files".into(), serde_json::to_value(fs).unwrap_or(json!([])));
-        }
-        if kind != requested {
-            payload.insert("urgentCapped".into(), json!(true));
-        }
-        if let Some(task) = about_task {
-            payload.insert("aboutTask".into(), task);
-        }
-        if !replaces.is_empty() {
-            payload.insert("supersedes".into(), Value::Array(replaces));
-        }
-        let payload_val = Value::Object(payload.clone());
-
-        // Check open identical report.
-        let target_key = same_report_key(&kind, &title, &body, &payload_val);
-        let mut stmt = db.prepare(
-            "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
-              WHERE c.status='open' AND c.kind=?1 AND c.session_id=?2 AND c.title=?3 AND c.body=?4
-              ORDER BY c.created_at DESC",
-        )?;
-        let existing: Vec<Value> = stmt
-            .query_map(params![kind, caller.session_id, title, body], super::cards::render)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        for open in existing {
-            if same_report_key(
-                open["kind"].as_str().unwrap_or(""),
-                open["title"].as_str().unwrap_or(""),
-                open["body"].as_str().unwrap_or(""),
-                &open["payload"],
-            ) == target_key
-            {
-                return finish(
-                    db,
-                    open["id"].as_str().unwrap_or("").to_owned(),
-                    kind,
-                    open["title"].as_str().unwrap_or("").to_owned(),
-                    Some(SAME_REPORT_NOTE.into()),
-                    false,
-                    taken_files,
-                    announcements,
-                );
-            }
-        }
-
-        if let Some(ref fs) = files {
-            for f in fs {
-                taken_files.insert(f.id.clone());
-            }
-        }
-        let mut stored_payload = payload;
-        if !caller.project_name.is_empty() {
-            stored_payload.insert("projectName".into(), json!(caller.project_name));
-        }
-        let card_id = uuid::Uuid::new_v4().to_string();
-        let wake = if matches!(kind.as_str(), "done" | "failed" | "urgent") {
-            "pending"
-        } else {
-            "none"
-        };
-        db.execute(
-            "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,'open',?8,?9,?9)",
-            params![
-                card_id,
-                kind,
-                caller.project_key,
-                caller.session_id,
-                title,
-                body,
-                Value::Object(stored_payload).to_string(),
-                wake,
-                now
-            ],
-        )?;
-        let card = card_store::read(db, &card_id)?.ok_or_else(|| {
-            Failure(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Card disappeared after insert".into(),
-            )
-        })?;
-        let waiting = card_store::is_waiting(&card);
-        announcements.push((card.clone(), waiting, "created"));
-
-        if options.is_some() && card["okOffered"] != true {
-            note = Some(match note {
-                Some(n) => format!("{n} {CHOICES_NOT_PRESSABLE_NOTE}"),
-                None => CHOICES_NOT_PRESSABLE_NOTE.into(),
-            });
-        }
-        if choices_in_text {
-            note = Some(match note {
-                Some(n) => format!("{n} {CHOICES_IN_TEXT_NOTE}"),
-                None => CHOICES_IN_TEXT_NOTE.into(),
-            });
-        }
-
-        finish(db, card_id, kind, title, note, true, taken_files, announcements)
+    let db_res = api::db(s.clone(), move |db| {
+        execute_report_tx(
+            db,
+            &home,
+            &caller,
+            &args,
+            &requested,
+            &file_paths,
+            withdraw_enabled,
+            turn_id.as_deref(),
+            now,
+            &staged_by_path,
+        )
     })
-    .await?;
+    .await;
 
-    if let Some(st) = staged {
-        let unused: Vec<String> = st
-            .copied
-            .iter()
-            .filter(|id| !outcome.taken_files.contains(*id))
-            .cloned()
-            .collect();
-        if !unused.is_empty() {
-            let home = s.home.clone();
-            let _ = tokio::task::spawn_blocking(move || discard_staged_files(&home, &unused)).await;
-        }
-        if !outcome.taken_files.is_empty() {
-            let home = s.home.clone();
-            let taken: Vec<String> = outcome.taken_files.into_iter().collect();
-            start_smooth_copies(&home, &taken);
-        }
-    }
+    let outcome = finalize_report_db_result(&s.home, staged, db_res).await?;
 
     for (card, waiting_moved, change) in outcome.announcements {
         card_store::announce(&s, &card, waiting_moved, change).await;
     }
 
     Ok(text_result(&outcome.body, !outcome.ok))
+}
+
+async fn finalize_report_db_result(
+    home: &std::sync::Arc<std::path::PathBuf>,
+    staged: Option<StagedFiles>,
+    db_res: Result<ReportOutcome, Failure>,
+) -> Result<ReportOutcome, Failure> {
+    match db_res {
+        Ok(outcome) => {
+            finalize_staged_files(home, staged, &outcome.taken_files, true).await;
+            Ok(outcome)
+        }
+        Err(err) => {
+            finalize_staged_files(home, staged, &HashSet::new(), false).await;
+            Err(err)
+        }
+    }
+}
+
+struct ReportOutcome {
+    ok: bool,
+    body: String,
+    taken_files: HashSet<String>,
+    announcements: Vec<(Value, bool, &'static str)>,
+}
+
+async fn finalize_staged_files(
+    home: &std::sync::Arc<std::path::PathBuf>,
+    staged: Option<StagedFiles>,
+    taken: &HashSet<String>,
+    start_smooth: bool,
+) {
+    let Some(st) = staged else {
+        return;
+    };
+    let unused: Vec<String> = st
+        .copied
+        .iter()
+        .filter(|id| !taken.contains(*id))
+        .cloned()
+        .collect();
+    if !unused.is_empty() {
+        let home = home.clone();
+        let _ = tokio::task::spawn_blocking(move || discard_staged_files(&home, &unused)).await;
+    }
+    if start_smooth && !taken.is_empty() {
+        let taken_list: Vec<String> = taken.iter().cloned().collect();
+        start_smooth_copies(home, &taken_list);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_report_tx(
+    db: &mut Connection,
+    home: &Path,
+    caller: &ManagerRow,
+    args: &Map<String, Value>,
+    requested: &str,
+    file_paths: &[String],
+    withdraw_enabled: bool,
+    turn_id: Option<&str>,
+    now: i64,
+    staged_by_path: &HashMap<String, Result<CardFile, String>>,
+) -> Result<ReportOutcome, Failure> {
+    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut taken_files = HashSet::new();
+    let mut announcements: Vec<(Value, bool, &'static str)> = Vec::new();
+    let fail = |msg: String| {
+        Ok(ReportOutcome {
+            ok: false,
+            body: msg,
+            taken_files: HashSet::new(),
+            announcements: Vec::new(),
+        })
+    };
+
+    let withdrawing = args.contains_key("supersedes") || args.contains_key("task");
+    if withdrawing && !withdraw_enabled {
+        return fail(WITHDRAW_OFF_NOTE.into());
+    }
+
+    let about_task = if let Some(raw_task) = args.get("task").and_then(Value::as_str) {
+        match resolve_project_task(&tx, &caller.project_key, &caller.project_name, raw_task) {
+            Ok(t) => Some(t),
+            Err(e) => return fail(e),
+        }
+    } else {
+        None
+    };
+
+    let mut replaces: Vec<Value> = Vec::new();
+    if withdraw_enabled {
+        if let Some(sup) = args.get("supersedes") {
+            if let Ok(refs) = withdraw_refs(Some(sup), "supersedes") {
+                let (preview, _) = withdraw_cards_in_db(
+                    &tx,
+                    &caller.session_id,
+                    &caller.project_key,
+                    turn_id,
+                    &refs,
+                    "preview",
+                    None,
+                    now,
+                    true,
+                )?;
+                for item in preview {
+                    if item.outcome == "withdrawn" {
+                        if let Some((id, title, _)) = item.card {
+                            replaces.push(json!({"id": id, "title": title}));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let finish = |tx: Transaction<'_>,
+                  card_id: String,
+                  kind: String,
+                  title: String,
+                  mut note: Option<String>,
+                  created: bool,
+                  taken_files: HashSet<String>,
+                  mut announcements: Vec<(Value, bool, &'static str)>|
+     -> Result<ReportOutcome, Failure> {
+        let mut withdrawn_json: Option<Vec<Value>> = None;
+        if withdraw_enabled {
+            let mut notes = Vec::new();
+            if let Some(n) = note.take() {
+                notes.push(n);
+            }
+            if let Some(sup) = args.get("supersedes") {
+                if let Ok(refs) = withdraw_refs(Some(sup), "supersedes") {
+                    let filtered: Vec<String> =
+                        refs.into_iter().filter(|r| r != &card_id).collect();
+                    let reason_str = withdraw_reason(Some(&json!(format!("Replaced by \"{title}\""))))
+                        .unwrap_or_else(|_| "Replaced".into());
+                    let (items, anns) = withdraw_cards_in_db(
+                        &tx,
+                        &caller.session_id,
+                        &caller.project_key,
+                        turn_id,
+                        &filtered,
+                        &reason_str,
+                        Some((&card_id, &title)),
+                        now,
+                        false,
+                    )?;
+                    for (c, moved) in anns {
+                        announcements.push((c, moved, "changed"));
+                    }
+                    if !items.is_empty() {
+                        notes.push(format!("Cards it replaces:\n{}", describe_withdrawals(&items)));
+                    }
+                    let replaced: Vec<Value> = items
+                        .iter()
+                        .filter(|w| w.outcome == "withdrawn")
+                        .filter_map(|w| w.card.as_ref().map(|(id, t, _)| json!({"id": id, "title": t})))
+                        .collect();
+                    if !created && !replaced.is_empty() {
+                        if let Some(existing) = card_store::read(&tx, &card_id)? {
+                            if existing["status"] == "open" {
+                                let mut payload = existing["payload"].clone();
+                                if !payload.is_object() {
+                                    payload = json!({});
+                                }
+                                let mut known = payload["supersedes"]
+                                    .as_array()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                for r in replaced {
+                                    if !known.iter().any(|k| k["id"] == r["id"]) {
+                                        known.push(r);
+                                    }
+                                }
+                                payload["supersedes"] = Value::Array(known);
+                                if let Some(pn) = existing["projectName"].as_str() {
+                                    payload["projectName"] = json!(pn);
+                                }
+                                tx.execute(
+                                    "UPDATE assistant_cards SET payload_json=?, updated_at=? WHERE id=? AND status='open'",
+                                    params![payload.to_string(), now, card_id],
+                                )?;
+                                if let Some(after) = card_store::read(&tx, &card_id)? {
+                                    announcements.push((after, false, "changed"));
+                                }
+                            }
+                        }
+                    }
+                    withdrawn_json = Some(
+                        items
+                            .iter()
+                            .map(|w| {
+                                json!({
+                                    "card": w.card.as_ref().map(|(id, _, _)| id.as_str()).unwrap_or(&w.reference),
+                                    "outcome": w.outcome
+                                })
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            let others = open_cards_of_manager(&tx, &caller.project_key, Some(&card_id))?;
+            if !others.is_empty() {
+                notes.push(format!(
+                    "Your other cards still waiting on the user:\n{}\nIf this card replaces any of them, or the user has handled one, withdraw it with report_withdraw (`superseded_by` this card when it replaces it).",
+                    describe_open_cards(&others, now, 10)
+                ));
+            }
+            if !notes.is_empty() {
+                note = Some(notes.join("\n\n"));
+            }
+        }
+        tx.commit()?;
+        let mut out = json!({"cardId": card_id, "kind": kind});
+        if let Some(n) = note {
+            out["note"] = json!(n);
+        }
+        if let Some(w) = withdrawn_json {
+            out["withdrawn"] = Value::Array(w);
+        }
+        Ok(ReportOutcome {
+            ok: true,
+            body: out.to_string(),
+            taken_files,
+            announcements,
+        })
+    };
+
+    if let Some((chat_card, inferred)) = chat_card_for(&tx, caller, args)? {
+        let note = if inferred {
+            format!("{CHAT_CARD_NOTE} {CHAT_CARD_INFERRED_NOTE}")
+        } else {
+            CHAT_CARD_NOTE.into()
+        };
+        return finish(
+            tx,
+            chat_card["id"].as_str().unwrap_or("").to_owned(),
+            chat_card["kind"].as_str().unwrap_or("").to_owned(),
+            chat_card["title"].as_str().unwrap_or("").to_owned(),
+            Some(note),
+            false,
+            taken_files,
+            announcements,
+        );
+    }
+
+    let title = clean_card_title(args["title"].as_str().unwrap_or(""), "Report");
+    let mut kind = requested.to_owned();
+    let mut note: Option<String> = None;
+
+    if requested == "urgent" {
+        let ws = quiet_window_start(&tx, now);
+        let since = ws.unwrap_or(now - HOUR_MS);
+        let same_urgent: Option<Value> = tx
+            .query_row(
+                "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+                  WHERE c.status='open' AND c.kind='urgent' AND c.session_id=?1 AND c.title=?2 AND c.created_at>=?3
+                  ORDER BY c.created_at DESC LIMIT 1",
+                params![caller.session_id, title, since],
+                super::cards::render,
+            )
+            .optional()?;
+        if let Some(same) = same_urgent {
+            return finish(
+                tx,
+                same["id"].as_str().unwrap_or("").to_owned(),
+                "urgent".into(),
+                same["title"].as_str().unwrap_or("").to_owned(),
+                Some("The same urgent report is already on the user's card.".into()),
+                false,
+                taken_files,
+                announcements,
+            );
+        }
+        if let Some(start) = ws {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM assistant_cards WHERE session_id=?1 AND kind='urgent' AND created_at>=?2",
+                params![caller.session_id, start],
+                |r| r.get(0),
+            )?;
+            if count >= URGENT_PER_MANAGER_PER_QUIET_WINDOW {
+                kind = "needs_decision".into();
+                note = Some("Quiet hours: this chat already raised its urgent reports for tonight, so this one waits as a decision for the morning.".into());
+            }
+        }
+    }
+
+    let mut images: Option<Vec<Value>> = None;
+    if let Some(raw_imgs) = args.get("images").and_then(Value::as_array) {
+        let mut list = Vec::new();
+        let mut seen = HashSet::new();
+        for item in raw_imgs {
+            let id = item.as_str().unwrap_or("");
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let Some(shot) = read_shot(home, id, &caller.project_path) else {
+                return fail(format!(
+                    "\"{}\" is not a screenshot of this project's designs (they last seven days); take one with design_screenshot.",
+                    prefix(id, 40)
+                ));
+            };
+            list.push(shot);
+        }
+        if !list.is_empty() {
+            images = Some(list);
+        }
+    }
+
+    let mut files: Option<Vec<CardFile>> = None;
+    if !file_paths.is_empty() {
+        let mut list = Vec::new();
+        let mut seen = HashSet::new();
+        for p in file_paths {
+            let found = match staged_by_path.get(p) {
+                Some(Ok(f)) => f.clone(),
+                Some(Err(err)) => return fail(err.clone()),
+                None => return fail("That file was not checked.".into()),
+            };
+            if seen.insert(found.id.clone()) {
+                list.push(found);
+            }
+        }
+        if !list.is_empty() {
+            files = Some(list);
+        }
+    }
+
+    let draft = args.get("draft").and_then(Value::as_object).map(|d| {
+        let to = neutral(d["to"].as_str().unwrap_or("").trim_matches(js_space));
+        let text = neutral(d["text"].as_str().unwrap_or(""));
+        let sha = draft_sha256(&to, &text);
+        json!({"to": to, "text": text, "sha256": sha})
+    });
+
+    let options = args.get("options").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .map(|item| {
+                let id = item["id"].as_str().unwrap_or("");
+                let label = clean_option_label(item["label"].as_str().unwrap_or(""));
+                let mut obj = json!({"id": id, "label": label});
+                if let Some(desc) = item.get("description").and_then(Value::as_str) {
+                    let cleaned = clean_card_body(desc, CARD_OPTION_DESCRIPTION_MAX);
+                    if !cleaned.is_empty() {
+                        obj["description"] = json!(cleaned);
+                    }
+                }
+                obj
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let choices_in_text = options.is_none()
+        && (kind == "needs_decision" || kind == "urgent")
+        && lists_choices_in_text(&format!(
+            "{}\n{}",
+            args.get("title").and_then(Value::as_str).unwrap_or(""),
+            args.get("body").and_then(Value::as_str).unwrap_or("")
+        ));
+
+    let body = args
+        .get("body")
+        .and_then(Value::as_str)
+        .map(|b| clean_card_body(b, REPORT_BODY_MAX))
+        .unwrap_or_default();
+
+    let mut payload = Map::new();
+    if let Some(d) = draft {
+        payload.insert("draft".into(), d);
+    }
+    if let Some(ref opts) = options {
+        payload.insert("options".into(), Value::Array(opts.clone()));
+    }
+    if let Some(imgs) = images {
+        payload.insert("images".into(), Value::Array(imgs));
+    }
+    if let Some(ref fs) = files {
+        payload.insert("files".into(), serde_json::to_value(fs).unwrap_or(json!([])));
+    }
+    if kind != requested {
+        payload.insert("urgentCapped".into(), json!(true));
+    }
+    if let Some(task) = about_task {
+        payload.insert("aboutTask".into(), task);
+    }
+    if !replaces.is_empty() {
+        payload.insert("supersedes".into(), Value::Array(replaces));
+    }
+    let payload_val = Value::Object(payload.clone());
+
+    // Check open identical report.
+    let target_key = same_report_key(&kind, &title, &body, &payload_val);
+    let mut stmt = tx.prepare(
+        "SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+          WHERE c.status='open' AND c.kind=?1 AND c.session_id=?2 AND c.title=?3 AND c.body=?4
+          ORDER BY c.created_at DESC",
+    )?;
+    let existing: Vec<Value> = stmt
+        .query_map(params![kind, caller.session_id, title, body], super::cards::render)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for open in existing {
+        if same_report_key(
+            open["kind"].as_str().unwrap_or(""),
+            open["title"].as_str().unwrap_or(""),
+            open["body"].as_str().unwrap_or(""),
+            &open["payload"],
+        ) == target_key
+        {
+            return finish(
+                tx,
+                open["id"].as_str().unwrap_or("").to_owned(),
+                kind,
+                open["title"].as_str().unwrap_or("").to_owned(),
+                Some(SAME_REPORT_NOTE.into()),
+                false,
+                taken_files,
+                announcements,
+            );
+        }
+    }
+
+    if let Some(ref fs) = files {
+        for f in fs {
+            taken_files.insert(f.id.clone());
+        }
+    }
+    let mut stored_payload = payload;
+    if !caller.project_name.is_empty() {
+        stored_payload.insert("projectName".into(), json!(caller.project_name));
+    }
+    let card_id = uuid::Uuid::new_v4().to_string();
+    let wake = if matches!(kind.as_str(), "done" | "failed" | "urgent") {
+        "pending"
+    } else {
+        "none"
+    };
+    tx.execute(
+        "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,wake,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'open',?8,?9,?9)",
+        params![
+            card_id,
+            kind,
+            caller.project_key,
+            caller.session_id,
+            title,
+            body,
+            Value::Object(stored_payload).to_string(),
+            wake,
+            now
+        ],
+    )?;
+    let card = card_store::read(&tx, &card_id)?.ok_or_else(|| {
+        Failure(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Card disappeared after insert".into(),
+        )
+    })?;
+    let waiting = card_store::is_waiting(&card);
+    announcements.push((card.clone(), waiting, "created"));
+
+    if options.is_some() && card["okOffered"] != true {
+        note = Some(match note {
+            Some(n) => format!("{n} {CHOICES_NOT_PRESSABLE_NOTE}"),
+            None => CHOICES_NOT_PRESSABLE_NOTE.into(),
+        });
+    }
+    if choices_in_text {
+        note = Some(match note {
+            Some(n) => format!("{n} {CHOICES_IN_TEXT_NOTE}"),
+            None => CHOICES_IN_TEXT_NOTE.into(),
+        });
+    }
+
+    finish(tx, card_id, kind, title, note, true, taken_files, announcements)
+}
+
+fn execute_withdraw_tx(
+    db: &mut Connection,
+    sid: &str,
+    args: &Map<String, Value>,
+    turn_id: Option<&str>,
+    now: i64,
+) -> Result<(String, bool, Vec<(Value, bool)>), Failure> {
+    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(caller) = manager_for_session(&tx, sid)? else {
+        return Ok((NOT_A_MANAGER.to_owned(), true, Vec::new()));
+    };
+    if let Some(extra) = args
+        .keys()
+        .find(|k| k.as_str() != "cards" && k.as_str() != "reason" && k.as_str() != "superseded_by")
+    {
+        return Ok((format!("Unknown field `{}`.", prefix(extra, 40)), true, Vec::new()));
+    }
+
+    if !args.contains_key("cards") {
+        let open = open_cards_of_manager(&tx, &caller.project_key, None)?;
+        let listed: Vec<Value> = open
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c["id"],
+                    "kind": c["kind"],
+                    "title": c["title"],
+                    "createdAt": c["createdAt"],
+                })
+            })
+            .collect();
+        let answer = json!({
+            "listed": listed,
+            "note": describe_open_cards(&open, now, 20),
+        });
+        return Ok((answer.to_string(), false, Vec::new()));
+    }
+
+    let refs = match withdraw_refs(args.get("cards"), "cards") {
+        Ok(r) => r,
+        Err(e) => return Ok((e, true, Vec::new())),
+    };
+    let reason = match withdraw_reason(args.get("reason")) {
+        Ok(r) => r,
+        Err(e) => return Ok((e, true, Vec::new())),
+    };
+
+    let superseded_by = if let Some(raw_by) = args.get("superseded_by") {
+        let Some(id) = raw_by
+            .as_str()
+            .map(|s| s.trim_matches(js_space))
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok((
+                "`superseded_by` is the id of your card that replaces them.".into(),
+                true,
+                Vec::new(),
+            ));
+        };
+        let row = card_store::read(&tx, id)?;
+        let Some(row) = row.filter(|c| {
+            c["status"] == "open" && c["projectKey"].as_str() == Some(caller.project_key.as_str())
+        }) else {
+            return Ok((
+                "`superseded_by` must be one of your cards still waiting on the user (the id report_to_assistant returned).".into(),
+                true,
+                Vec::new(),
+            ));
+        };
+        Some((
+            row["id"].as_str().unwrap_or("").to_owned(),
+            row["title"].as_str().unwrap_or("").to_owned(),
+        ))
+    } else {
+        None
+    };
+
+    let (items, anns) = withdraw_cards_in_db(
+        &tx,
+        &caller.session_id,
+        &caller.project_key,
+        turn_id,
+        &refs,
+        &reason,
+        superseded_by.as_ref().map(|(i, t)| (i.as_str(), t.as_str())),
+        now,
+        false,
+    )?;
+    tx.commit()?;
+    let withdrawn: Vec<Value> = items
+        .iter()
+        .map(|i| {
+            let mut v = json!({
+                "card": i.card.as_ref().map(|(id, _, _)| id.as_str()).unwrap_or(&i.reference),
+                "outcome": i.outcome,
+            });
+            if let Some((_, title, _)) = &i.card {
+                v["title"] = json!(title);
+            }
+            v
+        })
+        .collect();
+    let mut answer = json!({
+        "withdrawn": withdrawn,
+        "note": describe_withdrawals(&items),
+    });
+    if let Some((ref id, _)) = superseded_by {
+        answer["supersededBy"] = json!(id);
+    }
+    let all_failed = !items.is_empty() && items.iter().all(|i| i.outcome != "withdrawn");
+    Ok((answer.to_string(), all_failed, anns))
 }
 
 pub(crate) async fn call_withdraw(
@@ -1613,108 +1814,7 @@ pub(crate) async fn call_withdraw(
     let now = jiff::Timestamp::now().as_millisecond();
 
     let (body, is_err, announcements) = api::db(s.clone(), move |db| {
-        let Some(caller) = manager_for_session(db, &sid)? else {
-            return Ok((NOT_A_MANAGER.to_owned(), true, Vec::new()));
-        };
-        if let Some(extra) = args
-            .keys()
-            .find(|k| k.as_str() != "cards" && k.as_str() != "reason" && k.as_str() != "superseded_by")
-        {
-            return Ok((format!("Unknown field `{}`.", prefix(extra, 40)), true, Vec::new()));
-        }
-
-        if !args.contains_key("cards") {
-            let open = open_cards_of_manager(db, &caller.project_key, None)?;
-            let listed: Vec<Value> = open
-                .iter()
-                .map(|c| {
-                    json!({
-                        "id": c["id"],
-                        "kind": c["kind"],
-                        "title": c["title"],
-                        "createdAt": c["createdAt"],
-                    })
-                })
-                .collect();
-            let answer = json!({
-                "listed": listed,
-                "note": describe_open_cards(&open, now, 20),
-            });
-            return Ok((answer.to_string(), false, Vec::new()));
-        }
-
-        let refs = match withdraw_refs(args.get("cards"), "cards") {
-            Ok(r) => r,
-            Err(e) => return Ok((e, true, Vec::new())),
-        };
-        let reason = match withdraw_reason(args.get("reason")) {
-            Ok(r) => r,
-            Err(e) => return Ok((e, true, Vec::new())),
-        };
-
-        let superseded_by = if let Some(raw_by) = args.get("superseded_by") {
-            let Some(id) = raw_by
-                .as_str()
-                .map(|s| s.trim_matches(js_space))
-                .filter(|s| !s.is_empty())
-            else {
-                return Ok((
-                    "`superseded_by` is the id of your card that replaces them.".into(),
-                    true,
-                    Vec::new(),
-                ));
-            };
-            let row = card_store::read(db, id)?;
-            let Some(row) = row.filter(|c| {
-                c["status"] == "open" && c["projectKey"].as_str() == Some(caller.project_key.as_str())
-            }) else {
-                return Ok((
-                    "`superseded_by` must be one of your cards still waiting on the user (the id report_to_assistant returned).".into(),
-                    true,
-                    Vec::new(),
-                ));
-            };
-            Some((
-                row["id"].as_str().unwrap_or("").to_owned(),
-                row["title"].as_str().unwrap_or("").to_owned(),
-            ))
-        } else {
-            None
-        };
-
-        let (items, anns) = withdraw_cards_in_db(
-            db,
-            &caller.session_id,
-            &caller.project_key,
-            turn_id.as_deref(),
-            &refs,
-            &reason,
-            superseded_by.as_ref().map(|(i, t)| (i.as_str(), t.as_str())),
-            now,
-            false,
-        )?;
-        let withdrawn: Vec<Value> = items
-            .iter()
-            .map(|i| {
-                let mut v = json!({
-                    "card": i.card.as_ref().map(|(id, _, _)| id.as_str()).unwrap_or(&i.reference),
-                    "outcome": i.outcome,
-                });
-                if let Some((_, title, _)) = &i.card {
-                    v["title"] = json!(title);
-                }
-                v
-            })
-            .collect();
-        let mut answer = json!({
-            "withdrawn": withdrawn,
-            "note": describe_withdrawals(&items),
-        });
-        if let Some((ref id, _)) = superseded_by {
-            answer["supersededBy"] = json!(id);
-        }
-        let all_failed = !items.is_empty() && items.iter().all(|i| i.outcome != "withdrawn");
-        Ok((answer.to_string(), all_failed, anns))
+        execute_withdraw_tx(db, &sid, &args, turn_id.as_deref(), now)
     })
     .await?;
 
@@ -1767,5 +1867,375 @@ mod tests {
         let expected = format!("{:x}", Sha256::digest(b"team@example.com\nDeploying now."));
         assert_eq!(got, expected);
         assert_eq!(got.len(), 64);
+    }
+
+    fn setup_file_db() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, ManagerRow) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let proj = dir.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let db = crate::storage::open(&home).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+        db.execute(
+            "INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)",
+            [&proj_str],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
+             VALUES(?1,?1,'mgr-1','claude','user',1)",
+            [&proj_str],
+        )
+        .unwrap();
+        let db_path = home.join("ppm-rs.db");
+        let caller = ManagerRow {
+            project_key: proj_str.clone(),
+            project_path: proj_str,
+            project_name: "demo".into(),
+            session_id: "mgr-1".into(),
+        };
+        (dir, home, db_path, caller)
+    }
+
+    fn seed_card(
+        db: &Connection,
+        id: &str,
+        kind: &str,
+        project_key: &str,
+        session_id: &str,
+        title: &str,
+        status: &str,
+        answer_json: Option<&str>,
+        created_at: i64,
+    ) {
+        db.execute(
+            "INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,payload_json,status,answer_json,wake,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,'body','{\"projectName\":\"demo\"}',?6,?7,'none',?8,?8)",
+            params![id, kind, project_key, session_id, title, status, answer_json, created_at],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn concurrent_withdrawals_at_cap_serialize_on_distinct_cards() {
+        let (_dir, _home, db_path, caller) = setup_file_db();
+        let now = 1_765_000_000_000_i64;
+        {
+            let db = Connection::open(&db_path).unwrap();
+            for i in 1..=4 {
+                let ans = json!({"by":"manager","channel":"chat","at":now,"withdrawn":{"sessionId":"mgr-1","turnId":"turn-1","reason":"done"}}).to_string();
+                seed_card(
+                    &db,
+                    &format!("00000000-0000-4000-8000-00000000000{i}"),
+                    "needs_decision",
+                    &caller.project_key,
+                    &caller.session_id,
+                    &format!("Old {i}"),
+                    "dismissed",
+                    Some(&ans),
+                    now - 1000,
+                );
+            }
+            seed_card(&db, "00000000-0000-4000-8000-000000000005", "needs_decision", &caller.project_key, &caller.session_id, "Card 5", "open", None, now);
+            seed_card(&db, "00000000-0000-4000-8000-000000000006", "needs_decision", &caller.project_key, &caller.session_id, "Card 6", "open", None, now);
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["00000000-0000-4000-8000-000000000005", "00000000-0000-4000-8000-000000000006"]
+            .into_iter()
+            .map(|cid| {
+                let db_path = db_path.clone();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut conn = Connection::open(&db_path).unwrap();
+                    let args = json!({"cards":[cid],"reason":"handled"}).as_object().unwrap().clone();
+                    b.wait();
+                    let (body, _, _) = execute_withdraw_tx(&mut conn, "mgr-1", &args, Some("turn-1"), now).unwrap();
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    v["withdrawn"][0]["outcome"].as_str().unwrap().to_owned()
+                })
+            })
+            .collect();
+        let mut outcomes: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        outcomes.sort();
+        assert_eq!(outcomes, vec!["limit".to_owned(), "withdrawn".to_owned()]);
+
+        let db = Connection::open(&db_path).unwrap();
+        let total_withdrawn: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM assistant_cards WHERE status='dismissed' AND json_extract(answer_json,'$.withdrawn.turnId')='turn-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total_withdrawn, WITHDRAW_PER_TURN);
+    }
+
+    #[test]
+    fn concurrent_urgent_reports_at_quiet_cap_serialize_on_distinct_cards() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        // 2026-12-01T23:30:00Z falls inside UTC quiet window 22:00..07:00.
+        let now = "2026-12-01T23:30:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute(
+                "INSERT INTO settings(key,value) VALUES('assistant',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [json!({"quiet_hours":{"enabled":true,"start":"22:00","end":"07:00"},"timezone":"UTC"}).to_string()],
+            )
+            .unwrap();
+            // Seed 1 existing urgent card in tonight's quiet window (cap is 2).
+            seed_card(
+                &db,
+                "00000000-0000-4000-8000-000000000011",
+                "urgent",
+                &caller.project_key,
+                &caller.session_id,
+                "First alert",
+                "open",
+                None,
+                now - 60_000,
+            );
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["Second alert A", "Second alert B"]
+            .into_iter()
+            .map(|title| {
+                let db_path = db_path.clone();
+                let home = home.clone();
+                let caller = caller.clone();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut conn = Connection::open(&db_path).unwrap();
+                    let args = json!({"kind":"urgent","title":title,"body":"Details"})
+                        .as_object()
+                        .unwrap()
+                        .clone();
+                    let empty_staged = HashMap::new();
+                    b.wait();
+                    let out = execute_report_tx(&mut conn, &home, &caller, &args, "urgent", &[], true, None, now, &empty_staged).unwrap();
+                    assert!(out.ok, "{}", out.body);
+                    let v: Value = serde_json::from_str(&out.body).unwrap();
+                    v["kind"].as_str().unwrap().to_owned()
+                })
+            })
+            .collect();
+        let mut kinds: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        kinds.sort();
+        assert_eq!(kinds, vec!["needs_decision".to_owned(), "urgent".to_owned()]);
+
+        let db = Connection::open(&db_path).unwrap();
+        let total_urgent: i64 = db
+            .query_row("SELECT COUNT(*) FROM assistant_cards WHERE kind='urgent'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_urgent, URGENT_PER_MANAGER_PER_QUIET_WINDOW);
+    }
+
+    #[test]
+    fn concurrent_supersedes_reports_at_withdrawal_cap_serialize_on_distinct_cards() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let now = 1_765_000_100_000_i64;
+        {
+            let db = Connection::open(&db_path).unwrap();
+            for i in 1..=4 {
+                let ans = json!({"by":"manager","channel":"chat","at":now,"withdrawn":{"sessionId":"mgr-1","turnId":"turn-sup","reason":"done"}}).to_string();
+                seed_card(
+                    &db,
+                    &format!("00000000-0000-4000-8000-00000000002{i}"),
+                    "needs_decision",
+                    &caller.project_key,
+                    &caller.session_id,
+                    &format!("Done {i}"),
+                    "dismissed",
+                    Some(&ans),
+                    now - 1000,
+                );
+            }
+            seed_card(&db, "00000000-0000-4000-8000-000000000025", "needs_decision", &caller.project_key, &caller.session_id, "Replace target A", "open", None, now - 500);
+            seed_card(&db, "00000000-0000-4000-8000-000000000026", "needs_decision", &caller.project_key, &caller.session_id, "Replace target B", "open", None, now - 500);
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [
+            ("New A", "00000000-0000-4000-8000-000000000025"),
+            ("New B", "00000000-0000-4000-8000-000000000026"),
+        ]
+        .into_iter()
+        .map(|(title, old_id)| {
+            let db_path = db_path.clone();
+            let home = home.clone();
+            let caller = caller.clone();
+            let b = barrier.clone();
+            std::thread::spawn(move || {
+                let mut conn = Connection::open(&db_path).unwrap();
+                let args = json!({"kind":"needs_decision","title":title,"body":"Updated","supersedes":[old_id]})
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                let empty_staged = HashMap::new();
+                b.wait();
+                let out = execute_report_tx(&mut conn, &home, &caller, &args, "needs_decision", &[], true, Some("turn-sup"), now, &empty_staged).unwrap();
+                assert!(out.ok, "{}", out.body);
+                let v: Value = serde_json::from_str(&out.body).unwrap();
+                (
+                    v["cardId"].as_str().unwrap().to_owned(),
+                    v["withdrawn"][0]["outcome"].as_str().unwrap().to_owned(),
+                )
+            })
+        })
+        .collect();
+        let results: Vec<(String, String)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let mut outcomes: Vec<&str> = results.iter().map(|(_, o)| o.as_str()).collect();
+        outcomes.sort();
+        assert_eq!(outcomes, vec!["limit", "withdrawn"]);
+
+        let db = Connection::open(&db_path).unwrap();
+        let total_withdrawn: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM assistant_cards WHERE status='dismissed' AND json_extract(answer_json,'$.withdrawn.turnId')='turn-sup'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total_withdrawn, WITHDRAW_PER_TURN);
+        let loser_card_id = &results.iter().find(|(_, o)| o == "limit").unwrap().0;
+        let loser_card = card_store::read(&db, loser_card_id).unwrap().unwrap();
+        assert!(loser_card["payload"].get("supersedes").is_none());
+    }
+
+    #[tokio::test]
+    async fn db_write_failure_after_staging_rolls_back_atomically_and_discards_staged_files() {
+        let (_dir, home, db_path, caller) = setup_file_db();
+        let home_arc = std::sync::Arc::new(home.clone());
+        let proj = Path::new(&caller.project_path);
+        std::fs::write(proj.join("report.txt"), b"staged payload").unwrap();
+        let now = 1_765_000_200_000_i64;
+        let old_id = "00000000-0000-4000-8000-000000000099";
+
+        // Case A: INSERT succeeds, then supersession UPDATE hits synthetic SQLite abort ->
+        // the whole transaction rolls back (new card is NOT left behind, old card stays open)
+        // and staged files are removed.
+        {
+            let db = Connection::open(&db_path).unwrap();
+            seed_card(&db, old_id, "needs_decision", &caller.project_key, &caller.session_id, "Old card", "open", None, now - 100);
+            db.execute_batch(
+                "CREATE TRIGGER fail_supersede_update BEFORE UPDATE ON assistant_cards
+                 BEGIN SELECT RAISE(ABORT, 'synthetic supersede write failure'); END;",
+            )
+            .unwrap();
+        }
+        let staged = stage_report_files(
+            &home,
+            &["report.txt".to_owned()],
+            proj,
+            &[caller.project_path.clone()],
+            &Places::live(&home),
+            &crate::vault::scrubber::TurnSecretScrubber::default(),
+        );
+        assert_eq!(staged.copied.len(), 1);
+        let fid_a = staged.copied[0].clone();
+        assert!(home.join("card-files").join(format!("{fid_a}.bin")).is_file());
+        assert!(home.join("card-files").join(format!("{fid_a}.json")).is_file());
+
+        let args = json!({"kind":"needs_decision","title":"Replacement","body":"With file","files":["report.txt"],"supersedes":[old_id]})
+            .as_object()
+            .unwrap()
+            .clone();
+        let mut conn = Connection::open(&db_path).unwrap();
+        let db_res = execute_report_tx(&mut conn, &home, &caller, &args, "needs_decision", &["report.txt".into()], true, None, now, &staged.by_path);
+        let finalized = finalize_report_db_result(&home_arc, Some(staged), db_res).await;
+        assert!(finalized.is_err(), "expected synthetic trigger failure");
+
+        assert!(!home.join("card-files").join(format!("{fid_a}.bin")).exists());
+        assert!(!home.join("card-files").join(format!("{fid_a}.json")).exists());
+        let total_rows: i64 = conn.query_row("SELECT COUNT(*) FROM assistant_cards", [], |r| r.get(0)).unwrap();
+        assert_eq!(total_rows, 1, "new card insert must roll back when supersession fails");
+        let old_status: String = conn.query_row("SELECT status FROM assistant_cards WHERE id=?", [old_id], |r| r.get(0)).unwrap();
+        assert_eq!(old_status, "open");
+
+        // Case B: BEFORE INSERT trigger failure after staging -> staged files cleaned up.
+        conn.execute_batch(
+            "DROP TRIGGER fail_supersede_update;
+             CREATE TRIGGER fail_card_insert BEFORE INSERT ON assistant_cards
+             BEGIN SELECT RAISE(ABORT, 'synthetic insert write failure'); END;",
+        )
+        .unwrap();
+        let staged_b = stage_report_files(
+            &home,
+            &["report.txt".to_owned()],
+            proj,
+            &[caller.project_path.clone()],
+            &Places::live(&home),
+            &crate::vault::scrubber::TurnSecretScrubber::default(),
+        );
+        let fid_b = staged_b.copied[0].clone();
+        let args_b = json!({"kind":"needs_decision","title":"Fails insert","body":"With file","files":["report.txt"]})
+            .as_object()
+            .unwrap()
+            .clone();
+        let db_res_b = execute_report_tx(&mut conn, &home, &caller, &args_b, "needs_decision", &["report.txt".into()], true, None, now, &staged_b.by_path);
+        let finalized_b = finalize_report_db_result(&home_arc, Some(staged_b), db_res_b).await;
+        assert!(finalized_b.is_err());
+        assert!(!home.join("card-files").join(format!("{fid_b}.bin")).exists());
+        assert!(!home.join("card-files").join(format!("{fid_b}.json")).exists());
+    }
+
+    #[test]
+    fn read_shot_rejects_oversized_and_symlink_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let shots = dir.path().join("design-shots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let project = "/tmp/demo-project";
+        let now_iso = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        // Valid regular sidecar + regular PNG succeeds.
+        let ok_id = "aa".repeat(16);
+        std::fs::write(
+            shots.join(format!("{ok_id}.json")),
+            json!({"id":ok_id,"createdAt":now_iso,"projectPath":project,"designTitle":"Home","file":"index.html","label":"v1"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(shots.join(format!("{ok_id}.png")), b"png").unwrap();
+        assert!(read_shot(dir.path(), &ok_id, project).is_some());
+
+        // Oversized metadata sidecar (even valid JSON) is refused.
+        let big_id = "bb".repeat(16);
+        let padding = "x".repeat(SHOT_META_MAX_BYTES as usize + 128);
+        std::fs::write(
+            shots.join(format!("{big_id}.json")),
+            json!({"id":big_id,"createdAt":now_iso,"projectPath":project,"designTitle":"Home","file":"index.html","label":padding}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(shots.join(format!("{big_id}.png")), b"png").unwrap();
+        assert!(read_shot(dir.path(), &big_id, project).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlinked metadata sidecar is refused.
+            let sym_meta_id = "cc".repeat(16);
+            let target_json = dir.path().join("external.json");
+            std::fs::write(
+                &target_json,
+                json!({"id":sym_meta_id,"createdAt":now_iso,"projectPath":project,"designTitle":"Home","file":"index.html","label":"v1"}).to_string(),
+            )
+            .unwrap();
+            symlink(&target_json, shots.join(format!("{sym_meta_id}.json"))).unwrap();
+            std::fs::write(shots.join(format!("{sym_meta_id}.png")), b"png").unwrap();
+            assert!(read_shot(dir.path(), &sym_meta_id, project).is_none());
+
+            // Symlinked PNG is refused.
+            let sym_png_id = "dd".repeat(16);
+            let target_png = dir.path().join("external.png");
+            std::fs::write(&target_png, b"png").unwrap();
+            std::fs::write(
+                shots.join(format!("{sym_png_id}.json")),
+                json!({"id":sym_png_id,"createdAt":now_iso,"projectPath":project,"designTitle":"Home","file":"index.html","label":"v1"}).to_string(),
+            )
+            .unwrap();
+            symlink(&target_png, shots.join(format!("{sym_png_id}.png"))).unwrap();
+            assert!(read_shot(dir.path(), &sym_png_id, project).is_none());
+        }
     }
 }
