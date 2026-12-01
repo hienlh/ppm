@@ -96,8 +96,8 @@ All labels are ASCII. `vectors/handshake.json` has both paths with fixed private
 four fields of the assertion. The service checks, in this order (`vectors/passkeys.json`):
 - the credential exists and was enrolled for **this path** (a passkey of one door never opens another);
 - `clientDataJSON.type == "webauthn.get"`, `challenge` matches, `origin` equals the enrolled origin
-  (`crossOrigin: true` is allowed on the direct path only, where the viewer runs framed inside PPM; on the relay it is
-  refused);
+  (`crossOrigin: true` is allowed on the direct path, where the viewer runs framed inside PPM; on the tunnel door only
+  when `topOrigin` is one of the PPM origins given to `set-tunnel`; on the relay it is refused);
 - `authenticatorData`: rpIdHash = SHA-256(enrolled rpId), flags UP **and** UV;
 - signature counter goes up when either side is non-zero (otherwise refused);
 - signature over `authenticatorData || SHA-256(clientDataJSON)`: ES256 (DER, either `s` form) or EdDSA.

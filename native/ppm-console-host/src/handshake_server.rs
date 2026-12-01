@@ -10,7 +10,7 @@ use crate::handshake_checks::{b64, relay_enrollment_origin, unb64, ResumeTicket}
 use crate::sealed_frame::*;
 use crate::service_messages::{ByeReason, ServiceMsg};
 use crate::viewer_messages::{parse_viewer, ViewerMsg};
-use crate::webauthn_verify::{verify_assertion, verify_registration, Registration, ALG_EDDSA, ALG_ES256};
+use crate::webauthn_verify::{verify_assertion, verify_registration, Framing, Registration, ALG_EDDSA, ALG_ES256};
 use p256::ecdsa::SigningKey;
 use p256::SecretKey;
 
@@ -46,6 +46,13 @@ pub struct TunnelDoor {
     /// Full rights, as on Tailscale. Off unless an admin turned it on for an account of its own
     /// (D19.0); off, a tunnel session acts with the signed-in user's rights, like the relay.
     pub full: bool,
+    /// PPM's own origins, the only pages that may run a passkey ceremony with the door's page framed.
+    pub ppm_origins: Vec<String>,
+}
+
+/// The PPM origins allowed to frame the tunnel door's ceremonies (none when it is not set up).
+pub fn tunnel_framers(id: &ServiceIdentity) -> &[String] {
+    id.tunnel.as_ref().map(|t| t.ppm_origins.as_slice()).unwrap_or(&[])
 }
 
 /// Everything the handshake reads or changes besides its own state.
@@ -139,7 +146,7 @@ impl Handshake {
                     ViewerMsg::Auth { cred_id, authenticator_data, client_data_json, signature } => {
                         let checked = (|| {
                             let cred = st.credentials.find(&cred_id, self.path).ok_or("no such passkey on this path")?.clone();
-                            let count = verify_assertion(&cred, self.path, &auth_challenge(&th), &unb64(&authenticator_data)?, &unb64(&client_data_json)?, &unb64(&signature)?)?;
+                            let count = verify_assertion(&cred, self.path, Framing::for_path(self.path, tunnel_framers(id)), &auth_challenge(&th), &unb64(&authenticator_data)?, &unb64(&client_data_json)?, &unb64(&signature)?)?;
                             st.credentials.set_sign_count(&cred_id, count);
                             Ok::<_, String>(())
                         })();
@@ -216,7 +223,7 @@ impl Handshake {
                 let result = (|| {
                     let (id_bytes, ad, cd, spki) = (unb64(&cred_id)?, unb64(&authenticator_data)?, unb64(&client_data_json)?, unb64(&public_key)?);
                     let reg = Registration { credential_id: &id_bytes, auth_data: &ad, client_data_json: &cd, alg, public_key_spki: &spki };
-                    let cred = verify_registration(&reg, self.path, &rp_id, &origin, &enroll_challenge(&th), now_ms / 1000)?;
+                    let cred = verify_registration(&reg, self.path, Framing::for_path(self.path, tunnel_framers(id)), &rp_id, &origin, &enroll_challenge(&th), now_ms / 1000)?;
                     if st.credentials.find_any(&cred.id).is_some_and(|c| c.path != self.path) {
                         return Err("this passkey is already enrolled for the other path".to_string());
                     }

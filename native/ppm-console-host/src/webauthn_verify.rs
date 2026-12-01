@@ -46,6 +46,30 @@ struct ClientData {
     origin: String,
     #[serde(rename = "crossOrigin", default)]
     cross_origin: Option<bool>,
+    /// The framing page's origin, which browsers give for a framed ceremony.
+    #[serde(rename = "topOrigin", default)]
+    top_origin: Option<String>,
+}
+
+/// Who may run a passkey ceremony with this door's page inside their frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Framing<'a> {
+    /// The Tailscale door: PPM frames it, from whatever HTTPS origin PPM is opened on.
+    AnyHttps,
+    /// The relay: never inside another site's frame.
+    Never,
+    /// The tunnel door: only inside one of PPM's origins given to `set-tunnel` (none: never).
+    Only(&'a [String]),
+}
+
+impl<'a> Framing<'a> {
+    pub fn for_path(path: Path, tunnel_framers: &'a [String]) -> Self {
+        match path {
+            Path::Direct => Framing::AnyHttps,
+            Path::Relay => Framing::Never,
+            Path::Tunnel => Framing::Only(tunnel_framers),
+        }
+    }
 }
 
 fn b64(s: &str) -> Result<Vec<u8>, String> {
@@ -54,7 +78,7 @@ fn b64(s: &str) -> Result<Vec<u8>, String> {
 
 /// `allow_cross_origin`: only the direct viewer runs framed inside another page (PPM). A relay
 /// viewer is PPM's own page; a relay ceremony run from inside some other site's frame is refused.
-fn check_client_data(client_data_json: &[u8], kind: &str, challenge: &Hash, origin: &str, allow_cross_origin: bool) -> Result<(), String> {
+fn check_client_data(client_data_json: &[u8], kind: &str, challenge: &Hash, origin: &str, framing: Framing) -> Result<(), String> {
     if client_data_json.len() > MAX_CLIENT_DATA {
         return Err("clientDataJSON too large".into());
     }
@@ -68,8 +92,16 @@ fn check_client_data(client_data_json: &[u8], kind: &str, challenge: &Hash, orig
     if cd.origin != origin {
         return Err(format!("origin {} is not the enrolled origin", cd.origin));
     }
-    if cd.cross_origin == Some(true) && !allow_cross_origin {
-        return Err("a relay ceremony may not run inside another site's frame".into());
+    if cd.cross_origin == Some(true) {
+        match framing {
+            Framing::AnyHttps => {}
+            Framing::Never => return Err("a relay ceremony may not run inside another site's frame".into()),
+            Framing::Only(framers) => {
+                if !cd.top_origin.as_ref().is_some_and(|t| framers.iter().any(|f| f == t)) {
+                    return Err("this door may be framed only by the PPM origins it was set up with".into());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -119,11 +151,11 @@ fn verify_signature(cred: &Credential, signed: &[u8], signature: &[u8]) -> Resul
 /// Checks an assertion against the stored credential. Returns the new signature counter, which the
 /// caller stores. A counter that does not go up (when either side is non-zero) is refused: two
 /// copies of the authenticator are in use.
-pub fn verify_assertion(cred: &Credential, path: Path, challenge: &Hash, auth_data: &[u8], client_data_json: &[u8], signature: &[u8]) -> Result<u32, String> {
+pub fn verify_assertion(cred: &Credential, path: Path, framing: Framing, challenge: &Hash, auth_data: &[u8], client_data_json: &[u8], signature: &[u8]) -> Result<u32, String> {
     if cred.path != path {
         return Err("this passkey was enrolled for the other path".into());
     }
-    check_client_data(client_data_json, "webauthn.get", challenge, &cred.origin, path == Path::Direct)?;
+    check_client_data(client_data_json, "webauthn.get", challenge, &cred.origin, framing)?;
     let count = check_auth_data_head(auth_data, &cred.rp_id, 0)?;
     if (count != 0 || cred.sign_count != 0) && count <= cred.sign_count {
         return Err("signature counter went backwards".into());
@@ -145,8 +177,8 @@ pub struct Registration<'a> {
 
 /// Checks a registration made under this connection's enrollment challenge and returns the record
 /// to store.
-pub fn verify_registration(reg: &Registration, path: Path, rp_id: &str, origin: &str, challenge: &Hash, now: u64) -> Result<Credential, String> {
-    check_client_data(reg.client_data_json, "webauthn.create", challenge, origin, path == Path::Direct)?;
+pub fn verify_registration(reg: &Registration, path: Path, framing: Framing, rp_id: &str, origin: &str, challenge: &Hash, now: u64) -> Result<Credential, String> {
+    check_client_data(reg.client_data_json, "webauthn.create", challenge, origin, framing)?;
     let count = check_auth_data_head(reg.auth_data, rp_id, FLAG_AT)?;
     if reg.credential_id.is_empty() || reg.credential_id.len() > MAX_CREDENTIAL_ID {
         return Err("credential id length".into());
@@ -194,11 +226,26 @@ mod tests {
         format!(r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://ppm.example.com","crossOrigin":{cross}}}"#, URL_SAFE_NO_PAD.encode(challenge)).into_bytes()
     }
 
+    fn framed_by(top: &str, challenge: &Hash) -> Vec<u8> {
+        format!(r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://console.example.com","crossOrigin":true,"topOrigin":"{top}"}}"#, URL_SAFE_NO_PAD.encode(challenge)).into_bytes()
+    }
+
     #[test]
     fn only_the_direct_path_accepts_a_framed_ceremony() {
         let ch = [4u8; 32];
-        assert!(check_client_data(&cd(true, &ch), "webauthn.get", &ch, "https://ppm.example.com", true).is_ok());
-        assert!(check_client_data(&cd(true, &ch), "webauthn.get", &ch, "https://ppm.example.com", false).is_err());
-        assert!(check_client_data(&cd(false, &ch), "webauthn.get", &ch, "https://ppm.example.com", false).is_ok());
+        assert!(check_client_data(&cd(true, &ch), "webauthn.get", &ch, "https://ppm.example.com", Framing::AnyHttps).is_ok());
+        assert!(check_client_data(&cd(true, &ch), "webauthn.get", &ch, "https://ppm.example.com", Framing::Never).is_err());
+        assert!(check_client_data(&cd(false, &ch), "webauthn.get", &ch, "https://ppm.example.com", Framing::Never).is_ok());
+    }
+
+    #[test]
+    fn the_tunnel_door_may_be_framed_only_by_its_ppm_origins() {
+        let ch = [5u8; 32];
+        let ppm = vec!["https://ppm.example.com".to_string()];
+        let o = "https://console.example.com";
+        assert!(check_client_data(&framed_by("https://ppm.example.com", &ch), "webauthn.get", &ch, o, Framing::Only(&ppm)).is_ok());
+        assert!(check_client_data(&framed_by("https://evil.example", &ch), "webauthn.get", &ch, o, Framing::Only(&ppm)).is_err());
+        assert!(check_client_data(&framed_by("https://ppm.example.com", &ch), "webauthn.get", &ch, o, Framing::Only(&[])).is_err(), "no origins set up: never framed");
+        assert!(check_client_data(&cd(true, &ch).iter().copied().collect::<Vec<u8>>(), "webauthn.get", &ch, "https://ppm.example.com", Framing::Only(&ppm)).is_err(), "a framed ceremony without topOrigin");
     }
 }

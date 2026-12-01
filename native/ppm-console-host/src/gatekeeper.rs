@@ -459,7 +459,8 @@ fn check_confirm(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[
     let cred = st.credentials.find(cred_id, g.path).ok_or("that passkey is no longer enrolled")?.clone();
     let sid: [u8; 16] = unb64(&g.session_id)?.try_into().map_err(|_| "session id is not 16 bytes".to_string())?;
     let challenge = confirm_challenge(&g.th, &sid, p.surface.confirm_byte(), n, &p.nonce);
-    let count = verify_assertion(&cred, g.path, &challenge, auth_data, client_data, signature)?;
+    // Confirmations are switched off (RELAY_CONFIRMATIONS); were they on, the strictest framing applies.
+    let count = verify_assertion(&cred, g.path, crate::webauthn_verify::Framing::for_path(g.path, &[]), &challenge, auth_data, client_data, signature)?;
     st.credentials.set_sign_count(cred_id, count);
     let until = now_ms + CONFIRM_WINDOW_MS;
     let c = st.current.as_mut().expect("checked above");

@@ -35,7 +35,7 @@ const TUNNEL_RP: &str = "console.example.com";
 const TUNNEL_ORIGIN: &str = "https://console.example.com";
 
 fn tunnel_door(full: bool) -> ppm_console_host::handshake_server::TunnelDoor {
-    ppm_console_host::handshake_server::TunnelDoor { rp_id: TUNNEL_RP.into(), origin: TUNNEL_ORIGIN.into(), full }
+    ppm_console_host::handshake_server::TunnelDoor { rp_id: TUNNEL_RP.into(), origin: TUNNEL_ORIGIN.into(), full, ppm_origins: vec![RELAY_ORIGIN.into()] }
 }
 
 struct FakeScreen {

@@ -162,7 +162,7 @@ fn tunnel_command(cmd: &str, v: &serde_json::Value, files: &TunnelFiles, gate: &
         return refuse(&e);
     }
     let origin = settings.origin();
-    gate.set_tunnel(Some(TunnelDoor { rp_id: settings.hostname.clone(), origin, full: settings.full }));
+    gate.set_tunnel(Some(TunnelDoor { rp_id: settings.hostname.clone(), origin, full: settings.full, ppm_origins: settings.ppm_origins.clone() }));
     let rights = if settings.full { "full rights" } else { "the signed-in user's rights" };
     log(&format!("admin pipe: the tunnel door is now {} with {rights}", settings.hostname));
     serde_json::json!({"ok": true, "hostname": settings.hostname, "full": settings.full}).to_string()

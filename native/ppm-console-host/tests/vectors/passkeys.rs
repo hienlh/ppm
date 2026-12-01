@@ -74,7 +74,7 @@ fn assertion(case: &str, cred: &Credential, verify_path: Path, ad: Vec<u8>, cd: 
         sig[last] ^= 1;
     }
     let th = th_for(Path::Relay, &keys());
-    let expect = match verify_assertion(cred, verify_path, &auth_challenge(&th), &ad, &cd, &sig) {
+    let expect = match verify_assertion(cred, verify_path, Framing::for_path(verify_path, &[]), &auth_challenge(&th), &ad, &cd, &sig) {
         Ok(n) => json!({"ok": n}),
         Err(e) => json!({"error": e}),
     };
@@ -94,7 +94,7 @@ fn registration(case: &str, alg: i64, ad_id: &[u8], claimed_id: &[u8], flags: u8
     let ad = auth_data(RELAY_RP, flags, 0, Some(ad_id));
     let cd = client_data(kind, &ch, RELAY_ORIGIN);
     let reg = Registration { credential_id: claimed_id, auth_data: &ad, client_data_json: &cd, alg, public_key_spki: &spki };
-    let expect = match verify_registration(&reg, Path::Relay, RELAY_RP, RELAY_ORIGIN, &ch, 1_764_547_200) {
+    let expect = match verify_registration(&reg, Path::Relay, Framing::Never, RELAY_RP, RELAY_ORIGIN, &ch, 1_764_547_200) {
         Ok(c) => json!({"ok": c}),
         Err(e) => json!({"error": e}),
     };
