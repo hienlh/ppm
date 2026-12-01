@@ -15,7 +15,7 @@ for(const [port,home,file,sql] of [
   await post("/api/projects",{name:"other-controls",path:other});
   const foreign=await post("/api/project/other-controls/chat/sessions",{providerId:"codex",title:"Private fixture"});
   writeFileSync(root+"/foreign-peer",foreign.id);
-  const settings=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({ppm_tools:{session_status:true,send_to_session:true}})});
+  const settings=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({ppm_tools:{session_status:true,send_to_session:true,create_session:true}})});
   assert.equal(settings.status,200);
   for(const scenario of ["decline","allow","routing","specs","steer","cancel","queue","death"]){
     const {id}=await post("/api/project/controls/chat/sessions",{providerId:"codex",title:scenario});
@@ -34,6 +34,13 @@ for(const [port,home,file,sql] of [
           if(f.type==="approval_request" && f.tool==="ppm:session_collab"){
             if(i)return;
             try {
+              if(f.input.kind==="create"){
+                assert.equal(f.input.title,"Fixture child");
+                assert.equal(f.input.depth,1);
+                assert.equal(f.input.providerId,"codex");
+                await post("/api/sessions-collab/approvals/"+f.requestId,{answer:"allow_once"});
+                return;
+              }
               assert.equal(f.input.kind,"escalation");
               assert.equal(f.input.senderMode,"plan");
               assert.equal(f.input.targetMode,"default");

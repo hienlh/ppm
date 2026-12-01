@@ -61,6 +61,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE TABLE IF NOT EXISTS spec_session_bindings(session_id TEXT PRIMARY KEY,project TEXT NOT NULL REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE,slug TEXT NOT NULL,task_id TEXT);
         CREATE TABLE IF NOT EXISTS chat_spawns(child TEXT PRIMARY KEY,parent TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS collab_directions(sender TEXT NOT NULL,target TEXT NOT NULL,asked_at INTEGER,approved_mode TEXT,PRIMARY KEY(sender,target));
+        CREATE TABLE IF NOT EXISTS collab_create_grants(session TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS collab_budget(first TEXT NOT NULL,second TEXT NOT NULL,used INTEGER NOT NULL DEFAULT 0,extra INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(first,second));
         CREATE TABLE IF NOT EXISTS chat_pairs(first TEXT NOT NULL,second TEXT NOT NULL,last_at INTEGER NOT NULL,CHECK(first<second),PRIMARY KEY(first,second));
         CREATE TABLE IF NOT EXISTS chat_drafts(project_path TEXT NOT NULL,session_id TEXT NOT NULL,content TEXT NOT NULL,attachments TEXT NOT NULL,voice TEXT,updated_at TEXT NOT NULL,PRIMARY KEY(project_path,session_id));

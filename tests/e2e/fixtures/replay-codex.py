@@ -62,6 +62,10 @@ for line in sys.stdin:
         elif scenario.endswith("recovered fixture"):
             notice("item/agentMessage/delta",{"delta":"recovered","itemId":"b","turnId":turn})
             done()
+        elif "paired new child" in scenario and "<ppm-from-session-v1>" in scenario:
+            (Path.cwd()/"spawned-thread").write_text(thread)
+            notice("item/agentMessage/delta",{"delta":"child receipt","itemId":"c","turnId":turn})
+            done()
         elif "paired collab delivery" in scenario and "<ppm-from-session-v1>" in scenario:
             metadata=scenario.split("<ppm-from-session-v1>")[-1].split("</ppm-from-session-v1>")[0].strip().splitlines()
             ref=json.loads(metadata[-1])
@@ -119,6 +123,16 @@ for line in sys.stdin:
                     assert delivered["reply"]["reason"]=="turn_ended_without_reply"
                     assert delivered["status"]["sessionId"]==peer
                 assert (Path.cwd()/"delivery-provenance").read_text()==thread
+                create={"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_session","arguments":{"title":"Fixture child","task":"paired new child","wait":True}}}
+                req=urllib.request.Request(sessions["url"],data=json.dumps(create).encode(),headers=session_headers)
+                with urllib.request.urlopen(req,timeout=12) as response:
+                    output=json.load(response)["result"]
+                    assert not output.get("isError")
+                    child=json.loads(output["content"][0]["text"])
+                    assert child["title"]=="Fixture child" and child["providerId"]=="codex"
+                    assert child["status"]["spawnedBy"]==thread and child["status"]["depth"]==1
+                    assert child["reply"]["reason"]=="turn_ended_without_reply"
+                    assert child["status"]["sessionId"]==(Path.cwd()/"spawned-thread").read_text()
                 try:
                     urllib.request.urlopen(urllib.request.Request(sessions["url"],data=wire,headers=headers),timeout=5)
                     raise AssertionError("sessions endpoint accepted a specs token")

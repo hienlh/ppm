@@ -352,7 +352,7 @@ async fn update(State(s): State<Server>, body: Bytes) -> api::Reply {
         Ok(api::ok(public(value)))
     }).await
 }
-fn available() -> Value {
+pub(crate) fn available() -> Value {
     let mut rows = vec![];
     for (id, name, var) in [
         ("claude", "Claude", "PPM_RS_CLAUDE_CLI"),

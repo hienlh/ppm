@@ -1,3 +1,5 @@
+pub(crate) use create::SpawnSlots;
+mod create;
 mod send;
 pub(crate) mod waits;
 pub(crate) mod approvals;
@@ -130,7 +132,7 @@ pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, arg
             true,
         ));
     }
-    if tool=="send_to_session" {let Some(_slot)=s.collab_slots.acquire(&caller) else{return Ok(text_result("At most 3 session tool calls may run at once; wait for one to finish.",true))};send::call(s,project,caller,args).await} else {status(s,project,caller,args).await}
+    if tool!="session_status" {let Some(_slot)=s.collab_slots.acquire(&caller) else{return Ok(text_result("At most 3 session tool calls may run at once; wait for one to finish.",true))};if tool=="create_session"{create::call(s,project,caller,args).await}else{send::call(s,project,caller,args).await}} else {status(s,project,caller,args).await}
 }
 pub(crate) async fn status(
     s: Server,
@@ -179,3 +181,5 @@ pub(crate) fn enabled(ai:&serde_json::Value, name:&str)->bool{
         intros.iter().filter_map(|i|i["tools"].as_array()).find(|tools|tools.iter().any(|x|x==name)).is_some_and(|tools|tools.iter().filter_map(|v|v.as_str()).any(|name|switches[name]==true))
     })
 }
+
+pub(crate) fn any_enabled(ai:&serde_json::Value)->bool{["session_status","send_to_session","create_session"].iter().any(|name|enabled(ai,name))}

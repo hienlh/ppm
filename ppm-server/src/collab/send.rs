@@ -4,14 +4,14 @@ use rusqlite::TransactionBehavior;
 use serde_json::Value;
 use std::time::Duration;
 
-struct Session {
-    original: String,
-    id: String,
-    title: String,
-    provider: &'static str,
-    mode: String,
+pub(super) struct Session {
+    pub(super) original: String,
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) provider: &'static str,
+    pub(super) mode: String,
 }
-fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> Result<Session, Failure> {
+pub(super) fn session(db: &Connection, project: &str, id: &str, ai: &Value) -> Result<Session, Failure> {
     if !valid(id) {
         return Err(api::bad("`session_id` is not a session id."));
     }
@@ -56,7 +56,7 @@ fn quote(value: &Value) -> String {
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
 }
-fn envelope(project: &str, sender: &Session, message: &str) -> String {
+pub(super) fn envelope(project: &str, sender: &Session, message: &str) -> String {
     let title = sender
         .title
         .split_whitespace()
@@ -159,6 +159,7 @@ pub(crate) async fn call(
             &delivery,
             body,
             &to.mode,
+            None,
         )
         .await?;
         Ok::<_, Failure>((if queued { "queued" } else { "started" }, wait))

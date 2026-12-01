@@ -64,7 +64,7 @@ impl Access {
                "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn sessions_config(&self) -> Value {
-        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status","send_to_session"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
+        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status","send_to_session","create_session"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
