@@ -24,7 +24,7 @@ impl Access{
     }
     pub(crate) fn path(&self)->&str{self.file.path().to_str().unwrap()}
     pub(crate) fn configure(&self,cmd:&mut tokio::process::Command){cmd.env("PPM_ASSISTANT_MCP_TOKEN",&self.token);}
-    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list","settings_get","settings_set","settings_history","settings_undo"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
+    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list","project_add","project_update","project_remove","settings_get","settings_set","settings_history","settings_undo"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
 }
 impl Drop for Access{fn drop(&mut self){self.store.0.lock().unwrap().remove(&self.token);}}
 
@@ -44,7 +44,11 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
         Some("initialize")=>json!({"protocolVersion":match p["protocolVersion"].as_str(){Some(v@("2025-03-26"|"2024-11-05"))=>v,_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ppm-assistant","version":"1.0.0"}}),
         Some("ping")=>json!({}),
         Some("tools/list")=>{
+            // The reference's order: projects_list and project_add first, the families, then project_update/remove, then the settings tools.
             let mut tools=vec![json!({"name":"projects_list","title":"List PPM projects","description":"List the projects registered in PPM, with their folders. Every other tool takes one of these names.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}})];
+            tools.push(serde_json::from_str(include_str!("project-add-tool.json")).expect("project_add definition"));
+            let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
+            tools.extend(projects);
             if api::db(s, |db| Ok(settings_tools::tools_on(db))).await.unwrap_or(false) {
                 let settings: Vec<Value> = serde_json::from_str(include_str!("settings-tools.json")).expect("settings tool definitions");
                 tools.extend(settings);
@@ -64,6 +68,14 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
         Some("tools/call") if matches!(p["name"].as_str(),Some("settings_set"|"settings_undo"))=>{
             // Held open until the user answers the card (or Full mode answers it), however long that takes.
             match super::settings_write::call(&s,&caller,p["name"]=="settings_undo",p["arguments"].clone()).await{
+                Ok(value)=>text_result(&bounded_json(value,None),false),
+                Err(super::settings_write::Refusal::Text(error))=>text_result(&error,true),
+                Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
+            }
+        }
+        Some("tools/call") if matches!(p["name"].as_str(),Some("project_add"|"project_update"|"project_remove"))=>{
+            // Held open until the user answers the card (or Full mode answers it), however long that takes.
+            match super::project_tools::call(&s,&caller,p["name"].as_str().unwrap_or_default(),p["arguments"].clone()).await{
                 Ok(value)=>text_result(&bounded_json(value,None),false),
                 Err(super::settings_write::Refusal::Text(error))=>text_result(&error,true),
                 Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),

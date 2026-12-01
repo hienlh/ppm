@@ -83,6 +83,9 @@ function callsOf(kind: string, rest: string): ToolCall[] {
   // The settings tools, scripted as "ASSISTANT: get|set <json>", "ASSISTANT: undo <changeId>" and
   // "ASSISTANT: sets <n>" (n device-name changes in one turn, each asking its own card or not).
   if(kind==="ASSISTANT" && /^(get|set) /.test(rest)) return [{name:`mcp__ppm-assistant__settings_${rest.slice(0,3)}`,input:JSON.parse(rest.slice(4))}];
+  // Any other Assistant tool: "ASSISTANT: tool <name> <json>" is one call, "ASSISTANT: seq [[name,input],…]" several in order.
+  if(kind==="ASSISTANT" && rest.startsWith("tool ")){const m=/^tool (\w+) ?(.*)$/.exec(rest)!;return [{name:`mcp__ppm-assistant__${m[1]}`,input:m[2]?JSON.parse(m[2]):{}}];}
+  if(kind==="ASSISTANT" && rest.startsWith("seq ")) return (JSON.parse(rest.slice(4)) as [string,Record<string,unknown>][]).map(([name,input])=>({name:`mcp__ppm-assistant__${name}`,input}));
   if(kind==="ASSISTANT" && rest.startsWith("undo ")) return [{name:"mcp__ppm-assistant__settings_undo",input:{changeId:Number(rest.slice(5))}}];
   if(kind==="ASSISTANT" && rest.startsWith("sets ")) return Array.from({length:Number(rest.slice(5))},(_,i)=>({name:"mcp__ppm-assistant__settings_set",input:{changes:[{key:"device_name",value:`Probe ${i+1}`}]}}));
   if(kind==="ASSISTANT")return [{name:"mcp__ppm-assistant__projects_list",input:{}}];

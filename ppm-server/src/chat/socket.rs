@@ -20,7 +20,8 @@ fn assistant_tool_allowed(name: &Value) -> bool {
     matches!(name.as_str(), Some("ToolSearch" | "TodoWrite" | "mcp__ppm-assistant__projects_list"
         | "mcp__ppm-assistant__settings_get" | "mcp__ppm-assistant__settings_history"
         // The endpoint asks the user itself (`assistant/approval_broker.rs`), so the provider shows no second card.
-        | "mcp__ppm-assistant__settings_set" | "mcp__ppm-assistant__settings_undo"))
+        | "mcp__ppm-assistant__settings_set" | "mcp__ppm-assistant__settings_undo"
+        | "mcp__ppm-assistant__project_add" | "mcp__ppm-assistant__project_update" | "mcp__ppm-assistant__project_remove"))
 }
 
 #[derive(Clone, Default)]

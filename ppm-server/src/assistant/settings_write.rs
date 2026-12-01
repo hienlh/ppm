@@ -21,7 +21,7 @@ pub(crate) enum Refusal {
 
 /// A call PPM did not carry out because the approval was not given. Final: the agent must not retry it or reach the same
 /// result another way unless the user asks.
-fn not_approved(action: &str, verdict: &Verdict) -> Refusal {
+pub(crate) fn not_approved(action: &str, verdict: &Verdict) -> Refusal {
     Refusal::NotApproved(json!({
         "outcome": verdict.outcome(),
         "action": action,

@@ -22,6 +22,14 @@ pub(crate) mod settings_apply;
 #[allow(dead_code)]
 pub(crate) mod settings_tools;
 pub(crate) mod settings_write;
+// The Assistant's tool families (project, schedule, git): one confined route caller, one card vocabulary, one private-folder rule.
+pub(crate) mod route_call;
+pub(crate) mod private_paths;
+pub(crate) mod project_scope;
+pub(crate) mod card_summary;
+pub(crate) mod project_tools;
+/// The reserved project the Assistant's own chats live in; never a target of a tool.
+pub(crate) const ASSISTANT_PROJECT: &str = "__assistant__";
 mod cards;
 mod card_ok;
 pub(crate) mod card_actions;
