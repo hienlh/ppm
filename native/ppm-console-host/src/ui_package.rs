@@ -10,6 +10,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+/// The page being served; `stage-ui` swaps it while the service runs.
+pub type UiSlot = Arc<RwLock<Option<Arc<UiPackage>>>>;
 
 pub const PACKAGE_NAME: &str = "ppm-console-ui";
 pub const MAX_FILES: usize = 64;
@@ -33,6 +37,7 @@ struct ManifestFile {
     sha256: String,
 }
 
+#[derive(Debug)]
 pub struct UiPackage {
     pub version: String,
     pub min_protocol: u32,
@@ -68,6 +73,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 impl UiPackage {
+    /// A package already checked elsewhere (a signed staged package), served from these bytes.
+    pub fn from_parts(version: String, min_protocol: u32, files: BTreeMap<String, Vec<u8>>) -> Self {
+        Self { version, min_protocol, files }
+    }
+
     /// Reads and checks the whole folder. `protocol`: the service's protocol version, which the
     /// package must not need more than.
     pub fn load(dir: &Path, protocol: u32) -> Result<Self, String> {

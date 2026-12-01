@@ -268,10 +268,10 @@ Any signed-in user may connect; only these five commands exist.
 | `{"cmd":"hello"}` | `{"ok":true,"coreVersion","uiVersion","protocolVersion":1,"minProtocol":1,"relay":bool}` |
 | `{"cmd":"status"}` | `{"ok":true,"mode":"test"\|"real","expiresAt","runEndsAt","direct":{"listening","url"},"relay":{"enabled","pipe"},"session":{"path","since"}\|null,"lockout":{"direct","relay"}}` (no secrets) |
 | `{"cmd":"off"}` | `{"ok":true}`, then the service stops |
-| `{"cmd":"stage-ui", …}` / `{"cmd":"stage-core", …}` | Signed package; format fixed when that part is built |
+| `{"cmd":"stage-ui","dir":"C:\\…"}` / `{"cmd":"stage-core","dir":"C:\\…"}` | `{"ok":true,"kind":"ui","version"}`. `dir` is a local folder (`X:\…`, no `\\` paths) holding `manifest.json` (`name`, `version`, `minProtocol`, `files[]` with `path`, `size`, `sha256`), `manifest.json.minisig` (minisign signature of the manifest by a release key) and the listed files, nothing else. The service reads it as the user who asked, checks the signature first, refuses a version not newer than the installed one, and serves a staged viewer package at once. `stage-core` is refused until the launcher is installed |
 
-Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now; until signed packages are
-verified, `stage-*` is answered with `ok:false`. `uiVersion` is absent while the service serves no UI package.
+Errors: `{"ok":false,"error":"…"}`. A core built without a release key refuses every package. `uiVersion` is absent
+while the service serves no UI package.
 A bare `off` line (earlier clients) still turns the service off. `ppm-console-host.exe status` prints both answers.
 
 **Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,

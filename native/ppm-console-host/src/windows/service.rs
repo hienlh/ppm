@@ -14,7 +14,10 @@ use super::relay_pipe;
 use super::worker_link;
 use crate::config::{Codec, InstallPaths, Mode, SpikeConfig, CONTROL_PIPE, SERVICE_NAME};
 use crate::control_api;
-use crate::ui_package::UiPackage;
+use crate::control_api::StageKind;
+use crate::signed_package::{release_keys, verify, Folder};
+use crate::staging::UiStaging;
+use crate::ui_package::{UiPackage, UiSlot};
 use crate::credential_store::{load_or_create_static_key, CredentialStore};
 use crate::expiry::{run_deadline, unix_now, unix_now_ms};
 use crate::gatekeeper::{Gatekeeper, StateFiles};
@@ -23,7 +26,7 @@ use crate::lifecycle::{run_until_stopped, StopReason, StopSignal};
 use crate::path_lockout::Lockouts;
 use crate::protocol::CaptureMethod;
 use std::ffi::OsString;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use windows_service::service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType};
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -102,22 +105,16 @@ pub fn run(signal: &StopSignal) -> StopReason {
         Ok(p) => p,
         Err(e) => return stop(signal, StopReason::Fatal(format!("control pipe: {e}"))),
     };
-    // The viewer page, next to the program (only administrators can change that folder). Checked
-    // against its manifest now and served from memory; without it the direct port serves no page.
-    let ui_dir = exe.parent().map(|d| d.join("ui")).unwrap_or_default();
-    let ui = match UiPackage::load(&ui_dir, control_api::PROTOCOL_VERSION) {
-        Ok(p) => {
-            log::line(&format!("viewer page {} from {}", p.version, ui_dir.display()));
-            Some(Arc::new(p))
-        }
-        Err(e) => {
-            log::line(&format!("no viewer page ({}): {e}", ui_dir.display()));
-            None
-        }
-    };
+    // The viewer page, next to the program (only administrators can change that folder): a signed
+    // package staged with `stage-ui` if there is one that still checks out, else the installer's
+    // `ui\`. Checked now and served from memory; without one the direct port serves no page.
+    let program_dir = exe.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let staging = Arc::new(UiStaging { program_dir: program_dir.clone(), versions_file: paths.state_file("versions.json") });
+    let ui = Arc::new(RwLock::new(load_ui(&staging, &program_dir.join("ui")).map(Arc::new)));
     let s = signal.clone();
-    let answer = control_answers(gate.clone(), cfg.clone(), deadline, ui.as_ref().map(|p| p.version.clone()));
-    std::thread::spawn(move || pipes::serve_control(control, CONTROL_PIPE, SDDL_CONTROL, s, answer, log::line));
+    let answer = control_answers(gate.clone(), cfg.clone(), deadline, ui.clone());
+    let stage = stage_handler(staging, ui.clone());
+    std::thread::spawn(move || pipes::serve_control(control, CONTROL_PIPE, SDDL_CONTROL, s, answer, stage, log::line));
 
     let method = if cfg.capture == "dxgi" { CaptureMethod::Dxgi } else { CaptureMethod::Gdi };
     let jpeg_only = cfg.codec == Codec::Jpeg;
@@ -161,14 +158,70 @@ pub fn run(signal: &StopSignal) -> StopReason {
     reason
 }
 
+fn load_ui(staging: &UiStaging, installed_dir: &std::path::Path) -> Option<UiPackage> {
+    match release_keys().and_then(|keys| staging.load_current(&keys, control_api::PROTOCOL_VERSION)) {
+        Ok(Some(p)) => {
+            log::line(&format!("viewer page {} (staged, signature checked)", p.version));
+            return Some(p);
+        }
+        Ok(None) => {}
+        Err(e) => log::line(&format!("staged viewer page not used: {e}")),
+    }
+    match UiPackage::load(installed_dir, control_api::PROTOCOL_VERSION) {
+        Ok(p) => {
+            log::line(&format!("viewer page {} from {}", p.version, installed_dir.display()));
+            Some(p)
+        }
+        Err(e) => {
+            log::line(&format!("no viewer page ({}): {e}", installed_dir.display()));
+            None
+        }
+    }
+}
+
+/// `stage-ui` / `stage-core` from the control pipe. The folder is read and checked as the user
+/// who asked (impersonated, so it can only name files that user can read anyway); the checked
+/// bytes are then installed as the service.
+fn stage_handler(staging: Arc<UiStaging>, ui: UiSlot) -> pipes::ControlStage {
+    Arc::new(move |pipe: &std::fs::File, kind: StageKind, dir: &str| {
+        let fail = |e: String| {
+            log::line(&format!("stage refused: {e}"));
+            serde_json::json!({"ok": false, "error": e}).to_string()
+        };
+        if kind == StageKind::Core {
+            return fail("stage-core needs the launcher, which this install does not have yet".into());
+        }
+        let keys = match release_keys() {
+            Ok(k) => k,
+            Err(e) => return fail(e),
+        };
+        let serving = ui.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.version.clone());
+        let installed = staging.installed_version(serving.as_deref());
+        let checked = pipes::as_pipe_client(pipe, || verify(&Folder(std::path::PathBuf::from(dir)), &keys, crate::ui_package::PACKAGE_NAME, installed.as_deref(), control_api::PROTOCOL_VERSION));
+        let verified = match checked {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) | Err(e) => return fail(e),
+        };
+        match staging.install(verified) {
+            Ok(p) => {
+                let version = p.version.clone();
+                *ui.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(p));
+                log::line(&format!("viewer page {version} staged and now served"));
+                serde_json::json!({"ok": true, "kind": "ui", "version": version}).to_string()
+            }
+            Err(e) => fail(e),
+        }
+    })
+}
+
 /// The control pipe's answers, from the live gatekeeper and this run's configuration.
-fn control_answers(gate: Arc<Gatekeeper>, cfg: SpikeConfig, deadline: Option<u64>, ui_version: Option<String>) -> pipes::ControlAnswer {
+fn control_answers(gate: Arc<Gatekeeper>, cfg: SpikeConfig, deadline: Option<u64>, ui: UiSlot) -> pipes::ControlAnswer {
     Arc::new(move |line: &str| {
         control_api::answer(line, || {
             let o = gate.overview(unix_now_ms());
             control_api::Facts {
                 core_version: env!("CARGO_PKG_VERSION").into(),
-                ui_version: ui_version.clone(),
+                ui_version: ui.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.version.clone()),
                 real: cfg.mode == Mode::Real,
                 expires_at_ms: (cfg.mode == Mode::Test).then_some(cfg.expires_at * 1000),
                 run_ends_at_ms: deadline.map(|d| d * 1000),

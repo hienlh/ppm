@@ -1,7 +1,8 @@
 //! The control pipe's narrow API (PROTOCOL.md section 5): one JSON line in, one JSON line out.
 //! Any signed-in user may ask, so nothing here controls the machine or reveals a secret: `hello`
-//! and `status` describe the service, `off` stops it, and the two `stage-*` commands (signed
-//! packages) are refused until package verification exists.
+//! and `status` describe the service, `off` stops it, and `stage-ui` / `stage-core` hand it a
+//! folder holding a package signed with a release key (`signed_package`), read as the user who
+//! asked.
 
 use crate::handshake::Path;
 use serde::Deserialize;
@@ -31,16 +32,33 @@ pub struct Facts {
     pub locked_relay: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageKind {
+    Ui,
+    Core,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Answer {
     Reply(String),
     /// Reply, then stop the service.
     ReplyThenStop(String),
+    /// Install the signed package in `dir`; the service answers once it has.
+    Stage { kind: StageKind, dir: String },
 }
 
 #[derive(Deserialize)]
 struct Request {
     cmd: String,
+    #[serde(default)]
+    dir: Option<String>,
+}
+
+/// A local folder by drive letter: `X:\...`. No network or device paths (`\\server\share`,
+/// `\\?\`), which the service would otherwise reach as the user who asked.
+pub fn valid_stage_dir(dir: &str) -> bool {
+    let b = dir.as_bytes();
+    dir.len() >= 3 && dir.len() <= 1024 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && !dir.contains('\0') && !dir.contains("\\\\") && !dir.split('\\').any(|s| s == "..")
 }
 
 fn path_name(p: Path) -> &'static str {
@@ -94,7 +112,13 @@ pub fn answer(line: &str, facts: impl FnOnce() -> Facts) -> Answer {
             }
             Answer::Reply(v.to_string())
         }
-        "stage-ui" | "stage-core" => error("signed packages are not accepted by this build yet"),
+        "stage-ui" | "stage-core" => {
+            let kind = if req.cmd == "stage-ui" { StageKind::Ui } else { StageKind::Core };
+            match req.dir {
+                Some(dir) if valid_stage_dir(&dir) => Answer::Stage { kind, dir },
+                _ => error("stage needs dir: a local folder like C:\\...\\package"),
+            }
+        }
         _ => error("unknown command"),
     }
 }
@@ -125,6 +149,7 @@ mod tests {
         match a {
             Answer::Reply(s) => serde_json::from_str(&s).unwrap(),
             Answer::ReplyThenStop(s) => panic!("stopped: {s}"),
+            Answer::Stage { .. } => panic!("staged"),
         }
     }
 
@@ -151,11 +176,20 @@ mod tests {
     }
 
     #[test]
+    fn stage_commands_name_a_local_folder_and_nothing_else() {
+        assert_eq!(answer(r#"{"cmd":"stage-ui","dir":"C:\\Users\\me\\AppData\\Local\\ppm\\ui-1.2.0"}"#, || panic!("no facts")), Answer::Stage { kind: StageKind::Ui, dir: r"C:\Users\me\AppData\Local\ppm\ui-1.2.0".into() });
+        assert!(matches!(answer(r#"{"cmd":"stage-core","dir":"D:\\pkg"}"#, || panic!("no facts")), Answer::Stage { kind: StageKind::Core, .. }));
+        for bad in [r"\\server\share\pkg", r"\\?\C:\pkg", r"C:pkg", r"C:\a\..\b", "relative\\pkg", ""] {
+            assert!(!valid_stage_dir(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn off_stops_in_both_spellings_and_nothing_else_does() {
         for line in [r#"{"cmd":"off"}"#, "off", " off\n"] {
             assert_eq!(answer(line, || panic!("no facts needed")), Answer::ReplyThenStop(r#"{"ok":true}"#.into()));
         }
-        for line in [r#"{"cmd":"stage-core","package":"x"}"#, r#"{"cmd":"stage-ui"}"#, r#"{"cmd":"enroll-code"}"#, r#"{"cmd":"reopen"}"#, "{}", "garbage", ""] {
+        for line in [r#"{"cmd":"stage-ui"}"#, r#"{"cmd":"stage-ui","dir":"\\\\server\\share\\p"}"#, r#"{"cmd":"stage-core","dir":"C:\\a\\..\\b"}"#, r#"{"cmd":"enroll-code"}"#, r#"{"cmd":"reopen"}"#, "{}", "garbage", ""] {
             let v = reply(answer(line, || panic!("no facts needed")));
             assert_eq!(v["ok"], false, "{line}");
         }

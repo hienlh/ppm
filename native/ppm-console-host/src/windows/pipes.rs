@@ -4,7 +4,7 @@
 //!   describe the service, or turn it off (turning it off is easy, turning it on needs an admin).
 //! - The two worker pipes are SYSTEM-only, single-instance, and named with a random nonce.
 
-use crate::control_api::{Answer, MAX_REQUEST_BYTES};
+use crate::control_api::{Answer, StageKind, MAX_REQUEST_BYTES};
 use crate::lifecycle::{StopReason, StopSignal};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -124,6 +124,27 @@ pub fn bind_control(name: &str, sddl: &str) -> std::io::Result<File> {
 
 /// How the control pipe answers one request line.
 pub type ControlAnswer = Arc<dyn Fn(&str) -> Answer + Send + Sync>;
+/// How it installs a staged package: given the client's pipe (to read as that client), the kind and
+/// the folder; returns the answer line.
+pub type ControlStage = Arc<dyn Fn(&File, StageKind, &str) -> String + Send + Sync>;
+
+/// Runs `f` as the client of `pipe` (impersonated), then as this process again. Windows lets a pipe
+/// server impersonate only after the client has written, which a request always has. If going back
+/// fails the process ends: a SYSTEM thread must never carry on as someone else.
+pub fn as_pipe_client<T>(pipe: &File, f: impl FnOnce() -> T) -> Result<T, String> {
+    use std::os::windows::io::AsRawHandle;
+    struct Revert;
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            if unsafe { windows::Win32::Security::RevertToSelf() }.is_err() {
+                std::process::abort();
+            }
+        }
+    }
+    unsafe { windows::Win32::System::Pipes::ImpersonateNamedPipeClient(windows::Win32::Foundation::HANDLE(pipe.as_raw_handle())) }.map_err(|e| format!("impersonate: {e}"))?;
+    let _revert = Revert;
+    Ok(f())
+}
 
 /// Read one request: up to the first newline, the end of the client's writes, or
 /// [`MAX_REQUEST_BYTES`], within `limit` in all. Never blocks in `ReadFile` on a silent client.
@@ -148,7 +169,7 @@ fn read_request(pipe: &mut File, limit: std::time::Duration) -> String {
 /// Serve the control pipe until the process ends: each connection sends one request line within
 /// 2 seconds and gets one answer line. At most [`MAX_CONTROL_READERS`] connections are read at
 /// once, each for at most 2 s, so idle connections cannot lock `off` out for long.
-pub fn serve_control(first: File, name: &str, sddl: &str, signal: StopSignal, answer: ControlAnswer, log: impl Fn(&str) + Send + Sync + 'static) {
+pub fn serve_control(first: File, name: &str, sddl: &str, signal: StopSignal, answer: ControlAnswer, stage: ControlStage, log: impl Fn(&str) + Send + Sync + 'static) {
     let log = Arc::new(log);
     let readers = Arc::new(AtomicUsize::new(0));
     let mut next = Some(first);
@@ -174,7 +195,7 @@ pub fn serve_control(first: File, name: &str, sddl: &str, signal: StopSignal, an
             readers.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        let (signal, log, readers, answer) = (signal.clone(), log.clone(), readers.clone(), answer.clone());
+        let (signal, log, readers, answer, stage) = (signal.clone(), log.clone(), readers.clone(), answer.clone(), stage.clone());
         std::thread::spawn(move || {
             // The slot goes back however this thread ends, a panic included; leaked slots would
             // in time leave `off` unanswered.
@@ -197,6 +218,10 @@ pub fn serve_control(first: File, name: &str, sddl: &str, signal: StopSignal, an
                     let _ = pipe.write_all(format!("{text}\n").as_bytes());
                     log("control pipe: off");
                     signal.request(StopReason::OffCommand);
+                }
+                Answer::Stage { kind, dir } => {
+                    let text = stage(&pipe, kind, &dir);
+                    let _ = pipe.write_all(format!("{text}\n").as_bytes());
                 }
             }
         });
@@ -302,6 +327,10 @@ mod tests {
     /// Everyone may use the test pipes: the tests run as a normal user, not SYSTEM.
     const SDDL_TEST: &str = "D:P(A;;GA;;;WD)";
 
+    fn no_stage() -> ControlStage {
+        Arc::new(|_: &File, _: StageKind, _: &str| r#"{"ok":false,"error":"no staging in tests"}"#.to_string())
+    }
+
     fn answers() -> ControlAnswer {
         Arc::new(|line: &str| {
             crate::control_api::answer(line, || crate::control_api::Facts {
@@ -353,7 +382,7 @@ mod tests {
         let signal = StopSignal::new();
         let first = bind_control(&name, SDDL_CONTROL).unwrap();
         let (n, s) = (name.clone(), signal.clone());
-        std::thread::spawn(move || serve_control(first, &n, SDDL_CONTROL, s, answers(), |_| {}));
+        std::thread::spawn(move || serve_control(first, &n, SDDL_CONTROL, s, answers(), no_stage(), |_| {}));
         std::thread::sleep(Duration::from_millis(200));
         let hello = control_request(&name, r#"{"cmd":"hello"}"#).unwrap();
         assert!(hello.contains(r#""coreVersion":"9.9.9""#), "{hello}");
@@ -365,7 +394,7 @@ mod tests {
         let signal = StopSignal::new();
         let first = bind_control(&name, SDDL_TEST).unwrap();
         let (n, s) = (name.clone(), signal.clone());
-        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, answers(), |_| {}));
+        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, answers(), no_stage(), |_| {}));
         std::thread::sleep(Duration::from_millis(200));
         let hello = control_request(&name, r#"{"cmd":"hello"}"#).unwrap();
         assert!(hello.contains(r#""coreVersion":"9.9.9""#), "{hello}");
@@ -387,7 +416,7 @@ mod tests {
         let signal = StopSignal::new();
         let (n, s) = (name.clone(), signal.clone());
         let first = bind_control(&name, SDDL_TEST).unwrap();
-        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, answers(), |_| {}));
+        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, answers(), no_stage(), |_| {}));
         std::thread::sleep(Duration::from_millis(200));
 
         let mut junk = open_client(&name, Direction::Inbound).unwrap();
@@ -407,7 +436,7 @@ mod tests {
         let signal = StopSignal::new();
         let first = bind_control(&name, SDDL_TEST).unwrap();
         let (n, s) = (name.clone(), signal.clone());
-        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, answers(), |_| {}));
+        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, answers(), no_stage(), |_| {}));
         std::thread::sleep(Duration::from_millis(200));
         // More idle connections than there are readers; none of them ever writes.
         let mut idle = Vec::new();
@@ -435,7 +464,7 @@ mod tests {
         let signal = StopSignal::new();
         let first = bind_control(&name, SDDL_CONTROL).unwrap();
         let (n, s) = (name.clone(), signal.clone());
-        std::thread::spawn(move || serve_control(first, &n, SDDL_CONTROL, s, answers(), |_| {}));
+        std::thread::spawn(move || serve_control(first, &n, SDDL_CONTROL, s, answers(), no_stage(), |_| {}));
         std::thread::sleep(Duration::from_millis(200));
         let sent = send_off(&name);
         assert!(sent.is_ok(), "send_off through the control DACL: {sent:?}");
