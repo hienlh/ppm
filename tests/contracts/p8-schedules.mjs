@@ -279,6 +279,67 @@ async function drive(port, home, file, query) {
   note("deleted get", (await call("GET", "/schedules/" + slow.id))[0]);
   assert.equal(db.query("SELECT count(*) n FROM schedule_runs WHERE schedule_id=?").get(slow.id).n, 0, "runs go with their schedule");
 
+  // Session schedules: the rules for one prompt into one existing chat, and how it is saved and edited.
+  const ss = {kind: "session", target_session_id: chat, prompt: "remind me", cron_expr: "0 0 1 1 *", enabled: false};
+  const sesPost = (extra, drop = []) => {
+    const body = {...ss, ...extra};
+    for (const key of drop) delete body[key];
+    return call("POST", "/schedules", body);
+  };
+  const sesRefusals = [
+    ["no target", {}, ["target_session_id"]], ["null target", {target_session_id: null}], ["short target", {target_session_id: "x"}], ["number target", {target_session_id: 5}],
+    ["no prompt", {}, ["prompt"]], ["blank prompt", {prompt: " \n "}], ["number prompt", {prompt: 5}], ["huge prompt", {prompt: "p".repeat(100001)}],
+    ["name number", {name: 5}], ["name long", {name: "n".repeat(101)}], ["recurring text", {recurring: "yes"}], ["recurring null", {recurring: null}],
+    ["zone bad", {timezone: "Mars/Base"}], ["zone number", {timezone: 5}], ["no cron", {}, ["cron_expr"]], ["blank cron", {cron_expr: " "}], ["six fields", {cron_expr: "0 0 0 1 1 *"}],
+    ["four fields", {cron_expr: "0 0 1 1"}], ["never fires", {cron_expr: "0 0 31 2 *"}], ["bad cron", {cron_expr: "61 0 1 1 *"}], ["every minute is fine", {cron_expr: "* * * * *"}, [], true],
+    ["several", {target_session_id: "x", prompt: "", cron_expr: ""}], ["enabled text", {enabled: "yes"}],
+    ["unknown chat", {target_session_id: "00000000-0000-4000-8000-000000000000"}], ["creator bad", {created_by_session_id: 5}],
+  ];
+  for (const [label, extra, drop = [], accepted = false] of sesRefusals) {
+    const answer = await sesPost(extra, drop);
+    note("session create " + label, answer);
+    if (accepted) await call("DELETE", "/schedules/" + answer[1].data.id);
+  }
+  const sesMade = await changed("session create", () => sesPost({prompt: "  First line of the reminder  \nsecond line", name: undefined, cron_expr: "  0   0 1   1 * ", timezone: "asia/saigon"}));
+  note("session create ok", sesMade);
+  const sesId = sesMade[1].data.id;
+  note("session create name given", await sesPost({name: "  Two\nlines\tname  ", recurring: false}));
+  note("session create long prompt name", await sesPost({prompt: "é".repeat(70) + " tail"}));
+  note("session create no zone", await sesPost({timezone: null, enabled: undefined}));
+  note("session create zone empty", await sesPost({timezone: ""}));
+  note("session create creator", await sesPost({created_by_session_id: chat}));
+  note("session read", await call("GET", "/schedules/" + sesId));
+  note("session list by chat", (await call("GET", "/schedules?session=" + chat))[1].data.map(x => [x.kind, x.name, x.recurring, x.target_session_id === chat]));
+  note("session state refused", (await call("GET", "/schedules/" + sesId + "/state"))[0]);
+  note("session export refused", (await call("GET", "/schedules/" + sesId + "/export"))[0]);
+  note("session owner refused", await call("PATCH", "/schedules/" + sesId + "/owner", {sessionId: chat}));
+  const sesPatch = (body, raw) => call("PATCH", "/schedules/" + sesId, body, raw);
+  for (const [label, body] of [
+    ["kind", {kind: "prompt"}], ["same kind", {kind: "session"}], ["target", {target_session_id: stranger}], ["same target", {target_session_id: chat}],
+    ["enabled text", {enabled: "yes"}], ["blank prompt", {prompt: ""}], ["bad cron", {cron_expr: "x"}], ["bad zone", {timezone: "Nope"}], ["recurring text", {recurring: 1}],
+    ["several", {kind: "script", prompt: "", enabled: 5}], ["empty", {}], ["name only", {name: "Renamed"}], ["name blank", {name: "  "}],
+    ["prompt", {prompt: "new prompt"}], ["cron", {cron_expr: "30 8 * * 1"}], ["zone", {timezone: "Europe/London"}], ["zone null", {timezone: null}], ["one shot", {recurring: false}],
+    ["enable", {enabled: true}], ["disable", {enabled: false}], ["fields it ignores", {timeout_ms: 5, max_turns: 3, permission_mode: "plan", project_path: "/x"}],
+  ]) note("session patch " + label, await sesPatch(body));
+  note("session patch no body", await sesPatch(undefined, "[]"));
+  // Paused: turning it on again clears the pause when the chat still takes it.
+  db.query("UPDATE schedules SET paused_reason='the chat was busy', enabled=0 WHERE id=?").run(sesId);
+  note("session paused view", await call("GET", "/schedules/" + sesId));
+  note("session resume", await sesPatch({enabled: true}));
+  const wasPaused = (await call("GET", "/schedules/" + sesId))[1].data;
+  assert.equal(wasPaused.paused_reason, null);
+  // The limit: twenty to a chat, counted on and off.
+  const crowded = (await call("POST", "/project/sched/chat/sessions", {title: "Crowded"}))[1].data.id;
+  for (let i = 0; i < 20; i++) assert.equal((await sesPost({target_session_id: crowded, prompt: "p" + i}))[0], 201);
+  note("session limit", await sesPost({target_session_id: crowded, prompt: "one too many"}));
+  note("session limit count", (await call("GET", "/schedules?session=" + crowded))[1].data.length);
+  const limited = (await call("GET", "/schedules?session=" + crowded))[1].data;
+  await call("DELETE", "/schedules/" + limited[0].id);
+  note("session limit after delete", (await sesPost({target_session_id: crowded, prompt: "fits again"}))[0]);
+  note("session delete", await changed("session delete", () => call("DELETE", "/schedules/" + sesId)));
+  note("session deleted", (await call("GET", "/schedules/" + sesId))[0]);
+  for (const s of (await call("GET", "/schedules"))[1].data.filter(x => x.kind === "session")) await call("DELETE", "/schedules/" + s.id);
+
   // Script schedules: the definition's rules, inputs and secrets, state, templates and the log.
   const body0 = "export default async function (ctx) {}\n";
   const sv = {name: "Script one", kind: "script", cron_expr: "0 0 1 1 *", script: body0, project_path: project, enabled: false};
@@ -579,7 +640,6 @@ async function drive(port, home, file, query) {
   // Rust-only: what is not built answers 501 rather than pretending (docs/p8-schedules.md).
   if (port === 8303) {
     for (const [method, path, body] of [
-      ["POST", "/schedules", {...valid, kind: "session", target_session_id: chat}],
       ["GET", "/schedules/owners"], ["POST", "/schedules/owners"],
     ]) assert.equal((await call(method, path, body))[0], 501, method + " " + path);
   }
@@ -618,7 +678,7 @@ if (process.env.RESTARTED) {
   console.log("PASS schedules survived a restart: runs orphaned, next fires recomputed");
 } else {
   const [reference, rust] = await Promise.all(SERVERS.map(s => drive(...s)));
-  assert.equal(rust.length, reference.length);
-  for (let i = 0; i < reference.length; i++) assert.deepEqual(rust[i], reference[i], "step differs: " + reference[i][0]);
+  for (let i = 0; i < Math.min(reference.length, rust.length); i++) assert.deepEqual(rust[i], reference[i], "step differs: " + reference[i][0]);
+  assert.equal(rust.length, reference.length, "extra steps: " + JSON.stringify((reference.length > rust.length ? reference : rust).slice(Math.min(reference.length, rust.length)).map(s => s[0])));
   console.log("PASS prompt schedules match the reference in", reference.length, "recorded steps");
 }

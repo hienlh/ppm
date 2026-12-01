@@ -12,6 +12,7 @@ mod scheduler;
 mod script;
 mod script_routes;
 mod secrets;
+mod session;
 mod store;
 mod view;
 
@@ -72,6 +73,20 @@ pub(super) fn fail(status: StatusCode, message: &str) -> Out {
 pub(super) fn refused(e: edit::EditError) -> Out {
     let message = e.problems.join("\n");
     (StatusCode::from_u16(e.status).unwrap(), Json(json!({"ok":false,"error":message,"problems":e.problems})))
+}
+/// A session schedule's refusal as the route answers it.
+fn session_failure(e: session::Error) -> Out {
+    match e {
+        session::Error::Edit(problems) => refused(edit::EditError { problems, status: 400 }),
+        session::Error::Refused { code, message } => {
+            let status = match code {
+                "limit" => StatusCode::CONFLICT,
+                "not_found" => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (status, Json(json!({"ok":false,"error":message,"code":code})))
+        }
+    }
 }
 pub(super) fn announce(s: &Server) {
     let _ = s.events.send(json!({"type":"schedules:changed"}).to_string());
@@ -147,12 +162,19 @@ async fn create(State(s): State<Server>, bytes: Bytes) -> Reply {
         return Ok(fail(StatusCode::BAD_REQUEST, "The body must be a JSON object"));
     };
     let kind = body.get("kind").filter(|k| !k.is_null());
-    if kind.is_some_and(|k| k == "session") {
-        return Ok(fail(StatusCode::NOT_IMPLEMENTED, "A session schedule is unavailable in this build"));
-    }
     let live = s.schedules.live();
     let home = s.home.clone();
+    let session_kind = kind.is_some_and(|k| k == "session");
     let out = api::db(s.clone(), move |db| {
+        if session_kind {
+            return Ok(match session::create(db, &body) {
+                Ok(id) => {
+                    let row = store::get(db, id)?.unwrap();
+                    answer(StatusCode::CREATED, api::ok(view::overviews(db, &home, &live, vec![row])?.remove(0)).0)
+                }
+                Err(e) => session_failure(e),
+            });
+        }
         let new = match edit::new_schedule(&body, &home) {
             Ok(n) => n,
             Err(e) => return Ok(refused(e)),
@@ -185,7 +207,10 @@ async fn update(State(s): State<Server>, Path(id): Path<String>, bytes: Bytes) -
             return Ok(fail(StatusCode::BAD_REQUEST, "The body must be a JSON object"));
         };
         if current["kind"] == "session" {
-            return Ok(fail(StatusCode::NOT_IMPLEMENTED, "A session schedule is unavailable in this build"));
+            return Ok(match session::patch(db, &current, &body) {
+                Ok(_) => answer(StatusCode::OK, api::ok(view::overviews(db, &home, &live, vec![store::get(db, id)?.unwrap()])?.remove(0)).0),
+                Err(e) => session_failure(e),
+            });
         }
         let changes = match edit::changes(&current, &body, &home) {
             Ok(c) => c,

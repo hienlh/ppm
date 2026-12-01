@@ -52,7 +52,7 @@ fn name_problems(body: &Body, required: bool) -> Vec<String> {
 
 
 /// `timezoneProblem`.
-fn zone_problem(zone: Option<&Value>) -> Option<String> {
+pub(super) fn zone_problem(zone: Option<&Value>) -> Option<String> {
     match zone {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.is_empty() => None,

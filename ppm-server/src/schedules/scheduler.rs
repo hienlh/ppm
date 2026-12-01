@@ -42,6 +42,8 @@ pub struct Live {
     pub scripts: HashMap<i64, u32>,
     pub always_on: HashMap<i64, Value>,
     pub blocked: HashMap<i64, u32>,
+    /// Session schedules whose pending fire waits after a Stop in their chat.
+    pub held: HashSet<i64>,
 }
 
 impl State {
@@ -51,6 +53,7 @@ impl State {
             scripts: self.0.scripts.lock().unwrap().iter().map(|(id, p)| (*id, p.pid)).collect(),
             always_on: self.0.always.statuses(),
             blocked: self.0.blocked.lock().unwrap().clone(),
+            held: HashSet::new(),
         }
     }
     /// The schedule's log ring, made on first use (`logRing`).

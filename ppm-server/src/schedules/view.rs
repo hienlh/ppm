@@ -127,6 +127,9 @@ pub fn overviews(db: &Connection, home: &Path, live: &Live, rows: Vec<Value>) ->
         v.insert("secretsSet".into(), secret_keys(home, &row));
         v.insert("status".into(), status(db, live, &row));
         if row["kind"] == "session" {
+            v.insert("held_after_stop".into(), json!(live.held.contains(&id)));
+        }
+        if row["kind"] == "session" {
             let target = row["target_session_id"].as_str().and_then(|t| title(t));
             v.insert("target_title".into(), json!(target));
         }
