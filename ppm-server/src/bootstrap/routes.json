@@ -11,43 +11,6 @@
     "deferred": true
   },
   {
-    "route": "/api/remote-desktop/capabilities",
-    "phase": 10,
-    "data": {
-      "displays": [],
-      "encoders": [
-        "libx264"
-      ],
-      "ffmpegAvailable": true,
-      "videoAvailable": false,
-      "inputAvailable": false,
-      "authRequired": true,
-      "platform": "linux",
-      "platformSupported": false,
-      "requirements": [],
-      "videoReady": false,
-      "inputReady": false,
-      "clipboard": {
-        "available": false,
-        "action": null
-      },
-      "audio": {
-        "available": false,
-        "reason": "No PulseAudio/PipeWire server is running on the host."
-      },
-      "privacy": {
-        "available": false,
-        "reason": "Needs an X11 session.",
-        "canBlank": false
-      },
-      "resolutions": {
-        "output": null,
-        "modes": [],
-        "reason": "Changing the host resolution needs an X11 session."
-      }
-    }
-  },
-  {
     "route": "/api/tunnel/named/status",
     "phase": 10,
     "deferred": true

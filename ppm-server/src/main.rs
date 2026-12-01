@@ -54,6 +54,7 @@ mod jira;
 mod media_h264;
 mod android;
 mod speech;
+mod remote_desktop;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -126,6 +127,7 @@ pub struct Server {
     jira: jira::JiraState,
     pub(crate) android: android::AndroidState,
     speech: speech::SpeechState,
+    pub(crate) remote_desktop: remote_desktop::RemoteDesktopState,
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
@@ -251,6 +253,7 @@ async fn run() -> storage::Result<()> {
         jira: Default::default(),
         android: Default::default(),
         speech: Default::default(),
+        remote_desktop: Default::default(),
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
@@ -268,6 +271,7 @@ async fn run() -> storage::Result<()> {
         .merge(ops::upgrade::routes())
         .merge(web_browser::routes())
         .merge(android::routes())
+        .merge(remote_desktop::routes())
         .merge(session_trace::routes())
         .merge(logs::routes())
         .merge(database::routes())
@@ -374,6 +378,7 @@ async fn run() -> storage::Result<()> {
         .route("/ws/extensions",get(extensions::upgrade))
         .route("/ws/web-browser",get(web_browser::ws_upgrade))
         .route("/ws/android",get(android::ws_upgrade))
+        .route("/ws/remote-desktop",get(remote_desktop::ws_upgrade))
         .route("/ws/global",get(api::socket))
         .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).layer(axum::middleware::from_fn(design_share::protect_shell)).with_state(state);
     // Outside the router, so a preflight is answered even where a route exists but not for that method (axum adds `Allow` to those).

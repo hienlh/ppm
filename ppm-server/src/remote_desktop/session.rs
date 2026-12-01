@@ -1,0 +1,1645 @@
+//! Single-active-session remote desktop coordinator, consume-once nonce store, capture
+//! process + Annex-B H.264 framing + bounded frame delivery + adaptive backpressure, optional
+//! WebRTC MediaMTX relay integration, audio Opus streaming, clipboard sync, and heartbeat/TTL
+//! teardown (`remote-desktop-nonce.ts`, `remote-desktop-session.ts`,
+//! `remote-desktop-capture.ts`).
+use super::{
+    backend::{self, HostBackend, PortalHandle, PrivacyGuard},
+    host::{
+        self, audio_support, build_audio_args, linux_session_env, read_host_clipboard,
+        resolve_display_with, write_host_clipboard, LinuxSession, OggOpusDemuxer, RemoteDisplay,
+        AUDIO_SAMPLE_RATE, MAX_CLIPBOARD_CHARS,
+    },
+    quality::{
+        build_capture_args, clamp_custom_fps, clamp_custom_quality_percent, custom_bitrate_arg,
+        explain_capture_failure, ratio_bitrate_arg, AdaptiveState, CaptureInput, CaptureRect,
+        CustomQuality, QualityPreset, QualityPresetId, DEFAULT_FPS,
+    },
+    relay::{start_relay, RelayHandle, WhepTicketRegistry},
+};
+use crate::media_h264::{self, avc1_codec_string, AccessUnitAssembler};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::{mpsc, Notify},
+};
+
+const NONCE_TTL: Duration = Duration::from_secs(30);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const HEARTBEAT_TIMEOUT_MS: u64 = 30_000;
+const MAX_TEXT_CHARS: usize = 1024;
+pub const MAX_QUEUED_VIDEO_FRAMES: usize = 8;
+
+pub const FRAME_VIDEO_DELTA: u8 = 0;
+pub const FRAME_VIDEO_KEY: u8 = 1;
+pub const FRAME_AUDIO: u8 = 2;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// -----------------------------------------------------------------------------
+// Consume-once nonce store (`remote-desktop-nonce.ts`)
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct RemoteDesktopNonceStore {
+    nonces: Mutex<HashMap<String, Instant>>,
+}
+
+impl RemoteDesktopNonceStore {
+    pub fn mint(&self) -> String {
+        let token = uuid::Uuid::new_v4().to_string();
+        let now = Instant::now();
+        let mut g = self.nonces.lock().unwrap();
+        g.retain(|_, t| now.duration_since(*t) <= NONCE_TTL);
+        g.insert(token.clone(), now);
+        token
+    }
+
+    pub fn consume(&self, token: &str) -> bool {
+        let mut g = self.nonces.lock().unwrap();
+        let Some(minted) = g.remove(token) else {
+            return false;
+        };
+        minted.elapsed() <= NONCE_TTL
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Outbound socket split channels (unbounded control, bounded binary frames)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum OutboundControl {
+    Text(String),
+    Close(u16, String),
+}
+
+#[derive(Clone)]
+pub struct RemoteDesktopSocketHandle {
+    pub ctrl_tx: mpsc::UnboundedSender<OutboundControl>,
+    pub frame_tx: mpsc::Sender<Vec<u8>>,
+    pub closed: Arc<AtomicBool>,
+}
+
+impl RemoteDesktopSocketHandle {
+    pub fn send_json(&self, v: &Value) {
+        if !self.closed.load(Ordering::SeqCst) {
+            let _ = self.ctrl_tx.send(OutboundControl::Text(v.to_string()));
+        }
+    }
+
+    pub fn try_send_binary(&self, bytes: Vec<u8>) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.frame_tx.try_send(bytes).is_ok()
+    }
+
+    pub fn close(&self, code: u16, reason: &str) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            let _ = self
+                .ctrl_tx
+                .send(OutboundControl::Close(code, reason.to_string()));
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Running capture process (ffmpeg -> H.264 pipe:1 or RTSP push)
+// -----------------------------------------------------------------------------
+
+pub(crate) struct RunningCapture {
+    stopped: Arc<AtomicBool>,
+    kill_notify: Arc<Notify>,
+    exited: Arc<Notify>,
+    has_exited: Arc<AtomicBool>,
+}
+
+impl RunningCapture {
+    fn stop(&self) {
+        if !self.stopped.swap(true, Ordering::SeqCst) {
+            self.kill_notify.notify_one();
+        }
+    }
+
+    async fn wait_exit(&self, timeout: Duration) -> bool {
+        if self.has_exited.load(Ordering::SeqCst) {
+            return true;
+        }
+        let n = self.exited.notified();
+        tokio::pin!(n);
+        n.as_mut().enable();
+        if self.has_exited.load(Ordering::SeqCst) {
+            return true;
+        }
+        tokio::time::timeout(timeout, n).await.is_ok()
+    }
+}
+
+struct RunningAudio {
+    stopped: Arc<AtomicBool>,
+    kill_notify: Arc<Notify>,
+}
+
+impl RunningAudio {
+    fn stop(&self) {
+        if !self.stopped.swap(true, Ordering::SeqCst) {
+            self.kill_notify.notify_one();
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Active RemoteDesktopSession
+// -----------------------------------------------------------------------------
+
+struct SessionState {
+    display: Option<RemoteDisplay>,
+    draw_mouse: bool,
+    encoder: Option<String>,
+    prefer_webrtc: bool,
+    preset: QualityPresetId,
+    custom: Option<CustomQuality>,
+    ratio_scale: f64,
+    adaptive: AdaptiveState,
+    sent_config: bool,
+    dropping_until_key: bool,
+    capture_generation: u64,
+    switching_capture: bool,
+    switching_resolution: bool,
+    capture: Option<Arc<RunningCapture>>,
+    audio: Option<Arc<RunningAudio>>,
+    relay: Option<Arc<RelayHandle>>,
+    whep_ticket: Option<String>,
+    privacy: Option<PrivacyGuard>,
+    original_mode_id: Option<String>,
+    held_keys: HashSet<String>,
+    last_clipboard_text: Option<String>,
+    closed: bool,
+}
+
+pub struct RemoteDesktopSession {
+    pub id: String,
+    home: PathBuf,
+    requested_display_id: Option<String>,
+    ws: RemoteDesktopSocketHandle,
+    whep: Arc<WhepTicketRegistry>,
+    active_relays: Arc<AtomicUsize>,
+    backend: Arc<dyn HostBackend>,
+    last_ping_ms: AtomicU64,
+    state: Mutex<SessionState>,
+    exited: Arc<Notify>,
+    has_exited: AtomicBool,
+}
+
+pub struct CreateSessionOpts {
+    pub display_id: Option<String>,
+    pub show_cursor: bool,
+    pub encoder: Option<String>,
+    pub webrtc: bool,
+}
+
+impl RemoteDesktopSession {
+    fn effective_preset(st: &SessionState) -> QualityPreset {
+        let (w, h) = match st.display {
+            Some(ref d) if d.width > 0 && d.height > 0 => (d.width, d.height),
+            _ => (1920, 1080),
+        };
+        if let Some(c) = st.custom {
+            return QualityPreset {
+                fps: c.fps,
+                bitrate: custom_bitrate_arg(c.percent, w, h),
+            };
+        }
+        let ratio = st.preset.ratio() * st.ratio_scale;
+        QualityPreset {
+            fps: DEFAULT_FPS,
+            bitrate: ratio_bitrate_arg(ratio, w, h),
+        }
+    }
+
+    fn capture_input_for_host(
+        &self,
+        display: Option<&RemoteDisplay>,
+    ) -> Result<(CaptureInput, Vec<(String, String)>), String> {
+        let rect = display.map(|d| CaptureRect {
+            x: d.x,
+            y: d.y,
+            width: d.width,
+            height: d.height,
+        });
+        let plat = host::node_platform();
+        match plat {
+            "linux" => {
+                let Some(session) = self.backend.detect_session() else {
+                    return Err("screen capture is not supported on this platform".into());
+                };
+                match session {
+                    LinuxSession::X11 { ref display, .. } => {
+                        let env = linux_session_env(&session);
+                        Ok((
+                            CaptureInput::X11Grab {
+                                display: display.clone(),
+                                rect,
+                            },
+                            env,
+                        ))
+                    }
+                    LinuxSession::Wayland { .. } => {
+                        Err("Wayland capture is handled by begin_wayland_capture".into())
+                    }
+                }
+            }
+            _ => Err("screen capture is not supported on this platform".into()),
+        }
+    }
+
+    async fn ensure_relay(self: &Arc<Self>) -> Option<String> {
+        let prefer = {
+            let st = self.state.lock().unwrap();
+            if !st.prefer_webrtc || st.closed {
+                return None;
+            }
+            if let Some(ref r) = st.relay {
+                if !r.is_stopped() {
+                    return Some(r.publish_url.clone());
+                }
+            }
+            true
+        };
+        if !prefer {
+            return None;
+        }
+        if super::relay::find_mediamtx_binary(&self.home).is_none() {
+            return None;
+        }
+        match start_relay(&self.home, self.active_relays.clone()).await {
+            Ok(handle) => {
+                let publish_url = handle.publish_url.clone();
+                let ticket = self.whep.register(handle.whep_url.clone());
+                let handle = Arc::new(handle);
+                let mut st = self.state.lock().unwrap();
+                if st.closed {
+                    self.whep.release(&ticket);
+                    handle.stop();
+                    return None;
+                }
+                if let Some(old_t) = st.whep_ticket.take() {
+                    self.whep.release(&old_t);
+                }
+                if let Some(old_r) = st.relay.take() {
+                    old_r.stop();
+                }
+                st.relay = Some(handle);
+                st.whep_ticket = Some(ticket);
+                Some(publish_url)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn announce_webrtc(&self) {
+        let msg = {
+            let st = self.state.lock().unwrap();
+            if st.closed {
+                return;
+            }
+            let Some(ref ticket) = st.whep_ticket else {
+                return;
+            };
+            json!({
+                "type": "webrtc",
+                "whepPath": format!("/api/remote-desktop/whep/{ticket}"),
+                "preset": st.preset.as_str(),
+                "held": st.ratio_scale,
+                "encoder": st.encoder,
+            })
+        };
+        self.ws.send_json(&msg);
+    }
+
+    fn send_sigint(child: &tokio::process::Child) {
+        #[cfg(unix)]
+        if let Some(pid) = child.id().and_then(|n| rustix::process::Pid::from_raw(n as i32)) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::INT);
+        }
+    }
+
+    async fn begin_wayland_capture(
+        self: &Arc<Self>,
+        session: LinuxSession,
+    ) -> Result<(), String> {
+        let els = self.backend.probe_gst_elements().await;
+        if els.launch.is_none() {
+            return Err("gst-launch-1.0 is not installed (Wayland capture needs GStreamer)".into());
+        }
+        if !els.pipewiresrc {
+            return Err("the GStreamer PipeWire plugin is missing (gst-plugin-pipewire)".into());
+        }
+        if !els.vah264enc && !els.x264enc {
+            return Err(
+                "no GStreamer H.264 encoder (install gst-plugins-ugly for x264enc)".into(),
+            );
+        }
+
+        let publish_url = self.ensure_relay().await;
+        let remux_ffmpeg = if publish_url.is_some() {
+            Some(
+                media_h264::get_ffmpeg_capabilities()
+                    .await
+                    .ffmpeg
+                    .ok_or_else(|| {
+                        "ffmpeg is needed to publish the Wayland stream to the relay".to_string()
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        let (gen, preset, draw_mouse) = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed {
+                return Err("session closed".into());
+            }
+            st.capture_generation += 1;
+            st.sent_config = false;
+            st.dropping_until_key = false;
+            (st.capture_generation, Self::effective_preset(&st), st.draw_mouse)
+        };
+
+        let portal: Arc<PortalHandle> = Arc::new(
+            self.backend
+                .start_wayland_portal(&self.home, draw_mouse)
+                .await?,
+        );
+        {
+            let st = self.state.lock().unwrap();
+            if st.closed || st.capture_generation != gen {
+                portal.stop();
+                return Ok(());
+            }
+        }
+
+        let extra_env = linux_session_env(&session);
+        let (gst_bin, gst_args) = backend::build_wayland_capture_args(portal.node_id, &els, &preset);
+        let mut gst_cmd = Command::new(&gst_bin);
+        gst_cmd
+            .args(&gst_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in &extra_env {
+            gst_cmd.env(k, v);
+        }
+        let mut gst = match gst_cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                portal.stop();
+                return Err(format!("failed to spawn gst-launch-1.0: {e}"));
+            }
+        };
+
+        let mut remux = if let (Some(url), Some(ff)) = (&publish_url, &remux_ffmpeg) {
+            let mut rcmd = Command::new(ff);
+            rcmd.args(backend::build_wayland_publish_args(url))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            for (k, v) in &extra_env {
+                rcmd.env(k, v);
+            }
+            match rcmd.spawn() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    let _ = gst.kill().await;
+                    let _ = gst.wait().await;
+                    portal.stop();
+                    return Err(format!("failed to spawn Wayland relay remux: {e}"));
+                }
+            }
+        } else {
+            None
+        };
+
+        let gst_stdout = gst.stdout.take();
+        let gst_stderr = gst.stderr.take();
+        let remux_stdin = remux.as_mut().and_then(|c| c.stdin.take());
+        let remux_stderr = remux.as_mut().and_then(|c| c.stderr.take());
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let kill_notify = Arc::new(Notify::new());
+        let exited = Arc::new(Notify::new());
+        let has_exited = Arc::new(AtomicBool::new(false));
+        let gst_err_tail = Arc::new(Mutex::new(String::new()));
+        let remux_err_tail = Arc::new(Mutex::new(String::new()));
+
+        let cap = Arc::new(RunningCapture {
+            stopped: stopped.clone(),
+            kill_notify: kill_notify.clone(),
+            exited: exited.clone(),
+            has_exited: has_exited.clone(),
+        });
+
+        let stale = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed || st.capture_generation != gen {
+                true
+            } else {
+                st.capture = Some(cap.clone());
+                false
+            }
+        };
+        if stale {
+            drop(remux_stdin);
+            if let Some(ref mut r) = remux {
+                let _ = r.kill().await;
+                let _ = r.wait().await;
+            }
+            let _ = gst.kill().await;
+            let _ = gst.wait().await;
+            portal.stop();
+            return Ok(());
+        }
+
+        fn spawn_stderr_collector(
+            stderr: Option<tokio::process::ChildStderr>,
+            tail: Arc<Mutex<String>>,
+        ) -> tokio::task::JoinHandle<()> {
+            tokio::spawn(async move {
+                let Some(mut err) = stderr else { return };
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = err.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let s = String::from_utf8_lossy(&buf[..n]);
+                    let mut g = tail.lock().unwrap();
+                    g.push_str(&s);
+                    if g.len() > 4096 {
+                        let mut cut = g.len() - 4096;
+                        while cut < g.len() && !g.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        g.drain(..cut);
+                    }
+                }
+            })
+        }
+
+        let gst_err_task = spawn_stderr_collector(gst_stderr, gst_err_tail.clone());
+        let remux_err_task = spawn_stderr_collector(remux_stderr, remux_err_tail.clone());
+
+        if let Some(mut r_in) = remux_stdin {
+            let stopped_p = stopped.clone();
+            let kill_p = kill_notify.clone();
+            tokio::spawn(async move {
+                let Some(mut out) = gst_stdout else { return };
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    match out.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stopped_p.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if r_in.write_all(&buf[..n]).await.is_err()
+                                || r_in.flush().await.is_err()
+                            {
+                                kill_p.notify_waiters();
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = r_in.shutdown().await;
+            });
+        } else {
+            let sess_out = self.clone();
+            let stopped_out = stopped.clone();
+            tokio::spawn(async move {
+                let Some(mut out) = gst_stdout else { return };
+                let mut assembler = AccessUnitAssembler::default();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    match out.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stopped_out.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            for au in assembler.push(&buf[..n]) {
+                                let codec = if au.is_key {
+                                    assembler.cached_sps().and_then(avc1_codec_string)
+                                } else {
+                                    None
+                                };
+                                sess_out.handle_access_unit(au.bytes, au.is_key, codec, gen);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let sess_w = self.clone();
+        let stopped_w = stopped.clone();
+        let kill_w = kill_notify.clone();
+        let exited_w = exited.clone();
+        let has_exited_w = has_exited.clone();
+        let portal_w = portal.clone();
+        let stream_path_secret = publish_url
+            .as_deref()
+            .and_then(|u| u.rsplit('/').next())
+            .filter(|s| s.len() >= 16)
+            .map(str::to_string);
+        tokio::spawn(async move {
+            let mut remux_failed_code: Option<i32> = None;
+            let mut gst_code: Option<i32> = None;
+
+            let stop_wait = async {
+                if stopped_w.load(Ordering::SeqCst) {
+                    return;
+                }
+                kill_w.notified().await;
+            };
+
+            if let Some(mut r) = remux {
+                tokio::select! {
+                    _ = stop_wait => {
+                        let _ = r.kill().await;
+                        let _ = r.wait().await;
+                        Self::send_sigint(&gst);
+                        if tokio::time::timeout(Duration::from_millis(500), gst.wait()).await.is_err() {
+                            let _ = gst.kill().await;
+                            let _ = gst.wait().await;
+                        }
+                    }
+                    st = gst.wait() => {
+                        gst_code = st.ok().and_then(|s| s.code());
+                        let _ = r.kill().await;
+                        let _ = r.wait().await;
+                    }
+                    st = r.wait() => {
+                        remux_failed_code = Some(st.ok().and_then(|s| s.code()).unwrap_or(1));
+                        Self::send_sigint(&gst);
+                        if tokio::time::timeout(Duration::from_millis(500), gst.wait()).await.is_err() {
+                            let _ = gst.kill().await;
+                            let _ = gst.wait().await;
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = stop_wait => {
+                        Self::send_sigint(&gst);
+                        if tokio::time::timeout(Duration::from_millis(500), gst.wait()).await.is_err() {
+                            let _ = gst.kill().await;
+                            let _ = gst.wait().await;
+                        }
+                    }
+                    st = gst.wait() => {
+                        gst_code = st.ok().and_then(|s| s.code());
+                    }
+                }
+            }
+
+            // Portal closes LAST, strictly after both gst and remux have exited.
+            portal_w.stop();
+            let _ = tokio::time::timeout(Duration::from_millis(200), gst_err_task).await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), remux_err_task).await;
+            has_exited_w.store(true, Ordering::SeqCst);
+            exited_w.notify_waiters();
+
+            if stopped_w.load(Ordering::SeqCst) {
+                return;
+            }
+            let is_current = {
+                let st = sess_w.state.lock().unwrap();
+                !st.closed && st.capture_generation == gen
+            };
+            if is_current {
+                let reason = if let Some(rc) = remux_failed_code {
+                    let raw = remux_err_tail.lock().unwrap().trim().to_string();
+                    let cleaned = match stream_path_secret.as_deref() {
+                        Some(sec) => raw.replace(sec, "[path]"),
+                        None => raw,
+                    };
+                    if !cleaned.is_empty() {
+                        cleaned
+                    } else {
+                        format!("the relay publisher exited with code {rc}")
+                    }
+                } else {
+                    let tail = gst_err_tail.lock().unwrap().trim().to_string();
+                    if !tail.is_empty() {
+                        tail
+                    } else {
+                        format!("gst-launch-1.0 exited with code {}", gst_code.unwrap_or(1))
+                    }
+                };
+                sess_w.ws.send_json(&json!({
+                    "type": "error",
+                    "message": explain_capture_failure(&reason),
+                }));
+                sess_w.close("capture-exit");
+            }
+        });
+
+        if publish_url.is_some() {
+            self.announce_webrtc();
+        }
+        Ok(())
+    }
+
+    async fn begin_capture(self: &Arc<Self>) -> Result<(), String> {
+        let refreshed_display =
+            resolve_display_with(self.backend.as_ref(), self.requested_display_id.as_deref());
+        {
+            let mut st = self.state.lock().unwrap();
+            st.display = refreshed_display;
+        }
+        if let Some(session @ LinuxSession::Wayland { .. }) = self.backend.detect_session() {
+            return self.begin_wayland_capture(session).await;
+        }
+
+        let ffmpeg = media_h264::get_ffmpeg_capabilities()
+            .await
+            .ffmpeg
+            .ok_or_else(|| "ffmpeg is not installed (screen capture requires it)".to_string())?;
+        let publish_url = self.ensure_relay().await;
+        let (gen, preset, draw_mouse, encoder, display) = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed {
+                return Err("session closed".into());
+            }
+            st.capture_generation += 1;
+            st.sent_config = false;
+            st.dropping_until_key = false;
+            let enc = st
+                .encoder
+                .clone()
+                .unwrap_or_else(|| "libx264".to_string());
+            (
+                st.capture_generation,
+                Self::effective_preset(&st),
+                st.draw_mouse,
+                enc,
+                st.display.clone(),
+            )
+        };
+        let (input, extra_env) = self.capture_input_for_host(display.as_ref())?;
+        let args = build_capture_args(
+            &encoder,
+            &input,
+            &preset,
+            draw_mouse,
+            publish_url.as_deref(),
+        );
+
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn capture ffmpeg: {e}"))?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let kill_notify = Arc::new(Notify::new());
+        let exited = Arc::new(Notify::new());
+        let has_exited = Arc::new(AtomicBool::new(false));
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+
+        let cap = Arc::new(RunningCapture {
+            stopped: stopped.clone(),
+            kill_notify: kill_notify.clone(),
+            exited: exited.clone(),
+            has_exited: has_exited.clone(),
+        });
+
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.closed || st.capture_generation != gen {
+                cap.stop();
+                return Ok(());
+            }
+            st.capture = Some(cap.clone());
+        }
+
+        // Bounded stderr tail (last 4 KiB, fixed-chunk read + UTF-8 boundary safe)
+        let st_err_tail = stderr_tail.clone();
+        let err_task = tokio::spawn(async move {
+            let Some(mut err) = stderr else { return };
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = err.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let s = String::from_utf8_lossy(&buf[..n]);
+                let mut g = st_err_tail.lock().unwrap();
+                g.push_str(&s);
+                if g.len() > 4096 {
+                    let mut cut = g.len() - 4096;
+                    while cut < g.len() && !g.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    g.drain(..cut);
+                }
+            }
+        });
+
+        // Stdout H.264 AccessUnit pump (only for WS transport; RTSP mode still drains stdout)
+        let sess_out = self.clone();
+        let stopped_out = stopped.clone();
+        let is_ws_mode = publish_url.is_none();
+        tokio::spawn(async move {
+            let Some(mut out) = stdout else { return };
+            let mut assembler = AccessUnitAssembler::default();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match out.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stopped_out.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if !is_ws_mode {
+                            continue;
+                        }
+                        for au in assembler.push(&buf[..n]) {
+                            let codec = if au.is_key {
+                                assembler.cached_sps().and_then(avc1_codec_string)
+                            } else {
+                                None
+                            };
+                            sess_out.handle_access_unit(au.bytes, au.is_key, codec, gen);
+                        }
+                    }
+                }
+            }
+        });
+
+        // Child exit watcher
+        let sess_w = self.clone();
+        let stopped_w = stopped.clone();
+        let kill_w = kill_notify.clone();
+        let exited_w = exited.clone();
+        let has_exited_w = has_exited.clone();
+        let err_tail_w = stderr_tail.clone();
+        tokio::spawn(async move {
+            let stop_wait = async {
+                if stopped_w.load(Ordering::SeqCst) {
+                    return;
+                }
+                kill_w.notified().await;
+            };
+            let status = tokio::select! {
+                _ = stop_wait => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    None
+                }
+                st = child.wait() => st.ok(),
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(200), err_task).await;
+            has_exited_w.store(true, Ordering::SeqCst);
+            exited_w.notify_waiters();
+
+            if stopped_w.load(Ordering::SeqCst) {
+                return;
+            }
+            let is_current = {
+                let st = sess_w.state.lock().unwrap();
+                !st.closed && st.capture_generation == gen
+            };
+            if is_current {
+                let tail = err_tail_w.lock().unwrap().trim().to_string();
+                let reason = if !tail.is_empty() {
+                    tail
+                } else {
+                    format!(
+                        "ffmpeg exited with code {}",
+                        status.and_then(|s| s.code()).unwrap_or(1)
+                    )
+                };
+                sess_w.ws.send_json(&json!({
+                    "type": "error",
+                    "message": explain_capture_failure(&reason),
+                }));
+                sess_w.close("capture-exit");
+            }
+        });
+
+        if publish_url.is_some() {
+            self.announce_webrtc();
+        }
+        Ok(())
+    }
+
+    fn handle_access_unit(self: &Arc<Self>, bytes: Vec<u8>, is_key: bool, codec: Option<String>, gen: u64) {
+        let config_msg: Option<Value> = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed || st.capture_generation != gen {
+                return;
+            }
+            let mut cfg = None;
+            if !st.sent_config {
+                let Some(c) = codec else {
+                    return;
+                };
+                st.sent_config = true;
+                cfg = Some(json!({
+                    "type": "config",
+                    "codec": c,
+                    "preset": st.preset.as_str(),
+                    "encoder": st.encoder,
+                }));
+            }
+            if st.dropping_until_key && !is_key {
+                return;
+            }
+            if is_key {
+                st.dropping_until_key = false;
+            }
+            cfg
+        };
+
+        if let Some(msg) = config_msg {
+            self.ws.send_json(&msg);
+        }
+
+        let mut framed = Vec::with_capacity(1 + bytes.len());
+        framed.push(if is_key {
+            FRAME_VIDEO_KEY
+        } else {
+            FRAME_VIDEO_DELTA
+        });
+        framed.extend_from_slice(&bytes);
+
+        if !self.ws.try_send_binary(framed) {
+            // Viewer channel saturated: drop deltas until next keyframe and note adaptive backpressure.
+            let next_scale = {
+                let mut st = self.state.lock().unwrap();
+                if !is_key {
+                    st.dropping_until_key = true;
+                }
+                let now = now_ms();
+                st.adaptive.note_backpressure(now);
+                if st.custom.is_none() && !st.switching_capture {
+                    st.adaptive.next_ratio_scale(st.ratio_scale, now)
+                } else {
+                    None
+                }
+            };
+            if let Some(scale) = next_scale {
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let _ = me
+                        .restart_capture(move |st| {
+                            st.ratio_scale = scale;
+                            st.adaptive = AdaptiveState::initial(now_ms());
+                        })
+                        .await;
+                    me.send_quality();
+                });
+            }
+        }
+    }
+
+    async fn restart_capture<F>(self: &Arc<Self>, mutate: F) -> bool
+    where
+        F: FnOnce(&mut SessionState),
+    {
+        let prev = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed || st.switching_capture {
+                return false;
+            }
+            st.switching_capture = true;
+            mutate(&mut st);
+            st.capture_generation += 1;
+            st.capture.take()
+        };
+        if let Some(p) = prev {
+            p.stop();
+            let _ = p.wait_exit(Duration::from_secs(2)).await;
+        }
+        let closed = self.state.lock().unwrap().closed;
+        let ok = if closed {
+            false
+        } else {
+            self.begin_capture().await.is_ok()
+        };
+        self.state.lock().unwrap().switching_capture = false;
+        ok
+    }
+
+    fn send_quality(&self) {
+        let msg = {
+            let st = self.state.lock().unwrap();
+            if st.closed {
+                return;
+            }
+            let mut obj = json!({
+                "type": "quality",
+                "preset": st.preset.as_str(),
+            });
+            if st.ratio_scale < 1.0 {
+                let rounded = (st.ratio_scale * 100.0).round() / 100.0;
+                obj["held"] = json!(rounded);
+            }
+            if let Some(c) = st.custom {
+                obj["custom"] = json!(c);
+            }
+            obj
+        };
+        self.ws.send_json(&msg);
+    }
+
+    fn send_codec(&self) {
+        let enc = self.state.lock().unwrap().encoder.clone();
+        self.ws.send_json(&json!({ "type": "codec", "encoder": enc }));
+    }
+
+    pub async fn handle_message(self: &Arc<Self>, raw: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+            return;
+        };
+        let Some(mtype) = msg.get("type").and_then(Value::as_str) else {
+            return;
+        };
+
+        match mtype {
+            "ping" => {
+                self.last_ping_ms.store(now_ms(), Ordering::SeqCst);
+            }
+            "stop" => {
+                self.close("client-stop");
+            }
+            "quality" => {
+                let preset_str = msg.get("preset").and_then(Value::as_str);
+                if preset_str == Some("custom") {
+                    let next = CustomQuality {
+                        percent: clamp_custom_quality_percent(
+                            msg.get("percent").and_then(Value::as_f64),
+                            true,
+                        ),
+                        fps: clamp_custom_fps(msg.get("fps").and_then(Value::as_f64)),
+                    };
+                    if self.state.lock().unwrap().custom == Some(next) {
+                        return;
+                    }
+                    if self
+                        .restart_capture(|st| {
+                            st.custom = Some(next);
+                            st.ratio_scale = 1.0;
+                            st.adaptive = AdaptiveState::initial(now_ms());
+                        })
+                        .await
+                    {
+                        self.send_quality();
+                    }
+                    return;
+                }
+                let Some(chosen) = QualityPresetId::parse(preset_str) else {
+                    return;
+                };
+                let (was_custom, same_preset, same_scale) = {
+                    let st = self.state.lock().unwrap();
+                    (
+                        st.custom.is_some(),
+                        st.preset == chosen,
+                        (st.ratio_scale - 1.0).abs() < 1e-6,
+                    )
+                };
+                if !was_custom && same_preset && same_scale {
+                    return;
+                }
+                if self
+                    .restart_capture(|st| {
+                        st.custom = None;
+                        st.preset = chosen;
+                        st.ratio_scale = 1.0;
+                        st.adaptive = AdaptiveState::initial(now_ms());
+                    })
+                    .await
+                {
+                    self.send_quality();
+                }
+            }
+            "codec" => {
+                let Some(enc) = msg.get("encoder").and_then(Value::as_str) else {
+                    return;
+                };
+                if self.state.lock().unwrap().encoder.as_deref() == Some(enc) {
+                    return;
+                }
+                let encoders = media_h264::working_encoders().await;
+                if !encoders.iter().any(|e| e == enc) {
+                    return;
+                }
+                let enc_owned = enc.to_string();
+                if self
+                    .restart_capture(|st| {
+                        st.encoder = Some(enc_owned);
+                    })
+                    .await
+                {
+                    self.send_codec();
+                }
+            }
+            "cursor" => {
+                let Some(show) = msg.get("show").and_then(Value::as_bool) else {
+                    return;
+                };
+                if self.state.lock().unwrap().draw_mouse == show {
+                    return;
+                }
+                let _ = self
+                    .restart_capture(|st| {
+                        st.draw_mouse = show;
+                    })
+                    .await;
+            }
+            "audio" => {
+                let Some(enabled) = msg.get("enabled").and_then(Value::as_bool) else {
+                    return;
+                };
+                self.set_audio(enabled).await;
+            }
+            "privacy" => {
+                let Some(enabled) = msg.get("enabled").and_then(Value::as_bool) else {
+                    return;
+                };
+                self.set_privacy(enabled);
+            }
+            "resolution" => {
+                let Some(mode_id) = msg.get("modeId").and_then(Value::as_str) else {
+                    return;
+                };
+                if mode_id.is_empty() {
+                    return;
+                }
+                self.apply_resolution(mode_id).await;
+            }
+            "clipboard" => {
+                let Some(text) = msg.get("text").and_then(Value::as_str) else {
+                    return;
+                };
+                if text.is_empty() || text.encode_utf16().count() > MAX_CLIPBOARD_CHARS {
+                    return;
+                }
+                let wrote = write_host_clipboard(text).await;
+                if wrote {
+                    self.state.lock().unwrap().last_clipboard_text = Some(text.to_string());
+                }
+                let paste = msg.get("paste").and_then(Value::as_bool) == Some(true);
+                if !paste || !self.backend.input_available() {
+                    return;
+                }
+                if wrote {
+                    let shift = msg.get("shift").and_then(Value::as_bool) == Some(true);
+                    self.release_held_keys();
+                    let combo: &[&str] = if shift {
+                        &["ControlLeft", "ShiftLeft", "KeyV"]
+                    } else {
+                        &["ControlLeft", "KeyV"]
+                    };
+                    for &code in combo {
+                        let _ = self.backend.inject_key(code, true);
+                    }
+                    for &code in combo.iter().rev() {
+                        let _ = self.backend.inject_key(code, false);
+                    }
+                } else if text.encode_utf16().count() <= MAX_TEXT_CHARS {
+                    let _ = self.backend.inject_text(text);
+                }
+            }
+            "clipboardRead" => {
+                if let Some(text) = read_host_clipboard().await {
+                    if !text.is_empty() {
+                        let send = {
+                            let mut st = self.state.lock().unwrap();
+                            if st.last_clipboard_text.as_deref() == Some(text.as_str()) {
+                                false
+                            } else {
+                                st.last_clipboard_text = Some(text.clone());
+                                true
+                            }
+                        };
+                        if send {
+                            self.ws
+                                .send_json(&json!({ "type": "clipboard", "text": text }));
+                        }
+                    }
+                }
+            }
+            "pointer" => {
+                if !self.backend.input_available() {
+                    return;
+                }
+                let (Some(x_frac), Some(y_frac)) = (
+                    msg.get("xFrac").and_then(Value::as_f64),
+                    msg.get("yFrac").and_then(Value::as_f64),
+                ) else {
+                    return;
+                };
+                let btn = match msg.get("button").and_then(Value::as_str) {
+                    Some("left") => Some("left"),
+                    Some("right") => Some("right"),
+                    _ => None,
+                };
+                let down = msg.get("down").and_then(Value::as_bool);
+                let display = self.state.lock().unwrap().display.clone();
+                let _ = self
+                    .backend
+                    .inject_pointer(x_frac, y_frac, btn, down, display.as_ref());
+            }
+            "wheel" => {
+                if !self.backend.input_available() {
+                    return;
+                }
+                let Some(dy) = msg.get("dy").and_then(Value::as_f64) else {
+                    return;
+                };
+                if dy.is_finite() && dy.round() != 0.0 {
+                    let _ = self.backend.inject_wheel(dy);
+                }
+            }
+            "key" => {
+                if !self.backend.input_available() {
+                    return;
+                }
+                let (Some(code), Some(down)) = (
+                    msg.get("code").and_then(Value::as_str),
+                    msg.get("down").and_then(Value::as_bool),
+                ) else {
+                    return;
+                };
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if down {
+                        st.held_keys.insert(code.to_string());
+                    } else {
+                        st.held_keys.remove(code);
+                    }
+                }
+                let _ = self.backend.inject_key(code, down);
+            }
+            "text" => {
+                if !self.backend.input_available() {
+                    return;
+                }
+                let Some(text) = msg.get("text").and_then(Value::as_str) else {
+                    return;
+                };
+                if text.is_empty() || text.encode_utf16().count() > MAX_TEXT_CHARS {
+                    return;
+                }
+                let _ = self.backend.inject_text(text);
+            }
+            "releaseAll" => {
+                if !self.backend.input_available() {
+                    return;
+                }
+                self.release_held_keys();
+            }
+            _ => {}
+        }
+    }
+
+    fn set_privacy(&self, enabled: bool) {
+        if !enabled {
+            let prev = {
+                let mut st = self.state.lock().unwrap();
+                if st.closed {
+                    return;
+                }
+                st.privacy.take()
+            };
+            if let Some(p) = prev {
+                p.release();
+            }
+            self.ws
+                .send_json(&json!({ "type": "privacy", "enabled": false, "blanked": false }));
+            return;
+        }
+        {
+            let st = self.state.lock().unwrap();
+            if st.closed || st.privacy.is_some() {
+                return;
+            }
+        }
+        match self.backend.engage_privacy() {
+            Ok(guard) => {
+                let blanked = guard.blanked;
+                let was_closed = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.closed {
+                        true
+                    } else {
+                        st.privacy = Some(guard);
+                        false
+                    }
+                };
+                if was_closed {
+                    return;
+                }
+                self.ws.send_json(&json!({
+                    "type": "privacy",
+                    "enabled": true,
+                    "blanked": blanked,
+                }));
+            }
+            Err(reason) => {
+                if self.state.lock().unwrap().closed {
+                    return;
+                }
+                self.ws.send_json(&json!({
+                    "type": "privacy",
+                    "enabled": false,
+                    "blanked": false,
+                    "reason": reason,
+                }));
+            }
+        }
+    }
+
+    async fn apply_resolution(self: &Arc<Self>, mode_id: &str) {
+        let need_orig = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed || st.switching_resolution {
+                return;
+            }
+            st.switching_resolution = true;
+            st.original_mode_id.is_none()
+        };
+        if need_orig {
+            let list = self.backend.list_resolutions();
+            if let Some(cur) = list.modes.into_iter().find(|m| m.current) {
+                let mut st = self.state.lock().unwrap();
+                if st.original_mode_id.is_none() {
+                    st.original_mode_id = Some(cur.id);
+                }
+            }
+        }
+        let res = self.backend.set_resolution(mode_id);
+        if !res.ok {
+            self.state.lock().unwrap().switching_resolution = false;
+            self.ws.send_json(&json!({
+                "type": "resolutionError",
+                "message": res.error.unwrap_or_else(|| "The host refused the mode.".to_string()),
+            }));
+            return;
+        }
+        let _ = self.restart_capture(|_| {}).await;
+        let list = self.backend.list_resolutions();
+        let current = list.modes.iter().find(|m| m.current);
+        let (closed, orig) = {
+            let mut st = self.state.lock().unwrap();
+            st.switching_resolution = false;
+            (st.closed, st.original_mode_id.clone())
+        };
+        if !closed {
+            self.ws.send_json(&json!({
+                "type": "resolution",
+                "output": list.output,
+                "modeId": current.map(|m| m.id.as_str()),
+                "width": current.map(|m| m.width).unwrap_or(0),
+                "height": current.map(|m| m.height).unwrap_or(0),
+                "original": orig,
+            }));
+        }
+    }
+
+    fn release_held_keys(&self) {
+        let mut codes: Vec<String> = {
+            let mut st = self.state.lock().unwrap();
+            st.held_keys.drain().collect()
+        };
+        codes.sort();
+        for code in codes {
+            let _ = self.backend.inject_key(&code, false);
+        }
+        let _ = self.backend.release_all_modifiers();
+    }
+
+    async fn set_audio(self: &Arc<Self>, enabled: bool) {
+        if !enabled {
+            let prev = self.state.lock().unwrap().audio.take();
+            if let Some(a) = prev {
+                a.stop();
+            }
+            self.ws.send_json(&json!({ "type": "audio", "enabled": false }));
+            return;
+        }
+        if self.state.lock().unwrap().audio.is_some() {
+            return;
+        }
+        let support = audio_support().await;
+        if support["available"].as_bool() != Some(true) {
+            self.ws.send_json(&json!({ "type": "audio", "enabled": false }));
+            return;
+        }
+        let Some(ffmpeg) = media_h264::get_ffmpeg_capabilities().await.ffmpeg else {
+            self.ws.send_json(&json!({ "type": "audio", "enabled": false }));
+            return;
+        };
+        let Ok(mut child) = Command::new(&ffmpeg)
+            .args(build_audio_args())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            self.ws.send_json(&json!({ "type": "audio", "enabled": false }));
+            return;
+        };
+        let stdout = child.stdout.take();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let kill_notify = Arc::new(Notify::new());
+        let handle = Arc::new(RunningAudio {
+            stopped: stopped.clone(),
+            kill_notify: kill_notify.clone(),
+        });
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.closed {
+                handle.stop();
+                return;
+            }
+            st.audio = Some(handle.clone());
+        }
+
+        let ws_a = self.ws.clone();
+        let st_a = stopped.clone();
+        tokio::spawn(async move {
+            let Some(mut out) = stdout else { return };
+            let mut demux = OggOpusDemuxer::default();
+            let mut announced = false;
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = out.read(&mut buf).await {
+                if n == 0 || st_a.load(Ordering::SeqCst) {
+                    break;
+                }
+                let pkts = demux.push(&buf[..n]);
+                if !announced {
+                    if let Some(info) = demux.info {
+                        announced = true;
+                        ws_a.send_json(&json!({
+                            "type": "audio",
+                            "enabled": true,
+                            "channels": info.channels,
+                            "sampleRate": AUDIO_SAMPLE_RATE,
+                        }));
+                    }
+                }
+                for pkt in pkts {
+                    let mut framed = Vec::with_capacity(1 + pkt.len());
+                    framed.push(FRAME_AUDIO);
+                    framed.extend_from_slice(&pkt);
+                    let _ = ws_a.try_send_binary(framed);
+                }
+            }
+        });
+
+        let me_a = self.clone();
+        let kn_a = kill_notify.clone();
+        let st_w = stopped.clone();
+        tokio::spawn(async move {
+            let stop_wait = async {
+                if st_w.load(Ordering::SeqCst) {
+                    return;
+                }
+                kn_a.notified().await;
+            };
+            tokio::select! {
+                _ = stop_wait => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
+                _ = child.wait() => {
+                    if !st_w.load(Ordering::SeqCst) {
+                        let mut st = me_a.state.lock().unwrap();
+                        st.audio = None;
+                        if !st.closed {
+                            me_a.ws.send_json(&json!({ "type": "audio", "enabled": false }));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn close(&self, reason: &str) -> Option<Arc<RunningCapture>> {
+        let (cap, aud, rel, ticket, privacy, orig_mode, mut held_keys) = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed {
+                return None;
+            }
+            st.closed = true;
+            let held: Vec<String> = st.held_keys.drain().collect();
+            (
+                st.capture.take(),
+                st.audio.take(),
+                st.relay.take(),
+                st.whep_ticket.take(),
+                st.privacy.take(),
+                st.original_mode_id.take(),
+                held,
+            )
+        };
+        // Release privacy grab first so the host is never left locked out.
+        if let Some(p) = privacy {
+            p.release();
+        }
+        if let Some(orig) = orig_mode {
+            let _ = self.backend.set_resolution(&orig);
+        }
+        if !held_keys.is_empty() {
+            held_keys.sort();
+            for code in held_keys {
+                let _ = self.backend.inject_key(&code, false);
+            }
+            let _ = self.backend.release_all_modifiers();
+        }
+        self.backend.release_input();
+        if let Some(t) = ticket {
+            self.whep.release(&t);
+        }
+        if let Some(ref c) = cap {
+            c.stop();
+        }
+        if let Some(a) = aud {
+            a.stop();
+        }
+        if let Some(r) = rel {
+            r.stop();
+        }
+        self.ws.close(1000, reason);
+        self.has_exited.store(true, Ordering::SeqCst);
+        self.exited.notify_waiters();
+        cap
+    }
+
+    pub async fn wait_exited(&self, cap: Option<Arc<RunningCapture>>, timeout: Duration) {
+        if let Some(c) = cap {
+            let _ = c.wait_exit(timeout).await;
+            return;
+        }
+        if self.has_exited.load(Ordering::SeqCst) {
+            return;
+        }
+        let n = self.exited.notified();
+        tokio::pin!(n);
+        n.as_mut().enable();
+        if self.has_exited.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, n).await;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Hub: single active session per host with eviction
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct RemoteDesktopSessionHub {
+    active: Mutex<Option<Arc<RemoteDesktopSession>>>,
+    open_sockets: AtomicUsize,
+}
+
+impl RemoteDesktopSessionHub {
+    pub fn on_socket_open(&self) {
+        self.open_sockets.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn on_socket_close(&self) {
+        let _ = self
+            .open_sockets
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+
+    pub async fn start_session(
+        &self,
+        home: PathBuf,
+        ws: RemoteDesktopSocketHandle,
+        whep: Arc<WhepTicketRegistry>,
+        active_relays: Arc<AtomicUsize>,
+        backend: Arc<dyn HostBackend>,
+        opts: CreateSessionOpts,
+    ) -> Result<Arc<RemoteDesktopSession>, String> {
+        let prev = self.active.lock().unwrap().take();
+        if let Some(old) = prev {
+            let old_cap = old.close("evicted");
+            old.wait_exited(old_cap, Duration::from_secs(2)).await;
+        }
+
+        let encoders = media_h264::working_encoders().await;
+        let usable = opts
+            .encoder
+            .as_deref()
+            .filter(|e| encoders.iter().any(|w| w == e))
+            .map(str::to_string);
+        let display = resolve_display_with(backend.as_ref(), opts.display_id.as_deref());
+
+        let sess = Arc::new(RemoteDesktopSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            home,
+            requested_display_id: opts.display_id,
+            ws,
+            whep,
+            active_relays,
+            backend,
+            last_ping_ms: AtomicU64::new(now_ms()),
+            state: Mutex::new(SessionState {
+                display,
+                draw_mouse: opts.show_cursor,
+                encoder: usable,
+                prefer_webrtc: opts.webrtc,
+                preset: QualityPresetId::Balanced,
+                custom: None,
+                ratio_scale: 1.0,
+                adaptive: AdaptiveState::initial(now_ms()),
+                sent_config: false,
+                dropping_until_key: false,
+                capture_generation: 0,
+                switching_capture: false,
+                switching_resolution: false,
+                capture: None,
+                audio: None,
+                relay: None,
+                whep_ticket: None,
+                privacy: None,
+                original_mode_id: None,
+                held_keys: HashSet::new(),
+                last_clipboard_text: None,
+                closed: false,
+            }),
+            exited: Arc::new(Notify::new()),
+            has_exited: AtomicBool::new(false),
+        });
+
+        if let Err(e) = sess.begin_capture().await {
+            sess.close("start-failed");
+            return Err(e);
+        }
+
+        // Start heartbeat watchdog
+        let hb_sess = sess.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if hb_sess.state.lock().unwrap().closed {
+                    break;
+                }
+                let last = hb_sess.last_ping_ms.load(Ordering::SeqCst);
+                if now_ms().saturating_sub(last) > HEARTBEAT_TIMEOUT_MS {
+                    hb_sess.close("heartbeat-timeout");
+                    break;
+                }
+            }
+        });
+
+        *self.active.lock().unwrap() = Some(sess.clone());
+        Ok(sess)
+    }
+
+    pub fn remove_if_current(&self, id: &str) {
+        let mut g = self.active.lock().unwrap();
+        if g.as_ref().is_some_and(|s| s.id == id) {
+            *g = None;
+        }
+    }
+}
