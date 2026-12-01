@@ -3,7 +3,7 @@ use crate::speech::install::download_verified;
 use flate2::read::GzDecoder;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use tokio::sync::watch;
@@ -177,8 +177,7 @@ pub(crate) async fn install_design_skill_with_pkg(
     let mut results = Vec::with_capacity(deduped.len());
     for runtime in &deduped {
         let skills_dir = design_skills_dir(runtime, home, claude_config_dir);
-        let stage_rt = stage.path().join(runtime);
-        results.push(install_for(runtime, &assets, &skills_dir, home, &stage_rt)?);
+        results.push(install_for(runtime, &assets, &skills_dir, home)?);
     }
     Ok(results)
 }
@@ -348,37 +347,142 @@ fn render_skill_file(
     )
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_file_exclusive(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(path, bytes).map_err(|e| e.to_string())
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
+fn copy_dir_contents_exclusive(
+    src: &Path,
+    dst: &Path,
+    on_file: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = std::fs::read_dir(src)
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let target = dst.join(entry.file_name());
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_dir() {
+            std::fs::create_dir(&target).map_err(|e| e.to_string())?;
+            copy_dir_contents_exclusive(&entry.path(), &target, on_file)?;
         } else {
-            std::fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
+            on_file(&target)?;
+            let mut src_file = std::fs::File::open(entry.path()).map_err(|e| e.to_string())?;
+            let mut dst_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(|e| e.to_string())?;
+            std::io::copy(&mut src_file, &mut dst_file).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
 }
 
-fn move_into_place(from: &Path, to: &Path) -> Result<(), String> {
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(18) => {
-            if to.exists() {
-                return Err(format!("Destination already exists: {}", to.display()));
-            }
-            copy_dir_recursive(from, to)
+/// Copies `src` into a brand-new `dst` using atomic `mkdir` + `O_CREAT|O_EXCL` per file.
+/// Never overwrites an existing destination, and removes `dst` if any late copy step fails.
+fn copy_dir_exclusive_with_hook(
+    src: &Path,
+    dst: &Path,
+    on_file: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    std::fs::create_dir(dst).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("Destination already exists: {}", dst.display())
+        } else {
+            e.to_string()
         }
-        Err(e) => Err(e.to_string()),
+    })?;
+    if let Err(e) = copy_dir_contents_exclusive(src, dst, on_file) {
+        let _ = std::fs::remove_dir_all(dst);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn copy_dir_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_exclusive_with_hook(src, dst, &mut |_| Ok(()))
+}
+
+enum RenameError {
+    AlreadyExists,
+    Exdev,
+    Unsupported,
+    Other(String),
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace(from: &Path, to: &Path) -> Result<(), RenameError> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use rustix::io::Errno;
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST | Errno::NOTEMPTY) => Err(RenameError::AlreadyExists),
+        Err(Errno::XDEV) => Err(RenameError::Exdev),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => Err(RenameError::Unsupported),
+        Err(e) => Err(RenameError::Other(e.to_string())),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(_from: &Path, _to: &Path) -> Result<(), RenameError> {
+    Err(RenameError::Unsupported)
+}
+
+fn publish_via_dest_volume_copy(
+    from: &Path,
+    to: &Path,
+    on_file: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let parent = to
+        .parent()
+        .ok_or_else(|| format!("Destination has no parent: {}", to.display()))?;
+    let sibling_tmp = tempfile::Builder::new()
+        .prefix(".ppm-design-skill-copy-")
+        .tempdir_in(parent)
+        .map_err(|e| e.to_string())?;
+    let staged_copy = sibling_tmp.path().join("staged");
+    copy_dir_exclusive_with_hook(from, &staged_copy, on_file)?;
+    match rename_noreplace(&staged_copy, to) {
+        Ok(()) => Ok(()),
+        Err(RenameError::AlreadyExists) => {
+            Err(format!("Destination already exists: {}", to.display()))
+        }
+        Err(RenameError::Unsupported) => copy_dir_exclusive_with_hook(&staged_copy, to, &mut |_| Ok(())),
+        Err(RenameError::Exdev) => Err("Cross-device rename inside destination directory".into()),
+        Err(RenameError::Other(msg)) => Err(msg),
+    }
+}
+
+/// Publishes `from` to `to` without replacing any existing file, symlink, empty dir, or
+/// non-empty dir. When `from` is already staged on `to`'s volume (the normal path), this is a
+/// single atomic `renameat2(RENAME_NOREPLACE)`. On cross-volume (`EXDEV`), stages into a
+/// sibling tempdir on `to`'s volume first so partial copies never appear at `to`.
+fn publish_dir_noreplace(from: &Path, to: &Path) -> Result<(), String> {
+    match rename_noreplace(from, to) {
+        Ok(()) => Ok(()),
+        Err(RenameError::AlreadyExists) => {
+            Err(format!("Destination already exists: {}", to.display()))
+        }
+        Err(RenameError::Exdev) => publish_via_dest_volume_copy(from, to, &mut |_| Ok(())),
+        Err(RenameError::Unsupported) => copy_dir_exclusive(from, to),
+        Err(RenameError::Other(msg)) => Err(msg),
+    }
+}
+
+fn rollback_published(published: &[PathBuf]) {
+    for path in published.iter().rev() {
+        let _ = std::fs::remove_dir_all(path);
     }
 }
 
@@ -401,7 +505,16 @@ fn install_for(
     assets: &HashMap<String, Vec<u8>>,
     skills_dir: &Path,
     home: &Path,
-    stage: &Path,
+) -> Result<Value, String> {
+    install_for_with_publish(runtime, assets, skills_dir, home, &mut publish_dir_noreplace)
+}
+
+fn install_for_with_publish(
+    runtime: &str,
+    assets: &HashMap<String, Vec<u8>>,
+    skills_dir: &Path,
+    home: &Path,
+    publish: &mut dyn FnMut(&Path, &Path) -> Result<(), String>,
 ) -> Result<Value, String> {
     let plat_file = if runtime == "codex" {
         "codex.json"
@@ -434,7 +547,7 @@ fn install_for(
 
     let skill_name = skill_path.rsplit('/').next().unwrap_or(skill_path);
     let dir = skills_dir.join(skill_name);
-    if dir.exists() {
+    if std::fs::symlink_metadata(&dir).is_ok() {
         return Ok(json!({
             "runtime": runtime,
             "dir": dir.to_string_lossy(),
@@ -453,40 +566,62 @@ fn install_for(
     let quick_tpl = asset_text(assets, "templates/base/quick-reference.md")?;
     let skill_md = render_skill_file(&cfg, &skill_tpl, &quick_tpl, &script_path);
 
-    let staged = stage.join(skill_name);
-    write_file(&staged.join(filename), skill_md.as_bytes())?;
-    for (rel, bytes) in assets {
+    // Stage directly on the destination volume so publication is a same-volume atomic rename
+    // without EXDEV partial copies; TempDir cleans up the staging folder on drop.
+    std::fs::create_dir_all(skills_dir).map_err(|e| e.to_string())?;
+    let rt_stage = tempfile::Builder::new()
+        .prefix(".ppm-design-skill-staging-")
+        .tempdir_in(skills_dir)
+        .map_err(|e| e.to_string())?;
+
+    let mut sorted_assets: Vec<(&String, &Vec<u8>)> = assets.iter().collect();
+    sorted_assets.sort_by_key(|(k, _)| *k);
+
+    let staged = rt_stage.path().join(skill_name);
+    write_file_exclusive(&staged.join(filename), skill_md.as_bytes())?;
+    for (rel, bytes) in &sorted_assets {
         if rel.starts_with("data/") || rel.starts_with("scripts/") {
             let mut target = staged.clone();
             for seg in rel.split('/') {
                 target.push(seg);
             }
-            write_file(&target, bytes)?;
+            write_file_exclusive(&target, bytes)?;
         }
     }
 
     let mut companions = Vec::new();
     for name in companion_names(assets) {
-        if name == skill_name || skills_dir.join(&name).exists() {
+        if name == skill_name || std::fs::symlink_metadata(skills_dir.join(&name)).is_ok() {
             continue;
         }
         let prefix = format!("skills/{name}/");
-        for (rel, bytes) in assets {
+        for (rel, bytes) in &sorted_assets {
             if let Some(sub) = rel.strip_prefix(&prefix) {
-                let mut target = stage.join(&name);
+                let mut target = rt_stage.path().join(&name);
                 for seg in sub.split('/') {
                     target.push(seg);
                 }
-                write_file(&target, bytes)?;
+                write_file_exclusive(&target, bytes)?;
             }
         }
         companions.push(name);
     }
 
-    std::fs::create_dir_all(skills_dir).map_err(|e| e.to_string())?;
-    move_into_place(&staged, &dir)?;
+    // Publish companions BEFORE the main skill directory and roll back anything we published
+    // on any failure: a failed/interrupted install never leaves `dir` behind to trick retry
+    // into skipping failed companions or partially copied files.
+    let mut published: Vec<PathBuf> = Vec::new();
     for name in &companions {
-        move_into_place(&stage.join(name), &skills_dir.join(name))?;
+        let target = skills_dir.join(name);
+        if let Err(e) = publish(&rt_stage.path().join(name), &target) {
+            rollback_published(&published);
+            return Err(e);
+        }
+        published.push(target);
+    }
+    if let Err(e) = publish(&staged, &dir) {
+        rollback_published(&published);
+        return Err(e);
     }
 
     Ok(json!({
@@ -503,7 +638,6 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use sha2::{Digest, Sha256};
-    use std::io::Write;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -742,5 +876,271 @@ mod tests {
         assert_eq!(res2[0]["installed"], false);
         assert_eq!(downloads.load(Ordering::SeqCst), 2);
         let _ = srv.await;
+    }
+
+    fn sample_assets() -> HashMap<String, Vec<u8>> {
+        let claude_cfg = json!({
+            "folderStructure": { "skillPath": "skills/ui-ux-pro-max", "filename": "SKILL.md" },
+            "scriptPath": "skills/ui-ux-pro-max/scripts/search.py",
+            "frontmatter": { "name": "ui-ux-pro-max", "description": "Design: guide" },
+            "sections": { "quickReference": true },
+            "title": "UI UX Pro Max",
+            "description": "Design intelligence",
+            "skillOrWorkflow": "skill"
+        })
+        .to_string();
+        let tgz = build_tgz(&[
+            ("package/assets/templates/platforms/claude.json", claude_cfg.as_bytes()),
+            ("package/assets/templates/base/skill-content.md", b"# {{TITLE}}\nRun {{SCRIPT_PATH}}{{QUICK_REFERENCE}}\n"),
+            ("package/assets/templates/base/quick-reference.md", b"\nQuick ref"),
+            ("package/assets/data/styles.csv", b"name\nminimal\n"),
+            ("package/assets/scripts/search.py", b"print('ok')\n"),
+            ("package/assets/skills/alpha/SKILL.md", b"# Alpha\n"),
+            ("package/assets/skills/brand/SKILL.md", b"# Brand\n"),
+        ]);
+        read_assets(&tgz).unwrap()
+    }
+
+    fn assert_no_staging_leftovers(skills_dir: &Path) {
+        if !skills_dir.exists() {
+            return;
+        }
+        for entry in std::fs::read_dir(skills_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".ppm-design-skill-"),
+                "leftover staging dir in {}: {name}",
+                skills_dir.display()
+            );
+        }
+    }
+
+    fn assert_all_requested_files(skills_dir: &Path) {
+        assert!(skills_dir.join("ui-ux-pro-max/SKILL.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(skills_dir.join("ui-ux-pro-max/data/styles.csv")).unwrap(),
+            "name\nminimal\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(skills_dir.join("ui-ux-pro-max/scripts/search.py")).unwrap(),
+            "print('ok')\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(skills_dir.join("alpha/SKILL.md")).unwrap(),
+            "# Alpha\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(skills_dir.join("brand/SKILL.md")).unwrap(),
+            "# Brand\n"
+        );
+    }
+
+    #[test]
+    fn late_copy_failure_leaves_no_partial_dir_and_retry_installs_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let skills_dir = home.join(".claude/skills");
+        let assets = sample_assets();
+
+        // Fail on the last file (`search.py`) while publishing the main skill via dest-volume copy.
+        let err = install_for_with_publish("claude", &assets, &skills_dir, &home, &mut |src, dst| {
+            if dst.file_name().and_then(|n| n.to_str()) == Some("ui-ux-pro-max") {
+                publish_via_dest_volume_copy(src, dst, &mut |file| {
+                    if file.file_name().and_then(|n| n.to_str()) == Some("search.py") {
+                        return Err("simulated late copy failure on search.py".into());
+                    }
+                    Ok(())
+                })
+            } else {
+                publish_dir_noreplace(src, dst)
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated late copy failure"), "unexpected err: {err}");
+
+        // Neither main skill nor previously published companions remain, and staging is cleaned up.
+        assert!(!skills_dir.join("ui-ux-pro-max").exists());
+        assert!(!skills_dir.join("alpha").exists());
+        assert!(!skills_dir.join("brand").exists());
+        assert_no_staging_leftovers(&skills_dir);
+
+        // Also pin the direct copy_dir_exclusive fallback failing on the last file.
+        let src_dir = dir.path().join("src-copy");
+        write_file_exclusive(&src_dir.join("a.txt"), b"first").unwrap();
+        write_file_exclusive(&src_dir.join("sub/z.txt"), b"last").unwrap();
+        let copy_dst = dir.path().join("copy-dst");
+        let err2 = copy_dir_exclusive_with_hook(&src_dir, &copy_dst, &mut |file| {
+            if file.file_name().and_then(|n| n.to_str()) == Some("z.txt") {
+                return Err("simulated fallback late failure".into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err2.contains("simulated fallback late failure"));
+        assert!(!copy_dst.exists(), "fallback copy must delete partial dst on late error");
+
+        // Retry installs main skill and every companion cleanly.
+        let res = install_for("claude", &assets, &skills_dir, &home).expect("retry should succeed");
+        assert_eq!(res["installed"], true);
+        assert_eq!(res["companions"], json!(["alpha", "brand"]));
+        assert_all_requested_files(&skills_dir);
+        assert_no_staging_leftovers(&skills_dir);
+    }
+
+    #[test]
+    fn late_companion_failure_rolls_back_and_retry_installs_all_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let skills_dir = home.join(".claude/skills");
+        let assets = sample_assets();
+
+        // Companion `alpha` publishes first, then `brand` fails.
+        let err = install_for_with_publish("claude", &assets, &skills_dir, &home, &mut |src, dst| {
+            if dst.file_name().and_then(|n| n.to_str()) == Some("brand") {
+                return Err("simulated companion publish failure".into());
+            }
+            publish_dir_noreplace(src, dst)
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated companion publish failure"));
+
+        // Rollback removes `alpha`, `ui-ux-pro-max` was never published, and staging is gone.
+        assert!(!skills_dir.join("alpha").exists());
+        assert!(!skills_dir.join("brand").exists());
+        assert!(!skills_dir.join("ui-ux-pro-max").exists());
+        assert_no_staging_leftovers(&skills_dir);
+
+        // Retry installs all requested files including both companions.
+        let res = install_for("claude", &assets, &skills_dir, &home).expect("retry should succeed");
+        assert_eq!(res["installed"], true);
+        assert_eq!(res["companions"], json!(["alpha", "brand"]));
+        assert_all_requested_files(&skills_dir);
+        assert_no_staging_leftovers(&skills_dir);
+
+        // Also simulate an abrupt crash (no rollback) after `alpha` published before `ui-ux-pro-max`:
+        // retry must still finish installing `brand` and `ui-ux-pro-max`.
+        let skills_crash = home.join(".agents/skills");
+        write_file_exclusive(&skills_crash.join("alpha/SKILL.md"), b"# Alpha\n").unwrap();
+        let res_crash = install_for("claude", &assets, &skills_crash, &home).expect("crash retry should succeed");
+        assert_eq!(res_crash["installed"], true);
+        assert_eq!(res_crash["companions"], json!(["brand"]));
+        assert_all_requested_files(&skills_crash);
+        assert_no_staging_leftovers(&skills_crash);
+    }
+
+    #[test]
+    fn concurrently_appearing_destination_preserves_existing_bytes_and_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let assets = sample_assets();
+
+        // Case 1: main skill appears concurrently with user bytes right before publish.
+        let skills_main = home.join("case-main/skills");
+        let err = install_for_with_publish("claude", &assets, &skills_main, &home, &mut |src, dst| {
+            if dst.file_name().and_then(|n| n.to_str()) == Some("ui-ux-pro-max") {
+                write_file_exclusive(&dst.join("SKILL.md"), b"USER-MAIN-SENTINEL").unwrap();
+            }
+            publish_dir_noreplace(src, dst)
+        })
+        .unwrap_err();
+        assert!(err.contains("Destination already exists"), "unexpected err: {err}");
+        assert_eq!(
+            std::fs::read(skills_main.join("ui-ux-pro-max/SKILL.md")).unwrap(),
+            b"USER-MAIN-SENTINEL"
+        );
+        // Companions we had just published were rolled back; staging cleaned up.
+        assert!(!skills_main.join("alpha").exists());
+        assert!(!skills_main.join("brand").exists());
+        assert_no_staging_leftovers(&skills_main);
+        // Retry sees main already exists and preserves user bytes.
+        let res_main = install_for("claude", &assets, &skills_main, &home).unwrap();
+        assert_eq!(res_main["installed"], false);
+        assert_eq!(
+            std::fs::read(skills_main.join("ui-ux-pro-max/SKILL.md")).unwrap(),
+            b"USER-MAIN-SENTINEL"
+        );
+
+        // Case 2: empty main directory appears concurrently (plain rename would replace it; RENAME_NOREPLACE refuses).
+        let skills_empty = home.join("case-empty/skills");
+        let err_empty = install_for_with_publish("claude", &assets, &skills_empty, &home, &mut |src, dst| {
+            if dst.file_name().and_then(|n| n.to_str()) == Some("ui-ux-pro-max") {
+                std::fs::create_dir(dst).unwrap();
+            }
+            publish_dir_noreplace(src, dst)
+        })
+        .unwrap_err();
+        assert!(err_empty.contains("Destination already exists"), "unexpected err: {err_empty}");
+        assert!(skills_empty.join("ui-ux-pro-max").is_dir());
+        assert!(!skills_empty.join("ui-ux-pro-max/SKILL.md").exists());
+        assert_no_staging_leftovers(&skills_empty);
+
+        // Case 3: companion `brand` appears concurrently right before publish (after `alpha` published).
+        let skills_comp = home.join("case-comp/skills");
+        let err_comp = install_for_with_publish("claude", &assets, &skills_comp, &home, &mut |src, dst| {
+            if dst.file_name().and_then(|n| n.to_str()) == Some("brand") {
+                write_file_exclusive(&dst.join("SKILL.md"), b"USER-BRAND-SENTINEL").unwrap();
+            }
+            publish_dir_noreplace(src, dst)
+        })
+        .unwrap_err();
+        assert!(err_comp.contains("Destination already exists"), "unexpected err: {err_comp}");
+        assert_eq!(
+            std::fs::read(skills_comp.join("brand/SKILL.md")).unwrap(),
+            b"USER-BRAND-SENTINEL"
+        );
+        assert!(!skills_comp.join("alpha").exists());
+        assert!(!skills_comp.join("ui-ux-pro-max").exists());
+        assert_no_staging_leftovers(&skills_comp);
+
+        // Retry skips existing `brand` (preserving its bytes) and installs `alpha` + full `ui-ux-pro-max`.
+        let res_comp = install_for("claude", &assets, &skills_comp, &home).expect("retry should succeed");
+        assert_eq!(res_comp["installed"], true);
+        assert_eq!(res_comp["companions"], json!(["alpha"]));
+        assert_eq!(
+            std::fs::read(skills_comp.join("brand/SKILL.md")).unwrap(),
+            b"USER-BRAND-SENTINEL"
+        );
+        assert_eq!(
+            std::fs::read_to_string(skills_comp.join("alpha/SKILL.md")).unwrap(),
+            "# Alpha\n"
+        );
+        assert!(skills_comp.join("ui-ux-pro-max/SKILL.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(skills_comp.join("ui-ux-pro-max/data/styles.csv")).unwrap(),
+            "name\nminimal\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(skills_comp.join("ui-ux-pro-max/scripts/search.py")).unwrap(),
+            "print('ok')\n"
+        );
+        assert_no_staging_leftovers(&skills_comp);
+
+        // Case 4: dest-volume copy path with destination appearing mid-copy preserves existing bytes.
+        let src_dir = dir.path().join("src-race");
+        write_file_exclusive(&src_dir.join("SKILL.md"), b"NEW-BYTES").unwrap();
+        let race_parent = dir.path().join("race-parent");
+        std::fs::create_dir_all(&race_parent).unwrap();
+        let race_dst = race_parent.join("ui-ux-pro-max");
+        let err_race = publish_via_dest_volume_copy(&src_dir, &race_dst, &mut |_| {
+            if !race_dst.exists() {
+                write_file_exclusive(&race_dst.join("SKILL.md"), b"CONCURRENT-SENTINEL").unwrap();
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err_race.contains("Destination already exists"), "unexpected err: {err_race}");
+        assert_eq!(
+            std::fs::read(race_dst.join("SKILL.md")).unwrap(),
+            b"CONCURRENT-SENTINEL"
+        );
+        assert_no_staging_leftovers(&race_parent);
+
+        // Case 5: direct copy_dir_exclusive never overwrites or removes an existing destination.
+        let err_direct = copy_dir_exclusive(&src_dir, &race_dst).unwrap_err();
+        assert!(err_direct.contains("Destination already exists"));
+        assert_eq!(
+            std::fs::read(race_dst.join("SKILL.md")).unwrap(),
+            b"CONCURRENT-SENTINEL"
+        );
     }
 }
