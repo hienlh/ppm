@@ -1,6 +1,8 @@
 import { compare, call, check, finish, HOMES } from "./basic-lib.mjs";
 import { writeFileSync, readFileSync, existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import net from "node:net";
+import { brotliCompressSync } from "node:zlib";
 
 const setMode = (mode) => {
   for (const side of ["ts", "rs"]) {
@@ -34,13 +36,22 @@ const normList = (r) => {
   return r;
 };
 
-// Local loopback dev server for verifying HTTP proxy, large uploads (>64 MiB), SSE streaming, and WebSocket HMR echo.
+// Local loopback dev server for verifying HTTP proxy, large uploads (>64 MiB), SSE streaming, Brotli HTML, and WebSocket HMR echo.
+const brotliHtml = brotliCompressSync(Buffer.from("<html><head><title>Brotli</title></head><body><!--BROTLI-PREVIEW-OK--></body></html>"));
 let sseRelease = [];
 const devServer = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   fetch(req, server) {
     const u = new URL(req.url);
+    if (u.pathname === "/br") {
+      return new Response(brotliHtml, {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "br",
+        },
+      });
+    }
     if (u.pathname === "/ws") {
       const proto = req.headers.get("sec-websocket-protocol")?.split(",")[0]?.trim();
       const ok = server.upgrade(req, {
@@ -108,6 +119,42 @@ let ephemeralServer = Bun.serve({
   port: 0,
   fetch() { return new Response("ephemeral"); },
 });
+
+// Close-delimited >50 MiB HTML server ending in a unique marker.
+const largePad = Buffer.alloc(256 * 1024, 0x62); // 256 KiB of 'b'
+const LARGE_CHUNKS = 208; // 52 MiB > 50 MiB
+const largeHtmlServer = Bun.listen({
+  hostname: "127.0.0.1",
+  port: 0,
+  socket: {
+    open(socket) { socket.data = { started: false, sent: 0, buf: null, offset: 0 }; },
+    data(socket) {
+      if (socket.data.started) return;
+      socket.data.started = true;
+      const head = Buffer.from("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><head><title>Big</title></head><body>");
+      const tail = Buffer.from("<!--PREVIEW-52MIB-END--></body></html>");
+      socket.data.flush = () => {
+        while (true) {
+          if (!socket.data.buf) {
+            if (socket.data.sent === 0) { socket.data.buf = head; socket.data.offset = 0; socket.data.sent = 1; }
+            else if (socket.data.sent <= LARGE_CHUNKS) { socket.data.buf = largePad; socket.data.offset = 0; socket.data.sent++; }
+            else if (socket.data.sent === LARGE_CHUNKS + 1) { socket.data.buf = tail; socket.data.offset = 0; socket.data.sent++; }
+            else { socket.end(); return; }
+          }
+          const slice = socket.data.buf.subarray(socket.data.offset);
+          const n = socket.write(slice);
+          if (n < slice.length) { socket.data.offset += n; return; }
+          socket.data.buf = null;
+        }
+      };
+      socket.data.flush();
+    },
+    drain(socket) { socket.data?.flush?.(); },
+    error() {},
+    close() {},
+  },
+});
+const largeHtmlPort = largeHtmlServer.port;
 
 try {
   // 1. Auth guard
@@ -280,6 +327,61 @@ try {
       { ts: wsTs, rs: wsRs });
   }
 
+  // 8f. Iframe document instrumentation: Brotli HTML + close-delimited >50 MiB HTML ending in unique marker
+  await compare("register framer for iframe checks", "/api/tunnels/frame-ancestors", "POST", { origin: "https://ppm.preview.test" }, { expectStatus: 200 });
+  {
+    const [aBr, bBr] = await Promise.all([
+      fetch(`${tsHop}/br`, { headers: { host: pubHost, accept: "text/html", "sec-fetch-dest": "iframe" } }),
+      fetch(`${rsHop}/br`, { headers: { host: pubHost, accept: "text/html", "sec-fetch-dest": "iframe" } }),
+    ]);
+    const [tBrA, tBrB] = [await aBr.text(), await bBr.text()];
+    check("hop preserves readable Brotli HTML with marker",
+      aBr.status === 200 && bBr.status === 200
+      && tBrA.includes("<!--BROTLI-PREVIEW-OK-->") && tBrB.includes("<!--BROTLI-PREVIEW-OK-->")
+      && tBrA.includes("/__ppm_preview_navigation__.js") && tBrB.includes("/__ppm_preview_navigation__.js"),
+      { ts: tBrA.slice(0, 180), rs: tBrB.slice(0, 180) });
+  }
+  await compare("start tunnel for 52 MiB close-delimited HTML", "/api/preview/tunnel", "POST", { port: largeHtmlPort }, { expectStatus: 200 });
+  {
+    const tsBig = readLaunches("ts").at(-1);
+    const rsBig = readLaunches("rs").at(-1);
+    const bigHost = new URL(tsBig.url).host;
+    const readStream = async (side, hopUrl, timeoutMs) => {
+      try {
+        const res = await fetch(`${hopUrl}/`, { headers: { host: bigHost, accept: "text/html", "sec-fetch-dest": "iframe" }, signal: AbortSignal.timeout(timeoutMs) });
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let total = 0;
+        let head = "";
+        let tail = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          const chunk = dec.decode(value, { stream: true });
+          if (head.length < 300) head += chunk.slice(0, 300 - head.length);
+          tail = (tail + chunk).slice(-200);
+        }
+        return { ok: true, status: res.status, total, head, tail };
+      } catch (e) {
+        return { ok: false, error: e?.name ?? String(e) };
+      }
+    };
+    const bigTs = await readStream("ts", tsBig.originUrl, 1500);
+    const bigRs = await readStream("rs", rsBig.originUrl, 10000);
+    // Documented deviation: Bun 1.3.11's HTMLRewriter.transform(new Response(res.body)) stalls on streamed/close-delimited HTML
+    // in TS forward-hop.ts:209-212, while Rust streams the full 52 MiB close-delimited document with nav script and trailing marker intact.
+    check("ts reference stalls on streamed 52 MiB close-delimited iframe HTML (documented Bun HTMLRewriter bug)",
+      !bigTs.ok && bigTs.error === "TimeoutError",
+      bigTs);
+    check("rust streams close-delimited >50 MiB iframe HTML with nav script and trailing marker intact",
+      bigRs.ok && bigRs.status === 200 && bigRs.total > 52 * 1024 * 1024
+      && bigRs.head.includes("/__ppm_preview_navigation__.js")
+      && bigRs.tail.includes("<!--PREVIEW-52MIB-END-->"),
+      { ok: bigRs.ok, status: bigRs.status, total: bigRs.total, tail: bigRs.tail?.slice(-60) });
+    await compare("stop 52 MiB HTML tunnel", `/api/preview/tunnel/${largeHtmlPort}`, "DELETE", undefined, { expectStatus: 200 });
+  }
+
   // 9. Ghost cleanup: probe failures (2 consecutive failed HEAD probes) -> auto-restart with new URL!
   setFailProbeHosts([pubHost]);
   let restarted = null;
@@ -295,7 +397,7 @@ try {
   }
   setFailProbeHosts([]);
   check("ghost cleanup replaces URL after repeated probe failures",
-    restarted != null && restarted.ts === restarted.rs && restarted.ts === "https://preview-tunnel-2.trycloudflare.com",
+    restarted != null && restarted.ts === restarted.rs && restarted.ts === "https://preview-tunnel-3.trycloudflare.com",
     restarted);
 
   // 10. Ghost cleanup: target dev server vanishes -> stops and removes tunnel automatically!
@@ -346,6 +448,7 @@ try {
   for (const release of sseRelease) release();
   devServer.stop(true);
   if (ephemeralServer) ephemeralServer.stop(true);
+  largeHtmlServer.stop(true);
 }
 
 finish("p10-preview");

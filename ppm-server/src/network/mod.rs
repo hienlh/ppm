@@ -2,7 +2,11 @@ pub mod cloudflared;
 pub mod forward_hop;
 pub mod frame_ancestors;
 pub mod preview;
+pub mod tailscale_cli;
+pub mod tailscale_forward;
+pub mod tunnel_registry;
 pub mod tunnel_spawn;
+pub mod tunnels;
 
 use crate::Server;
 use axum::Router;
@@ -11,8 +15,12 @@ use axum::Router;
 pub struct NetworkState {
     pub active_tunnels: tunnel_spawn::ActiveTunnels,
     pub frame_ancestors: frame_ancestors::FrameAncestors,
+    pub registry: tunnel_registry::TunnelRegistry,
+    pub tailscale_forwards: tailscale_forward::TailscaleForwards,
 }
 
 pub fn routes() -> Router<Server> {
-    Router::new().merge(preview::routes())
+    Router::new()
+        .merge(preview::routes())
+        .merge(tunnels::routes())
 }

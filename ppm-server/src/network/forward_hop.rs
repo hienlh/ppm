@@ -1,23 +1,24 @@
 use crate::network::frame_ancestors::{let_origins_frame, FrameAncestors};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::write::{GzDecoder, ZlibDecoder};
 use lol_html::{element, html_content::ContentType, HtmlRewriter, Settings};
 use regex::Regex;
 use std::{
-    io::Read,
+    io::Write,
     net::{Ipv4Addr, SocketAddrV4},
+    process::Stdio,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    process::Command,
     sync::watch,
 };
 
 pub const PREVIEW_NAVIGATION_PATH: &str = "/__ppm_preview_navigation__.js";
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_HTML_INSTRUMENT_BYTES: usize = 50 * 1024 * 1024;
 
 const HOP_BY_HOP_REQUEST: &[&str] = &[
     "connection",
@@ -168,7 +169,10 @@ fn unreachable_body(target_port: u16) -> String {
     )
 }
 
-fn inject_preview_navigation(body: &[u8], public_origin: &str) -> Vec<u8> {
+fn make_preview_rewriter<F: FnMut(&[u8])>(
+    public_origin: &str,
+    sink: F,
+) -> HtmlRewriter<'static, F> {
     let script = format!("<script src=\"{public_origin}{PREVIEW_NAVIGATION_PATH}\"></script>");
     let inserted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let i_head = inserted.clone();
@@ -178,8 +182,7 @@ fn inject_preview_navigation(body: &[u8], public_origin: &str) -> Vec<u8> {
     let i_end = inserted.clone();
     let s_end = script;
 
-    let mut out = Vec::with_capacity(body.len() + 128);
-    let mut rewriter = HtmlRewriter::new(
+    HtmlRewriter::new(
         Settings::default()
             .append_element_content_handler(element!("head", move |el| {
                 if !i_head.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -199,13 +202,198 @@ fn inject_preview_navigation(body: &[u8], public_origin: &str) -> Vec<u8> {
                 }
                 Ok(())
             })),
-        |chunk: &[u8]| out.extend_from_slice(chunk),
-    );
+        sink,
+    )
+}
+
+#[cfg(test)]
+fn inject_preview_navigation(body: &[u8], public_origin: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 128);
+    let mut rewriter = make_preview_rewriter(public_origin, |chunk: &[u8]| {
+        out.extend_from_slice(chunk);
+    });
     if rewriter.write(body).is_ok() && rewriter.end().is_ok() {
         out
     } else {
         body.to_vec()
     }
+}
+
+async fn write_http_chunk<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> std::io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let header = format!("{:x}\r\n", data.len());
+    writer.write_all(header.as_bytes()).await?;
+    writer.write_all(data).await?;
+    writer.write_all(b"\r\n").await?;
+    writer.flush().await
+}
+
+/// Feeds decoded HTML bytes through streaming `HtmlRewriter` on a blocking worker and writes chunked HTTP/1.1 output.
+async fn stream_html_instrumented<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>(
+    mut reader: R,
+    client: &mut W,
+    public_origin: &str,
+    encoding: Option<&str>,
+) -> std::io::Result<()> {
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let origin = public_origin.to_owned();
+    let enc = encoding.map(str::to_owned);
+
+    let feeder = tokio::spawn(async move {
+        let mut buf = [0u8; 32768];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if in_tx.send(buf[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let worker = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let mut rewriter = make_preview_rewriter(&origin, move |chunk: &[u8]| {
+            if !chunk.is_empty() {
+                let _ = out_tx.blocking_send(chunk.to_vec());
+            }
+        });
+
+        enum Decoder {
+            Plain,
+            Gzip(GzDecoder<Vec<u8>>),
+            Deflate(ZlibDecoder<Vec<u8>>),
+        }
+
+        let mut decoder = match enc.as_deref() {
+            Some("gzip") => Decoder::Gzip(GzDecoder::new(Vec::new())),
+            Some("deflate") => Decoder::Deflate(ZlibDecoder::new(Vec::new())),
+            _ => Decoder::Plain,
+        };
+
+        while let Some(raw) = in_rx.blocking_recv() {
+            let decoded: Vec<u8> = match &mut decoder {
+                Decoder::Plain => raw,
+                Decoder::Gzip(d) => {
+                    d.write_all(&raw)?;
+                    std::mem::take(d.get_mut())
+                }
+                Decoder::Deflate(d) => {
+                    d.write_all(&raw)?;
+                    std::mem::take(d.get_mut())
+                }
+            };
+            if !decoded.is_empty() {
+                rewriter.write(&decoded).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                })?;
+            }
+        }
+
+        let tail: Vec<u8> = match decoder {
+            Decoder::Plain => Vec::new(),
+            Decoder::Gzip(d) => d.finish()?,
+            Decoder::Deflate(d) => d.finish()?,
+        };
+        if !tail.is_empty() {
+            rewriter.write(&tail).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+            })?;
+        }
+        rewriter
+            .end()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        Ok(())
+    });
+
+    while let Some(chunk) = out_rx.recv().await {
+        write_http_chunk(client, &chunk).await?;
+    }
+    let _ = feeder.await;
+    let _ = worker.await;
+    client.write_all(b"0\r\n\r\n").await?;
+    client.flush().await
+}
+
+/// Copies a decoded HTTP body (chunked, content-length, or close-delimited) into `writer`.
+async fn pump_upstream_body<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    upstream: &mut R,
+    writer: &mut W,
+    chunked: bool,
+    content_length: Option<u64>,
+) -> std::io::Result<()> {
+    if chunked {
+        loop {
+            let mut line = String::new();
+            if upstream.read_line(&mut line).await? == 0 {
+                break;
+            }
+            let hex = line.trim().split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(hex, 16).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk")
+            })?;
+            if size == 0 {
+                loop {
+                    line.clear();
+                    if upstream.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut remaining = size;
+            let mut buf = [0u8; 32768];
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                let n = upstream.read(&mut buf[..want]).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated upstream chunk",
+                    ));
+                }
+                writer.write_all(&buf[..n]).await?;
+                remaining -= n;
+            }
+            let mut crlf = [0u8; 2];
+            let _ = upstream.read_exact(&mut crlf).await;
+        }
+    } else if let Some(mut remaining) = content_length {
+        let mut buf = [0u8; 32768];
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = upstream.read(&mut buf[..want]).await?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n]).await?;
+            remaining -= n as u64;
+        }
+    } else {
+        let mut buf = [0u8; 32768];
+        loop {
+            let n = upstream.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n]).await?;
+        }
+    }
+    writer.flush().await
+}
+
+fn brotli_available() -> bool {
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| {
+        std::env::var_os("PATH").is_some_and(|p| {
+            std::env::split_paths(&p).any(|dir| dir.join("brotli").is_file())
+        })
+    })
 }
 
 #[derive(Default)]
@@ -372,43 +560,6 @@ async fn copy_exact_stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         remaining -= n as u64;
     }
     writer.flush().await
-}
-
-async fn read_chunked_into_vec<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    limit: usize,
-) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
-        }
-        let hex = line.trim().split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex, 16)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk"))?;
-        if size == 0 {
-            loop {
-                line.clear();
-                if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
-                    break;
-                }
-            }
-            break;
-        }
-        if out.len().saturating_add(size) > limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "body too large",
-            ));
-        }
-        let start = out.len();
-        out.resize(start + size, 0);
-        reader.read_exact(&mut out[start..]).await?;
-        let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf).await;
-    }
-    Ok(out)
 }
 
 async fn stream_chunked_response_to_client<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
@@ -822,9 +973,19 @@ async fn handle_connection(
     let_origins_frame(&mut headers, &framers);
 
     let null_body = matches!(status_code, 101 | 204 | 205 | 304) || method == "HEAD";
+    let content_encoding = headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let decodable_encoding = match content_encoding.as_deref() {
+        None | Some("") | Some("identity") | Some("gzip") | Some("deflate") => true,
+        Some("br") => brotli_available(),
+        Some(_) => false,
+    };
     let should_instrument_html = document_request
         && !null_body
         && status_code == 200
+        && decodable_encoding
         && headers.get("content-disposition").is_none()
         && headers
             .get("content-type")
@@ -832,66 +993,9 @@ async fn handle_connection(
             .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
 
     if should_instrument_html {
-        let raw_body = if up_chunked {
-            read_chunked_into_vec(&mut up_reader, MAX_HTML_INSTRUMENT_BYTES).await
-        } else if let Some(len) = up_content_length {
-            if len as usize > MAX_HTML_INSTRUMENT_BYTES {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "html too large",
-                ))
-            } else {
-                let mut buf = vec![0u8; len as usize];
-                up_reader.read_exact(&mut buf).await.map(|_| buf)
-            }
-        } else {
-            let mut buf = Vec::new();
-            up_reader
-                .take(MAX_HTML_INSTRUMENT_BYTES as u64)
-                .read_to_end(&mut buf)
-                .await
-                .map(|_| buf)
-        };
-        let Ok(mut body) = raw_body else {
-            let body = unreachable_body(state.target_port);
-            write_simple_response(
-                &mut client,
-                502,
-                "Bad Gateway",
-                &[
-                    ("content-type", "text/html; charset=utf-8"),
-                    ("cache-control", "no-store"),
-                ],
-                body.as_bytes(),
-            )
-            .await;
-            return;
-        };
-
-        if let Some(enc) = headers
-            .get("content-encoding")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_ascii_lowercase())
-        {
-            let decoded = match enc.as_str() {
-                "gzip" => {
-                    let mut d = GzDecoder::new(body.as_slice());
-                    let mut buf = Vec::new();
-                    d.read_to_end(&mut buf).ok().map(|_| buf)
-                }
-                "deflate" => {
-                    let mut d = ZlibDecoder::new(body.as_slice());
-                    let mut buf = Vec::new();
-                    d.read_to_end(&mut buf).ok().map(|_| buf)
-                }
-                _ => None,
-            };
-            if let Some(buf) = decoded {
-                body = buf;
-                headers.remove("content-encoding");
-            }
+        if content_encoding.is_some() {
+            headers.remove("content-encoding");
         }
-
         for h in ["content-length", "etag", "last-modified", "content-md5"] {
             headers.remove(h);
         }
@@ -899,7 +1003,6 @@ async fn handle_connection(
             HeaderName::from_static("cache-control"),
             HeaderValue::from_static("no-store"),
         );
-        body = inject_preview_navigation(&body, &public_origin);
 
         let mut head = format!("HTTP/1.1 {status_code} {status_reason}\r\n");
         for (name, value) in &headers {
@@ -907,13 +1010,61 @@ async fn handle_connection(
                 head.push_str(&format!("{}: {v}\r\n", name.as_str()));
             }
         }
-        head.push_str(&format!(
-            "content-length: {}\r\nconnection: close\r\n\r\n",
-            body.len()
-        ));
-        let _ = client.write_all(head.as_bytes()).await;
-        let _ = client.write_all(&body).await;
-        let _ = client.flush().await;
+        head.push_str("transfer-encoding: chunked\r\nconnection: close\r\n\r\n");
+        if client.write_all(head.as_bytes()).await.is_err() || client.flush().await.is_err() {
+            return;
+        }
+
+        if content_encoding.as_deref() == Some("br") {
+            // Stream Brotli decompression through `brotli -d` into HtmlRewriter.
+            if let Ok(mut child) = Command::new("brotli")
+                .arg("-d")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                let mut child_in = child.stdin.take().unwrap();
+                let child_out = child.stdout.take().unwrap();
+                let pump = tokio::spawn(async move {
+                    let _ = pump_upstream_body(
+                        &mut up_reader,
+                        &mut child_in,
+                        up_chunked,
+                        up_content_length,
+                    )
+                    .await;
+                    let _ = child_in.shutdown().await;
+                });
+                let _ = stream_html_instrumented(child_out, &mut client, &public_origin, None)
+                    .await;
+                let _ = pump.await;
+                let _ = child.wait().await;
+            }
+            return;
+        }
+
+        // Stream plain / gzip / deflate HTML directly without buffering the whole document.
+        let (mut pipe_w, pipe_r) = tokio::io::duplex(65536);
+        let pump = tokio::spawn(async move {
+            let _ = pump_upstream_body(
+                &mut up_reader,
+                &mut pipe_w,
+                up_chunked,
+                up_content_length,
+            )
+            .await;
+            let _ = pipe_w.shutdown().await;
+        });
+        let _ = stream_html_instrumented(
+            pipe_r,
+            &mut client,
+            &public_origin,
+            content_encoding.as_deref(),
+        )
+        .await;
+        let _ = pump.await;
         return;
     }
 
