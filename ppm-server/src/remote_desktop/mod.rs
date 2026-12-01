@@ -1335,4 +1335,148 @@ mod tests {
         assert_eq!(caps_x11["resolutions"]["modes"].as_array().unwrap().len(), 2);
         assert_eq!(caps_x11["displays"].as_array().unwrap().len(), 1);
     }
+
+    #[test]
+    fn portal_restore_token_writes_and_replaces_atomically_with_0600() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("remote-desktop");
+        let tok_path = dir.join("portal-restore-token");
+
+        // 1. First write creates parent dir + private 0600 file atomically with no temp remnants.
+        backend::write_private_token_atomic(&tok_path, "grant-token-v1").unwrap();
+        assert_eq!(std::fs::read_to_string(&tok_path).unwrap(), "grant-token-v1");
+        let meta1 = std::fs::metadata(&tok_path).unwrap();
+        assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
+        let entries1: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries1, vec!["portal-restore-token"]);
+
+        // Relax perms artificially to simulate a pre-existing file and verify replacement publishes
+        // a brand-new 0600 inode via rename rather than overwriting in place.
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        backend::write_private_token_atomic(&tok_path, "grant-token-v2-rotated").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&tok_path).unwrap(),
+            "grant-token-v2-rotated"
+        );
+        let meta2 = std::fs::metadata(&tok_path).unwrap();
+        assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
+        assert_ne!(
+            meta1.ino(),
+            meta2.ino(),
+            "replacement must atomically publish a new inode via rename"
+        );
+        let entries2: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries2, vec!["portal-restore-token"]);
+
+        // 2. Errors are propagated, never silently ignored (parent path is a regular file).
+        let blocked = tmp.path().join("not-a-dir");
+        std::fs::write(&blocked, "file").unwrap();
+        assert!(backend::write_private_token_atomic(&blocked.join("token"), "x").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dpms_reassert_and_teardown_serialize_so_on_is_guaranteed_final() {
+        use std::sync::{Condvar, Mutex};
+
+        let ops: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(vec!["off"]));
+        let entered_pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let proceed_pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let paused_once = Arc::new(AtomicBool::new(false));
+
+        let ops_tick = ops.clone();
+        let entered_tick = entered_pair.clone();
+        let proceed_tick = proceed_pair.clone();
+        let paused_flag = paused_once.clone();
+
+        let ctrl = Arc::new(backend::DpmsBlankController::start(
+            std::time::Duration::from_millis(5),
+            move || {
+                // Pause the first in-flight reassert tick after passing the stop check.
+                if !paused_flag.swap(true, Ordering::SeqCst) {
+                    {
+                        let (m, cv) = &*entered_tick;
+                        *m.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (m, cv) = &*proceed_tick;
+                    let mut go = m.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                }
+                ops_tick.lock().unwrap().push("off");
+            },
+        ));
+
+        let ctrl_guard = ctrl.clone();
+        let ops_on = ops.clone();
+        let guard = Arc::new(backend::PrivacyGuard::new(true, move || {
+            ctrl_guard.release(|| {
+                ops_on.lock().unwrap().push("on");
+            });
+        }));
+
+        // Wait deterministically until the reassert tick is mid-flight inside its callback.
+        tokio::task::spawn_blocking({
+            let entered = entered_pair.clone();
+            move || {
+                let (m, cv) = &*entered;
+                let mut ready = m.lock().unwrap();
+                while !*ready {
+                    ready = cv.wait(ready).unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Start releasing the guard while the in-flight tick is still paused.
+        let guard_rel = guard.clone();
+        let release_started = Arc::new(AtomicBool::new(false));
+        let rs_flag = release_started.clone();
+        let release_done = Arc::new(AtomicBool::new(false));
+        let rd_flag = release_done.clone();
+        let rel_task = tokio::task::spawn_blocking(move || {
+            rs_flag.store(true, Ordering::SeqCst);
+            guard_rel.release();
+            rd_flag.store(true, Ordering::SeqCst);
+        });
+
+        // Give release() time to contend on the lock; it must wait for the in-flight tick.
+        while !release_started.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !release_done.load(Ordering::SeqCst),
+            "teardown must serialize behind the in-flight DPMS tick"
+        );
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec!["off"],
+            "On must not bypass the paused in-flight Off tick"
+        );
+
+        // Unblock the in-flight tick; teardown must run On strictly after it finishes.
+        {
+            let (m, cv) = &*proceed_pair;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        rel_task.await.unwrap();
+
+        // Wait several more tick intervals to confirm no late Off ever fires after On.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let final_ops = ops.lock().unwrap().clone();
+        assert_eq!(final_ops, vec!["off", "off", "on"]);
+        assert_eq!(final_ops.last(), Some(&"on"));
+    }
 }

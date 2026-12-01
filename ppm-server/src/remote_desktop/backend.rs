@@ -398,6 +398,111 @@ impl Drop for PrivacyGuard {
     }
 }
 
+/// Atomically publishes a private token file (e.g., Wayland portal restore token) with mode 0600
+/// from creation via a sibling temp file, fsync, and rename. Never leaves a world-readable window
+/// or partially overwritten existing file, and propagates every I/O or permission error.
+pub fn write_private_token_atomic(path: &Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "token path has no parent")
+    })?;
+    fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "token path has no file name")
+        })?;
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}", uuid::Uuid::new_v4().simple()));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp_path)?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Serializes periodic DPMS Off reassertion with teardown (`release`) so an in-flight tick can
+/// never apply DPMS Off after teardown applies DPMS On.
+pub struct DpmsBlankController {
+    stopped: Arc<Mutex<bool>>,
+    stop_notify: Arc<tokio::sync::Notify>,
+}
+
+impl DpmsBlankController {
+    pub fn start(
+        interval: Duration,
+        reassert_off: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let stopped = Arc::new(Mutex::new(false));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
+        let stopped_bg = stopped.clone();
+        let stop_bg = stop_notify.clone();
+        let reassert = Arc::new(reassert_off);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_bg.notified() => break,
+                    _ = tick.tick() => {
+                        let lock = stopped_bg.clone();
+                        let f = reassert.clone();
+                        let keep_going = tokio::task::spawn_blocking(move || {
+                            let guard = lock.lock().unwrap();
+                            if *guard {
+                                return false;
+                            }
+                            f();
+                            true
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            stopped,
+            stop_notify,
+        }
+    }
+
+    pub fn release(&self, apply_on: impl FnOnce()) {
+        self.stop_notify.notify_one();
+        let mut guard = self.stopped.lock().unwrap();
+        if !*guard {
+            *guard = true;
+            apply_on();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct SetResolutionResult {
@@ -868,42 +973,38 @@ mod linux_real {
                     force(dpy, 3); // DPMSModeOff
                 }
             }
-            (api.flush)(dpy);
+            (api.sync)(dpy, 0);
             let dpy_addr = dpy as usize;
             let disp_owned = display.to_string();
-            let stop_dpms = Arc::new(AtomicBool::new(false));
-            if can_blank {
-                let stop_flag = stop_dpms.clone();
+            let dpms_ctrl = if can_blank {
                 let d_name = disp_owned.clone();
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(Duration::from_secs(2));
-                    tick.tick().await;
-                    while !stop_flag.load(Ordering::SeqCst) {
-                        tick.tick().await;
-                        if stop_flag.load(Ordering::SeqCst) {
-                            break;
+                Some(DpmsBlankController::start(Duration::from_secs(2), move || {
+                    if let Some(api) = X11Api::load() {
+                        if let Some((d2, _, _, _)) = api.open_display_handle(&d_name) {
+                            if let Some(force) = api.dpms_force {
+                                force(d2, 3); // DPMSModeOff
+                                (api.sync)(d2, 0);
+                            }
+                            (api.close_display)(d2);
                         }
+                    }
+                }))
+            } else {
+                None
+            };
+            Ok(PrivacyGuard::new(can_blank, move || {
+                let d = dpy_addr as *mut c_void;
+                if let Some(ctrl) = dpms_ctrl {
+                    ctrl.release(|| {
                         if let Some(api) = X11Api::load() {
-                            if let Some((d2, _, _, _)) = api.open_display_handle(&d_name) {
-                                if let Some(force) = api.dpms_force {
-                                    force(d2, 3);
-                                    (api.flush)(d2);
-                                }
-                                (api.close_display)(d2);
+                            if let Some(force) = api.dpms_force {
+                                force(d, 0); // DPMSModeOn
+                                (api.sync)(d, 0);
                             }
                         }
-                    }
-                });
-            }
-            Ok(PrivacyGuard::new(can_blank, move || {
-                stop_dpms.store(true, Ordering::SeqCst);
-                let d = dpy_addr as *mut c_void;
+                    });
+                }
                 if let Some(api) = X11Api::load() {
-                    if can_blank {
-                        if let Some(force) = api.dpms_force {
-                            force(d, 0); // DPMSModeOn
-                        }
-                    }
                     (api.ungrab_pointer)(d, 0);
                     (api.ungrab_keyboard)(d, 0);
                     (api.flush)(d);
@@ -1797,11 +1898,8 @@ mod linux_real {
                 }
             };
             if let Some(rt) = started.restore_token {
-                if let Some(parent) = tok_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if fs::write(&tok_path, rt).is_ok() {
-                    let _ = fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600));
+                if let Err(e) = write_private_token_atomic(&tok_path, &rt) {
+                    eprintln!("[remote-desktop] could not save portal restore token: {e}");
                 }
             }
             let Some(node_id) = started.node_id else {
