@@ -144,6 +144,7 @@ export async function globalEvents() {
       return false;
     },
     clear() { out.ts.length = 0; out.rs.length = 0; },
+    send(message) { sockets.forEach((s) => s.send(JSON.stringify(message))); },
     close() { sockets.forEach((s) => s.close()); },
   };
 }

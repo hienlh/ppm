@@ -5,6 +5,7 @@ pub mod fingerprint;
 pub mod index;
 pub mod issues;
 pub mod jsutil;
+pub mod live;
 pub mod redact;
 pub mod report;
 pub mod store;

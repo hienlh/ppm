@@ -235,9 +235,19 @@ pub async fn socket(
     ws.on_upgrade(move|mut ws|async move{
         let mut events=s.events.subscribe();
         let mut watch:Option<(String,std::sync::Arc<crate::files::watch::Subscription>)>=None;
+        // Logs live tail: this socket's own cursor, polled once a second while it is subscribed.
+        let mut tail:Option<crate::logs::live::Tail>=None;
+        let mut tail_tick=tokio::time::interval(std::time::Duration::from_secs(1));
+        tail_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         if ws.send(Message::Text(json!({"type":"global_ready"}).to_string().into())).await.is_err(){return;}
         loop{tokio::select!{
             event=events.recv()=>match event{Ok(text)=>{if ws.send(Message::Text(text.into())).await.is_err(){break;}},Err(_)=>break},
+            _=tail_tick.tick(), if tail.is_some() => {
+                // `/ws/global` checks its token at upgrade only: check again before every push.
+                if !s.token.is(q.get("token").map(String::as_str)) { tail=None; continue; }
+                let line=match tail.as_mut(){Some(t)=>t.poll(&s).await,None=>None};
+                if let Some(text)=line { if ws.send(Message::Text(text.into())).await.is_err(){break;} }
+            },
             msg=ws.recv()=>match msg{Some(Ok(Message::Text(t)))=>{if let Ok(msg)=serde_json::from_str::<Value>(&t) {
                     match msg["type"].as_str() {
                         Some("presence:input") => s.presence.record(),
@@ -252,6 +262,14 @@ pub async fn socket(
                                 }
                             }
                         },
+                        Some("logs:subscribe") => if tail.is_none() && s.token.is(q.get("token").map(String::as_str)) {
+                            // The first look only takes the current ends, so the first push is what comes after.
+                            let mut t=crate::logs::live::Tail::new();
+                            t.poll(&s).await;
+                            tail=Some(t);
+                            tail_tick.reset();
+                        },
+                        Some("logs:unsubscribe") => tail=None,
                         Some("ping") => if ws.send(Message::Text(json!({"type":"pong"}).to_string().into())).await.is_err(){break;},
                         _=>()
                     }
