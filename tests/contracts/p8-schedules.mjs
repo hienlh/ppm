@@ -69,8 +69,11 @@ async function drive(port, home, file, query) {
   const stable = async id => (await call("GET", "/schedules/" + id))[1].data;
 
   if (process.env.RESTARTED) {
-    const [, listed] = await call("GET", "/schedules");
+    let [, listed] = await call("GET", "/schedules");
+    // A session schedule that came due while the server was off is delivered once; its chat is hollow, so it pauses.
+    for (const end = Date.now() + 20000; Date.now() < end && !listed.data.find(s => s.name === "Overdue one-shot")?.paused_reason; await sleep(300)) listed = (await call("GET", "/schedules"))[1];
     const byName = Object.fromEntries(listed.data.map(s => [s.name, s]));
+    assert(byName["Overdue one-shot"]?.paused_reason, port + " did not deliver the schedule that came due while it was off");
     const far = byName["Seeded future"];
     assert(far, port + " lost its schedules across a restart");
     const next = new Date(new Date().getFullYear() + 1, 0, 1).toISOString();
@@ -82,7 +85,7 @@ async function drive(port, home, file, query) {
     assert.equal(runs.length, 2, port + " 31-day-old run kept");
     assert.equal(byName["Disabled stays off"].enabled, 0);
     assert.notEqual(byName["Timed tick"].last_run_at, null, port + " lost the timed run's last_run_at");
-    note("restart-list", listed.data.map(s => ({name: s.name, enabled: s.enabled, status: s.status, mode: s.mode, kind: s.kind, next: s.name === "Timed tick" ? typeof s.next_fire_at : s.cron_expr.trim().split(/\s+/).length > 5 ? "<second cron: " + typeof s.next_fire_at + ">" : s.next_fire_at})));
+    note("restart-list", listed.data.map(s => ({name: s.name, enabled: s.enabled, status: s.status, mode: s.mode, kind: s.kind, ...(s.kind === "session" ? {paused: s.paused_reason, pending: !!s.pending_since, enabled: s.enabled} : {}), next: s.name === "Timed tick" ? typeof s.next_fire_at : s.cron_expr.trim().split(/\s+/).length > 5 ? "<second cron: " + typeof s.next_fire_at + ">" : s.next_fire_at})));
     db.close();
     return record;
   }
@@ -783,6 +786,12 @@ async function drive(port, home, file, query) {
   const seeded = (await call("POST", "/schedules", {...valid, name: "Seeded future"}))[1].data;
   for (const [age, status] of [["-3 hours", "running"], ["-10 minutes", "running"], ["-31 days", "done"]]) {
     db.query("INSERT INTO schedule_runs(schedule_id,status,started_at) VALUES(?,?,datetime('now',?))").run(seeded.id, status, age);
+  }
+  // Session schedules that came due while the server was off: delivered once on start, here into a chat with no conversation.
+  const emptyChat = (await call("POST", "/project/sched/chat/sessions", {title: "Quiet chat"}))[1].data.id;
+  for (const [name, recurring] of [["Overdue one-shot", false], ["Overdue recurring", true]]) {
+    const overdue = (await sesPost({target_session_id: emptyChat, name, prompt: "while you were away", recurring, enabled: true}))[1].data;
+    db.query("UPDATE schedules SET next_fire_at=? WHERE id=?").run(new Date(Date.now() - 3600e3).toISOString(), overdue.id);
   }
   const timed = (await call("POST", "/schedules", {...valid, name: "Timed tick", cron_expr: "* * * * *", prompt: "tick prompt", enabled: false}))[1].data;
   assert.equal((await call("PATCH", "/schedules/" + timed.id, {enabled: true}))[0], 200);

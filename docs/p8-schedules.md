@@ -19,7 +19,7 @@ Pinned reference: `b22b8718a85105537545ea20077409a2586a75a9`. Code: `ppm-server/
 - `ctx.ai.chat` and `ctx.ai.finished` (script schedules driving a chat): `script/chat.rs` answers "not available in this build yet". The `schedule_chats` and `schedule_ai_turns` tables exist, and the start-up `cleanupAiTurns` is not ported.
 - Codex schedules (`provider_id` other than `claude`): the run records an error. There is no `codex` binary on this host, so a paired run cannot be recorded.
 - The CLI's own context window (`cliContextWindow`): only the model's window from the result's `modelUsage` is used.
-- Session-schedule contract coverage still missing: the Stop hold, the back-off ladder and a session schedule across a restart (no test of either kind yet).
+- Session-schedule contract coverage still missing: the Stop hold and the back-off ladder (no test of either kind yet). A fire missed while the server was off is covered: restart delivers it once (here into an empty chat, so it pauses).
 
 ## Deviations
 
