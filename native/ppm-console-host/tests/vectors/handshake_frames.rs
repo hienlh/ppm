@@ -145,6 +145,33 @@ pub fn confirm() -> Value {
     })
 }
 
+pub fn quality_targets() -> Value {
+    use ppm_console_host::quality::{base_bitrate_kbps, custom_ratio, target, Choice};
+    let sizes = [(0u32, 0u32), (640, 480), (1280, 720), (1366, 768), (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160), (1080, 2400)];
+    let base: Vec<Value> = sizes.iter().map(|&(w, h)| json!({"width": w, "height": h, "baseKbps": base_bitrate_kbps(w, h)})).collect();
+    let tiers: Vec<Value> = ["best", "balanced", "low"]
+        .iter()
+        .flat_map(|t| sizes[1..].iter().map(move |&(w, h)| (*t, w, h)))
+        .map(|(t, w, h)| {
+            let r = target(Choice::Tier(t), w, h);
+            json!({"tier": t, "width": w, "height": h, "kbps": r.kbps, "fps": r.fps})
+        })
+        .collect();
+    let custom: Vec<Value> = [(10u32, 30u32), (50, 30), (100, 60), (2000, 120), (5, 1), (100, 500)]
+        .iter()
+        .map(|&(p, f)| {
+            let r = target(Choice::Custom { percent: p, fps: f }, 1920, 1080);
+            json!({"percent": p, "fps": f, "width": 1920, "height": 1080, "ratio": custom_ratio(p), "kbps": r.kbps, "fpsUsed": r.fps})
+        })
+        .collect();
+    json!({
+        "about": "Targets computed from protocol/quality.json: base bitrate per size (nearest-pixel-count row scaled by the pixel ratio, never below 1), named tiers at the default 30 fps, and custom percent/fps (ratio = percent x 2 / 100, clamped; percent and fps clamped to the dialog's limits).",
+        "base": base,
+        "tiers": tiers,
+        "custom": custom,
+    })
+}
+
 pub fn media() -> Value {
     let v = VideoHeader { codec: VideoCodec::H264, flags: VIDEO_FLAG_KEY, display: 1, seq: 0x0102_0304, ts_us: 0x0001_0203_0405_0607, width: 2560, height: 1440 };
     let a = AudioHeader { codec: AUDIO_CODEC_OPUS, channels: 2, seq: 9, ts_us: 180_000 };

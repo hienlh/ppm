@@ -1,0 +1,37 @@
+{
+  "about": "Remote Desktop image quality. The PPM Console Host reads this file at build time; the viewer checks itself against vectors/quality-targets.json (the same numbers as src/shared/remote-desktop-custom-quality.ts and remote-desktop-quality.ts on main). RustDesk's set: three named tiers that set a bitrate ratio, never a resolution, and a custom percentage where the ratio is percent x 2 / 100 (50% = ratio 1.0). The base bitrate is the nearest-pixel-count row of resolutionBitratePresets (kbps), scaled by the pixel ratio.",
+  "defaultTier": "balanced",
+  "defaultFps": 30,
+  "tiers": {
+    "best": { "label": "Good image quality", "ratio": 1.5 },
+    "balanced": { "label": "Balanced", "ratio": 0.67 },
+    "low": { "label": "Optimize reaction time", "ratio": 0.5 }
+  },
+  "tierOrder": ["best", "balanced", "low"],
+  "custom": {
+    "minPercent": 10,
+    "defaultPercent": 50,
+    "maxPercent": 100,
+    "maxMorePercent": 2000,
+    "minFps": 5,
+    "defaultFps": 30,
+    "maxFps": 120,
+    "ratioMin": 0.2,
+    "ratioMax": 40.0
+  },
+  "resolutionBitratePresets": [
+    [640, 480, 400],
+    [800, 600, 500],
+    [1024, 768, 800],
+    [1280, 720, 1000],
+    [1366, 768, 1100],
+    [1440, 900, 1300],
+    [1600, 900, 1500],
+    [1920, 1080, 2073],
+    [2048, 1080, 2200],
+    [2560, 1440, 3000],
+    [3440, 1440, 4000],
+    [3840, 2160, 5000],
+    [7680, 4320, 12000]
+  ]
+}
