@@ -206,6 +206,73 @@ await runPaired("AI tab tools",async kit=>{
   await memory("search no longer finds the archived one","memory_search",{query:"restart"});
   await memory("read still shows an archived one","memory_read",{id:idOf(made)});
   await memory("an archived memory cannot be rewritten into life","memory_write",{id:idOf(made),revision:revOf(updated),name:"x",description:"d",type:"user",body:"b"});
+  // The journal tools, through the same token: a chat's lines in the Log section, a named section of its own, the reads, and what the
+  // page and its history say afterwards. Times and the machine's day are shown as placeholders.
+  const pad=n=>String(n).padStart(2,"0");
+  const nowD=new Date();
+  const dayOfDate=d=>d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate());
+  const today=dayOfDate(nowD);
+  const daysAgo=n=>dayOfDate(new Date(nowD.getFullYear(),nowD.getMonth(),nowD.getDate()-n));
+  const showJ=r=>({...r,text:r.text?.replaceAll(today,"TODAY").replaceAll(daysAgo(1),"YESTERDAY").replace(/- \d\d:\d\d ·/g,"- TIME ·").replace(/\[Chat [0-9a-f]{8}\]/g,"[Chat ID]")});
+  const journal=async(label,name,args)=>{const r=await tool(name,args);rec("journal: "+label,showJ(r));return r;};
+  const globalEvents=[];
+  const gws=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
+  gws.onmessage=e=>{const f=JSON.parse(e.data);if(f.type==="journal:changed")globalEvents.push([f.project,f.day===today?"TODAY":f.day]);};
+  await new Promise((resolve,reject)=>{gws.onopen=resolve;gws.onerror=reject;});
+  assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{journal_append:true,journal_read:true,journal_write_section:true}}))[0],200);
+  const jlist=JSON.parse((await mcp(secret,list))[1]).result.tools.map(t=>t.name).filter(n=>n.startsWith("journal_"));
+  rec("journal: tools offered",jlist);
+  await journal("a first line","journal_append",{text:"Finished the deploy guard (#12)",kind:"done"});
+  await journal("the default kind is a note","journal_append",{text:"Looked at the logs"});
+  await journal("a decision","journal_append",{text:"Use the idle guard",kind:"decision"});
+  await journal("a blocker with a secret","journal_append",{text:"Blocked: api_key = abcdefgh12345678 is rejected\nby the server",kind:"blocker"});
+  await journal("a text that starts like a heading","journal_append",{text:"# Not a heading - and a [link](x)"});
+  await journal("a long text is cut","journal_append",{text:"é".repeat(700)});
+  await journal("a text of spaces","journal_append",{text:"   "});
+  await journal("no text","journal_append",{});
+  await journal("a text that is not text","journal_append",{text:5});
+  await journal("a kind that is not one","journal_append",{text:"x",kind:"idea"});
+  await journal("a kind that is not text","journal_append",{text:"x",kind:3});
+  await journal("read today","journal_read",{});
+  await journal("read today by name","journal_read",{day:"today"});
+  await journal("read yesterday (nothing written)","journal_read",{day:"yesterday"});
+  await journal("read a range","journal_read",{from:daysAgo(2),to:"today"});
+  await journal("read with a day and a range","journal_read",{day:"today",from:"today"});
+  await journal("read with a day and a to","journal_read",{day:"today",to:"today"});
+  await journal("read a day that is not one","journal_read",{day:"2026-02-30"});
+  await journal("read a range backwards","journal_read",{from:"today",to:daysAgo(1)});
+  await journal("read a range of 15 days","journal_read",{from:daysAgo(14),to:"today"});
+  await journal("read a range of 14 days","journal_read",{from:daysAgo(13),to:"today"});
+  await journal("read every project as a chat","journal_read",{project:"all"});
+  await journal("read another project","journal_read",{project:"app"});
+  await journal("read project null","journal_read",{project:null});
+  await journal("write a section","journal_write_section",{section:"Suggestions",text:"- Try shorter chats\n- Close tasks"});
+  await journal("replace the section","journal_write_section",{section:"  Suggestions ",text:"## Big heading\n- new idea\n```\n## kept\n```"});
+  await journal("a section of another name","journal_write_section",{section:"Weekly review",text:"Went well."});
+  await journal("an emptied section","journal_write_section",{section:"Weekly review",text:""});
+  await journal("a section named Summary","journal_write_section",{section:"summary",text:"x"});
+  await journal("a section named Log","journal_write_section",{section:"LOG",text:"x"});
+  await journal("a name that is not allowed","journal_write_section",{section:"## x",text:"x"});
+  await journal("a name that is too long","journal_write_section",{section:"a".repeat(61),text:"x"});
+  await journal("a Vietnamese section name","journal_write_section",{section:"Gợi ý",text:"Đã xong"});
+  await journal("no text","journal_write_section",{section:"X"});
+  await journal("a text too long","journal_write_section",{section:"X",text:"x".repeat(20001)});
+  await journal("a day that is not one","journal_write_section",{section:"X",text:"x",day:"later"});
+  await journal("a day in the future","journal_write_section",{section:"X",text:"x",day:"2999-01-01"});
+  await journal("a day too far back","journal_write_section",{section:"X",text:"x",day:daysAgo(32)});
+  await journal("a section on yesterday","journal_write_section",{section:"Recap",text:"Quiet day.",day:"yesterday"});
+  await journal("read after the writes","journal_read",{from:"yesterday",to:"today"});
+  const page=(await call("GET","/api/journal/day/"+today+"?project=app"))[1];
+  rec("journal: the page as the REST route shows it",JSON.parse(showJ({text:JSON.stringify(page)}).text));
+  const hist=(await call("GET","/api/journal/day/"+today+"/history?project=app"))[1];
+  rec("journal: the page's history",hist.data.items.map(i=>({kind:i.kind,actor:{...i.actor,sessionId:i.actor.sessionId?"S":undefined},revision:i.revision,previousLength:i.previousBody.length})));
+  // A chat may add 20 lines in an hour: the earlier appends count (5 written above), so the 16th more is refused.
+  const refusals=[];
+  for(let n=0;n<20;n++){const r=await tool("journal_append",{text:"line "+n});if(r.isError)refusals.push([n,showJ(r).text]);}
+  rec("journal: the hourly limit",refusals);
+  await new Promise(r=>setTimeout(r,500));
+  rec("journal: the events other devices got",globalEvents.length>0&&globalEvents.every(e=>e[0]==="app")?{projects:"app",days:[...new Set(globalEvents.map(e=>e[1]))].sort(),count:globalEvents.length}:globalEvents);
+  gws.close();
   assert.equal((await call("DELETE","/api/project/app/chat/sessions/"+first.migrated))[0],200);
   // The pinned build revokes the token under the id the chat was deleted by (the thread id), but Codex minted it under the id the
   // chat started with, so it keeps answering. ppm-rs revokes it (docs/deviations.md, "a Codex chat's tab-tools token"): the step

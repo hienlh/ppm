@@ -5,6 +5,7 @@
 //! A token names one session and nothing more; the project is looked up per call. It lives in memory only (a restart revokes
 //! every token), is looked up by its SHA-256, stays the same for as long as its session lives (a Claude query keeps the MCP config
 //! it started with), and goes when the session is deleted. A request that carries an `Origin` came from a browser and is refused.
+mod journal;
 mod memory;
 mod open;
 pub(crate) use open::parse_tab_open_result;
@@ -329,6 +330,9 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
     let args = if args.is_object() { args.clone() } else { json!({}) };
     if memory::TOOLS.contains(&tool) {
         return memory::call(s, session, ai, tool, &args).await;
+    }
+    if journal::TOOLS.contains(&tool) {
+        return journal::call(s, session, tool, &args).await;
     }
     open::call(s, session, tool, &args).await
 }

@@ -53,6 +53,110 @@
     }
   },
   {
+    "name": "journal_append",
+    "title": "Add a line to today's journal",
+    "description": "Add one short entry to today's page of this project's journal in PPM, the daily log the user reads instead of asking what happened. Call it when you finish a meaningful piece of work, when a decision is settled, or when you hit a blocker you cannot get past — not for every step. One or two sentences in the user's language: what was done or decided and its result, naming the task (#12), Jira key, PR or file it concerns. PPM adds the time and a link to this chat. Never put a secret in it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "The entry, one or two sentences."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "done",
+            "decision",
+            "blocker",
+            "note"
+          ],
+          "description": "done: finished work; decision: a settled choice; blocker: what stops the work; note: anything else (default)."
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "journal_read",
+    "title": "Read this project's journal",
+    "description": "Read this project's journal in PPM: one Markdown page per day with the day's summary, the entries chats added and the user's own notes. Call it when the user asks what happened on a day or recently (\"hôm qua làm gì\", \"what did we do this week\"), before picking up work that earlier chats may have left notes about, or for a weekly review (from/to over the week). Name one day, or a range of at most 14 days; without either it reads today.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "day": {
+          "type": "string",
+          "description": "YYYY-MM-DD, \"today\" or \"yesterday\"."
+        },
+        "from": {
+          "type": "string",
+          "description": "First day of a range, YYYY-MM-DD."
+        },
+        "to": {
+          "type": "string",
+          "description": "Last day of a range, YYYY-MM-DD (default: today)."
+        },
+        "project": {
+          "type": "string",
+          "enum": [
+            "all"
+          ],
+          "description": "Every project's pages and the cross-project summary. Only the PPM Assistant may ask for it."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "journal_write_section",
+    "title": "Write a section of a journal page",
+    "description": "Write or replace one named section of a day's page in this project's journal, such as \"Suggestions\" or \"Weekly review\". Everything else on the page stays as it is: the user's notes, PPM's Summary and the Log of chat entries (those two names are PPM's and cannot be written here). Calling it again with the same section replaces what you wrote before. Every write is kept in the page's history, where the user can undo it. Write in the user's language; Markdown with bullets, no level-1 or level-2 headings. Suggestions for how the user could work better go in \"Suggestions\", which the PPM Assistant's morning digest points at the next day.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "section": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "The section's name, e.g. \"Suggestions\" or \"Weekly review\"."
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 20000,
+          "description": "The section's Markdown; an empty text empties it."
+        },
+        "day": {
+          "type": "string",
+          "description": "YYYY-MM-DD, \"today\" (default) or \"yesterday\"; at most 31 days back."
+        }
+      },
+      "required": [
+        "section",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "memory_search",
     "title": "Search PPM memory",
     "description": "Search the memories PPM keeps for this project and for every project, shared by Claude, Codex and Antigravity. Call it before you start work that may repeat something learned earlier (a preference of the user, a convention, a trap of this codebase), and when the chat's memory list says more were not listed. Answers one compact row per memory (id, scope, source, score, name, description); read the body with memory_read.",
