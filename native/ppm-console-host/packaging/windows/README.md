@@ -1,0 +1,65 @@
+# PPM Console Host on Windows: install, update, remove
+
+Run each script from an **elevated 64-bit PowerShell**:
+`powershell -ExecutionPolicy Bypass -File .\<script>.ps1 ...`. Each takes `-CheckOnly`, which
+needs no administrator and changes nothing.
+
+| Where | What |
+|---|---|
+| `C:\Program Files\PPM Console Host\ppm-console-host.exe` | The program. Users may run it (`status`, `off`); only administrators may change it. `.prev` = the build before the last update |
+| `C:\ProgramData\PPM Console Host\` | `config.json`, `state\` (passkeys, lockouts), `logs\service.log`, `install-record.json`. SYSTEM and Administrators only |
+| Service `PPMConsoleHost` | LocalSystem. Test install: Manual. `-Real`: Automatic + restart after a failure |
+| Firewall rule `PPM-ConsoleHost-8444` | Inbound TCP 8444 on the Tailscale interface, for this exe only |
+
+## Install
+
+```powershell
+.\install.ps1 -Source <folder with ppm-console-host.exe> -CheckOnly   # read-only rehearsal
+.\install.ps1 -Source <folder>                                        # test install: expires in 2 h, each run stops after 15 min
+.\install.ps1 -Source <folder> -Real                                  # permanent: no expiry, starts with Windows
+```
+
+Options: `-ExpiryHours 0.1..4` (test only), `-Relay on|off` (the path through PPM, on by
+default), `-Sas` (lets the service send Ctrl+Alt+Del: sets `SoftwareSASGeneration = 1` and keeps
+the old value for `uninstall.ps1`), `-NoStart`.
+
+After starting, the installer shows one enrollment code per path, each on a cleared screen. Codes
+are valid 10 minutes, work once, are never stored and never appear in the summary. **No
+screenshot while a code is shown.**
+
+## Every day
+
+```powershell
+& "C:\Program Files\PPM Console Host\ppm-console-host.exe" status        # any shell: what PPM sees
+& "C:\Program Files\PPM Console Host\ppm-console-host.exe" off           # any shell: stop now
+Start-Service PPMConsoleHost                                              # elevated: start again
+& "C:\Program Files\PPM Console Host\ppm-console-host.exe" enroll-code direct   # elevated: a new code
+& "C:\Program Files\PPM Console Host\ppm-console-host.exe" enroll-code relay
+& "C:\Program Files\PPM Console Host\ppm-console-host.exe" reopen direct        # elevated: unlock a path
+& "C:\Program Files\PPM Console Host\ppm-console-host.exe" reopen relay
+```
+
+`reopen` clears a path's lockout, including a path turned off for the day after 20 failed sign-ins.
+
+## Update
+
+```powershell
+.\update.ps1 -Source <folder with the new exe> -Sha256 <hash from the card>
+```
+
+Refuses if the hash differs. Keeps the running build as `.prev`, starts the new one, and waits 60 s
+for the service to run, answer on its control pipe and answer on port 8444. If any of the three
+fails, it puts `.prev` back, starts it, keeps the failed build as `.failed`, and exits 1.
+
+## Remove
+
+```powershell
+.\uninstall.ps1
+```
+
+Stops and deletes the service, the firewall rule and both folders (passkeys with them), restores
+`SoftwareSASGeneration` if `-Sas` changed it, copies the log and the record to `%TEMP%`, then prints
+PASS or FAIL per item. Exit code 0 only when every item passed.
+
+The earlier test build (`PPMConsoleHostSpike`) has its own scripts in `spike\`; `install.ps1`
+refuses to run while it is still installed.
