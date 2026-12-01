@@ -18,7 +18,7 @@ for(const [port,home,file,sql] of [
   const api=async (method,route,body)=>{
     const response=await fetch("http://127.0.0.1:"+port+"/api/"+route,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
     const result=await response.json();
-    const normalized=JSON.parse(JSON.stringify(result,(k,v)=>["createdAt","updatedAt","archivedAt"].includes(k) && v!==null ? "<"+k+">" : v===path?"<project>":norm(v)));
+    const normalized=JSON.parse(JSON.stringify(result,(k,v)=>["createdAt","updatedAt","archivedAt"].includes(k) && v!==null ? "<"+k+">" : k==="childCounts"?Object.fromEntries(Object.entries(v).map(([id,n])=>[norm(id),n])):v===path?"<project>":norm(v)));
     steps.push([method,route.replace(/[0-9a-f-]{36}/g,"<id>"),response.status,normalized]);
     return [response.status,result.data];
   };
@@ -54,6 +54,16 @@ for(const [port,home,file,sql] of [
   const detail=(await api("GET","org"))[1].projects[0];
   assert.equal(detail.members[0].chatTitle,"Lead");
   assert.equal(detail.members[1].reportsTo.sessionId,lead);
+  const worker=(await api("POST","project/org-fixture/chat/sessions",{title:"Worker",providerId:"claude"}))[1].id;
+  steps.pop();
+  const fixture=new Database(home+"/"+file);
+  if(port===8305)fixture.query("INSERT INTO session_metadata(session_id,spawned_by,spawn_depth) VALUES(?,?,1) ON CONFLICT(session_id) DO UPDATE SET spawned_by=excluded.spawned_by,spawn_depth=1").run(worker,lead);
+  else fixture.query("INSERT INTO chat_spawns(child,parent) VALUES(?,?)").run(worker,lead);
+  fixture.close();
+  const tree=(await api("GET","org"))[1].projects[0];
+  assert.equal(tree.childCounts[lead],1);
+  assert.equal(tree.children[0].sessionId,worker);
+  assert.equal(tree.children[0].parentSessionId,lead);
   const dep=(await api("POST","org/departments",{...base,headSessionId:lead}))[1].department;
   await api("PATCH",member(child),{departmentId:dep.id});
   await api("POST",member(lead)+"/archive",{});

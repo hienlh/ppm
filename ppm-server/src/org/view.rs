@@ -96,3 +96,47 @@ pub(super) fn people(
     }
     Ok((manager, out))
 }
+
+pub(super) fn children(
+    db: &Connection,
+    s: &Server,
+    name: &str,
+    manager: &Value,
+    members: &[Value],
+) -> Result<(Vec<Value>, Value), Failure> {
+    let mut parents = Vec::new();
+    for id in std::iter::once(manager)
+        .chain(members)
+        .filter_map(|v| v["sessionId"].as_str())
+    {
+        if !parents.contains(&id) {
+            parents.push(id);
+        }
+    }
+    let mut rows = Vec::new();
+    let mut counts = json!({});
+    for parent in &parents {
+        let Some(original) = crate::collab::original(db, name, parent)? else {
+            continue;
+        };
+        let children: Vec<_> = crate::collab::children(db, name, &original)?
+            .into_iter()
+            .filter(|(_, id)| !parents.contains(&id.as_str()))
+            .collect();
+        if children.is_empty() {
+            continue;
+        }
+        counts[*parent] = json!(children.len());
+        for (original, id) in children.into_iter().take(20) {
+            let codex: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)",
+                [original],
+                |r| r.get(0),
+            )?;
+            let mut child = info(db, s, name, &id, if codex { "codex" } else { "claude" })?;
+            child["parentSessionId"] = json!(parent);
+            rows.push(child);
+        }
+    }
+    Ok((rows, counts))
+}

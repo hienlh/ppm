@@ -188,7 +188,8 @@ async fn chart(State(s): State<Server>, Query(q): Query<HashMap<String, String>>
                     let mut row=dept(db,&id?)?;let obj=row.as_object_mut().unwrap();obj.remove("projectKey");obj.remove("archivedAt");row["projectName"]=json!(name);departments.push(row);
                 }
                 let (manager,members)=view::people(db,&s,&key,&name)?;
-                projects.push(json!({"name":name,"path":key,"departments":departments,"members":members,"manager":manager,"children":[],"childCounts":{}}));
+                let (children,counts)=view::children(db,&s,&name,&manager,&members)?;
+                projects.push(json!({"name":name,"path":key,"departments":departments,"members":members,"manager":manager,"children":children,"childCounts":counts}));
             }
         }
         Ok(api::ok(json!({"enabled":on,"assistant":{"sessionId":null},"projects":projects})))
