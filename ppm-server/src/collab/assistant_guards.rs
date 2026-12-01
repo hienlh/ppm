@@ -229,21 +229,20 @@ impl Drop for BudgetClaim {
         if self.kept {
             return;
         }
-        let serialized = {
-            let mut st = self.state.lock().unwrap();
-            if let Some(list) = st.sends.get_mut(&self.assistant) {
-                if let Some(pos) = list.iter().rposition(|&t| t == self.at) {
-                    list.remove(pos);
-                }
+        // Hold the state lock across durable persistence so rollback never overwrites a newer mutation.
+        let mut st = self.state.lock().unwrap();
+        if let Some(list) = st.sends.get_mut(&self.assistant) {
+            if let Some(pos) = list.iter().rposition(|&t| t == self.at) {
+                list.remove(pos);
             }
-            if let Some(n) = st.pairs.get_mut(&self.pair) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    st.pairs.remove(&self.pair);
-                }
+        }
+        if let Some(n) = st.pairs.get_mut(&self.pair) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.pairs.remove(&self.pair);
             }
-            st.serialize((self.clock)())
-        };
+        }
+        let serialized = st.serialize((self.clock)());
         (self.persist)(&serialized);
     }
 }
@@ -349,65 +348,64 @@ impl AssistantSendGuards {
         }
         let now = (self.clock)();
         let key = pair_key(assistant, manager);
-        let (result, serialized) = {
-            let mut st = self.state.lock().unwrap();
-            if !st.loaded {
-                let raw = load();
-                st.load_json(raw.as_deref());
-            }
-            let (in_hour, in_day) = {
-                let list = st.sends.entry(assistant.to_owned()).or_default();
-                list.retain(|&t| now - t < DAY_MS);
-                (list.iter().filter(|&&t| now - t < HOUR_MS).count(), list.len())
-            };
-            if st.paused.contains(assistant) {
-                return Err(ReserveError {
-                    reason: None,
-                    message: PAUSED_REFUSAL.into(),
-                    paused_now: false,
-                });
-            }
-            let in_pair = st.pairs.get(&key).copied().unwrap_or(0);
-            let hit = if in_hour >= UNATTENDED_SENDS_PER_HOUR {
-                Some(BudgetHit::Hour)
-            } else if in_day >= UNATTENDED_SENDS_PER_DAY {
-                Some(BudgetHit::Day)
-            } else if in_pair >= pair_limit {
-                Some(BudgetHit::Pair)
-            } else {
-                None
-            };
-            if let Some(reason) = hit {
-                st.paused.insert(assistant.to_owned());
-                let serialized = st.serialize(now);
-                (
-                    Err(ReserveError {
-                        reason: Some(reason),
-                        message: format!(
-                            "Refused: PPM Assistant has used {} on its own and is paused until the user replies. Tell the user what you wanted to ask.",
-                            reason.refusal_phrase()
-                        ),
-                        paused_now: true,
-                    }),
-                    serialized,
-                )
-            } else {
-                st.sends.entry(assistant.to_owned()).or_default().push(now);
-                *st.pairs.entry(key.clone()).or_insert(0) += 1;
-                let serialized = st.serialize(now);
-                (
-                    Ok(BudgetClaim {
-                        state: self.state.clone(),
-                        clock: self.clock.clone(),
-                        assistant: assistant.to_owned(),
-                        pair: key,
-                        at: now,
-                        persist: persist.clone(),
-                        kept: false,
-                    }),
-                    serialized,
-                )
-            }
+        // Keep the state lock held across `persist` so durable writes strictly follow mutation order.
+        let mut st = self.state.lock().unwrap();
+        if !st.loaded {
+            let raw = load();
+            st.load_json(raw.as_deref());
+        }
+        let (in_hour, in_day) = {
+            let list = st.sends.entry(assistant.to_owned()).or_default();
+            list.retain(|&t| now - t < DAY_MS);
+            (list.iter().filter(|&&t| now - t < HOUR_MS).count(), list.len())
+        };
+        if st.paused.contains(assistant) {
+            return Err(ReserveError {
+                reason: None,
+                message: PAUSED_REFUSAL.into(),
+                paused_now: false,
+            });
+        }
+        let in_pair = st.pairs.get(&key).copied().unwrap_or(0);
+        let hit = if in_hour >= UNATTENDED_SENDS_PER_HOUR {
+            Some(BudgetHit::Hour)
+        } else if in_day >= UNATTENDED_SENDS_PER_DAY {
+            Some(BudgetHit::Day)
+        } else if in_pair >= pair_limit {
+            Some(BudgetHit::Pair)
+        } else {
+            None
+        };
+        let (result, serialized) = if let Some(reason) = hit {
+            st.paused.insert(assistant.to_owned());
+            let serialized = st.serialize(now);
+            (
+                Err(ReserveError {
+                    reason: Some(reason),
+                    message: format!(
+                        "Refused: PPM Assistant has used {} on its own and is paused until the user replies. Tell the user what you wanted to ask.",
+                        reason.refusal_phrase()
+                    ),
+                    paused_now: true,
+                }),
+                serialized,
+            )
+        } else {
+            st.sends.entry(assistant.to_owned()).or_default().push(now);
+            *st.pairs.entry(key.clone()).or_insert(0) += 1;
+            let serialized = st.serialize(now);
+            (
+                Ok(BudgetClaim {
+                    state: self.state.clone(),
+                    clock: self.clock.clone(),
+                    assistant: assistant.to_owned(),
+                    pair: key,
+                    at: now,
+                    persist: persist.clone(),
+                    kept: false,
+                }),
+                serialized,
+            )
         };
         persist(&serialized);
         result
@@ -440,32 +438,30 @@ impl AssistantSendGuards {
         persist: PersistFn,
     ) -> Vec<String> {
         let now = (self.clock)();
-        let (resumed_ids, serialized) = {
-            let mut st = self.state.lock().unwrap();
-            if !st.loaded {
-                let raw = load();
-                st.load_json(raw.as_deref());
-            }
-            let mut changed = false;
-            let before_pairs = st.pairs.len();
-            st.pairs.retain(|k, _| !k.split(' ').any(|part| session_ids.contains(&part)));
-            if st.pairs.len() != before_pairs {
+        // Keep the state lock held across `persist` so a resume cannot be overwritten by an older snapshot.
+        let mut st = self.state.lock().unwrap();
+        if !st.loaded {
+            let raw = load();
+            st.load_json(raw.as_deref());
+        }
+        let mut changed = false;
+        let before_pairs = st.pairs.len();
+        st.pairs.retain(|k, _| !k.split(' ').any(|part| session_ids.contains(&part)));
+        if st.pairs.len() != before_pairs {
+            changed = true;
+        }
+        let mut resumed = Vec::new();
+        for &id in session_ids {
+            if st.paused.remove(id) {
+                resumed.push(id.to_owned());
                 changed = true;
             }
-            let mut resumed = Vec::new();
-            for &id in session_ids {
-                if st.paused.remove(id) {
-                    resumed.push(id.to_owned());
-                    changed = true;
-                }
-            }
-            let serialized = changed.then(|| st.serialize(now));
-            (resumed, serialized)
-        };
-        if let Some(json_text) = serialized {
+        }
+        if changed {
+            let json_text = st.serialize(now);
             persist(&json_text);
         }
-        resumed_ids
+        resumed
     }
 
     /// Called synchronously when the user sends a WS or Telegram message in an Assistant chat:
@@ -663,5 +659,151 @@ mod tests {
         assert!(looks_like_secret("use key sk-fixture01234567890123456789"));
         assert!(looks_like_secret("password=fixture_value_123"));
         assert!(!looks_like_secret("Please check the build status for alpha."));
+    }
+
+    fn sqlite_store() -> (tempfile::NamedTempFile, std::path::PathBuf) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        (file, path)
+    }
+
+    fn sqlite_write(path: &std::path::Path, json_text: &str) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [BUDGET_STATE_ROW, json_text],
+        )
+        .unwrap();
+    }
+
+    fn sqlite_read(path: &std::path::Path) -> Option<String> {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.query_row("SELECT value FROM settings WHERE key=?1", [BUDGET_STATE_ROW], |r| r.get(0))
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn concurrent_pause_and_resume_persist_in_mutation_order() {
+        let (_tmp, db_path) = sqlite_store();
+        let (_, clk) = fake_clock(50_000_000);
+        let g = AssistantSendGuards::with_clock(clk.clone());
+        let instant: PersistFn = {
+            let p = db_path.clone();
+            Arc::new(move |s: &str| sqlite_write(&p, s))
+        };
+        // Exhaust pair limit (1) for a1 so the next reserve pauses a1.
+        g.reserve_with("a1", "m1", 1, false, || sqlite_read(&db_path), instant.clone())
+            .unwrap()
+            .keep();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let delayed: PersistFn = {
+            let p = db_path.clone();
+            Arc::new(move |s: &str| {
+                let _ = entered_tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                sqlite_write(&p, s);
+            })
+        };
+
+        let g1 = g.clone();
+        let p1 = db_path.clone();
+        let t1 = std::thread::spawn(move || {
+            let err = g1
+                .reserve_with("a1", "m1", 1, false, || sqlite_read(&p1), delayed)
+                .err()
+                .unwrap();
+            assert_eq!(err.reason, Some(BudgetHit::Pair));
+            assert!(err.paused_now);
+        });
+
+        // Wait until t1 is inside its delayed persist after pausing a1, then run user_wrote on t2.
+        entered_rx.recv().unwrap();
+        let g2 = g.clone();
+        let p2 = db_path.clone();
+        let instant2 = instant.clone();
+        let t2 = std::thread::spawn(move || {
+            let resumed = g2.user_wrote_with(&["a1"], || sqlite_read(&p2), instant2);
+            assert_eq!(resumed, vec!["a1".to_owned()]);
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // Reload from SQLite after both threads finish: resume MUST win (not overwritten by delayed pause).
+        let reloaded = AssistantSendGuards::with_clock(clk);
+        reloaded
+            .reserve_with("a1", "m1", 1, false, || sqlite_read(&db_path), instant)
+            .expect("reloaded state must reflect resume, not stale pause snapshot")
+            .keep();
+    }
+
+    #[test]
+    fn concurrent_rollback_and_pause_persist_in_mutation_order() {
+        let (_tmp, db_path) = sqlite_store();
+        let (_, clk) = fake_clock(60_000_000);
+        let g = AssistantSendGuards::with_clock(clk.clone());
+        let instant: PersistFn = {
+            let p = db_path.clone();
+            Arc::new(move |s: &str| sqlite_write(&p, s))
+        };
+
+        // Pre-fill a2 to pair limit (1) so a2's next reserve pauses a2.
+        g.reserve_with("a2", "m2", 1, false, || sqlite_read(&db_path), instant.clone())
+            .unwrap()
+            .keep();
+
+        // Reserve a1 with a persist callback that delays only on the second call (Drop rollback).
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delayed_on_drop: PersistFn = {
+            let p = db_path.clone();
+            let cc = call_count.clone();
+            Arc::new(move |s: &str| {
+                if cc.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let _ = entered_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                sqlite_write(&p, s);
+            })
+        };
+        let claim = g
+            .reserve_with("a1", "m1", 2, false, || sqlite_read(&db_path), delayed_on_drop)
+            .unwrap();
+
+        // Thread 1 drops `claim` (rollback) with delayed persist.
+        let t1 = std::thread::spawn(move || drop(claim));
+        entered_rx.recv().unwrap();
+
+        // Thread 2 pauses a2 immediately once allowed to mutate.
+        let g2 = g.clone();
+        let p2 = db_path.clone();
+        let instant2 = instant.clone();
+        let t2 = std::thread::spawn(move || {
+            let err = g2
+                .reserve_with("a2", "m2", 1, false, || sqlite_read(&p2), instant2)
+                .err()
+                .unwrap();
+            assert_eq!(err.reason, Some(BudgetHit::Pair));
+            assert!(err.paused_now);
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // Reload from SQLite: a2 MUST stay paused (not lost to stale rollback snapshot), and a1's rolled-back send MUST be gone.
+        let reloaded = AssistantSendGuards::with_clock(clk);
+        let a2_err = reloaded
+            .reserve_with("a2", "m2", 1, false, || sqlite_read(&db_path), instant.clone())
+            .err()
+            .unwrap();
+        assert_eq!(a2_err.message, PAUSED_REFUSAL);
+        let persisted: Value = serde_json::from_str(&sqlite_read(&db_path).unwrap()).unwrap();
+        assert!(persisted["sends"].get("a1").is_none(), "rolled-back a1 send must be absent: {persisted}");
     }
 }

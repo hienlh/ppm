@@ -256,6 +256,7 @@ for(const [port,home,file,sql] of [
     assert.ok(watchedThread,"watched Codex session migrated");
     const probesBefore=await (await fetch("http://127.0.0.1:8295")).json();
     const wdb=new Database(home+"/"+file);
+    wdb.exec("PRAGMA busy_timeout=5000");
     wdb.exec(`CREATE TABLE IF NOT EXISTS assistant_watches (
       id TEXT PRIMARY KEY, assistant_session_id TEXT NOT NULL, target_session_id TEXT NOT NULL, target_project TEXT NOT NULL,
       target_provider TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, armed_running INTEGER NOT NULL DEFAULT 0,
@@ -286,6 +287,7 @@ for(const [port,home,file,sql] of [
     assert.equal(bgCards.length,0,"unattended turn must open 0 approval cards: "+JSON.stringify(bgCards));
     // Budget pause persisted in assistant_budget_state and open budget card exists.
     const bdb=new Database(home+"/"+file,{readonly:true});
+    bdb.exec("PRAGMA busy_timeout=5000");
     const budgetRow=bdb.query("SELECT value FROM "+(file==="ppm.db"?"config":"settings")+" WHERE key='assistant_budget_state'").get();
     bdb.close();
     assert.ok(budgetRow,"assistant_budget_state row persisted");
