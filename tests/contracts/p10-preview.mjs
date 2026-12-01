@@ -441,19 +441,90 @@ try {
     const rsEdge = readLaunches("rs").at(-1);
     const edgeHost = new URL(tsEdge.url).host;
 
-    const tryTruncated = async (hopUrl) => {
+    // Raw TCP probe + fetch probe for truncated Content-Length iframe HTML.
+    // Captures exact status/framing on both peers and distinguishes an explicit 502 gateway error or
+    // incomplete framing (no terminal chunk / short Content-Length) from an incorrectly successful partial 200.
+    const rawTruncatedProbe = async (hopUrl) => {
+      const port = Number(new URL(hopUrl).port);
+      const reqBytes = `GET /truncated HTTP/1.1\r\nHost: ${edgeHost}\r\nAccept: text/html\r\nSec-Fetch-Dest: iframe\r\nConnection: close\r\n\r\n`;
+      const py = `
+import socket, sys, json
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3.0)
+s.sendall(sys.argv[2].encode("latin1"))
+chunks = []
+err = None
+try:
+    while True:
+        d = s.recv(65536)
+        if not d:
+            break
+        chunks.append(d)
+except Exception as e:
+    err = type(e).__name__
+raw = b"".join(chunks)
+sep = raw.find(b"\\r\\n\\r\\n")
+if sep == -1:
+    print(json.dumps({"status": None, "transferEncoding": None, "contentLength": None, "bodyBytes": 0, "hasTerminalChunk": False, "error": err}))
+else:
+    head = raw[:sep].decode("latin1", errors="replace").split("\\r\\n")
+    body = raw[sep+4:]
+    status = int(head[0].split(" ")[1]) if len(head[0].split(" ")) >= 2 and head[0].split(" ")[1].isdigit() else None
+    hdrs = {}
+    for line in head[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            hdrs[k.strip().lower()] = v.strip().lower()
+    te = hdrs.get("transfer-encoding")
+    cl = int(hdrs["content-length"]) if hdrs.get("content-length", "").isdigit() else None
+    has_term = (body == b"0\\r\\n\\r\\n") or body.endswith(b"\\r\\n0\\r\\n\\r\\n")
+    print(json.dumps({"status": status, "transferEncoding": te, "contentLength": cl, "bodyBytes": len(body), "hasTerminalChunk": has_term, "error": err}))
+`;
+      const proc = Bun.spawn(["python3", "-c", py, String(port), reqBytes], { stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      if (code !== 0) throw new Error(`rawTruncatedProbe exit ${code}: ${err}`);
+      return JSON.parse(out.trim());
+    };
+
+    const fetchTruncatedProbe = async (hopUrl) => {
       try {
         const res = await fetch(`${hopUrl}/truncated`, { headers: { host: edgeHost, accept: "text/html", "sec-fetch-dest": "iframe" }, signal: AbortSignal.timeout(3000) });
         const text = await res.text();
-        return { completedCleanly: true, status: res.status, len: text.length };
+        return { threw: false, status: res.status, len: text.length };
       } catch (e) {
-        return { completedCleanly: false, error: e?.name ?? String(e) };
+        return { threw: true, status: null, error: e?.name ?? String(e) };
       }
     };
-    const [trTs, trRs] = await Promise.all([tryTruncated(tsEdge.originUrl), tryTruncated(rsEdge.originUrl)]);
-    check("truncated Content-Length iframe HTML never reports clean completion on either server",
-      !trTs.completedCleanly && !trRs.completedCleanly,
-      { ts: trTs, rs: trRs });
+
+    const isValidTruncatedWire = (p) => {
+      // Explicit gateway error (e.g. 502) or closed before headers is valid.
+      if (p.status === 502 || p.status === null) return true;
+      // A 200 response is ONLY valid if framing is explicitly incomplete (no terminal chunk or short Content-Length).
+      if (p.status === 200) {
+        if (p.transferEncoding?.includes("chunked")) return !p.hasTerminalChunk;
+        if (p.contentLength !== null) return p.bodyBytes < p.contentLength;
+        return false; // close-delimited 200 would look cleanly complete!
+      }
+      return false;
+    };
+    const isValidTruncatedFetch = (f) => f.threw || f.status === 502;
+
+    const [wireTs, wireRs, fetchTs, fetchRs] = await Promise.all([
+      rawTruncatedProbe(tsEdge.originUrl),
+      rawTruncatedProbe(rsEdge.originUrl),
+      fetchTruncatedProbe(tsEdge.originUrl),
+      fetchTruncatedProbe(rsEdge.originUrl),
+    ]);
+    check("truncated Content-Length iframe HTML wire framing never reports clean 200 completion on either server",
+      isValidTruncatedWire(wireTs) && isValidTruncatedWire(wireRs)
+      && wireRs.status === 200 && wireRs.transferEncoding?.includes("chunked") && !wireRs.hasTerminalChunk,
+      { ts: wireTs, rs: wireRs });
+    check("truncated Content-Length iframe HTML fetch either rejects stream or returns explicit 502 (never clean 200)",
+      isValidTruncatedFetch(fetchTs) && isValidTruncatedFetch(fetchRs),
+      { ts: fetchTs, rs: fetchRs });
 
     // Cancel a long-lived upstream response and verify the upstream socket closes promptly.
     const checkCancelClosesUpstream = async (hopUrl) => {

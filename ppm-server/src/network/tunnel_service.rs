@@ -1,6 +1,6 @@
 use crate::network::{
     cloudflared,
-    supervisor_state::{atomic_write_json, read_status, status_file},
+    supervisor_state::{parse_positive_pid, read_status, update_status_if_exists},
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -182,10 +182,9 @@ impl TunnelService {
             g.supervisor_managed = true;
             if let Some(pid) = status
                 .get("tunnelPid")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok())
+                .and_then(parse_positive_pid)
             {
-                g.external_pid = Some(pid);
+                g.external_pid = Some(pid.as_raw_nonzero().get() as u32);
             }
         }
         g.url.clone()
@@ -286,16 +285,10 @@ impl TunnelService {
     }
 
     fn persist_to_status_file(home: &Path, url: Option<&str>, pid: Option<u32>) {
-        let path = status_file(home);
-        if !path.exists() {
-            return;
-        }
-        let mut data = read_status(home);
-        if let Some(obj) = data.as_object_mut() {
+        let _ = update_status_if_exists(home, |obj| {
             obj.insert("shareUrl".into(), json!(url));
             obj.insert("tunnelPid".into(), json!(pid));
-            let _ = atomic_write_json(&path, &data);
-        }
+        });
     }
 }
 
