@@ -2,6 +2,7 @@
 //!
 //! - `service`: what the Service Control Manager runs (install.ps1 registers exactly this).
 //! - `worker <up-pipe> <down-pipe>`: started by the service inside the console session.
+//! - `launched`: the service's run when the launcher (`ppm-console-host-launcher.exe`) starts it.
 //! - `off`: ask the running service to stop (any signed-in user may).
 //! - `status`: the service's `hello` and `status` answers from the control pipe (any signed-in user).
 //! - `check`: read-only report for an admin shell: Tailscale state, certificate, config, expiry.
@@ -25,6 +26,8 @@ fn main() {
             }
         },
         Some("worker") if args.len() == 4 => worker::run(&args[2], &args[3]),
+        // Started by the launcher from core\<version>\ (the SCM runs the launcher, not this).
+        Some("launched") => service::run_launched(),
         // From an elevated shell: one enrollment code, printed once, never stored.
         // From an elevated shell: `enroll-code` prints one code (never stored); `reopen` clears a
         // path's lockout, a path turned off for the day included.

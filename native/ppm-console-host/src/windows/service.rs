@@ -16,7 +16,7 @@ use crate::config::{Codec, InstallPaths, Mode, SpikeConfig, CONTROL_PIPE, SERVIC
 use crate::control_api;
 use crate::control_api::StageKind;
 use crate::signed_package::{release_keys, verify, Folder};
-use crate::staging::UiStaging;
+use crate::staging::{CoreStaging, UiStaging, CORE_PACKAGE};
 use crate::ui_package::{UiPackage, UiSlot};
 use crate::credential_store::{load_or_create_static_key, CredentialStore};
 use crate::expiry::{run_deadline, unix_now, unix_now_ms};
@@ -64,14 +64,25 @@ fn service_main(_args: Vec<OsString>) {
     };
     let Ok(handle) = service_control_handler::register(SERVICE_NAME, handler) else { return };
     let _ = handle.set_service_status(status(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN, 0));
-    let reason = run(&signal);
+    let reason = run(&signal, false);
     let code = if matches!(reason, StopReason::Fatal(_)) { 1 } else { 0 };
     let _ = handle.set_service_status(status(ServiceState::StopPending, ServiceControlAccept::empty(), 0));
     let _ = handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty(), code));
 }
 
-/// The whole run. Returns why it ended.
-pub fn run(signal: &StopSignal) -> StopReason {
+/// `ppm-console-host.exe launched`: the run under the launcher (`core\<version>\` layout). The exit
+/// code tells the launcher what happened: 0 clean, `EXIT_UPDATE` a staged core is waiting, 1 failed.
+pub fn run_launched() -> i32 {
+    match run(&StopSignal::new(), true) {
+        StopReason::Fatal(_) => 1,
+        StopReason::Update => crate::launcher_state::EXIT_UPDATE,
+        _ => 0,
+    }
+}
+
+/// The whole run. `launched`: started by the launcher from `core\<version>\` rather than registered
+/// with the SCM directly. Returns why it ended.
+pub fn run(signal: &StopSignal, launched: bool) -> StopReason {
     let exe = std::env::current_exe().unwrap_or_default();
     let paths = InstallPaths::installed();
     log::init(&paths.log_dir());
@@ -108,12 +119,14 @@ pub fn run(signal: &StopSignal) -> StopReason {
     // The viewer page, next to the program (only administrators can change that folder): a signed
     // package staged with `stage-ui` if there is one that still checks out, else the installer's
     // `ui\`. Checked now and served from memory; without one the direct port serves no page.
-    let program_dir = exe.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    // Launched: the exe is <program folder>\core\<version>\ppm-console-host.exe.
+    let program_dir = if launched { exe.parent().and_then(|d| d.parent()).and_then(|d| d.parent()) } else { exe.parent() }.map(std::path::Path::to_path_buf).unwrap_or_default();
     let staging = Arc::new(UiStaging { program_dir: program_dir.clone(), versions_file: paths.state_file("versions.json") });
+    let core_staging = launched.then(|| Arc::new(CoreStaging { program_dir: program_dir.clone(), versions_file: paths.state_file("versions.json"), launcher_file: paths.state_file("launcher.json") }));
     let ui = Arc::new(RwLock::new(load_ui(&staging, &program_dir.join("ui")).map(Arc::new)));
     let s = signal.clone();
     let answer = control_answers(gate.clone(), cfg.clone(), deadline, ui.clone());
-    let stage = stage_handler(staging, ui.clone());
+    let stage = stage_handler(staging, core_staging, ui.clone(), signal.clone());
     std::thread::spawn(move || pipes::serve_control(control, CONTROL_PIPE, SDDL_CONTROL, s, answer, stage, log::line));
 
     let method = if cfg.capture == "dxgi" { CaptureMethod::Dxgi } else { CaptureMethod::Gdi };
@@ -182,19 +195,36 @@ fn load_ui(staging: &UiStaging, installed_dir: &std::path::Path) -> Option<UiPac
 /// `stage-ui` / `stage-core` from the control pipe. The folder is read and checked as the user
 /// who asked (impersonated, so it can only name files that user can read anyway); the checked
 /// bytes are then installed as the service.
-fn stage_handler(staging: Arc<UiStaging>, ui: UiSlot) -> pipes::ControlStage {
+fn stage_handler(staging: Arc<UiStaging>, core_staging: Option<Arc<CoreStaging>>, ui: UiSlot, signal: StopSignal) -> pipes::ControlStage {
     Arc::new(move |pipe: &std::fs::File, kind: StageKind, dir: &str| {
         let fail = |e: String| {
             log::line(&format!("stage refused: {e}"));
             serde_json::json!({"ok": false, "error": e}).to_string()
         };
-        if kind == StageKind::Core {
-            return fail("stage-core needs the launcher, which this install does not have yet".into());
-        }
         let keys = match release_keys() {
             Ok(k) => k,
             Err(e) => return fail(e),
         };
+        if kind == StageKind::Core {
+            let Some(core) = &core_staging else {
+                return fail("stage-core needs the launcher, which this install does not have yet".into());
+            };
+            let installed = core.installed_version(env!("CARGO_PKG_VERSION"));
+            let checked = pipes::as_pipe_client(pipe, || verify(&Folder(std::path::PathBuf::from(dir)), &keys, CORE_PACKAGE, installed.as_deref(), control_api::PROTOCOL_VERSION));
+            return match checked {
+                Ok(Ok(v)) => match core.install(v) {
+                    Ok(version) => {
+                        // The launcher starts it once this run has ended, and goes back by itself if it
+                        // does not come up.
+                        log::line(&format!("core {version} staged; handing over to it"));
+                        signal.request(StopReason::Update);
+                        serde_json::json!({"ok": true, "kind": "core", "version": version}).to_string()
+                    }
+                    Err(e) => fail(e),
+                },
+                Ok(Err(e)) | Err(e) => fail(e),
+            };
+        }
         let serving = ui.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.version.clone());
         let installed = staging.installed_version(serving.as_deref());
         let checked = pipes::as_pipe_client(pipe, || verify(&Folder(std::path::PathBuf::from(dir)), &keys, crate::ui_package::PACKAGE_NAME, installed.as_deref(), control_api::PROTOCOL_VERSION));

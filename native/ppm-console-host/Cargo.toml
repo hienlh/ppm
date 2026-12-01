@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "ppm-console-host"
 path = "src/main.rs"
 
+# What the SCM runs once the install uses versioned cores; it starts core\<version>\ppm-console-host.exe.
+[[bin]]
+name = "ppm-console-host-launcher"
+path = "src/launcher_main.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

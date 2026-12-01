@@ -10,6 +10,7 @@ pub mod h264_mft;
 pub mod hub;
 pub mod hub_screen;
 pub mod input;
+pub mod launcher;
 pub mod log;
 pub mod net;
 pub mod pipes;

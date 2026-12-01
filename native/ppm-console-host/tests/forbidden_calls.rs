@@ -54,7 +54,12 @@ fn runtime_code_never_touches_sessions_displays_registry_or_other_programs() {
     let mut hits = Vec::new();
     for file in &files {
         let text = fs::read_to_string(file).unwrap().to_ascii_lowercase();
+        // The launcher starts the installed core; `the_launcher_starts_only_an_installed_core` holds it to that.
+        let is_launcher = file.ends_with("src/windows/launcher.rs") || file.ends_with("src\\windows\\launcher.rs");
         for word in FORBIDDEN_IN_RUNTIME {
+            if is_launcher && matches!(*word, "std::process::Command" | "Command::new") {
+                continue;
+            }
             if text.contains(&word.to_ascii_lowercase()) {
                 hits.push(format!("{} mentions {word}", file.display()));
             }
@@ -74,6 +79,24 @@ fn the_only_program_the_service_starts_is_its_own_worker() {
     for file in files.iter().filter(|f| !f.ends_with("session.rs")) {
         let text = fs::read_to_string(file).unwrap();
         assert!(!text.contains("CreateProcessAsUser"), "{} starts a process", file.display());
+    }
+}
+
+/// The launcher (security design D15) is the one other place that starts a program: exactly one
+/// `Command::new`, of an installed core from `core\<version>\` (a version, never a free path), with
+/// the single argument `launched` and no shell. Nothing else in the crate uses `std::process`.
+#[test]
+fn the_launcher_starts_only_an_installed_core() {
+    let launcher = fs::read_to_string(crate_dir().join("src/windows/launcher.rs")).unwrap();
+    assert_eq!(launcher.matches("Command::new(").count(), 1, "one place starts a program");
+    assert!(launcher.contains(r#"Command::new(exe).arg("launched")"#), "the core, with `launched` only");
+    assert!(launcher.contains(r#"program_dir.join("core").join(version).join(CORE_EXE)"#), "from core\\<version>\\");
+    assert!(launcher.contains("compare_versions(version, \"0.0.0\")?"), "a version, never a path");
+    let mut files = Vec::new();
+    files_under(&crate_dir().join("src"), &["rs"], &mut files);
+    for file in files.iter().filter(|f| !f.ends_with("launcher.rs")) {
+        let text = fs::read_to_string(file).unwrap();
+        assert!(!text.contains("std::process::Command") && !text.contains("Command::new"), "{} starts a program", file.display());
     }
 }
 
