@@ -36,10 +36,14 @@ Why encoder only
   The service is a LocalSystem process. It encodes sound it captured itself and never decodes
   anything that came from the network (security design D5, D14).
 
+Pinned
+  SHA256SUMS lists every file here but this README; tests/vendor_opus.rs fails on any changed,
+  added or missing file. .gitattributes keeps git from touching their line endings.
+
 Updating
   1. Download the new tarball and SHA256SUMS.txt from downloads.xiph.org; the tarball's hash must
      match Xiph's line, not only a hash measured locally.
   2. Replace these files from the tarball, drop the decoder-only files again, and compare the
      source lists in the .mk files with build.rs.
-  3. Update the version, hash and date above and PACKAGE_VERSION in build.rs; run the encoder
-     tests (cargo test opus).
+  3. Update the version, hash and date above and PACKAGE_VERSION in build.rs, regenerate SHA256SUMS,
+     and run the encoder tests (cargo test opus) and tests/vendor_opus.rs.
