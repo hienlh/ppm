@@ -257,7 +257,7 @@ pub struct Speech {
 }
 
 /// One whisper-cli at a time: two at once would each load the model and fight for the same cores.
-static WHISPER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
+pub(crate) static WHISPER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
 
 fn which(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file()))

@@ -41,7 +41,7 @@ static HOME: LazyLock<Regex> = LazyLock::new(|| re(format!(r#"(?i)(?:/home/|/Use
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| re(format!(r"[{W}.+-]+@[{W}-]+(?:\.[{W}-]+)+")));
 static UUID: LazyLock<Regex> = LazyLock::new(|| re(format!(r"(?i){B}([0-9a-f]{{8}})-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}{B}")));
 
-pub fn redact_log_text(text: &str) -> String {
+pub(crate) fn redact_secrets_only(text: &str) -> String {
     let mut out = TUNNEL_HOST.replace_all(text, "<tunnel>.trycloudflare.com").into_owned();
     for rule in SHAPED.iter().chain(NAMED.iter()) {
         out = rule
@@ -58,6 +58,11 @@ pub fn redact_log_text(text: &str) -> String {
             })
             .into_owned();
     }
+    out
+}
+
+pub fn redact_log_text(text: &str) -> String {
+    let mut out = redact_secrets_only(text);
     out = HOME.replace_all(&out, "~").into_owned();
     out = EMAIL.replace_all(&out, "<email>").into_owned();
     UUID.replace_all(&out, |c: &Captures| c[1].to_string()).into_owned()

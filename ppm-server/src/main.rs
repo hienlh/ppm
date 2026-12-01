@@ -53,6 +53,7 @@ mod web_browser;
 mod jira;
 mod media_h264;
 mod android;
+mod speech;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -123,6 +124,7 @@ pub struct Server {
     pub(crate) web_browser: web_browser::WebBrowserState,
     jira: jira::JiraState,
     pub(crate) android: android::AndroidState,
+    speech: speech::SpeechState,
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
@@ -246,6 +248,7 @@ async fn run() -> storage::Result<()> {
         web_browser: Default::default(),
         jira: Default::default(),
         android: Default::default(),
+        speech: Default::default(),
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
@@ -311,6 +314,7 @@ async fn run() -> storage::Result<()> {
         .merge(git::routes())
         .merge(metrics::routes())
         .merge(voice_settings::routes())
+        .merge(speech::routes())
         .merge(vault::routes())
         .merge(jira::routes())
         .route("/api/project/{name}/shell/run",axum::routing::post(terminal::run::run))
