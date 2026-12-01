@@ -11,14 +11,24 @@ pub mod projects;
 pub mod schema;
 pub mod sessions;
 pub mod tags;
+pub mod turn_usage;
 
 pub fn routes() -> axum::Router<crate::Server> {
-    axum::Router::new().merge(projects::routes()).merge(tags::routes()).merge(sessions::routes()).merge(chat_misc::routes()).merge(approvals::routes())
+    axum::Router::new().merge(projects::routes()).merge(tags::routes()).merge(sessions::routes()).merge(chat_misc::routes()).merge(approvals::routes()).merge(turn_usage::routes())
 }
 
 /// What Hono's `c.req.json()` gives: any body parses, the content type is not looked at, a failure is a 400.
 pub(crate) fn json_body(bytes: &Bytes) -> Result<Value, Failure> {
     serde_json::from_slice(bytes).map_err(|e| bad(e.to_string()))
+}
+
+/// A query string as Hono reads it: the first value of a repeated key wins (axum's `Query<HashMap>` keeps the last).
+pub(crate) fn query_first(raw: Option<&str>) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for (key, value) in url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
+        map.entry(key.into_owned()).or_insert_with(|| value.into_owned());
+    }
+    map
 }
 
 pub(crate) fn not_found(message: impl Into<String>) -> Failure {

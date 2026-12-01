@@ -716,6 +716,11 @@ impl Turn {
                         let recorded_turn=turn.clone();let answer=std::mem::take(&mut answer);let tools=std::mem::take(&mut tools);
                         api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&recorded_turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
                         self.server.usage.add_cost(f["total_cost_usd"].as_f64());
+                        {
+                            // The turn's token split, kept for the session's usage list.
+                            let (id,result)=(self.id.clone(),f.clone());
+                            let _=api::db(self.server.clone(),move|db|{crate::basic::turn_usage::record(db,&id,&result)?;Ok(())}).await;
+                        }
                         if f["subtype"]!="success" && !queue_interrupt{
                             let subtype=f["subtype"].as_str().unwrap_or("error_during_execution");
                             let mut message=match subtype{

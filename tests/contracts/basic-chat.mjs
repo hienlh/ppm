@@ -270,4 +270,22 @@ for (const side of ["ts", "rs"]) mkdirSync(HOMES[side] + "/uploads/adir", { recu
 await compare("discard a folder name", c + "/uploads/adir", "DELETE");
 check("a folder is not removed", existsSync(HOMES.ts + "/uploads/adir") === existsSync(HOMES.rs + "/uploads/adir"));
 
+// ---- per-turn usage
+{
+  const usage = (r) => ({ status: r.status, turns: r.body?.data?.turns?.map((t) => ({ ...t, id: typeof t.id, recordedAt: /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(t.recordedAt) ? "time" : t.recordedAt, usage: { ...t.usage, inputTokens: typeof t.usage.inputTokens, outputTokens: typeof t.usage.outputTokens, cacheReadTokens: typeof t.usage.cacheReadTokens, cacheWriteTokens: typeof t.usage.cacheWriteTokens, costUsd: typeof t.usage.costUsd, cacheHitRate: typeof t.usage.cacheHitRate } })), body: r.body?.turns ? r.body : r.body?.ok === false ? r.body : undefined });
+  const three = await make("proj");
+  await compareIds("usage before any turn", three, (id) => c + "/sessions/" + id + "/usage", "GET", undefined, { normalize: usage });
+  for (const side of ["ts", "rs"]) for (const text of ["first", "second", "third"]) await turn(side, "proj", three[side], text);
+  await compareIds("usage after three turns", three, (id) => c + "/sessions/" + id + "/usage", "GET", undefined, { normalize: usage });
+  for (const q of ["limit=1", "limit=2", "limit=0", "limit=-1", "limit=abc", "limit=", "limit=1e1", "limit=0x2", "limit=500", "limit=2.5", "limit=%20%202%20", "limit=Infinity", "limit=2&limit=1"]) {
+    await compareIds("usage with " + q, three, (id) => c + "/sessions/" + id + "/usage?" + q, "GET", undefined, { normalize: ({ status, body }) => ({ status, n: body?.data?.turns?.length }) });
+  }
+  const tokens = await Promise.all(["ts", "rs"].map(async (side) => (await call(side, c + "/sessions/" + three[side] + "/usage")).body.data.turns));
+  check("newest turn first", tokens.every((t) => t.length === 3 && t[0].id > t[1].id && t[1].id > t[2].id), tokens);
+  check("the split adds up the way the reference's does", tokens.every((t) => t.every((x) => x.usage.model && x.usage.contextWindow > 0 && x.usage.inputTokens + x.usage.cacheReadTokens + x.usage.cacheWriteTokens > 0 && x.usage.cacheHitRate >= 0 && x.usage.cacheHitRate <= 1 && x.usage.coldStart === false)), tokens);
+  await compare("usage of an id that is no chat", c + "/sessions/not-a-chat/usage");
+  await compare("usage in an unknown project", "/api/project/nope/chat/sessions/x/usage");
+  await compareIds("usage needs login", three, (id) => c + "/sessions/" + id + "/usage", "GET", undefined, { login: false });
+}
+
 finish("basic-chat");

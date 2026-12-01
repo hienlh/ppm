@@ -4,7 +4,7 @@ use crate::api::{bad, db, ok, Failure, Reply};
 use crate::Server;
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, RawQuery, Request, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch},
@@ -237,7 +237,8 @@ fn git_dirs(root: &str) -> GitDirs {
     dirs
 }
 
-async fn suggest_dirs(Query(q): Query<HashMap<String, String>>) -> Reply {
+async fn suggest_dirs(RawQuery(raw): RawQuery) -> Reply {
+    let q = super::query_first(raw.as_deref());
     let root = q.get("path").filter(|p| !p.is_empty()).cloned().or_else(|| std::env::var("HOME").ok()).unwrap_or_else(|| "/".into());
     let needle = q.get("q").map(|x| x.to_lowercase()).unwrap_or_default();
     let found = tokio::task::spawn_blocking(move || git_dirs(&root))

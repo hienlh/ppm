@@ -1,17 +1,16 @@
 //! What PPM keeps about a chat beside its conversation: title, pin, archive, tag, unread mark, and deleting it.
-use super::{announce_list, json_body, not_found, sql_value};
+use super::{announce_list, json_body, not_found};
 use crate::api::{bad, db, ok, project_path, Failure, Reply};
 use crate::Server;
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, RawQuery, State},
     http::StatusCode,
     routing::{delete, get, patch, post, put},
     Router,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 
 pub fn routes() -> Router<Server> {
     Router::new()
@@ -323,7 +322,8 @@ pub(crate) fn delete_session(c: &Connection, project: &str, path: &str, id: &str
     Ok(())
 }
 
-async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Reply {
+async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Reply {
+    let q = super::query_first(raw.as_deref());
     let events = s.clone();
     let project = name.clone();
     let stop = q.get("stopRunning").is_some_and(|v| v == "1");
@@ -366,7 +366,8 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
     Ok(reply)
 }
 
-async fn delete_old(State(s): State<Server>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Reply {
+async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw): RawQuery) -> Reply {
+    let q = super::query_first(raw.as_deref());
     let events = s.clone();
     let project = name.clone();
     let running: Vec<String> = s.chats.running(Some(&name)).into_iter().filter_map(|v| v["sessionId"].as_str().map(str::to_owned)).collect();
