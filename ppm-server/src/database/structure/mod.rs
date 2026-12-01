@@ -55,16 +55,49 @@ async fn lookup(r: &Ready, schema: Option<&str>, table: &str) -> Result<Option<V
     .await
     .map_err(|_| server("Structure request timed out"))?
 }
-async fn execute(r: &Ready, plan: &Plan) -> Result<(), Failure> {
+struct ApplyError(Failure, Option<Value>);
+
+impl From<Failure> for ApplyError {
+    fn from(e: Failure) -> Self { Self(e, None) }
+}
+
+fn failed(statements: &[String], at: Option<usize>, reason: String, mysql: bool, readonly: bool) -> ApplyError {
+    let total = statements.len();
+    let applied = if mysql { at.unwrap_or(0) } else { 0 };
+    let message = if let Some(i) = at {
+        let prefix = format!("Statement {} of {total} failed: {reason}.", i + 1);
+        if mysql {
+            let before = match applied {
+                0 => "Nothing before it ran".into(),
+                1 => "The statement before it stays applied, since MySQL commits each DDL statement".into(),
+                n => format!("The {n} statements before it stay applied, since MySQL commits each DDL statement"),
+            };
+            let after = match total - i - 1 {
+                0 => "it was the last one".into(),
+                1 => "the one after it did not run".into(),
+                n => format!("the {n} after it did not run"),
+            };
+            format!("{prefix} {before}; {after}.")
+        } else { format!("{prefix} Nothing was saved.") }
+    } else { format!("The commit failed: {reason}. Nothing was saved.") };
+    let data = json!({"statement":at.map_or("COMMIT", |i| &statements[i]), "index":at.map_or(-1, |i| i as i64),"applied":applied,"total":total});
+    ApplyError(error(if readonly { StatusCode::FORBIDDEN } else { StatusCode::BAD_REQUEST }, message), Some(data))
+}
+
+async fn execute(r: &Ready, plan: &Plan) -> Result<(), ApplyError> {
     if let Some(target) = r.sqlite.clone() {
         let statements = plan.statements.clone();
         return tokio::task::spawn_blocking(move || {
             let mut db = target.open(false)?;
-            let tx = db.transaction()?;
-            for sql in statements {
-                tx.execute(&sql, [])?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(Failure::from)?;
+            let failure = |e: rusqlite::Error, at| {
+                let readonly = e.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly);
+                failed(&statements, at, Failure::from(e).1, false, readonly)
+            };
+            for (i, sql) in statements.iter().enumerate() {
+                tx.execute(sql, []).map_err(|e| failure(e, Some(i)))?;
             }
-            tx.commit().map_err(Failure::from)
+            tx.commit().map_err(|e| failure(e, None))
         })
         .await
         .map_err(|e| server(e.to_string()))?;
@@ -78,20 +111,32 @@ async fn execute(r: &Ready, plan: &Plan) -> Result<(), Failure> {
                 .transaction()
                 .await
                 .map_err(|e| server(e.to_string()))?;
-            for sql in &plan.statements {
+            let failure = |e: tokio_postgres::Error, at| {
+                let db = e.as_db_error();
+                let mut reason = driver::pg_error(&e, "").message;
+                if let Some(detail) = db.and_then(|d| d.detail()).map(str::trim).filter(|d| !d.is_empty()) {
+                    reason.push_str(". ");
+                    reason.push_str(detail);
+                }
+                failed(&plan.statements, at, reason, false, db.is_some_and(|d| d.code().code() == "25006"))
+            };
+            for (i, sql) in plan.statements.iter().enumerate() {
                 tx.execute(sql, &[])
                     .await
-                    .map_err(|e| server(e.to_string()))?;
+                    .map_err(|e| failure(e, Some(i)))?;
             }
-            tx.commit().await.map_err(|e| server(e.to_string()))
+            tx.commit().await.map_err(|e| failure(e, None))
         }
         driver::Session::My(mut client) => {
             use mysql_async::prelude::Queryable;
-            for sql in &plan.statements {
+            for (i, sql) in plan.statements.iter().enumerate() {
                 client
                     .query_drop(sql)
                     .await
-                    .map_err(|e| server(e.to_string()))?;
+                    .map_err(|e| {
+                        let err = driver::my_error(&e, "");
+                        failed(&plan.statements, Some(i), err.message, true, err.sqlstate.as_deref() == Some("25006"))
+                    })?;
             }
             let _ = client.disconnect().await;
             Ok(())
@@ -259,9 +304,12 @@ async fn route(
         return Ok((StatusCode::CONFLICT,Json(json!({"ok":false,"error":"The table has changed since this script was made. Review the new script and save again.","data":preview}))).into_response());
     }
     let began = Instant::now();
-    if let Err(e) = execute(&r, &plan).await {
-        log(&sql, "error", Some(&e.1), statements.len())?;
-        return Err(e);
+    if let Err(ApplyError(e, data)) = execute(&r, &plan).await {
+        log(&sql, if e.0 == StatusCode::FORBIDDEN { "blocked" } else { "error" }, Some(&e.1), statements.len())?;
+        return match data {
+            Some(data) => Ok((e.0, Json(json!({"ok":false,"error":e.1,"data":data}))).into_response()),
+            None => Err(e),
+        };
     }
     let ms = began.elapsed().as_millis();
     log(&sql, "ok", None, statements.len())?;

@@ -16,6 +16,8 @@ export default async function(ctx) {
   await run("drop apply","apply",{kind:"drop-table",table:"numbers renamed"},200);
   await run("refuse missing table","apply",{kind:"drop-table",table:"numbers renamed"},404);
   await run("drop referenced table","preview",{kind:"drop-table",table:"authors"},ctx.engine==="sqlite"?400:200);
+  await run("foreign key refuses truncate","apply",{kind:"truncate-table",table:"authors"},400);
+  await ctx.dbCheck("referenced rows survived","SELECT count(*) AS n FROM authors");
   for(const action of ["apply","preview"]){
     await ctx.step("readonly "+action,"POST","/api/db/connections/{ro}/structure/"+action,{change:{kind:"truncate-table",table:"authors"}},{expect:403});
   }

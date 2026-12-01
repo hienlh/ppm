@@ -374,6 +374,44 @@
       }
     },
     {
+      "label": "foreign key refuses truncate",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "authors"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "applied": 0,
+            "index": 0,
+            "statement": "TRUNCATE TABLE `<db>`.`authors`",
+            "total": 1
+          },
+          "error": "Statement 1 of 1 failed: Cannot truncate a table referenced in a foreign key constraint (`<db>`.`books`, CONSTRAINT `fk_author`). Nothing before it ran; it was the last one.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "referenced rows survived",
+      "request": {
+        "dbCheck": "SELECT count(*) AS n FROM authors"
+      },
+      "response": [
+        {
+          "n": "3"
+        }
+      ]
+    },
+    {
       "label": "readonly apply",
       "request": {
         "method": "POST",
