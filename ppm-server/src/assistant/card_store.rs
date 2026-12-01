@@ -36,6 +36,18 @@ pub struct Moved {
     pub waiting_moved: bool,
 }
 
+/// JavaScript truthiness of a stored value: the pinned service tests `answer.withdrawn` that way, so a hand-written `true`
+/// counts as a withdrawal just as the real object does.
+pub(crate) fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+
 /// A card waits on the user while it is open and of a waiting kind.
 pub fn is_waiting(card: &Value) -> bool {
     card["status"] == "open" && card["kind"].as_str().is_some_and(|k| WAITING_CARD_KINDS.contains(&k))
@@ -76,7 +88,7 @@ pub fn reopen(db: &mut Connection, id: &str, note: Option<&str>, now: i64) -> ru
 /// user, and compare-and-set, so two presses bring it back once. The answer is cleared: nobody answered it.
 pub fn restore(db: &mut Connection, id: &str, now: i64) -> rusqlite::Result<Moved> {
     let Some(before) = read(db, id)? else { return Ok(Moved { ok: false, card: None, waiting_moved: false }) };
-    if before["status"] != "dismissed" || !before["answer"]["withdrawn"].is_object() {
+    if before["status"] != "dismissed" || !truthy(&before["answer"]["withdrawn"]) {
         return Ok(Moved { ok: false, card: Some(before), waiting_moved: false });
     }
     let mut moved = cas(db, id, "dismissed", "open", None, now)?;

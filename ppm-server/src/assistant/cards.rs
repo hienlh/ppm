@@ -3,43 +3,107 @@ use axum::extract::Query;
 use std::collections::HashMap;
 
 pub(super) fn routes() -> Router<Server> {
+    use axum::routing::post;
     Router::new().route("/api/assistant/cards",get(list)).route("/api/assistant/cards/open",get(open))
-        .route("/api/assistant/cards/{id}/dismiss",axum::routing::post(dismiss))
-        .route("/api/assistant/cards/{id}/restore",axum::routing::post(restore))
+        .route("/api/assistant/cards/{id}/answer",post(answer))
+        .route("/api/assistant/cards/{id}/ok",post(ok_route))
+        .route("/api/assistant/cards/{id}/choose",post(choose_route))
+        .route("/api/assistant/cards/{id}/reply",post(reply_route))
+        .route("/api/assistant/cards/{id}/dismiss",post(dismiss))
+        .route("/api/assistant/cards/{id}/restore",post(restore))
 }
 
 type ActionReply=Result<(StatusCode,axum::Json<Value>),Failure>;
-async fn dismiss(State(s):State<Server>,Path(id):Path<String>)->ActionReply{transition(s,id,false).await}
-async fn restore(State(s):State<Server>,Path(id):Path<String>)->ActionReply{transition(s,id,true).await}
-async fn transition(s:Server,id:String,restore:bool)->ActionReply{
-    let missing=||Failure(StatusCode::NOT_FOUND,"No such card".into());
-    if id.len()!=36 || !id.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-'){return Err(missing());}
-    api::db(s.clone(),move|db|{
-        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let read=||tx.query_row("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.id=?",[&id],render).optional();
-        let before=read()?.ok_or_else(missing)?;
-        let conflict=if restore{
-            (before["status"]!="dismissed" || before["answer"]["withdrawn"]!=true).then_some("This card was not withdrawn")
-        }else{(before["status"]!="open").then_some("already_answered")};
-        if let Some(error)=conflict{return Ok((StatusCode::CONFLICT,axum::Json(json!({"ok":false,"error":error,"data":{"card":before}}))));}
-        if !restore && !matches!(before["kind"].as_str(),Some("needs_decision"|"urgent"|"done"|"failed"|"budget")){
-            return Err(api::bad("This card cannot be dismissed"));
-        }
-        let now=jiff::Timestamp::now().as_millisecond();
-        let answer=(!restore).then(||json!({"by":"user","channel":"ppm","at":now}).to_string());
-        tx.execute("UPDATE assistant_cards SET status=?,answer_json=?,updated_at=? WHERE id=?",
-            params![if restore{"open"}else{"dismissed"},answer,now,id])?;
-        let card=read()?.ok_or_else(missing)?;
-        let counts=waiting_counts(&tx)?;
-        let waiting=matches!(card["kind"].as_str(),Some("needs_decision"|"urgent"|"approval"|"question"|"rules_change"|"budget"));
-        let managers=if waiting{Some(managers::summaries(&tx,&s)?)}else{None};
-        tx.commit()?;
-        let _=s.events.send(json!({"type":"assistant:card","card":card}).to_string());
-        let _=s.events.send(json!({"type":"assistant:waiting_changed","total":counts["total"],"byProject":counts["byProject"]}).to_string());
-        if let Some(list)=managers{let _=s.events.send(json!({"type":"assistant:managers_changed","managers":list}).to_string());}
-        Ok((StatusCode::OK,api::ok(json!({"card":card}))))
-    }).await
+
+/// The largest body a reply may send: five images of 5 MB as base64 (~6.7 MB each) and the words, with room to spare.
+/// Refused on the declared length before anything is read, so an oversized body is never held in memory whole.
+const MAX_REPLY_BODY_BYTES:usize=40*1024*1024;
+
+fn card_id(id:&str)->Result<(),Failure>{
+    if id.len()==36 && id.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-'){Ok(())}else{Err(Failure(StatusCode::NOT_FOUND,"No such card".into()))}
 }
+fn json_body(raw:&[u8])->Result<Value,Failure>{
+    serde_json::from_slice(raw).map_err(|_|api::bad("Body must be JSON"))
+}
+
+/// A refused change as the screen reads it: the card as it is now rides along so it can show who answered.
+fn refused(f:card_actions::Fail,with_question:bool)->(StatusCode,axum::Json<Value>){
+    let mut body=json!({"ok":false,"error":f.error});
+    let mut data=serde_json::Map::new();
+    if let Some(card)=f.card{data.insert("card".into(),card);}
+    if with_question{if let Some(q)=f.question{data.insert("question".into(),json!(q));}}
+    if !data.is_empty(){body["data"]=Value::Object(data);}
+    (StatusCode::from_u16(f.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),axum::Json(body))
+}
+fn changed(r:Result<card_actions::Changed,card_actions::Fail>)->(StatusCode,axum::Json<Value>){
+    match r{
+        Ok(c)=>{
+            let mut data=json!({"card":c.card});
+            if c.stale{data["stale"]=json!(true);}
+            (StatusCode::OK,api::ok(data))
+        }
+        Err(f)=>refused(f,false),
+    }
+}
+fn sent(r:Result<card_actions::Sent,card_actions::Fail>)->(StatusCode,axum::Json<Value>){
+    match r{
+        Ok(x)=>{
+            let mut data=json!({"card":x.card,"to":x.to});
+            if let Some(p)=x.project_name.filter(|p|!p.is_empty()){data["projectName"]=json!(p);}
+            (StatusCode::OK,api::ok(data))
+        }
+        Err(f)=>refused(f,true),
+    }
+}
+
+async fn answer(State(s):State<Server>,Path(id):Path<String>,raw:Bytes)->ActionReply{
+    card_id(&id)?;
+    let body=json_body(&raw)?;
+    let live=card_live::Live::open(s).await;
+    Ok(changed(card_actions::answer_card(&id,&body,&live,&live,&live).await))
+}
+async fn dismiss(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
+    card_id(&id)?;
+    let live=card_live::Live::open(s).await;
+    Ok(changed(card_actions::dismiss_card(&id,&live,&live).await))
+}
+async fn restore(State(s):State<Server>,Path(id):Path<String>)->ActionReply{
+    card_id(&id)?;
+    let live=card_live::Live::open(s).await;
+    Ok(changed(card_actions::restore_card(&id,&live).await))
+}
+
+/// The person's device and how the request reached PPM, for the session trace.
+fn actor_of(headers:&axum::http::HeaderMap,body:&Value)->card_actions::Actor{
+    let device=body["deviceId"].as_str().filter(|d|(1..=64).contains(&d.len()) && d.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'));
+    let site=headers.get("sec-fetch-site").and_then(|v|v.to_str().ok()).filter(|v|(1..=20).contains(&v.len()) && v.bytes().all(|b|b.is_ascii_lowercase()||b==b'-'));
+    let mut actor=card_actions::Actor::ppm();
+    actor.device_id=device.map(str::to_owned);
+    actor.fetch_site=site.map(str::to_owned);
+    actor
+}
+
+enum Press{Ok,Choose,Reply}
+async fn press(s:Server,id:String,req:axum::extract::Request,which:Press)->ActionReply{
+    card_id(&id)?;
+    let declared=req.headers().get(axum::http::header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<f64>().ok());
+    let too_large=||Failure(StatusCode::PAYLOAD_TOO_LARGE,"The reply is too large".into());
+    if declared.is_some_and(|n|n.is_finite() && n>MAX_REPLY_BODY_BYTES as f64){return Err(too_large());}
+    let headers=req.headers().clone();
+    let raw=axum::body::to_bytes(req.into_body(),MAX_REPLY_BODY_BYTES+1024*1024).await.map_err(|_|too_large())?;
+    let body=json_body(&raw)?;
+    let actor=actor_of(&headers,&body);
+    let live=card_live::Live::open(s).await;
+    let forward=live.forward();
+    Ok(sent(match which{
+        Press::Ok=>card_actions::ok_card(&id,&body,actor,&live,&live,&forward).await,
+        Press::Choose=>card_actions::choose_card_option(&id,&body,actor,&live,&live,&forward).await,
+        Press::Reply=>card_actions::reply_to_card(&id,&body,actor,&live,&live,&forward).await,
+    }))
+}
+async fn ok_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Ok).await}
+async fn choose_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Choose).await}
+async fn reply_route(State(s):State<Server>,Path(id):Path<String>,req:axum::extract::Request)->ActionReply{press(s,id,req,Press::Reply).await}
 
 pub(super) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
     let string=|name:&str|row.get::<_,String>(name);

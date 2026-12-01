@@ -62,6 +62,48 @@ pub trait ChatControl: Send + Sync {
     fn send_wake(&self, _request: WakeSend) -> BoxFut<Result<String, WakeError>> {
         Box::pin(async { Err(WakeError::Other("PPM's chat service is not running".into())) })
     }
+    /// The user's own words forwarded from a card into a manager chat (TS `deliverUserWords`): the engine checks the
+    /// target, builds the message with `forward_blocks::encode_forwarded` after neutralising the text, and submits it with
+    /// origin `session`, priority `next` and the given client id.
+    fn deliver_user_words(&self, _words: DeliverWords) -> BoxFut<Result<Delivered, String>> {
+        Box::pin(async { Err("PPM's chat service is not running".into()) })
+    }
+    /// An answer to an approval or question a chat waits on, for a card that mirrors it: `answered`, or any other word
+    /// when nothing waits on that request any more. `None` when this process has no chats.
+    fn answer_approval(&self, _session_id: &str, _request_id: &str, _answer: &Value, _by: &'static str) -> Option<String> {
+        None
+    }
+    /// The user wrote to this chat: its pair counts and send guards start again.
+    fn user_wrote(&self, _session_id: &str) {}
+    /// Records an event PPM itself caused in a session's trace (TS `traceServerEvent`).
+    fn server_trace(&self, _session_id: &str, _provider_id: &str, _kind: &str, _payload: &Value) {}
+}
+
+/// What `deliver_user_words` sends.
+#[derive(Clone, Debug)]
+pub struct DeliverWords {
+    pub target_session_id: String,
+    pub provider_id: String,
+    pub project_name: String,
+    pub project_path: String,
+    /// What the user typed, exactly; may be empty when `images` carries the reply.
+    pub text: String,
+    pub images: Vec<super::super::card_images::WrittenImage>,
+    /// Spoken: `{path, durationSec}`; `text` is its transcript.
+    pub voice: Option<Value>,
+    pub user_words: super::super::forward_blocks::UserWords,
+    pub card_context: Option<super::super::forward_blocks::CardContext>,
+    pub supersede: bool,
+    /// Chosen by the caller so it can follow the turn the words open: `card-<uuid>`.
+    pub client_message_id: String,
+}
+
+/// How the words went in: `inserted` into the running turn, `queued` behind it, or a turn `started` with them.
+#[derive(Clone, Debug)]
+pub struct Delivered {
+    pub session_id: String,
+    pub delivered: String,
+    pub client_message_id: String,
 }
 
 /// The part of a session's live state the wake queue reads.

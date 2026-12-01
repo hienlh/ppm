@@ -128,11 +128,12 @@ pub trait Env: Send + Sync {
 
 pub trait Forward: Send + Sync {
     fn forward(&self, card: &Value, text: &str, how: How) -> BoxFut<Forwarded>;
-    /// An OK on a card the handed-off work checker raised: its findings go to the manager as a wake the user asked for,
-    /// in place of a bare "OK" the manager could not place. `None` when this process has no such wake.
+    /// Whether this process can wake a manager for the handed-off work checker's card.
     fn has_checker_wake(&self) -> bool {
         false
     }
+    /// An OK on a card the checker raised: its findings go to the manager as a wake the user asked for, in place of a
+    /// bare "OK" the manager could not place. Only called when `has_checker_wake` said yes.
     fn wake_for_checker(&self, _card: &Value, _actor: &Actor) -> Option<BoxFut<Forwarded>> {
         None
     }
@@ -385,7 +386,7 @@ pub async fn dismiss_card<C: Cards, E: Env>(id: &str, cards: &C, env: &E) -> Res
 /// waits already, is refused.
 pub async fn restore_card<C: Cards>(id: &str, cards: &C) -> Result<Changed, Fail> {
     let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
-    if card["status"] != "dismissed" || !card["answer"]["withdrawn"].is_object() {
+    if card["status"] != "dismissed" || !super::card_store::truthy(&card["answer"]["withdrawn"]) {
         return Err(Fail { status: 409, error: "This card was not withdrawn".into(), card: Some(card), question: None });
     }
     match cards.restore(id).await {

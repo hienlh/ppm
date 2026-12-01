@@ -1,0 +1,722 @@
+[
+ {
+  "name": "typed reply in PPM",
+  "result": {
+   "ok": true,
+   "to": "manager",
+   "projectName": "ppm",
+   "sessionId": "mgr-1",
+   "delivered": "inserted",
+   "clientMessageId": "card-<id>"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "Please wait.",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "at": "2026-12-01T10:00:00.000Z"
+     },
+     "supersede": false,
+     "clientMessageId": "card-<id>"
+    }
+   },
+   {
+    "userWrote": "mgr-1"
+   },
+   {
+    "trace": {
+     "session": "mgr-1",
+     "provider": "claude",
+     "payload": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "ok": false,
+      "deviceId": "dev-1",
+      "fetchSite": "same-origin"
+     }
+    }
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "line": "The user answered the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm in PPM; PPM forwarded it word for word to that project's manager chat."
+    }
+   }
+  ]
+ },
+ {
+  "name": "reply to an approval supersedes the waiting request",
+  "result": {
+   "ok": true,
+   "to": "manager",
+   "projectName": "ppm",
+   "sessionId": "mgr-1",
+   "delivered": "inserted",
+   "clientMessageId": "card-<id>"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "No, not like that.",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "telegram",
+      "at": "2026-12-01T10:00:00.000Z"
+     },
+     "supersede": true,
+     "clientMessageId": "card-<id>"
+    }
+   },
+   {
+    "userWrote": "mgr-1"
+   },
+   {
+    "trace": {
+     "session": "mgr-1",
+     "provider": "claude",
+     "payload": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "telegram",
+      "ok": false,
+      "telegramChatId": "42"
+     }
+    }
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "line": "The user answered the approval card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm on Telegram; PPM forwarded it word for word to that project's manager chat."
+    }
+   }
+  ]
+ },
+ {
+  "name": "OK on a draft",
+  "result": {
+   "ok": true,
+   "to": "manager",
+   "projectName": "ppm",
+   "sessionId": "mgr-1",
+   "delivered": "inserted",
+   "clientMessageId": "card-<id>"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "OK",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "at": "2026-12-01T10:00:00.000Z",
+      "ok": true,
+      "draftSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "draftTo": "client@example.com"
+     },
+     "supersede": false,
+     "clientMessageId": "card-<id>"
+    }
+   },
+   {
+    "userWrote": "mgr-1"
+   },
+   {
+    "trace": {
+     "session": "mgr-1",
+     "provider": "claude",
+     "payload": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "ok": true
+     }
+    }
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "line": "The user gave their OK on the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm in PPM; PPM forwarded it word for word to that project's manager chat."
+    }
+   }
+  ]
+ },
+ {
+  "name": "choice on Telegram",
+  "result": {
+   "ok": true,
+   "to": "manager",
+   "projectName": "ppm",
+   "sessionId": "mgr-1",
+   "delivered": "inserted",
+   "clientMessageId": "card-<id>"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "I choose: Ship now",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "telegram",
+      "at": "2026-12-01T10:00:00.000Z",
+      "choice": {
+       "id": "a",
+       "label": "Ship now"
+      }
+     },
+     "supersede": false,
+     "clientMessageId": "card-<id>"
+    }
+   },
+   {
+    "userWrote": "mgr-1"
+   },
+   {
+    "trace": {
+     "session": "mgr-1",
+     "provider": "claude",
+     "payload": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "telegram",
+      "ok": false,
+      "choice": "a",
+      "telegramChatId": "42"
+     }
+    }
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "line": "The user picked the choice with id \"a\" on the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm on Telegram; PPM forwarded it word for word to that project's manager chat."
+    }
+   }
+  ]
+ },
+ {
+  "name": "the manager chat is gone",
+  "result": {
+   "ok": false,
+   "error": "The manager chat this card came from cannot be found any more."
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   }
+  ]
+ },
+ {
+  "name": "the chat refuses and the images are discarded",
+  "result": {
+   "ok": false,
+   "error": "That chat is running on codex"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "look",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "at": "2026-12-01T10:00:00.000Z"
+     },
+     "supersede": false,
+     "clientMessageId": "card-<id>",
+     "images": [
+      {
+       "path": "/up/card-0.png",
+       "mediaType": "image/png"
+      },
+      {
+       "path": "/up/card-1.png",
+       "mediaType": "image/jpeg"
+      }
+     ]
+    }
+   },
+   {
+    "discard": [
+     "/up/card-0.png",
+     "/up/card-1.png"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "the send throws and the images are discarded",
+  "result": {
+   "threw": "socket closed"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "look",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "at": "2026-12-01T10:00:00.000Z"
+     },
+     "supersede": false,
+     "clientMessageId": "card-<id>",
+     "images": [
+      {
+       "path": "/up/card-0.png",
+       "mediaType": "image/png"
+      }
+     ]
+    }
+   },
+   {
+    "discard": [
+     "/up/card-0.png"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "the images cannot be saved",
+  "result": {
+   "ok": false,
+   "error": "the images could not be saved (disk full)"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   }
+  ]
+ },
+ {
+  "name": "images delivered",
+  "result": {
+   "ok": true,
+   "to": "manager",
+   "projectName": "ppm",
+   "sessionId": "mgr-moved",
+   "delivered": "queued",
+   "clientMessageId": "x"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "telegram",
+      "at": "2026-12-01T10:00:00.000Z"
+     },
+     "supersede": false,
+     "clientMessageId": "card-<id>",
+     "images": [
+      {
+       "path": "/up/card-0.png",
+       "mediaType": "image/png"
+      }
+     ]
+    }
+   },
+   {
+    "userWrote": "mgr-moved"
+   },
+   {
+    "trace": {
+     "session": "mgr-moved",
+     "provider": "claude",
+     "payload": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "telegram",
+      "ok": false,
+      "imageCount": 1,
+      "telegramChatId": "42"
+     }
+    }
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "line": "The user answered the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm on Telegram; PPM forwarded it word for word to that project's manager chat."
+    }
+   }
+  ]
+ },
+ {
+  "name": "voice reply on Telegram",
+  "result": {
+   "ok": true,
+   "to": "manager",
+   "projectName": "ppm",
+   "sessionId": "mgr-1",
+   "delivered": "inserted",
+   "clientMessageId": "card-<id>"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "spoken words",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "telegram",
+      "at": "2026-12-01T10:00:00.000Z"
+     },
+     "supersede": false,
+     "clientMessageId": "card-<id>",
+     "voice": {
+      "path": "/home/me/.ppm/uploads/voice-9.webm",
+      "durationSec": 4.5
+     }
+    }
+   },
+   {
+    "userWrote": "mgr-1"
+   },
+   {
+    "trace": {
+     "session": "mgr-1",
+     "provider": "claude",
+     "payload": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "telegram",
+      "ok": false,
+      "voice": true,
+      "telegramChatId": "42"
+     }
+    }
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "line": "The user answered by voice message the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm on Telegram; PPM forwarded it word for word to that project's manager chat."
+    }
+   }
+  ]
+ },
+ {
+  "name": "a card PPM raised carries its own block",
+  "result": {
+   "ok": true,
+   "to": "manager",
+   "projectName": "ppm",
+   "sessionId": "mgr-1",
+   "delivered": "inserted",
+   "clientMessageId": "card-<id>"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "OK",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "at": "2026-12-01T10:00:00.000Z",
+      "ok": true
+     },
+     "supersede": false,
+     "clientMessageId": "card-<id>",
+     "cardContext": {
+      "version": 1,
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "kind": "needs_decision",
+      "title": "Checker",
+      "body": "Tasks look done.",
+      "tasks": [
+       {
+        "taskId": "2b1f4c7a-0000-4000-8000-00000000aaaa",
+        "ref": "ppm/2",
+        "sessionId": "s2"
+       }
+      ]
+     }
+    }
+   },
+   {
+    "userWrote": "mgr-1"
+   },
+   {
+    "trace": {
+     "session": "mgr-1",
+     "provider": "claude",
+     "payload": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "ok": true
+     }
+    }
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "line": "The user gave their OK on the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm in PPM; PPM forwarded it word for word to that project's manager chat."
+    }
+   }
+  ]
+ },
+ {
+  "name": "a card mirrored from a chat carries none and the note says so",
+  "result": {
+   "ok": true,
+   "to": "manager",
+   "projectName": "ppm",
+   "sessionId": "mgr-1",
+   "delivered": "inserted",
+   "clientMessageId": "card-<id>"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "the first",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "at": "2026-12-01T10:00:00.000Z"
+     },
+     "supersede": true,
+     "clientMessageId": "card-<id>"
+    }
+   },
+   {
+    "userWrote": "mgr-1"
+   },
+   {
+    "trace": {
+     "session": "mgr-1",
+     "provider": "claude",
+     "payload": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "ok": false
+     }
+    }
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "line": "The user answered the question card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for ppm in PPM; PPM forwarded it word for word to the chat it came from."
+    }
+   }
+  ]
+ },
+ {
+  "name": "no main session, no note",
+  "result": {
+   "ok": true,
+   "to": "manager",
+   "projectName": "ppm",
+   "sessionId": "mgr-1",
+   "delivered": "inserted",
+   "clientMessageId": "card-<id>"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-1",
+     "providerId": "claude",
+     "projectName": "ppm",
+     "projectPath": "/work/ppm",
+     "text": "thanks",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "at": "2026-12-01T10:00:00.000Z"
+     },
+     "supersede": false,
+     "clientMessageId": "card-<id>"
+    }
+   },
+   {
+    "userWrote": "mgr-1"
+   },
+   {
+    "trace": {
+     "session": "mgr-1",
+     "provider": "claude",
+     "payload": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "ok": false
+     }
+    }
+   }
+  ]
+ },
+ {
+  "name": "a digest reply from Telegram goes to the Assistant",
+  "result": {
+   "ok": true,
+   "to": "assistant"
+  },
+  "calls": [
+   {
+    "assistant": {
+     "text": "(My reply to the morning digest card.)\n\nmy reply to the digest",
+     "card": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+     "images": null
+    }
+   }
+  ]
+ },
+ {
+  "name": "a budget card reply with images and voice goes to the Assistant",
+  "result": {
+   "ok": true,
+   "to": "assistant"
+  },
+  "calls": [
+   {
+    "assistant": {
+     "text": "(My reply to the messaging pause card for ppm.)\n\n[Voice message (0:03), transcribed below; the audio needs no opening: /home/me/.ppm/uploads/voice-1.webm]\n(Transcribed automatically from speech, so words may be misheard, especially technical terms and names. Read it in context; where something does not make sense, ask instead of guessing.)\nok, resume",
+     "card": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+     "images": [
+      "image/png"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "a digest reply from PPM has nowhere to go",
+  "result": {
+   "ok": false,
+   "error": "This card has no manager chat: write to the Assistant instead."
+  },
+  "calls": []
+ },
+ {
+  "name": "the Assistant cannot be reached",
+  "result": {
+   "ok": false,
+   "error": "There is no main Assistant session to send it to."
+  },
+  "calls": [
+   {
+    "assistant": {
+     "text": "(My reply to the rules card.)\n\nhello",
+     "card": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+     "images": null
+    }
+   }
+  ]
+ },
+ {
+  "name": "an empty project name falls back",
+  "result": {
+   "ok": true,
+   "to": "manager",
+   "projectName": "other",
+   "sessionId": "mgr-1",
+   "delivered": "inserted",
+   "clientMessageId": "card-<id>"
+  },
+  "calls": [
+   {
+    "managerTarget": "3f2c8a10-1b2c-4d3e-8f90-123456789abc"
+   },
+   {
+    "deliver": {
+     "targetSessionId": "mgr-2",
+     "providerId": "codex",
+     "projectName": "other",
+     "projectPath": "/work/other",
+     "text": "go",
+     "userWords": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "at": "2026-12-01T10:00:00.000Z"
+     },
+     "supersede": false,
+     "clientMessageId": "card-<id>"
+    }
+   },
+   {
+    "userWrote": "mgr-1"
+   },
+   {
+    "trace": {
+     "session": "mgr-1",
+     "provider": "codex",
+     "payload": {
+      "cardId": "3f2c8a10-1b2c-4d3e-8f90-123456789abc",
+      "channel": "ppm",
+      "ok": false
+     }
+    }
+   },
+   {
+    "note": {
+     "session": "main-1",
+     "line": "The user answered the needs-decision card 3f2c8a10-1b2c-4d3e-8f90-123456789abc for other in PPM; PPM forwarded it word for word to that project's manager chat."
+    }
+   }
+  ]
+ }
+]
+
