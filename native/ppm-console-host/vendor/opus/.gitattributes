@@ -1,0 +1,2 @@
+# Byte-exact copies of libopus 1.5.2: never convert line endings, or the pinned hashes stop matching.
+* -text

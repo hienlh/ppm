@@ -1,0 +1,49 @@
+libopus 1.5.2, encoder sources only, built statically into ppm-console-host by build.rs.
+
+Source
+  Tarball:   https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz (7,839,412 bytes)
+  SHA-256:   65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
+  Checked against Xiph's published list, https://downloads.xiph.org/releases/opus/SHA256SUMS.txt,
+  whose line for this file reads:
+    65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1  opus-1.5.2.tar.gz
+  Fetched and checked on 2026-12-01.
+
+What is here
+  The files below are copied unchanged from the tarball, at the same paths:
+    COPYING, AUTHORS        licence (BSD 3-clause) and authors, kept as they are
+    include/*.h             public headers
+    celt/*.c, celt/*.h      CELT, the decoder file left out
+    silk/*.c, silk/*.h      SILK, the decoder files left out
+    silk/float/*.c, *.h     SILK's floating-point encoder
+    src/*.c, src/*.h        the Opus layer: opus.c, opus_encoder.c, extensions.c, repacketizer.c,
+                            analysis.c, mlp.c, mlp_data.c, with every header
+  build.rs compiles exactly the encoder's sources, listed in it: the tarball's CELT_SOURCES,
+  SILK_SOURCES, SILK_SOURCES_FLOAT, OPUS_SOURCES and OPUS_SOURCES_FLOAT (celt_sources.mk,
+  silk_sources.mk, opus_sources.mk) minus the decoder-only files, which are not in this folder:
+    celt/celt_decoder.c, silk/dec_API.c, silk/decode_core.c, silk/decode_frame.c,
+    silk/decode_indices.c, silk/decode_parameters.c, silk/decode_pulses.c, silk/decoder_set_fs.c,
+    silk/init_decoder.c, silk/PLC.c, silk/CNG.c, silk/stereo_decode_pred.c,
+    silk/stereo_MS_to_LR.c, src/opus_decoder.c, src/opus_multistream*.c,
+    src/opus_projection_*.c, src/mapping_matrix.c
+  Also left out: the SIMD (x86, arm, mips), fixed-point and DNN (dnn/, DRED, OSCE) code, the tests,
+  demos and build systems. The build is plain C, float, with OPUS_BUILD and USE_ALLOCA defined.
+
+  The encoder's repacketizer calls one helper that upstream keeps in src/opus_decoder.c,
+  opus_packet_get_nb_frames (it reads a frame count from a packet's first bytes, no decoding).
+  ../../opus-shim/opus_packet_frames.c holds that one function, copied unchanged with its notice.
+
+Why encoder only
+  The service is a LocalSystem process. It encodes sound it captured itself and never decodes
+  anything that came from the network (security design D5, D14).
+
+Pinned
+  SHA256SUMS lists every file here but this README; tests/vendor_opus.rs fails on any changed,
+  added or missing file. .gitattributes keeps git from touching their line endings.
+
+Updating
+  1. Download the new tarball and SHA256SUMS.txt from downloads.xiph.org; the tarball's hash must
+     match Xiph's line, not only a hash measured locally.
+  2. Replace these files from the tarball, drop the decoder-only files again, and compare the
+     source lists in the .mk files with build.rs.
+  3. Update the version, hash and date above and PACKAGE_VERSION in build.rs, regenerate SHA256SUMS,
+     and run the encoder tests (cargo test opus) and tests/vendor_opus.rs.

@@ -1,0 +1,86 @@
+[package]
+name = "ppm-console-host"
+version = "0.1.0"
+edition = "2021"
+description = "PPM Console Host: a LocalSystem service that views and clicks the Windows sign-in screen, lock screen, UAC prompt and elevated windows of the console session. View and click only."
+publish = false
+
+[lib]
+name = "ppm_console_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ppm-console-host"
+path = "src/main.rs"
+
+# What the SCM runs once the install uses versioned cores; it starts core\<version>\ppm-console-host.exe.
+[[bin]]
+name = "ppm-console-host-launcher"
+path = "src/launcher_main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# Only for computing a Windows service SID (S-1-5-80-...), which is defined over SHA-1.
+sha1 = "0.11"
+subtle = "2.6"
+getrandom = "0.2"
+jpeg-encoder = "0.7"
+tungstenite = "0.30"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+# The sealed channel and passkey checks, verified by hand without attestation.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+hkdf = "0.12"
+hmac = "0.12"
+# Release signatures on staged packages (verify only; signing is the release script's, with minisign).
+minisign-verify = "0.3"
+aes-gcm = "0.10"
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+
+# The registry feature is deliberately absent: the spike never writes (or reads) the registry at run
+# time. tests/forbidden_calls.rs fails the build if it is ever added.
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_LibraryLoader",
+  "Win32_System_StationsAndDesktops",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Media_Audio",
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+]
+
+[profile.release]
+opt-level = 2
+debug = 1
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+# Signs test packages; never part of the service.
+minisign = "0.10"
