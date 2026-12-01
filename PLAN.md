@@ -67,3 +67,10 @@ Approval of this plan starts P1. The first implementation commit should import t
 | DOCX preview | On-demand Bun child reads bounded DOCX bytes from stdin and emits Mammoth HTML and messages as JSON. The child inherits the server's resource scope. | The unchanged UI consumes Mammoth's markup and warnings and sanitizes the markup before rendering. |
 | Spec detail and list | Rust reads the Markdown and saved state. An on-demand Bun child evaluates the documents from JSON on stdin and returns the view or list summaries. | Create and GET use the same evaluator for phase status, approval checks, tasks, and waves. |
 | Chat draft encoding | On-demand Bun process uses the UI’s shared message and voice codecs. Rust owns persistence. | The browser and server must agree on exactly which structured blocks can carry sender provenance. |
+
+
+## Route coverage gates and final review
+
+At P8 and P10, enumerate every method and route mounted by the pinned TypeScript server in the phase families. Probe each on the isolated Rust listener and commit the route, method, observed status and fixture name in the phase coverage table. A 501 or a missing fixture keeps the gate open. Verify fallback responses and method mismatches before accepting coverage.
+
+As the last acceptance item before final review, repeat the sweep over every pinned TypeScript route across all phases, including WebSocket upgrades and MCP endpoints. Reconcile every row against the integrated Rust build.
