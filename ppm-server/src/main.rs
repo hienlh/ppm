@@ -23,6 +23,7 @@ mod bootstrap;
 mod terminal;
 mod api;
 mod basic;
+mod ops;
 mod session_trace;
 mod files;
 mod metrics;
@@ -105,6 +106,8 @@ pub struct Server {
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
+    pub(crate) instance_id: String,
+    pub(crate) port: u16,
 }
 fn main() -> storage::Result<()> {
     if std::env::args().nth(1).as_deref()==Some("__memory_status__") {
@@ -212,12 +215,16 @@ async fn run() -> storage::Result<()> {
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
+        instance_id: instance.clone(),
+        port,
     });
     let state=(*root).clone();
     state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(basic::routes())
+        .merge(ops::debug_crash::routes())
+        .merge(ops::upgrade::routes())
         .merge(session_trace::routes())
         .merge(database::routes())
         .merge(design_comments::owner::routes())
@@ -305,6 +312,7 @@ async fn run() -> storage::Result<()> {
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/loopback/callback",axum::routing::post(loopback::callback))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
+        .merge(ops::cli_hello::routes())
         .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
@@ -332,7 +340,7 @@ async fn run() -> storage::Result<()> {
     tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
 

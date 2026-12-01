@@ -1,0 +1,153 @@
+// Paired fixture: GET /api/upgrade and POST /api/upgrade/apply using a synthetic HTTPS registry
+// + GitHub release peer and a disposable staged Rust binary (never touches real binaries or services).
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { HOMES, call, check, compare, finish } from "/contracts/basic-lib.mjs";
+
+const CONTROL = "http://127.0.0.1:18455/state";
+const setPeer = async (patch) => {
+  const r = await fetch(CONTROL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) });
+  return r.json();
+};
+const writeStatus = (obj) => {
+  for (const side of ["ts", "rs"]) {
+    const p = `${HOMES[side]}/status.json`;
+    if (obj === null) rmSync(p, { force: true });
+    else writeFileSync(p, typeof obj === "string" ? obj : JSON.stringify(obj));
+  }
+};
+const normalizeUpgrade = (r) => {
+  if (r.body?.data?.installMethod) {
+    r.body.data.installMethod = ["bun", "binary"].includes(r.body.data.installMethod) ? "<method>" : r.body.data.installMethod;
+  }
+  return r;
+};
+
+// ---- auth & wrong methods
+await compare("GET /api/upgrade needs login", "/api/upgrade", "GET", undefined, { login: false });
+await compare("POST /api/upgrade/apply needs login", "/api/upgrade/apply", "POST", {}, { login: false });
+for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+  await compare(`wrong method ${method} /api/upgrade`, "/api/upgrade", method, {});
+}
+await compare("wrong method GET /api/upgrade/apply", "/api/upgrade/apply", "GET");
+
+// ---- offline registry + status.json variations
+await setPeer({ npmStatus: 503, npmVersion: null });
+writeStatus(null);
+const [offTs, offRs] = await compare("offline with no status.json", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
+check("installMethod is bun on source TS and binary on compiled Rust",
+  offTs.body.data.installMethod === "<method>" && offRs.body.data.installMethod === "<method>",
+  { ts: offTs.body.data, rs: offRs.body.data });
+{
+  const rawTs = await call("ts", "/api/upgrade");
+  const rawRs = await call("rs", "/api/upgrade");
+  check("raw installMethod values match runtime (ts=bun, rs=binary)",
+    rawTs.body.data.installMethod === "bun" && rawRs.body.data.installMethod === "binary",
+    { ts: rawTs.body.data.installMethod, rs: rawRs.body.data.installMethod });
+}
+
+for (const [label, data] of [
+  ["corrupt status.json", "{not json"],
+  ["older recorded version", { availableVersion: "0.26.47" }],
+  ["same recorded version", { availableVersion: "0.26.48" }],
+  ["same version prerelease", { availableVersion: "0.26.48-beta.1" }],
+  ["newer recorded version", { availableVersion: "0.26.99" }],
+  ["newer prerelease version", { availableVersion: "0.27.0-beta.1" }],
+]) {
+  writeStatus(data);
+  await compare(`status.json: ${label}`, "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
+}
+
+// ---- live fake npm registry + caching + refresh=1 + newerOf
+writeStatus(null);
+await setPeer({ npmStatus: 200, npmVersion: "0.26.48", npmHits: 0 });
+await compare("registry says current version (refresh=1)", "/api/upgrade?refresh=1", "GET", undefined, { normalize: normalizeUpgrade });
+await compare("POST /api/upgrade/apply refuses when already on latest", "/api/upgrade/apply", "POST", {});
+
+await setPeer({ npmStatus: 200, npmVersion: "0.26.99" });
+await compare("cached read still sees previous registry check without refresh=1", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
+await compare("refresh=1 sees new version 0.26.99", "/api/upgrade?refresh=1", "GET", undefined, { normalize: normalizeUpgrade });
+
+await setPeer({ npmStatus: 200, npmVersion: "0.26.100" });
+await compare("cached read holds 0.26.99 without refresh=1", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
+await compare("refresh=1 updates to 0.26.100", "/api/upgrade?refresh=1", "GET", undefined, { normalize: normalizeUpgrade });
+
+// status.json newer than registry wins via newerOf
+writeStatus({ availableVersion: "0.27.5" });
+await compare("newer status.json beats older registry", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
+writeStatus({ availableVersion: "0.26.50" });
+await compare("newer registry beats older status.json", "/api/upgrade", "GET", undefined, { normalize: normalizeUpgrade });
+writeStatus(null);
+
+// ---- binary upgrade apply (staged disposable copy in /scratch/upgrade-stage, fake GitHub + fake supervisor)
+const stageBin = "/scratch/upgrade-stage/ppm-server";
+const stageWeb = "/scratch/upgrade-stage/web/index.html";
+const stageWalk = "/scratch/upgrade-stage/ppm-walk";
+const origBinHead = readFileSync(stageBin).subarray(0, 16);
+const origWeb = readFileSync(stageWeb, "utf8");
+
+// 1. Missing GitHub asset (404 HEAD)
+await setPeer({ npmStatus: 200, npmVersion: "0.26.100", ghAssetPresent: false, ghBadChecksum: false });
+const missingAsset = await call("rs", "/api/upgrade/apply", "POST", {});
+check("missing GitHub asset returns 500 with TS message and leaves binary untouched",
+  missingAsset.status === 500
+    && missingAsset.body.error === "Release asset not yet available on GitHub — try again shortly"
+    && Buffer.compare(readFileSync(stageBin).subarray(0, 16), origBinHead) === 0
+    && readFileSync(stageWeb, "utf8") === origWeb,
+  missingAsset);
+
+// 2. Bad SHA256SUMS refuses before extracting and leaves binary untouched
+await setPeer({ ghAssetPresent: true, ghBadChecksum: true, ghPayloadVersion: "0.26.100" });
+const badSum = await call("rs", "/api/upgrade/apply", "POST", {});
+check("bad SHA256SUMS returns 500 checksum mismatch and leaves binary untouched",
+  badSum.status === 500
+    && typeof badSum.body.error === "string" && badSum.body.error.includes("checksum mismatch")
+    && Buffer.compare(readFileSync(stageBin).subarray(0, 16), origBinHead) === 0
+    && readFileSync(stageWeb, "utf8") === origWeb,
+  badSum);
+
+// 3. Valid release, no supervisorPid -> swaps staged binary + web + ppm-walk, restart=false
+await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghPayloadVersion: "0.26.100" });
+writeFileSync(`${HOMES.rs}/status.json`, JSON.stringify({ availableVersion: "0.26.100" }));
+const noSup = await call("rs", "/api/upgrade/apply", "POST", {});
+check("valid binary upgrade without supervisorPid swaps staged files and returns restart=false",
+  noSup.status === 200
+    && noSup.body.ok === true
+    && noSup.body.data.success === true
+    && noSup.body.data.newVersion === "0.26.100"
+    && noSup.body.data.restart === false
+    && noSup.body.data.message === "Upgraded to v0.26.100. Restart manually: ppm restart (signal failed: No supervisor PID)"
+    && readFileSync(stageBin, "utf8").includes("fake-upgraded-ppm-0.26.100")
+    && readFileSync(stageWeb, "utf8") === "<html>upgraded-0.26.100</html>"
+    && readFileSync(stageWalk, "utf8").includes("fake-upgraded-walk-0.26.100"),
+  noSup);
+
+// 4. Valid release with disposable fake supervisor process -> receives SIGUSR1 and returns restart=true
+rmSync("/scratch/got-usr1", { force: true });
+const fakeSup = Bun.spawn(
+  ["bun", "-e", 'process.on("SIGUSR1", () => { require("node:fs").writeFileSync("/scratch/got-usr1", "got"); process.exit(0); }); setInterval(() => {}, 1000);'],
+  { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+);
+await Bun.sleep(150);
+try {
+  await setPeer({ npmVersion: "0.26.101", ghPayloadVersion: "0.26.101" });
+  writeFileSync(`${HOMES.rs}/status.json`, JSON.stringify({ supervisorPid: fakeSup.pid }));
+  const withSup = await call("rs", "/api/upgrade/apply", "POST", {});
+  let signalled = false;
+  for (let i = 0; i < 40; i++) {
+    if (existsSync("/scratch/got-usr1")) { signalled = true; break; }
+    await Bun.sleep(50);
+  }
+  check("valid binary upgrade with fake supervisorPid sends SIGUSR1 and returns restart=true",
+    withSup.status === 200
+      && withSup.body.ok === true
+      && withSup.body.data.success === true
+      && withSup.body.data.newVersion === "0.26.101"
+      && withSup.body.data.restart === true
+      && signalled
+      && readFileSync(stageBin, "utf8").includes("fake-upgraded-ppm-0.26.101"),
+    { withSup, signalled });
+} finally {
+  if (fakeSup.exitCode === null) fakeSup.kill();
+}
+
+finish("p10-upgrade");

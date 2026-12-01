@@ -14,7 +14,7 @@ for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
+case "$suite" in p10-cli|p10-debug|p10-upgrade|p10-system|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
 test -x "$binary"
@@ -48,6 +48,10 @@ if [ "$suite" = p8-spec-mcp ]; then
 fi
 # A date-time with no offset is local time, so the design suite runs in a zone with daylight saving (override with PPM_CONTRACT_TZ).
 if [ "$suite" = p9-design-crud ]; then : "${PPM_CONTRACT_TZ:=America/New_York}"; fi
+if [ "$suite" = p10-upgrade ]; then
+    printf '127.0.0.1 localhost registry.npmjs.org github.com\n' > "$scratch/upgrade-hosts"
+    set -- "$@" --ro-bind "$scratch/upgrade-hosts" /etc/hosts
+fi
 if [ "$suite" = p5-accounts ]; then
     mkdir -p "$scratch/account-bin"
     install -m 700 "$repo/tests/contracts/account-fixture-codex.py" "$scratch/account-bin/codex"
@@ -132,7 +136,19 @@ fi
       chmod +x /scratch/bin/go
       export PATH=/scratch/bin:$PATH
     fi
-    if [ "$PPM_CONTRACT" = basic-system-info ]; then
+    if [ "$PPM_CONTRACT" = p10-upgrade ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=registry.npmjs.org -addext subjectAltName=DNS:registry.npmjs.org,DNS:github.com -keyout /scratch/upgrade-peer.key -out /scratch/upgrade-peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/upgrade-peer.pem NODE_EXTRA_CA_CERTS=/scratch/upgrade-peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18454 https_proxy=http://127.0.0.1:18454 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+      bun /contracts/upgrade-fake-peer.mjs &
+      fake=$!
+      for i in $(seq 1 100); do curl -fs https://registry.npmjs.org/health >/dev/null && break; sleep .05; done
+      mkdir -p /scratch/upgrade-stage/web
+      cp /tools/ppm-server /scratch/upgrade-stage/ppm-server
+      chmod 755 /scratch/upgrade-stage/ppm-server
+      printf "<html>original</html>" > /scratch/upgrade-stage/web/index.html
+    fi
+    if [ "$PPM_CONTRACT" = basic-system-info ] || [ "$PPM_CONTRACT" = p10-system ]; then
       mkdir -p /scratch/bin
       for tool in systemctl journalctl findmnt xdg-user-dir; do cp /contracts/fake-host-tools.sh "/scratch/bin/$tool"; chmod +x "/scratch/bin/$tool"; done
       export PATH=/scratch/bin:$PATH
@@ -147,7 +163,11 @@ fi
       chmod +x /scratch/bin/bun
       export PATH=/scratch/bin:$PATH
     fi
-    ppm-server >/scratch/rust.log 2>&1 &
+    if [ "$PPM_CONTRACT" = p10-upgrade ]; then
+      /scratch/upgrade-stage/ppm-server >/scratch/rust.log 2>&1 &
+    else
+      ppm-server >/scratch/rust.log 2>&1 &
+    fi
     new=$!
     trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
     for i in $(seq 1 100); do
@@ -174,6 +194,28 @@ fi
       exit $rc
     fi
     bun "/contracts/$PPM_CONTRACT.mjs"
+    if [ "$PPM_CONTRACT" = p10-debug ]; then
+      kill "$old" "$new"
+      wait "$old" || true
+      wait "$new" || true
+      PPM_DEBUG_CRASH_ROUTE=1 bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >>/scratch/reference.log 2>&1 &
+      old=$!
+      PPM_DEBUG_CRASH_ROUTE=1 ppm-server >>/scratch/rust.log 2>&1 &
+      new=$!
+      trap "kill $old $new 2>/dev/null || true" EXIT
+      for i in $(seq 1 100); do
+        if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
+        sleep .1
+      done
+      DEBUG_ENABLED=1 bun "/contracts/$PPM_CONTRACT.mjs"
+      ts_rc=0; wait "$old" || ts_rc=$?
+      rs_rc=0; wait "$new" || rs_rc=$?
+      if [ "$ts_rc" -ne 1 ] || [ "$rs_rc" -ne 1 ]; then
+        echo "FAIL expected exit code 1 from both servers after /api/debug/crash (ts=$ts_rc rs=$rs_rc)" >&2
+        exit 1
+      fi
+      echo "PASS both servers exited with status 1 after /api/debug/crash"
+    fi
     if [ "$PPM_CONTRACT" = p8-startup ]; then
       # Boots 2 and 3. Signals go only to the two servers this script started, by the pids it saved.
       restart_both() {
