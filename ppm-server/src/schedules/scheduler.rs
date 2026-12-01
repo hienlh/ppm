@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
 const MAX_SLEEP_MS: i64 = 60_000;
@@ -26,8 +27,10 @@ struct Inner {
     wake: Notify,
     /// Script schedules' live processes (pid), always-on statuses, blocked schedules (the previous
     /// child's pid) and each schedule's log ring.
-    scripts: Mutex<HashMap<i64, u32>>,
-    always_on: Mutex<HashMap<i64, Value>>,
+    scripts: Mutex<HashMap<i64, super::script::process::ScriptProcess>>,
+    always: super::script::always_on::Supervisor,
+    /// Set once the previous server's children are settled: no script starts before.
+    ready: (AtomicBool, Notify),
     blocked: Mutex<HashMap<i64, u32>>,
     rings: Mutex<HashMap<i64, super::script::log::SharedRing>>,
 }
@@ -45,14 +48,56 @@ impl State {
     pub fn live(&self) -> Live {
         Live {
             prompt: self.0.active.lock().unwrap().keys().copied().collect(),
-            scripts: self.0.scripts.lock().unwrap().clone(),
-            always_on: self.0.always_on.lock().unwrap().clone(),
+            scripts: self.0.scripts.lock().unwrap().iter().map(|(id, p)| (*id, p.pid)).collect(),
+            always_on: self.0.always.statuses(),
             blocked: self.0.blocked.lock().unwrap().clone(),
         }
     }
     /// The schedule's log ring, made on first use (`logRing`).
     pub fn ring(&self, id: i64) -> super::script::log::SharedRing {
         self.0.rings.lock().unwrap().entry(id).or_default().clone()
+    }
+    pub fn script(&self, id: i64) -> Option<super::script::process::ScriptProcess> {
+        self.0.scripts.lock().unwrap().get(&id).cloned()
+    }
+    pub fn set_script(&self, id: i64, child: super::script::process::ScriptProcess) {
+        self.0.scripts.lock().unwrap().insert(id, child);
+    }
+    /// Forgets the child, unless a newer one has taken its place.
+    pub fn clear_script(&self, id: i64, pid: u32) {
+        let mut scripts = self.0.scripts.lock().unwrap();
+        if scripts.get(&id).is_some_and(|p| p.pid == pid) {
+            scripts.remove(&id);
+        }
+    }
+    pub fn is_blocked(&self, id: i64) -> bool {
+        self.0.blocked.lock().unwrap().contains_key(&id)
+    }
+    pub fn blocked_by(&self, id: i64) -> Option<u32> {
+        self.0.blocked.lock().unwrap().get(&id).copied()
+    }
+    pub fn block(&self, id: i64, pid: u32) {
+        self.0.blocked.lock().unwrap().insert(id, pid);
+    }
+    pub fn unblock(&self, id: i64) {
+        self.0.blocked.lock().unwrap().remove(&id);
+    }
+    pub fn always(&self) -> &super::script::always_on::Supervisor {
+        &self.0.always
+    }
+    fn set_ready(&self) {
+        self.0.ready.0.store(true, Ordering::SeqCst);
+        self.0.ready.1.notify_waiters();
+    }
+    /// Waits until the previous server's children are settled.
+    pub async fn wait_ready(&self) {
+        loop {
+            let notified = self.0.ready.1.notified();
+            if self.0.ready.0.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
     }
     pub fn drop_ring(&self, id: i64) {
         self.0.rings.lock().unwrap().remove(&id);
@@ -62,7 +107,7 @@ impl State {
         self.0.wake.notify_one();
     }
     fn running(&self, id: i64) -> bool {
-        self.0.active.lock().unwrap().get(&id).is_some_and(|n| *n > 0)
+        self.0.active.lock().unwrap().get(&id).is_some_and(|n| *n > 0) || self.0.always.is_running(id)
     }
     fn begin(&self, id: i64) {
         *self.0.active.lock().unwrap().entry(id).or_default() += 1;
@@ -87,13 +132,28 @@ pub async fn serve(s: Server) {
     if let Err(e) = start(&s).await {
         eprintln!("Scheduler start failed: {}", e.1);
     }
+    let settle = s.clone();
+    tokio::spawn(async move {
+        super::script::always_on::prepare(&settle).await;
+        settle.schedules.set_ready();
+        super::script::always_on::sync(&settle).await;
+    });
     loop {
         let delay = next_delay(&s).await;
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(delay as u64)) => tick(&s).await,
-            _ = s.schedules.0.wake.notified() => {}
+            _ = s.schedules.0.wake.notified() => resync(&s),
         }
     }
+}
+
+/// A change was made to the schedules: processes are made to match them once the boot settling is over.
+fn resync(s: &Server) {
+    let s = s.clone();
+    tokio::spawn(async move {
+        s.schedules.wait_ready().await;
+        super::script::always_on::sync(&s).await;
+    });
 }
 
 async fn start(s: &Server) -> Result<(), api::Failure> {
@@ -157,12 +217,19 @@ async fn tick(s: &Server) {
         Err(e) => return eprintln!("tick query failed: {}", e.1),
     };
     for schedule in due {
-        if schedule["kind"] != "prompt" {
+        if schedule["kind"] == "session" {
             continue;
         }
         advance(s, &schedule).await;
+        if schedule["mode"] != "tick" {
+            continue;
+        }
         let id = schedule["id"].as_i64().unwrap_or(0);
         if s.schedules.running(id) {
+            // A script ticking every few seconds would bury its history under these rows.
+            if schedule["kind"] == "script" {
+                continue;
+            }
             eprintln!("skipped {id} ({}): previous run still active", schedule["name"].as_str().unwrap_or(""));
             let _ = api::db(s.clone(), move |db| {
                 let run = store::insert_run(db, id, None, "skipped")?;
@@ -180,13 +247,13 @@ async fn tick(s: &Server) {
 /// A cron that no longer parses gets no next fire.
 async fn advance(s: &Server, schedule: &Value) {
     let id = schedule["id"].as_i64().unwrap_or(0);
-    let next = match cron::next_fire_at(schedule["cron_expr"].as_str().unwrap_or(""), schedule["timezone"].as_str(), chrono::Utc::now()) {
+    let next = if schedule["mode"] != "tick" { None } else { match cron::next_fire_at(schedule["cron_expr"].as_str().unwrap_or(""), schedule["timezone"].as_str(), chrono::Utc::now()) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("invalid cron for schedule {id}: {e}");
             None
         }
-    };
+    } };
     if let Err(e) = api::db(s.clone(), move |db| Ok(store::update(db, id, &[("next_fire_at", next.map_or(Sql::Null, Sql::Text))])?)).await {
         eprintln!("failed to advance schedule {id}: {}", e.1);
     }
@@ -195,6 +262,17 @@ async fn advance(s: &Server, schedule: &Value) {
 /// Start one run, fire-and-forget; answers its run id.
 async fn fire(s: &Server, schedule: Value, trigger: &str) -> Option<i64> {
     let id = schedule["id"].as_i64().unwrap_or(0);
+    if schedule["kind"] == "script" {
+        s.schedules.begin(id);
+        eprintln!("Schedule {id} ({}) fired ({trigger})", schedule["name"].as_str().unwrap_or(""));
+        let server = s.clone();
+        tokio::spawn(async move {
+            server.schedules.wait_ready().await;
+            super::script::tick::run(&server, &schedule).await;
+            after_run(&server, id).await;
+        });
+        return None;
+    }
     let session = schedule["session_id"].as_str().map(str::to_owned);
     let run_id = match api::db(s.clone(), move |db| Ok(store::insert_run(db, id, session.as_deref(), "running")?)).await {
         Ok(r) => r,
@@ -235,12 +313,34 @@ async fn after_run(s: &Server, id: i64) {
 }
 
 /// Manual trigger: a prompt runs even over its previous run, by explicit user action.
-pub async fn run_now(s: &Server, id: i64) -> Result<Value, String> {
-    let schedule = api::db(s.clone(), move |db| Ok(store::get(db, id)?)).await.map_err(|e| e.1)?.ok_or_else(|| format!("Schedule {id} not found"))?;
-    if schedule["kind"] != "prompt" {
-        return Err(format!("A {} schedule is unavailable in this build", schedule["kind"].as_str().unwrap_or("")));
+pub enum Failure {
+    Plain(String),
+    /// A script tick never runs over its previous one: 409.
+    Busy(String),
+}
+
+pub async fn run_now(s: &Server, id: i64) -> Result<Value, Failure> {
+    let schedule = api::db(s.clone(), move |db| Ok(store::get(db, id)?)).await.map_err(|e| Failure::Plain(e.1))?.ok_or_else(|| Failure::Plain(format!("Schedule {id} not found")))?;
+    if schedule["kind"] == "session" {
+        return Err(Failure::Plain("A session schedule is unavailable in this build".into()));
     }
     let was_running = s.schedules.running(id);
+    if schedule["kind"] == "script" && schedule["mode"] == "always-on" {
+        if schedule["enabled"].as_i64() != Some(1) {
+            return Err(Failure::Plain("Turn the schedule on to start it".into()));
+        }
+        let server = s.clone();
+        tokio::spawn(async move {
+            server.schedules.wait_ready().await;
+            if let Err(e) = super::script::always_on::restart(&server, id).await {
+                eprintln!("Schedule {id} could not be restarted: {e}");
+            }
+        });
+        return Ok(json!({"runId":Value::Null,"wasRunning":was_running}));
+    }
+    if was_running && schedule["kind"] == "script" {
+        return Err(Failure::Busy("This schedule is running now".into()));
+    }
     let run_id = fire(s, schedule, if was_running { "manual, previous run still active" } else { "manual" }).await;
     Ok(json!({"runId":run_id,"wasRunning":was_running}))
 }

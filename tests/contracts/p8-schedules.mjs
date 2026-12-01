@@ -11,13 +11,14 @@ const SERVERS = [
   [8303, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
 ];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const STAMPS = new Set(["created_at", "updated_at", "last_run_at", "started_at", "ended_at"]);
+const STAMPS = new Set(["created_at", "updated_at", "last_run_at", "started_at", "ended_at", "since", "restartAt"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // What a record keeps of a value: clock stamps and generated ids are checked for shape, not value.
 function scrub(v, key = "") {
   if (Array.isArray(v)) return v.map(x => scrub(x, key));
   if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrub(x, k)]));
+  if (key === "pid" && typeof v === "number") return "<pid>";
   if (typeof v === "string") {
     if (STAMPS.has(key)) return "<stamp>";
     if (UUID.test(v)) return "<uuid>";
@@ -437,6 +438,137 @@ async function drive(port, home, file, query) {
     await call("DELETE", "/schedules/" + made.id);
     return file;
   })));
+
+  // Script schedules that run: a tick's log, state, secrets, failure and timeout; ctx.ai.ask and ctx.notify;
+  // an always-on process's life, restart and backoff.
+  const until = async (what, fn, ms = 30000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(150)) { const v = await fn(); if (v) return v; }
+    throw Error(port + " never reached: " + what);
+  };
+  const firstLine = e => (e ?? "").split("\n")[0];
+  const shape = r => ({status: r.status, output: r.output_truncated, error: firstLine(r.error)});
+  const mkScript = async (name, script, extra = {}) => {
+    const made = await call("POST", "/schedules", {...sv, name, script, ...extra});
+    assert.equal(made[0], 201, JSON.stringify(made));
+    return made[1].data;
+  };
+  const tickRun = async (id, before) => {
+    const started = await call("POST", "/schedules/" + id + "/run-now");
+    assert.equal(started[0], 200, JSON.stringify(started));
+    const run = await until("a run row", async () => (await runsOf(id)).filter(r => r.status !== "running")[before]);
+    return [started[1].data, run];
+  };
+  const secretsInputs = [{key: "tok", label: "Token", type: "secret"}, {key: "dir", label: "Dir", type: "text", default: "dflt"}];
+  const logging = await mkScript("Logging tick", [
+    "export default async function (ctx) {",
+    "  console.log('hello ' + ctx.schedule.name + ' ' + ctx.project.name + ' ' + JSON.stringify(ctx.inputs));",
+    "  console.log('the token is ' + ctx.inputs.tok);",
+    "  console.error('to stderr');",
+    "  ctx.state.count = (ctx.state.count ?? 0) + 1;",
+    "  ctx.state.z = 1; ctx.state.a = {b: 2};",
+    "}",
+  ].join("\n"), {inputs: secretsInputs, secrets: {tok: "s3cr3t-value"}});
+  const [started1, run1] = await tickRun(logging.id, 0);
+  note("tick answer", started1);
+  note("tick run", shape(run1));
+  const [, run2] = await tickRun(logging.id, 0);
+  note("tick state", await call("GET", "/schedules/" + logging.id + "/state"));
+  note("tick second run", shape(run2));
+  const ringed = (await call("GET", "/schedules/" + logging.id + "/logs"))[1].data;
+  note("tick ring", ringed.lines.map(l => l.text ?? l));
+  const quiet = await mkScript("Quiet tick", "export default async function (ctx) { ctx.state.n = 1; }\n");
+  note("quiet answer", (await call("POST", "/schedules/" + quiet.id + "/run-now"))[1]);
+  await until("quiet state saved", async () => (await call("GET", "/schedules/" + quiet.id + "/state"))[1].data.state?.replace(/\s/g, "") === '{"n":1}');
+  note("quiet runs", (await runsOf(quiet.id)).length);
+
+  const busy = await mkScript("Busy tick", "export default async function (ctx) { ctx.log('going'); await ctx.sleep(4000); ctx.log('gone'); }\n");
+  note("busy first", await call("POST", "/schedules/" + busy.id + "/run-now"));
+  await until("running status", async () => (await stable(busy.id)).status.state === "running");
+  note("busy status", (await stable(busy.id)).status);
+  note("busy second", await call("POST", "/schedules/" + busy.id + "/run-now"));
+  note("busy state refused", (await call("PUT", "/schedules/" + busy.id + "/state", {state: {}}))[0]);
+  const busyRun = await until("busy run row", async () => (await runsOf(busy.id)).find(r => r.status !== "running"));
+  note("busy run", shape(busyRun));
+  note("busy status after", (await stable(busy.id)).status);
+
+  const failing = await mkScript("Failing tick", [
+    "export default async function (ctx) {",
+    "  ctx.state.before = 1;",
+    "  console.log('about to fail');",
+    "  throw new Error('boom ' + ctx.inputs.tok);",
+    "}",
+  ].join("\n"), {inputs: secretsInputs, secrets: {tok: "s3cr3t-value"}});
+  const [, failedTick] = await tickRun(failing.id, 0);
+  note("failing run", shape(failedTick));
+  note("failing state kept", (await call("GET", "/schedules/" + failing.id + "/state"))[1]);
+  assert(!JSON.stringify(failedTick).includes("s3cr3t-value"), port + " leaked a secret into a run");
+  await call("PATCH", "/schedules/" + failing.id, {script: "export default async function (ctx) { }\n"});
+  await call("POST", "/schedules/" + failing.id + "/run-now");
+  const recovered = await until("the recovery row", async () => (await runsOf(failing.id)).find(r => r.status === "done"));
+  note("recovered run", shape(recovered));
+  note("recovered list", (await runsOf(failing.id)).map(r => r.status));
+
+  const slowTick = await mkScript("Timed out tick", "export default async function (ctx) { ctx.log('waiting'); await ctx.sleep(60000); }\n", {timeout_ms: 10000});
+  const [, timedOut] = await tickRun(slowTick.id, 0);
+  note("timeout run", shape(timedOut));
+
+  const asking = await mkScript("Asking tick", [
+    "export default async function (ctx) {",
+    "  const answer = await ctx.ai.ask('hello there');",
+    "  console.log(JSON.stringify([answer.ok, answer.text]));",
+    "  for (const [label, run] of [",
+    "    ['no prompt', () => ctx.ai.ask('')],",
+    "    ['bad option', () => ctx.ai.ask('x', {nope: 1})],",
+    "    ['bad effort', () => ctx.ai.ask('x', {effort: 'max'})],",
+    "    ['bad timeout', () => ctx.ai.ask('x', {timeoutMs: 5})],",
+    "    ['no title', () => ctx.notify({body: 'b'})],",
+    "    ['no body', () => ctx.notify({title: 't'})],",
+    "    ['bad session', () => ctx.notify({title: 't', body: 'b', sessionId: 'x y'})],",
+    "    ['chat no key', () => ctx.ai.chat('', 'p')],",
+    "  ]) console.log(label + ': ' + await run().then(() => 'accepted', e => e.message));",
+    "  await ctx.notify({title: 'Done', body: 'all good'});",
+    "}",
+  ].join("\n"));
+  const [, asked] = await tickRun(asking.id, 0);
+  note("ask run", shape(asked));
+
+  // An always-on process: starts when turned on, one run row for its life, restarts on request.
+  const live = await mkScript("Always on", [
+    "export default async function (ctx) {",
+    "  console.log('started');",
+    "  ctx.state.boots = (ctx.state.boots ?? 0) + 1;",
+    "  await ctx.save();",
+    "  await ctx.sleep(600000);",
+    "}",
+  ].join("\n"), {mode: "always-on", cron_expr: undefined, enabled: true});
+  const alive = await until("always-on running", async () => { const s = (await stable(live.id)).status; return s.state === "running" && s; });
+  note("always-on status", alive);
+  await until("always-on log", async () => (await call("GET", "/schedules/" + live.id + "/logs"))[1].data.lines.length > 0);
+  note("always-on state", (await call("GET", "/schedules/" + live.id + "/state"))[1]);
+  note("always-on run", (await runsOf(live.id)).map(r => r.status));
+  note("always-on state refused", (await call("PUT", "/schedules/" + live.id + "/state", {state: {}}))[0]);
+  const pidBefore = (await stable(live.id)).status.pid;
+  note("always-on restart", await call("POST", "/schedules/" + live.id + "/run-now"));
+  await until("a new process", async () => { const s = (await stable(live.id)).status; return s.state === "running" && s.pid !== pidBefore; });
+  note("always-on runs after restart", (await runsOf(live.id)).map(r => r.status).sort());
+  note("always-on off", (await call("PATCH", "/schedules/" + live.id, {enabled: false}))[0]);
+  await until("always-on stopped", async () => (await stable(live.id)).status.state === "stopped");
+  note("always-on stopped", (await stable(live.id)).status);
+  note("always-on stopped runs", (await runsOf(live.id)).map(r => r.status).sort());
+  note("always-on restart off", await call("POST", "/schedules/" + live.id + "/run-now"));
+  await call("PATCH", "/schedules/" + live.id, {enabled: true});
+  await until("running again", async () => (await stable(live.id)).status.state === "running");
+  note("always-on delete", (await call("DELETE", "/schedules/" + live.id))[0]);
+  note("always-on deleted", (await call("GET", "/schedules/" + live.id))[0]);
+
+  const crashing = await mkScript("Crashing", "export default async function (ctx) { console.log('up'); throw new Error('crash ' + 1); }\n", {mode: "always-on", cron_expr: undefined, enabled: true});
+  const down = await until("restarting", async () => { const s = (await stable(crashing.id)).status; return s.state === "restarting" && s; }, 30000);
+  note("crash status", {...down, lastError: firstLine(down.lastError)});
+  note("crash run", (await runsOf(crashing.id)).map(shape));
+  await call("PATCH", "/schedules/" + crashing.id, {enabled: false});
+  await until("crash stopped", async () => (await stable(crashing.id)).status.state === "stopped");
+  await call("DELETE", "/schedules/" + crashing.id);
+  for (const made of [logging, quiet, busy, failing, slowTick, asking]) await call("DELETE", "/schedules/" + made.id);
 
   // Deleting a script schedule removes its row; the log goes with it.
   note("script delete", await changed("script delete", () => call("DELETE", "/schedules/" + sid)));

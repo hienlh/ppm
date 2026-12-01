@@ -211,27 +211,31 @@ async fn update(State(s): State<Server>, Path(id): Path<String>, bytes: Bytes) -
 async fn remove(State(s): State<Server>, Path(id): Path<String>) -> Reply {
     let home = s.home.clone();
     let schedules = s.schedules.clone();
-    let out = api::db(s.clone(), move |db| {
-        let Some(id) = numeric(&id) else { return Ok(missing()) };
-        let Some(schedule) = store::get(db, id)? else { return Ok(missing()) };
-        let script = schedule["kind"] == "script";
-        if script && schedule["enabled"].as_i64() == Some(1) {
-            // Off first, so nothing starts it again.
-            store::update(db, id, &[("enabled", rusqlite::types::Value::Integer(0))])?;
+    let Some(id) = numeric(&id) else { return Ok(missing()) };
+    let Some(schedule) = api::db(s.clone(), move |db| Ok(store::get(db, id)?)).await? else { return Ok(missing()) };
+    let script = schedule["kind"] == "script";
+    if script {
+        // Off first, so nothing starts it again; then its process is gone before its row is.
+        if schedule["enabled"].as_i64() == Some(1) {
+            api::db(s.clone(), move |db| Ok(store::update(db, id, &[("enabled", rusqlite::types::Value::Integer(0))])?)).await?;
         }
+        script::always_on::stop(&s, id).await;
+        if let Some(child) = schedules.script(id) {
+            child.stop("it was deleted", std::time::Duration::from_secs(5)).await;
+        }
+    }
+    api::db(s.clone(), move |db| {
         db.execute("DELETE FROM schedules WHERE id=?", [id])?;
         if script {
             script::files::remove_run_dir(&home, id);
             schedules.drop_ring(id);
         }
-        Ok(answer(StatusCode::OK, api::ok(json!(true)).0))
+        Ok(())
     })
     .await?;
-    if out.0.is_success() {
-        announce(&s);
-        s.schedules.rearm();
-    }
-    Ok(out)
+    announce(&s);
+    s.schedules.rearm();
+    Ok(answer(StatusCode::OK, api::ok(json!(true)).0))
 }
 
 async fn dismiss(State(s): State<Server>, Path(id): Path<String>, bytes: Bytes) -> Reply {
@@ -273,7 +277,8 @@ async fn run_now(State(s): State<Server>, Path(id): Path<String>) -> Reply {
     }
     Ok(match scheduler::run_now(&s, id).await {
         Ok(started) => answer(StatusCode::OK, api::ok(started).0),
-        Err(message) => fail(StatusCode::BAD_REQUEST, &message),
+        Err(scheduler::Failure::Busy(message)) => fail(StatusCode::CONFLICT, &message),
+        Err(scheduler::Failure::Plain(message)) => fail(StatusCode::BAD_REQUEST, &message),
     })
 }
 
