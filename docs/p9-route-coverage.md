@@ -40,8 +40,8 @@ The fixture enumerates the Hono routes mounted by the TypeScript reference at `b
 | `/api/db/connections/:id/rows/delete` | POST | 404 | 404 | p9-route-coverage |
 | `/api/db/connections/:id/schema` | GET | 404 | 404 | p9-route-coverage |
 | `/api/db/connections/:id/structure` | GET | 404 | 404 | p9-route-coverage |
-| `/api/db/connections/:id/structure/apply` | POST | 501 | 404 | p9-route-coverage |
-| `/api/db/connections/:id/structure/preview` | POST | 501 | 404 | p9-route-coverage |
+| `/api/db/connections/:id/structure/apply` | POST | 404 | 404 | structure-commands |
+| `/api/db/connections/:id/structure/preview` | POST | 404 | 404 | structure-commands |
 | `/api/db/connections/:id/tables` | GET | 404 | 404 | p9-route-coverage |
 | `/api/db/connections/:id/test` | POST | 404 | 404 | p9-route-coverage |
 | `/api/db/connections/export` | POST | 403 | 403 | p9-route-coverage |
@@ -58,7 +58,7 @@ The fixture enumerates the Hono routes mounted by the TypeScript reference at `b
 | `/api/db/impexp/uploads/:id` | DELETE | 200 | 200 | p9-impexp, p9-route-coverage |
 | `/api/db/impexp/uploads/:id/preview` | POST | 400 | 400 | p9-impexp, p9-route-coverage |
 | `/api/db/search` | GET | 200 | 200 | p9-route-coverage |
-| `/api/db/ssh/agent` | GET | 501 | 200 | p9-route-coverage |
+| `/api/db/ssh/agent` | GET | 200 | 200 | ssh-agent |
 | `/api/db/test` | POST | 400 | 400 | p9-route-coverage |
 | `/api/design-mcp` | ALL | 401 | 401 | p9-route-coverage |
 | `/api/design-preview` | POST | 400 | 400 | p9-route-coverage |
@@ -79,8 +79,8 @@ The fixture enumerates the Hono routes mounted by the TypeScript reference at `b
 | `/api/project/:name/designs/:slug/comments/:id/replies/:replyId` | DELETE | 404 | 404 | p9-route-coverage |
 | `/api/project/:name/designs/:slug/comments/:id/replies/:replyId` | PATCH | 404 | 404 | p9-route-coverage |
 | `/api/project/:name/designs/:slug/comments/context` | POST | 400 | 400 | p9-route-coverage |
-| `/api/project/:name/designs/:slug/export/html` | GET | 501 | 404 | p9-route-coverage |
-| `/api/project/:name/designs/:slug/export/zip` | GET | 501 | 200 | p9-route-coverage |
+| `/api/project/:name/designs/:slug/export/html` | GET | 404 | 404 | p9-design-export |
+| `/api/project/:name/designs/:slug/export/zip` | GET | 200 | 200 | p9-design-export |
 | `/api/project/:name/designs/:slug/history` | GET | 200 | 200 | p9-route-coverage |
 | `/api/project/:name/designs/:slug/history/:id/restore` | POST | 400 | 400 | p9-route-coverage |
 | `/api/project/:name/designs/:slug/shares` | GET | 200 | 200 | p9-route-coverage |
@@ -89,10 +89,10 @@ The fixture enumerates the Hono routes mounted by the TypeScript reference at `b
 | `/api/project/:name/designs/:slug/shares/:id` | PATCH | 404 | 404 | p9-route-coverage |
 | `/api/project/:name/designs/:slug/shares/:id/changes` | GET | 404 | 404 | p9-route-coverage |
 | `/api/project/:name/designs/:slug/shares/:id/comments` | DELETE | 404 | 404 | p9-route-coverage |
-| `/api/project/:name/designs/:slug/style` | POST | 501 | 400 | p9-route-coverage |
-| `/api/project/:name/designs/:slug/tweaks` | GET | 501 | 200 | p9-route-coverage |
-| `/api/project/:name/designs/:slug/tweaks` | POST | 501 | 400 | p9-route-coverage |
-| `/api/project/:name/designs/:slug/undo` | POST | 501 | 404 | p9-route-coverage |
+| `/api/project/:name/designs/:slug/style` | POST | 400 | 400 | p9-design-edit |
+| `/api/project/:name/designs/:slug/tweaks` | GET | 200 | 200 | p9-design-tweaks |
+| `/api/project/:name/designs/:slug/tweaks` | POST | 400 | 400 | p9-design-tweaks |
+| `/api/project/:name/designs/:slug/undo` | POST | 404 | 404 | p9-design-edit |
 | `/api/project/:name/designs/systems` | GET | 200 | 200 | p9-route-coverage |
 | `/api/project/:name/designs/systems` | POST | 400 | 400 | p9-route-coverage |
 | `/api/project/:name/designs/systems/:id` | DELETE | 400 | 400 | p9-route-coverage |

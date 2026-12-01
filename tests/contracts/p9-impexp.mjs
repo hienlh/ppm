@@ -87,6 +87,43 @@ for (const [port,home,file,lookup] of [
     assert.equal(refusal[0],400);
     steps.push(refusal);
   }
+  const library = "/tmp/import-" + port + ".sqlite";
+  const seed = new Database(library,{create:true});
+  seed.exec("CREATE TABLE initial(x)");
+  seed.close();
+  const address = "http://127.0.0.1:"+port+"/api/db";
+  const request = async (path,method="GET",body) => {
+    const r=await fetch(address+path,{headers,method,body:JSON.stringify(body)});
+    return [r.status,await r.json()];
+  };
+  const uploaded = await fetch(url+"?name=people.csv",{method:"PUT",headers,body:"id,name\n1,Ada\n2,An\n"});
+  const upload=(await uploaded.json()).data.id;
+  for(const [action,count] of [["createTable",2],["appendData",4],["truncate",2],["dropCreateTable",2]]){
+    const [code,start]=await request("/connections/file/impexp/import?path="+library,"POST",{
+      format:"csv",files:[{upload,action,source:"people.csv",target:"people"}]
+    });
+    assert.equal(code,200,JSON.stringify(start));
+    const route="/impexp/jobs/"+start.data.jobId;
+    let state;
+    for(let poll=0;poll<200;poll++){
+      state=(await request(route))[1].data;
+      if(state.state!=="running")break;
+      await Bun.sleep(25);
+    }
+    assert.equal(state.state,"done",JSON.stringify(state));
+    const view=data=>({...data,id:"job",startedAt:"time",endedAt:"time",messages:data.messages.map(m=>({...m,time:"time"}))});
+    steps.push(view(state));
+    assert.deepEqual(view((await request(route+"/stop","POST"))[1].data),view(state));
+    assert.deepEqual((await request(route+"?since=2"))[1].data.messages,state.messages.slice(2));
+    const missing=await request(route+"/download","POST",{name:"absent"});
+    assert.equal(missing[0],404);
+    steps.push(missing);
+    const inspect=new Database(library,{readonly:true});
+    const rows=inspect.query("SELECT id,name FROM people ORDER BY id,name").all();
+    inspect.close();
+    assert.equal(rows.length,count);
+    steps.push(rows);
+  }
   transcripts.push(steps);
 }
 assert.deepEqual(...transcripts);

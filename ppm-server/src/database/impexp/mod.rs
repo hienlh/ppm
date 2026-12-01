@@ -1,6 +1,8 @@
 mod csv;
 mod json;
 mod json_scan;
+pub(crate) mod jobs;
+pub(super) mod import;
 mod request;
 mod text;
 use self::request::Preview;

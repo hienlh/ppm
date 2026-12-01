@@ -156,6 +156,7 @@ impl Drop for ExportJob {
 }
 
 enum Payload {
+    File(tokio::fs::File),
     Export(Box<ExportJob>),
     Cell(Vec<u8>, Slot),
 }
@@ -164,6 +165,10 @@ struct Download {
     file_name: String,
     content_type: &'static str,
     payload: Payload,
+}
+
+pub(super) fn file_ticket(file: tokio::fs::File, file_name: String, content_type: &'static str) -> String {
+    issue(Download { file_name, content_type, payload: Payload::File(file) })
 }
 
 static WAITING: LazyLock<Mutex<HashMap<String, Download>>> = LazyLock::new(Default::default);
@@ -283,6 +288,13 @@ pub(super) async fn download(Param(ticket): Param<String>, method: Method) -> Re
     };
     let Download { file_name, content_type, payload } = download;
     let body = match payload {
+        Payload::File(file) => Body::from_stream(futures_util::stream::try_unfold(file, |mut file| async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0; 64 * 1024];
+            let n = file.read(&mut buf).await?;
+            buf.truncate(n);
+            Ok::<_,std::io::Error>((n != 0).then_some((buf,file)))
+        })),
         Payload::Export(job) => stream_of(*job),
         Payload::Cell(bytes, slot) => cell_stream(bytes, slot),
     };

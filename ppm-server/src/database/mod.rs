@@ -3,6 +3,7 @@ mod saved;
 mod imported;
 pub(crate) mod uploads;
 mod impexp;
+pub(crate) use impexp::jobs::Jobs;
 mod structure;
 mod servers;
 mod server_routes;
@@ -60,6 +61,10 @@ type Params = HashMap<String, String>;
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/db/impexp/uploads/{id}/preview", axum::routing::post(impexp::preview))
+        .route("/api/db/connections/{id}/impexp/import", axum::routing::post(impexp::import::start))
+        .route("/api/db/impexp/jobs/{id}", axum::routing::get(impexp::jobs::status))
+        .route("/api/db/impexp/jobs/{id}/stop", axum::routing::post(impexp::jobs::stop))
+        .route("/api/db/impexp/jobs/{id}/download", axum::routing::post(impexp::jobs::download))
         .route("/api/db/impexp/uploads", axum::routing::put(uploads::save))
         .route("/api/db/impexp/uploads/{id}", axum::routing::delete(uploads::remove))
         .route("/api/settings/query-audit", get(audit_retention::get).put(audit_retention::update))

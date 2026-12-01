@@ -1,0 +1,466 @@
+use super::{
+    csv,
+    jobs::Job,
+    request,
+    text::{Positioned, Text},
+    Preview,
+};
+use crate::{
+    api::{self, Failure},
+    database::{
+        audit,
+        grid::Dialect,
+        introspect_routes::{self, Ready},
+        sqlite_target, Params,
+    },
+    Server,
+};
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde_json::{json, Value};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+struct Item {
+    upload: String,
+    source: String,
+    target: String,
+    action: String,
+    columns: Vec<(String, String)>,
+}
+
+fn parse(body: &Value, kind: &str) -> Result<Vec<Item>, String> {
+    if !body.is_object() {
+        return Err("Request body must be an object".into());
+    }
+    if !matches!(body["format"].as_str(), Some("csv" | "json" | "jsonl")) {
+        return Err("format is not one Import reads".into());
+    }
+    request::text(body, "schema", "schema")?;
+    let files = body["files"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or("Add at least one file")?;
+    if files.len() > 1000 {
+        return Err("At most 1000 files can be imported at once".into());
+    }
+    let mut items = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        let label = format!("File {}", i + 1);
+        if !f.is_object() {
+            return Err(format!("{label} must be an object"));
+        }
+        let upload = f["upload"]
+            .as_str()
+            .filter(|v| {
+                v.len() == 22
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+            .ok_or_else(|| format!("{label}: upload is not the id of an uploaded file"))?;
+        let source = request::text(f, "source", &format!("{label}: source"))?.trim();
+        let source = if source.is_empty() {
+            format!("file {}", i + 1)
+        } else {
+            source.into()
+        };
+        let label = format!("\"{source}\"");
+        let target = request::text(f, "target", &format!("{label}: the target"))?;
+        let problem = if target.trim().is_empty() {
+            Some("The target table needs a name".to_owned())
+        } else if target.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}') {
+            Some(format!("\"{target}\" holds a control character"))
+        } else if kind == "postgres" && target.len() > 63 {
+            Some(format!(
+                "\"{target}\" is longer than the 63 bytes Postgres keeps of a name"
+            ))
+        } else if matches!(kind, "mysql" | "mariadb") && target.chars().count() > 64 {
+            Some(format!(
+                "\"{target}\" is longer than the 64 characters a table name may have"
+            ))
+        } else {
+            None
+        };
+        if let Some(p) = problem {
+            return Err(format!("{label}: {p}"));
+        }
+        let action = f["action"]
+            .as_str()
+            .filter(|a| {
+                matches!(
+                    *a,
+                    "createTable" | "appendData" | "dropCreateTable" | "truncate"
+                )
+            })
+            .ok_or_else(|| format!("{label}: action is not one of its choices"))?;
+        let columns = request::columns(&f["columns"], &label)?
+            .into_iter()
+            .map(|(s, d)| (s.into(), d.into()))
+            .collect();
+        items.push(Item {
+            upload: upload.into(),
+            source,
+            target: target.into(),
+            action: action.into(),
+            columns,
+        });
+    }
+    Preview::parse(body)?;
+    Ok(items)
+}
+
+pub(crate) async fn start(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    Query(q): Query<Params>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    let target = match sqlite_target::resolve(&s, &id, &q, false).await {
+        Ok(Some(t)) => Ready::of_sqlite(t),
+        Err(r) => return Ok(r),
+        Ok(None) => match introspect_routes::ready(&s, id, &q, true).await {
+            Ok(t) => t,
+            Err(r) => return Ok(r),
+        },
+    };
+    let body: Value =
+        serde_json::from_slice(&body).map_err(|_| api::bad("Request body must be JSON"))?;
+    let items = parse(&body, &target.kind).map_err(api::bad)?;
+    let caller = audit::Caller::of(&headers);
+    let schema = body["schema"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .or(target.postgres.then_some("public"))
+        .map(str::to_owned);
+    let dialect = Dialect {
+        postgres: target.postgres,
+        sqlite: target.sqlite.is_some(),
+    };
+    let log_params = |item: &Item| {
+        let mut p = json!({"format":body["format"],"action":item.action,"table":item.target,"schema":schema});
+        if let Some(upload) = s.uploads.hold(&item.upload) {
+            p["file"] = json!(upload.name);
+        }
+        if let Some(d) = q.get("database").filter(|v| !v.is_empty()) {
+            p["database"] = json!(d);
+        }
+        if !item.columns.is_empty() {
+            p["columns"] = json!(item
+                .columns
+                .iter()
+                .map(|(src, dst)| json!({"src":src,"dst":dst}))
+                .collect::<Vec<_>>());
+        }
+        p
+    };
+    let params = items.iter().map(log_params).collect::<Vec<_>>();
+    if target.readonly {
+        const MSG: &str =
+            "Connection is readonly — importing is disabled. Change this in PPM web UI.";
+        for (item, params) in items.iter().zip(params) {
+            let sql = format!(
+                "INSERT INTO {}",
+                dialect.qualify(&item.target, schema.as_deref())
+            );
+            audit::insert(
+                &s.home,
+                &target.subject(),
+                &caller,
+                &audit::Entry {
+                    sql: &sql,
+                    source: "import",
+                    operation: "insert",
+                    params: Some(params),
+                    status: "blocked",
+                    error: Some(MSG),
+                    count: None,
+                    result: None,
+                    duration: 0,
+                },
+            )?;
+        }
+        return Err(Failure(StatusCode::FORBIDDEN, MSG.into()));
+    }
+    if target.sqlite.is_none() || body["format"] != "csv" {
+        return Err(Failure(
+            StatusCode::NOT_IMPLEMENTED,
+            "Feature unavailable in this build".into(),
+        ));
+    }
+    let pairs = items
+        .iter()
+        .map(|i| (i.source.clone(), i.target.clone()))
+        .collect::<Vec<_>>();
+    let (id, job) = s.impexp_jobs.start("import", &pairs)?;
+    let answer = api::ok(json!({"jobId":id}));
+    tokio::task::spawn_blocking(move || {
+        for (i, (item, mut params)) in items.into_iter().zip(params).enumerate() {
+            let started = Instant::now();
+            params["job"] = json!(id);
+            let mut sql = format!("INSERT INTO {}", item.target);
+            job.lock().unwrap().items[i]["state"] = json!("running");
+            let result = write_file(&s, &target, &item, &body, &job, i, &mut sql);
+            let mut j = job.lock().unwrap();
+            let stopped = *j.stop.borrow();
+            let rows = result.as_ref().copied().unwrap_or(0);
+            let error = result.err();
+            if let Some(reason) = &error {
+                j.items[i]["state"] = json!(if stopped { "stopped" } else { "error" });
+                j.items[i]["rowsWritten"] = json!(0);
+                if !stopped {
+                    j.items[i]["error"] = json!(reason);
+                }
+                j.message(
+                    if stopped { "info" } else { "error" },
+                    &format!("{}: {reason}", item.source),
+                );
+            } else {
+                j.items[i]["state"] = json!("done");
+                j.items[i]["rowsWritten"] = json!(rows);
+                j.message(
+                    "info",
+                    &format!("{}: {rows} rows written to {}", item.source, item.target),
+                );
+            }
+            drop(j);
+            let _ = audit::insert(
+                &s.home,
+                &target.subject(),
+                &caller,
+                &audit::Entry {
+                    sql: &sql,
+                    source: "import",
+                    operation: "insert",
+                    params: Some(params),
+                    status: if error.is_some() { "error" } else { "ok" },
+                    error: error.as_deref(),
+                    count: Some(rows as u64),
+                    result: None,
+                    duration: started.elapsed().as_millis(),
+                },
+            );
+            if error.is_some() {
+                s.impexp_jobs
+                    .finish(&job, if stopped { "stopped" } else { "error" });
+                return;
+            }
+        }
+        job.lock().unwrap().message("info", "Finished job");
+        s.impexp_jobs.finish(&job, "done");
+    });
+    Ok(answer.into_response())
+}
+
+fn write_file(
+    s: &Server,
+    target: &Ready,
+    item: &Item,
+    body: &Value,
+    job: &Arc<Mutex<Job>>,
+    i: usize,
+    sql: &mut String,
+) -> Result<usize, String> {
+    let upload = s
+        .uploads
+        .hold(&item.upload)
+        .ok_or("The uploaded file is gone. Add it again.")?;
+    let jmsg = |level: &str, msg: String| job.lock().unwrap().message(level, &msg);
+    jmsg("info", format!("Reading file {}", item.source));
+    let opts = Preview::parse(body)?;
+    let reader = || {
+        Text::new(Positioned {
+            file: &upload.file,
+            offset: 0,
+        })
+    };
+    let columns = csv::read(&mut reader()?, &opts, |_, _| Ok(false))?.columns;
+    if columns.is_empty() {
+        return Err("The file has no columns to import".into());
+    }
+    let mut mapped = if item.columns.is_empty() {
+        columns
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i, n.clone()))
+            .collect()
+    } else {
+        item.columns
+            .iter()
+            .map(|(src, dst)| {
+                columns
+                    .iter()
+                    .position(|n| n == src)
+                    .map(|i| (i, dst.clone()))
+                    .ok_or_else(|| format!("Column \"{src}\" is not in \"{}\"", item.source))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut db = target
+        .sqlite
+        .as_ref()
+        .unwrap()
+        .open(false)
+        .map_err(|e| e.1)?;
+    let fail = |e: rusqlite::Error| Failure::from(e).1;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(fail)?;
+    let structure =
+        crate::database::sqlite_catalog::get_structure(&tx, &item.target).map_err(fail)?;
+    let dialect = Dialect {
+        postgres: false,
+        sqlite: true,
+    };
+    let table = dialect.quote_ident(&item.target);
+    let mut ddl = Vec::new();
+    let label = &item.target;
+    if let Some(live) = &structure {
+        if live["kind"] != "table" {
+            return Err(format!("{label} is a view: import into a table"));
+        }
+        if matches!(item.action.as_str(), "truncate" | "dropCreateTable") {
+            let mut children = Vec::new();
+            for fk in live["references"].as_array().into_iter().flatten() {
+                if let Some(child) = fk["table"]
+                    .as_str()
+                    .filter(|c| *c != label && !children.contains(c))
+                {
+                    children.push(child);
+                }
+            }
+            if !children.is_empty() {
+                let verb = if children.len() == 1 {
+                    "has a foreign key"
+                } else {
+                    "have foreign keys"
+                };
+                return Err(format!("{} {verb} onto {label}, so its rows cannot all be deleted: choose Append data, or remove the key in the Structure tab first",children.join(", ")));
+            }
+            if item.action == "truncate" {
+                ddl.push(format!("DELETE FROM {table}"));
+                jmsg("info", format!("Deleting the rows of {label}"))
+            } else {
+                ddl.push(format!("DROP TABLE {table}"));
+                jmsg("info", format!("Dropping table {label}"))
+            }
+        }
+    } else if item.action == "appendData" {
+        return Err(format!("Table {label} not found"));
+    }
+    if structure.is_none() || item.action == "dropCreateTable" {
+        let cols = mapped
+            .iter()
+            .map(|(_, n)| format!("  {} TEXT", dialect.quote_ident(n)))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        ddl.push(format!("CREATE TABLE {table} (\n{cols}\n)"));
+        jmsg("info", format!("Creating table {label}"));
+    } else if let Some(live) = &structure {
+        let mut missing = Vec::new();
+        let mut generated = Vec::new();
+        mapped.retain(|(_, name)| {
+            match live["columns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|c| c["name"].as_str() == Some(name.as_str()))
+            {
+                None => {
+                    missing.push(name.clone());
+                    false
+                }
+                Some(c) if c["generated"] == true => {
+                    generated.push(name.clone());
+                    false
+                }
+                Some(_) => true,
+            }
+        });
+        let plural = if missing.len() == 1 {
+            "column"
+        } else {
+            "columns"
+        };
+        if mapped.is_empty() {
+            let mut why = Vec::new();
+            if !missing.is_empty() {
+                why.push(format!("it has no {plural} {}", missing.join(", ")))
+            }
+            if !generated.is_empty() {
+                why.push(format!("it computes {} itself", generated.join(", ")))
+            }
+            return Err(format!(
+                "None of the file's columns can be written to {label}: {}",
+                why.join(", and ")
+            ));
+        }
+        if !missing.is_empty() {
+            jmsg(
+                "warning",
+                format!(
+                    "{}: {label} has no {plural} {}: left out",
+                    item.source,
+                    missing.join(", ")
+                ),
+            )
+        }
+        if !generated.is_empty() {
+            jmsg(
+                "warning",
+                format!(
+                    "{}: {} {} computed by the database: left out",
+                    item.source,
+                    generated.join(", "),
+                    if generated.len() == 1 { "is" } else { "are" }
+                ),
+            )
+        }
+    }
+    for stmt in &ddl {
+        tx.execute(stmt, []).map_err(fail)?;
+    }
+    let names = mapped
+        .iter()
+        .map(|(_, n)| dialect.quote_ident(n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let marks = vec!["?"; mapped.len()].join(", ");
+    let insert = format!("INSERT INTO {table} ({names}) VALUES ({marks})");
+    ddl.push(insert.clone());
+    *sql = ddl.join(";\n");
+    jmsg("info", format!("Writing rows to {label}"));
+    let mut count = 0;
+    let mut stmt = tx.prepare(&insert).map_err(fail)?;
+    let result = csv::read(&mut reader()?, &opts, |_, row| {
+        if *job.lock().unwrap().stop.borrow() {
+            return Err(format!(
+                "stopped after {count} rows; none of them were kept"
+            ));
+        }
+        count += 1;
+        job.lock().unwrap().items[i]["rowsRead"] = json!(count);
+        stmt.execute(rusqlite::params_from_iter(
+            mapped.iter().map(|(index, _)| row[*index].as_str()),
+        ))
+        .map_err(fail)?;
+        Ok(true)
+    })?;
+    drop(stmt);
+    if *job.lock().unwrap().stop.borrow() {
+        return Err(format!(
+            "stopped after {count} rows; none of them were kept"
+        ));
+    }
+    tx.commit().map_err(fail)?;
+    for warning in result.warnings {
+        jmsg("warning", format!("{}: {warning}", item.source))
+    }
+    Ok(count)
+}

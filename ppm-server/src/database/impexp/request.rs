@@ -34,7 +34,7 @@ fn choice<'a>(
             .ok_or_else(|| format!("{label} is not one of its choices")),
     }
 }
-fn text<'a>(obj: &'a Value, key: &str, label: &str) -> Result<&'a str, String> {
+pub(super) fn text<'a>(obj: &'a Value, key: &str, label: &str) -> Result<&'a str, String> {
     if obj[key].is_null() {
         return Ok("");
     }
@@ -47,7 +47,7 @@ fn text<'a>(obj: &'a Value, key: &str, label: &str) -> Result<&'a str, String> {
     Ok(s)
 }
 
-fn columns<'a>(input: &'a Value, label: &str) -> Result<Vec<(&'a str, &'a str)>, String> {
+pub(super) fn columns<'a>(input: &'a Value, label: &str) -> Result<Vec<(&'a str, &'a str)>, String> {
     if input.is_null() {
         return Ok(vec![]);
     }

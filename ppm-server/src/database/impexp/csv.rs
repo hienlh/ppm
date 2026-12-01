@@ -115,6 +115,20 @@ pub(super) fn preview<R: std::io::Read>(
     input: &mut super::text::Text<R>,
     options: &Preview,
 ) -> Result<Rows, String> {
+    let mut rows = Vec::new();
+    let mut result = read(input, options, |_, row| {
+        rows.push(row);
+        Ok(rows.len() < 100)
+    })?;
+    result.rows = rows;
+    Ok(result)
+}
+
+pub(super) fn read<R: std::io::Read>(
+    input: &mut super::text::Text<R>,
+    options: &Preview,
+    mut visit: impl FnMut(&[String], Vec<Value>) -> Result<bool, String>,
+) -> Result<Rows, String> {
     let mut line = 1;
     let mut delimiter = options.delimiter.chars().next();
     let mut first = logical_record(input, delimiter, line)?;
@@ -146,7 +160,7 @@ pub(super) fn preview<R: std::io::Read>(
     let mut out = Rows::default();
     let mut skipped = Vec::new();
     let mut count = 0;
-    while out.rows.len() < 100 {
+    loop {
         let text = match first.take() {
             Some(text) => text,
             None => logical_record(input, Some(delimiter), line)?,
@@ -188,7 +202,7 @@ pub(super) fn preview<R: std::io::Read>(
             }
         }
         if row.len() == out.columns.len() {
-            out.rows.push(row);
+            if !visit(&out.columns, row)? { break; }
         } else if !blank {
             count += 1;
             if skipped.len() < 10 {
