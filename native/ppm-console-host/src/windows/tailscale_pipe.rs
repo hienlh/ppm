@@ -43,8 +43,33 @@ fn get_within(path_and_query: &str, secs: u64) -> Result<Vec<u8>, String> {
         .unwrap_or_else(|_| Err(format!("LocalAPI {path_and_query}: no answer within {secs} s")))
 }
 
+/// Windows' ERROR_PIPE_BUSY: every instance of the pipe is connected to some other client.
+const ERROR_PIPE_BUSY: i32 = 231;
+/// tailscaled serves a few instances of its pipe, and opening it while all of them are taken by
+/// other LocalAPI clients fails at once with ERROR_PIPE_BUSY. A viewer connecting in that moment was
+/// refused and had to reconnect (seen several times on HIEN-PC, 2–5 s lost each time), so the open
+/// is tried again this many times, this far apart, before giving up.
+const PIPE_BUSY_RETRIES: u32 = 3;
+const PIPE_BUSY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Calls `open` until it succeeds, fails with anything but ERROR_PIPE_BUSY, or has been retried
+/// `retries` times `delay` apart.
+fn open_retrying_busy<T>(mut open: impl FnMut() -> std::io::Result<T>, retries: u32, delay: std::time::Duration) -> std::io::Result<T> {
+    let mut left = retries;
+    loop {
+        match open() {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && left > 0 => {
+                left -= 1;
+                std::thread::sleep(delay);
+            }
+            other => return other,
+        }
+    }
+}
+
 fn get_blocking(path_and_query: &str) -> Result<Vec<u8>, String> {
-    let mut pipe = localapi_open_options().open(LOCALAPI_PIPE).map_err(|e| format!("open tailscaled LocalAPI: {e}"))?;
+    let mut pipe = open_retrying_busy(|| localapi_open_options().open(LOCALAPI_PIPE), PIPE_BUSY_RETRIES, PIPE_BUSY_DELAY)
+        .map_err(|e| format!("open tailscaled LocalAPI: {e}"))?;
     pipe.write_all(tailscale_api::request(path_and_query).as_bytes()).map_err(|e| format!("LocalAPI write: {e}"))?;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
@@ -140,5 +165,77 @@ mod tests {
     fn the_localapi_options_can_be_identified_at_accept_time() {
         let outcome = impersonate_before_reading(|name| localapi_open_options().read(false).open(name).unwrap());
         assert_eq!(outcome, Ok(()));
+    }
+
+    fn busy() -> std::io::Error {
+        std::io::Error::from_raw_os_error(super::ERROR_PIPE_BUSY)
+    }
+
+    #[test]
+    fn a_busy_pipe_is_tried_three_more_times_then_given_up() {
+        let mut calls = 0;
+        let started = std::time::Instant::now();
+        let r: std::io::Result<()> = super::open_retrying_busy(
+            || {
+                calls += 1;
+                Err(busy())
+            },
+            3,
+            std::time::Duration::from_millis(100),
+        );
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(super::ERROR_PIPE_BUSY));
+        assert_eq!(calls, 4, "the first try and three retries");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+    }
+
+    #[test]
+    fn other_errors_are_not_retried_and_success_stops_the_retries() {
+        let mut calls = 0;
+        let r: std::io::Result<()> = super::open_retrying_busy(
+            || {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(2))
+            },
+            3,
+            std::time::Duration::from_millis(100),
+        );
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(2));
+        assert_eq!(calls, 1, "a missing pipe is not waited for here");
+
+        let mut calls = 0;
+        let r = super::open_retrying_busy(
+            || {
+                calls += 1;
+                if calls < 3 { Err(busy()) } else { Ok(calls) }
+            },
+            3,
+            std::time::Duration::from_millis(1),
+        );
+        assert_eq!(r.unwrap(), 3);
+    }
+
+    /// A real pipe whose only instance is taken answers ERROR_PIPE_BUSY; once the server offers a
+    /// second instance 150 ms later, the retried open gets it instead of refusing the caller.
+    #[test]
+    fn a_pipe_freed_within_the_retries_is_opened() {
+        let mut nonce = [0u8; 8];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let name = format!(r"\\.\pipe\ppm-console-host-test-busy-{}", nonce.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let first = create_server(&name, "D:P(A;;GA;;;WD)", Direction::Inbound, true, 2).unwrap();
+        let _taken = localapi_open_options().read(false).open(&name).unwrap();
+        let direct = localapi_open_options().read(false).open(&name);
+        assert_eq!(direct.unwrap_err().raw_os_error(), Some(super::ERROR_PIPE_BUSY), "every instance is taken");
+
+        let n = name.clone();
+        let offer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let second = create_server(&n, "D:P(A;;GA;;;WD)", Direction::Inbound, false, 2).unwrap();
+            wait_for_client(&second).unwrap();
+            second
+        });
+        let opened = super::open_retrying_busy(|| localapi_open_options().read(false).open(&name), super::PIPE_BUSY_RETRIES, super::PIPE_BUSY_DELAY);
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        drop(offer.join().unwrap());
+        drop(first);
     }
 }
