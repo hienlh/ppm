@@ -79,6 +79,8 @@ As the last acceptance item before final review, repeat the sweep over every pin
 
 Measured by [`docs/p1-p7-route-coverage.md`](docs/p1-p7-route-coverage.md) against the pinned TypeScript routes on private ports 8383/8385: 135 method/route pairs return 501 on the Rust listener, plus 15 mounted methods that answer 405 where TypeScript routes them (flagged in the table). Each stays open until a fixture covers it. Credential writes in `accounts` and `codex-accounts` are 501 on purpose through P6 and are listed anyway.
 
+Of the 135 audited 501s, **31 belong to P10 multi-account** and **104 are due now**. Account OAuth is included in P10. MCP authorization flows stay in the immediate group. Six immediate Clawbot pairs are owned by the P8 Telegram helper, leaving 98 other immediate pairs. The 405 findings are tracked separately.
+
 ### P1: 9 pairs
 
 - `/api/projects/:name` PATCH, DELETE
@@ -88,23 +90,8 @@ Measured by [`docs/p1-p7-route-coverage.md`](docs/p1-p7-route-coverage.md) again
 - `/api/projects/reorder` PATCH
 - `/api/projects/suggest-dirs` GET
 
-### P5: 85 pairs
+### P5: 68 pairs now
 
-- `/api/accounts` POST
-- `/api/accounts/:id` PATCH, DELETE
-- `/api/accounts/:id/limit-reset` POST
-- `/api/accounts/:id/test-token` POST
-- `/api/accounts/:id/verify` POST
-- `/api/accounts/export` POST
-- `/api/accounts/import` POST
-- `/api/accounts/oauth/callback` GET
-- `/api/accounts/oauth/exchange` POST
-- `/api/accounts/oauth/refresh/:id` POST
-- `/api/accounts/oauth/start` GET
-- `/api/accounts/oauth/url` GET
-- `/api/accounts/settings` GET, PUT
-- `/api/accounts/test-export` POST
-- `/api/accounts/test-raw-token` POST
 - `/api/approval-rules` GET
 - `/api/approval-rules/enabled` PUT
 - `/api/chat/sessions/read` POST
@@ -160,8 +147,23 @@ Measured by [`docs/p1-p7-route-coverage.md`](docs/p1-p7-route-coverage.md) again
 - `/api/approval-rules/:id` DELETE
 - `/api/project/:projectName/chat/slash-items/cache` DELETE
 
-### P6: 14 pairs
+### P10 multi-account: 31 credential pairs transferred from P5 and P6
 
+- `/api/accounts` POST
+- `/api/accounts/:id` PATCH, DELETE
+- `/api/accounts/:id/limit-reset` POST
+- `/api/accounts/:id/test-token` POST
+- `/api/accounts/:id/verify` POST
+- `/api/accounts/export` POST
+- `/api/accounts/import` POST
+- `/api/accounts/oauth/callback` GET
+- `/api/accounts/oauth/exchange` POST
+- `/api/accounts/oauth/refresh/:id` POST
+- `/api/accounts/oauth/start` GET
+- `/api/accounts/oauth/url` GET
+- `/api/accounts/settings` GET, PUT
+- `/api/accounts/test-export` POST
+- `/api/accounts/test-raw-token` POST
 - `/api/codex-accounts/:id` PATCH, DELETE
 - `/api/codex-accounts/:id/reset-credit` POST
 - `/api/codex-accounts/api-key` POST
@@ -175,6 +177,7 @@ Measured by [`docs/p1-p7-route-coverage.md`](docs/p1-p7-route-coverage.md) again
 - `/api/codex-accounts/strategy` PUT
 - `/api/codex-accounts/browser-login/:id` DELETE
 - `/api/codex-accounts/device-login/:id` DELETE
+
 
 ### Shared (settings, system, notifications; phase to be assigned): 27 pairs
 
