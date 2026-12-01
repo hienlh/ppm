@@ -38,6 +38,10 @@ pub trait Backend: Send + Sync {
     fn provider_ids(&self) -> Vec<String>;
     fn provider_name(&self, id: &str) -> String;
     fn quiet(&self) -> bool;
+    /// Settings → Assistant → Telegram: name the tools a turn ran.
+    fn show_tool_calls(&self) -> bool {
+        true
+    }
     fn set_quiet(&self, on: bool) -> Result<bool, String>;
     fn debounce_ms(&self) -> u64;
     fn assistant_name(&self) -> String;
@@ -175,6 +179,9 @@ impl Backend for ServerBackend {
         notifications::write(&db, "clawbot", &updated).map_err(|e| e.to_string())?;
         let _ = self.0.events.send(json!({"type":settings::QUIET_CHANGED_EVENT,"on":on}).to_string());
         Ok(on)
+    }
+    fn show_tool_calls(&self) -> bool {
+        self.with(true, |db| Ok(settings::config(db)["show_tool_calls"] != false))
     }
     fn debounce_ms(&self) -> u64 {
         self.with(2000, |db| Ok(settings::config(db)["debounce_ms"].as_u64().unwrap_or(2000)))

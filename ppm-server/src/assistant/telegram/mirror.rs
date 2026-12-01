@@ -1,0 +1,385 @@
+//! Mirrors an Assistant session into the Telegram chats bound to it (`assistant-telegram.service.ts`, the part that
+//! listens to the chat lifecycle): what is typed in PPM shows as one line, the answer streams into a draft that is
+//! edited as text arrives, and the turn ends with its footer. It only consumes `ports::Lifecycle`; it makes no card
+//! transitions. Cards (`ApprovalShown`/`ApprovalResolved`) are explicitly not relayed yet: they wait for the shared
+//! card service (see `docs/p8-checklist`), and the bridge never creates or answers one on its own.
+use super::{
+    backend::Backend,
+    client::strip_html,
+    ports::{ChatControl, Lifecycle, Outcome as TurnOutcome},
+    redact::redact_for_telegram,
+    send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
+    state::Store,
+    turn_renderer::{Deps as RenderDeps, Renderer},
+};
+use crate::notifications::escape_html;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::broadcast;
+
+/// How long the chats bound to a session are remembered; a stream event asks every few milliseconds.
+const CHATS_TTL_MS: i64 = 2000;
+
+pub struct Mirror(Arc<Inner>);
+
+struct Inner {
+    backend: Arc<dyn Backend>,
+    control: Arc<dyn ChatControl>,
+    queue: SendQueue,
+    store: Store,
+    now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    chats: Mutex<HashMap<String, (i64, Vec<String>)>>,
+    /// One renderer per session and chat while a turn is being written.
+    turns: Mutex<HashMap<(String, String), Renderer>>,
+}
+
+impl Mirror {
+    pub fn new(
+        backend: Arc<dyn Backend>,
+        control: Arc<dyn ChatControl>,
+        queue: SendQueue,
+        store: Store,
+        now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        Self(Arc::new(Inner { backend, control, queue, store, now_ms, chats: Mutex::default(), turns: Mutex::default() }))
+    }
+
+    /// Reads the bus until it closes or the task is aborted.
+    pub fn spawn(&self, mut rx: broadcast::Receiver<Lifecycle>) -> tokio::task::JoinHandle<()> {
+        let me = Mirror(self.0.clone());
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => me.handle(event),
+                    Err(broadcast::error::RecvError::Lagged(n)) => eprintln!("[telegram] mirror missed {n} lifecycle events"),
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        })
+    }
+
+    /// Chats bound or unbound: the next event asks again.
+    pub fn invalidate(&self) {
+        self.0.chats.lock().unwrap().clear();
+    }
+
+    /// Whether a turn of this session is being written into some chat now.
+    pub fn telling(&self, session_id: &str) -> bool {
+        self.0.turns.lock().unwrap().iter().any(|((s, _), r)| s == session_id && !r.is_finished())
+    }
+
+    pub fn forget_chat(&self, chat_id: &str) {
+        self.0.turns.lock().unwrap().retain(|(_, c), _| c != chat_id);
+        self.0.chats.lock().unwrap().clear();
+    }
+
+    pub fn handle(&self, event: Lifecycle) {
+        let inner = &self.0;
+        match event {
+            Lifecycle::UserMessage { session_id, text, origin, image_count, .. } => {
+                let line = match origin.as_str() {
+                    "ws" => format!(
+                        "🖥 <i>(PPM)</i> {}{}",
+                        escape_html(&redact_for_telegram(&strip_html(text.trim()))),
+                        if image_count > 0 { format!(" <i>[+{image_count} image{}]</i>", if image_count == 1 { "" } else { "s" }) } else { String::new() }
+                    ),
+                    "watch" => "🔔 PPM: news about a watched chat".to_owned(),
+                    // A message from Telegram is already on the phone; schedules and sessions speak through their answer.
+                    _ => return,
+                };
+                for chat in inner.chats_for(&session_id) {
+                    let mut opts = SendTaskOptions::new("PPM line");
+                    opts.resend_once = false;
+                    let task = send_message_task(&inner.queue, &chat, Message { html: line.clone(), markup: None, fallback_html: None, reply_to: None }, opts);
+                    inner.queue.enqueue(&chat, task);
+                }
+            }
+            Lifecycle::Stream { session_id, event } => {
+                // A subagent's words are not the answer.
+                if event.get("parentToolUseId").is_some_and(|v| !v.is_null()) {
+                    return;
+                }
+                match event["type"].as_str() {
+                    Some("text") => {
+                        let delta = event["content"].as_str().or(event["text"].as_str()).unwrap_or("");
+                        inner.each_renderer(&session_id, |r| r.text(delta));
+                    }
+                    Some("tool_use") => {
+                        if let Some(tool) = event["tool"].as_str().or(event["name"].as_str()) {
+                            inner.each_renderer(&session_id, |r| r.tool(tool));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Lifecycle::TurnEnded { session_id, outcome, final_text, error, turn_still_running, origin, .. } => {
+                // A message queued behind this one keeps the turn going: its answer is written when that ends.
+                if turn_still_running {
+                    return;
+                }
+                let footer = match outcome {
+                    TurnOutcome::Failed => format!("⚠️ {}", escape_html(&redact_for_telegram(error.as_deref().unwrap_or("The turn failed.")))),
+                    TurnOutcome::Stopped => "⏹ Stopped.".to_owned(),
+                    TurnOutcome::Done => String::new(),
+                };
+                for chat in inner.chats_for(&session_id) {
+                    let key = (session_id.clone(), chat.clone());
+                    let existing = inner.turns.lock().unwrap().remove(&key);
+                    let renderer = match existing {
+                        Some(r) => r,
+                        // The answer arrived whole (nothing streamed): write it as a turn of its own.
+                        None => {
+                            let Some(text) = final_text.as_deref().filter(|t| !t.trim().is_empty()) else {
+                                if footer.is_empty() {
+                                    continue;
+                                }
+                                let r = inner.renderer(&chat, origin.as_deref());
+                                r.finish(&footer);
+                                continue;
+                            };
+                            let r = inner.renderer(&chat, origin.as_deref());
+                            r.text(text);
+                            r
+                        }
+                    };
+                    renderer.finish(&footer);
+                }
+            }
+            Lifecycle::Migrated { old_session_id, new_session_id } => {
+                let mut turns = inner.turns.lock().unwrap();
+                let moved: Vec<_> = turns.keys().filter(|(s, _)| *s == old_session_id).cloned().collect();
+                for key in moved {
+                    if let Some(r) = turns.remove(&key) {
+                        turns.insert((new_session_id.clone(), key.1), r);
+                    }
+                }
+                drop(turns);
+                inner.chats.lock().unwrap().clear();
+            }
+            // Pending the shared card service: nothing here creates, answers or relays a card.
+            Lifecycle::ApprovalShown { .. } | Lifecycle::ApprovalResolved { .. } => {}
+        }
+    }
+}
+
+impl Inner {
+    fn chats_for(&self, session_id: &str) -> Vec<String> {
+        let now = (self.now_ms)();
+        if let Some((at, chats)) = self.chats.lock().unwrap().get(session_id) {
+            if now - at < CHATS_TTL_MS {
+                return chats.clone();
+            }
+        }
+        let chats = self.backend.chats_for(session_id);
+        self.chats.lock().unwrap().insert(session_id.to_owned(), (now, chats.clone()));
+        chats
+    }
+
+    fn renderer(&self, chat: &str, origin: Option<&str>) -> Renderer {
+        let backend = self.backend.clone();
+        Renderer::new(RenderDeps {
+            queue: self.queue.clone(),
+            state: self.store.clone(),
+            chat_id: chat.to_owned(),
+            origin: origin.unwrap_or("telegram").to_owned(),
+            show_tool_calls: Arc::new(move || backend.show_tool_calls()),
+            on_delivered: None,
+            now_ms: self.now_ms.clone(),
+        })
+    }
+
+    /// Runs `f` on the session's renderer in every bound chat, opening one where the turn has none yet.
+    fn each_renderer(&self, session_id: &str, f: impl Fn(&Renderer)) {
+        let origin = self.control.turn_origin(session_id);
+        for chat in self.chats_for(session_id) {
+            let key = (session_id.to_owned(), chat.clone());
+            let renderer = {
+                let mut turns = self.turns.lock().unwrap();
+                match turns.get(&key) {
+                    Some(r) if !r.is_finished() => r.clone(),
+                    _ => {
+                        let r = self.renderer(&chat, origin.as_deref());
+                        r.start();
+                        turns.insert(key, r.clone());
+                        r
+                    }
+                }
+            };
+            f(&renderer);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        client::fake::*,
+        inbound::tests::FakeBackend,
+        ports::{BoxFut, Delivery, SendRequest},
+        send_queue::Options,
+        state::State,
+    };
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    struct Control(Mutex<Option<String>>);
+    impl ChatControl for Control {
+        fn send_user_message(&self, _: SendRequest) -> BoxFut<Result<Delivery, String>> {
+            Box::pin(async { Ok(Delivery::Started) })
+        }
+        fn cancel_turn(&self, _: &str, _: &'static str) -> BoxFut<bool> {
+            Box::pin(async { false })
+        }
+        fn is_running(&self, _: &str) -> bool {
+            false
+        }
+        fn turn_origin(&self, _: &str) -> Option<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct Rig {
+        fake: Arc<Fake>,
+        queue: SendQueue,
+        mirror: Mirror,
+        control: Arc<Control>,
+    }
+    fn rig() -> Rig {
+        let fake = Fake::new();
+        let queue = SendQueue::new(Arc::new(unthrottled(&fake)), Options { can_send: Arc::new(|_| true), scale: |_| Duration::ZERO });
+        let backend = FakeBackend::default();
+        *backend.chats.lock().unwrap() = vec!["5".into()];
+        let control = Arc::new(Control(Mutex::new(Some("telegram".into()))));
+        let mirror = Mirror::new(
+            Arc::new(backend),
+            control.clone(),
+            queue.clone(),
+            Store::new(State::default(), Arc::new(|_| {})),
+            Arc::new(|| 0),
+        );
+        Rig { fake, queue, mirror, control }
+    }
+    fn ended(outcome: TurnOutcome, error: Option<&str>, still: bool, origin: Option<&str>) -> Lifecycle {
+        Lifecycle::TurnEnded {
+            session_id: "s1".into(),
+            outcome,
+            final_text: None,
+            error: error.map(str::to_owned),
+            cancelled_by: None,
+            turn_still_running: still,
+            origin: origin.map(str::to_owned),
+            project_name: "__assistant__".into(),
+            provider_id: "claude".into(),
+        }
+    }
+    fn text(t: &str) -> Lifecycle {
+        Lifecycle::Stream { session_id: "s1".into(), event: json!({"type":"text","content":t}) }
+    }
+
+    #[tokio::test]
+    async fn typed_in_ppm_shows_a_line_and_telegram_and_schedules_show_none() {
+        let r = rig();
+        for origin in ["ws", "telegram", "schedule", "watch"] {
+            r.mirror.handle(Lifecycle::UserMessage {
+                session_id: "s1".into(),
+                text: "deploy <b>it</b>".into(),
+                origin: origin.into(),
+                image_count: 2,
+                project_name: "__assistant__".into(),
+                provider_id: "claude".into(),
+            });
+        }
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.texts(), ["🖥 <i>(PPM)</i> deploy it <i>[+2 images]</i>", "🔔 PPM: news about a watched chat"]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_streams_into_one_draft_and_ends_with_its_footer_per_outcome() {
+        for (outcome, error, footer) in [
+            (TurnOutcome::Done, None, ""),
+            (TurnOutcome::Stopped, None, "⏹ Stopped."),
+            (TurnOutcome::Failed, Some("boom <x>"), "⚠️ boom &lt;x&gt;"),
+        ] {
+            let r = rig();
+            r.mirror.handle(text("Hello "));
+            r.mirror.handle(Lifecycle::Stream { session_id: "s1".into(), event: json!({"type":"text","content":"sub","parentToolUseId":"t1"}) });
+            r.mirror.handle(text("there"));
+            r.mirror.handle(Lifecycle::Stream { session_id: "s1".into(), event: json!({"type":"tool_use","tool":"mcp__ppm-assistant__chat_search"}) });
+            assert!(r.mirror.telling("s1"));
+            r.queue.when_idle().await;
+            r.mirror.handle(ended(outcome, error, false, Some("telegram")));
+            r.queue.when_idle().await;
+            assert!(!r.mirror.telling("s1"));
+            assert_eq!(r.fake.texts(), ["Hello there\n🔧 <code>chat_search</code> …"], "one draft only, the burst coalesced");
+            let last = r.fake.sent("editMessageText").last().unwrap()["text"].as_str().unwrap().to_owned();
+            let expect = if footer.is_empty() { "Hello there\n🔧 <code>chat_search</code>".to_owned() } else { format!("Hello there\n🔧 <code>chat_search</code>\n\n{footer}") };
+            assert_eq!(last, expect);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_still_running_is_not_ended_and_a_whole_answer_is_written_as_its_own_turn() {
+        let r = rig();
+        r.mirror.handle(text("part"));
+        r.mirror.handle(ended(TurnOutcome::Done, None, true, Some("telegram")));
+        r.queue.when_idle().await;
+        assert!(r.mirror.telling("s1"), "a queued message keeps the turn going");
+        r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("telegram")));
+        r.queue.when_idle().await;
+        let r = rig();
+        r.mirror.handle(Lifecycle::TurnEnded {
+            session_id: "s1".into(),
+            outcome: TurnOutcome::Done,
+            final_text: Some("whole answer".into()),
+            error: None,
+            cancelled_by: None,
+            turn_still_running: false,
+            origin: None,
+            project_name: "__assistant__".into(),
+            provider_id: "claude".into(),
+        });
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.texts(), ["whole answer"]);
+    }
+
+    #[tokio::test]
+    async fn a_watch_turn_ends_as_a_new_message_and_the_origin_comes_from_control_or_the_event() {
+        let r = rig();
+        *r.control.0.lock().unwrap() = Some("watch".into());
+        r.mirror.handle(text("news"));
+        r.queue.when_idle().await;
+        r.mirror.handle(ended(TurnOutcome::Done, None, false, Some("watch")));
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.texts(), ["news …", "news"]);
+        assert_eq!(r.fake.sent("deleteMessage").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_migrated_session_keeps_its_draft_and_cards_are_not_relayed() {
+        let r = rig();
+        r.mirror.handle(text("hi"));
+        r.queue.when_idle().await;
+        r.mirror.handle(Lifecycle::Migrated { old_session_id: "s1".into(), new_session_id: "s2".into() });
+        assert!(!r.mirror.telling("s1") && r.mirror.telling("s2"));
+        r.mirror.handle(Lifecycle::ApprovalShown { session_id: "s2".into(), request_id: "a".into(), card: json!({}) });
+        r.mirror.handle(Lifecycle::ApprovalResolved { session_id: "s2".into(), request_id: "a".into(), approved: true, reason: String::new() });
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.texts(), ["hi …"], "nothing sent for a card");
+    }
+
+    #[tokio::test]
+    async fn the_bus_is_read_until_it_closes() {
+        let r = rig();
+        let (tx, rx) = broadcast::channel(16);
+        let handle = r.mirror.spawn(rx);
+        tx.send(text("via bus")).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.texts(), ["via bus …"]);
+        drop(tx);
+        handle.await.unwrap();
+    }
+}

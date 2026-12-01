@@ -102,6 +102,7 @@ pub fn chats_bound_to(db: &Connection, session: &str) -> rusqlite::Result<Vec<St
 }
 
 pub fn announce(s: &crate::Server, chat_id: &str, session_id: Option<&str>, provider_id: Option<&str>) {
+    super::bridge::chats_changed();
     let _ = s.events.send(
         serde_json::json!({"type":BINDING_CHANGED_EVENT,"chatId":chat_id,"sessionId":session_id,"providerId":provider_id}).to_string(),
     );

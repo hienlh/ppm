@@ -12,6 +12,7 @@ pub mod commands;
 pub mod connect;
 pub mod inbound;
 pub mod markdown;
+pub mod mirror;
 pub mod poller;
 pub mod ports;
 pub mod redact;

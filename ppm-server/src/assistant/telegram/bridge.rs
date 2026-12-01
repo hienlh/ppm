@@ -15,7 +15,8 @@ use super::{
     inbound::{Deps, Inbound},
     poller::Poller,
     send_queue::{Options as QueueOptions, Outcome, SendQueue, Task},
-    settings, state,
+    mirror::Mirror,
+    ports, settings, state,
 };
 use crate::{api, notifications::telegram as telegram_api, Server};
 use serde_json::Value;
@@ -37,6 +38,8 @@ struct Running {
     codes: Arc<Codes<super::inbound::Action>>,
     client: Arc<Client>,
     loop_handle: tokio::task::JoinHandle<()>,
+    /// The lifecycle mirror; absent while the chat engine has installed no ports.
+    mirror: Option<(Mirror, tokio::task::JoinHandle<()>)>,
     server: Option<Server>,
 }
 
@@ -175,7 +178,13 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         let _ = handle.await;
         health.abort();
     });
-    *RUN.lock().unwrap() = Some(Running { token, poller, queue, inbound, state: store, codes, client, loop_handle, server: s.cloned() });
+    // The chat engine installs its ports at startup, before the bridge is synced; without them there is nothing to mirror.
+    let mirror = ports::get().map(|p| {
+        let m = Mirror::new(backend.clone(), p.control.clone(), queue.clone(), store.clone(), Arc::new(|| jiff::Timestamp::now().as_millisecond()));
+        let handle = m.spawn(p.lifecycle.subscribe());
+        (m, handle)
+    });
+    *RUN.lock().unwrap() = Some(Running { token, poller, queue, inbound, state: store, codes, client, loop_handle, mirror, server: s.cloned() });
 }
 
 pub async fn stop() {
@@ -183,6 +192,9 @@ pub async fn stop() {
     run.inbound.stop();
     run.poller.stop();
     run.queue.stop();
+    if let Some((_, handle)) = &run.mirror {
+        handle.abort();
+    }
     let _ = run.loop_handle.await;
     if let Some(s) = &run.server {
         connect::bridge_reading(s, None);
@@ -256,6 +268,16 @@ pub async fn forget_chat(s: &Server, chat_id: &str) {
         r.codes.drop_chat(chat_id);
         r.inbound.forget_chat(chat_id);
         r.state.forget_chat(chat_id);
+        if let Some((m, _)) = &r.mirror {
+            m.forget_chat(chat_id);
+        }
+    }
+}
+
+/// A chat was bound or unbound: the mirror asks which chats a session has again.
+pub fn chats_changed() {
+    if let Some((m, _)) = RUN.lock().unwrap().as_ref().and_then(|r| r.mirror.as_ref()) {
+        m.invalidate();
     }
 }
 
