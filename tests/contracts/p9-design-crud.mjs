@@ -1,0 +1,370 @@
+// Paired fixture: project design list / read / create / rename / delete, TS reference vs Rust.
+// Both servers run the same scenario on identical scratch projects; every step's status, normalised
+// body and (where a step writes) the files left on disk must match. Hand-made designs pin the
+// tolerant manifest rules (dates, entry, variants, oversized or broken design.json), the rewrite of
+// design.json must be byte-identical, and delete must take the design's share links with it.
+import assert from "node:assert/strict";
+import {mkdirSync,writeFileSync,readFileSync,readdirSync,existsSync,symlinkSync,utimesSync,lstatSync,rmSync} from "node:fs";
+import {Database} from "bun:sqlite";
+
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const T0=Date.now();
+const VERSION="20261201-080000-abcd";
+
+const INDEX="<!doctype html><html><head><title>S</title></head><body>hello</body></html>\n";
+// Every shape of value JSON.stringify prints differently from a naive writer: numbers, key order,
+// escapes, empty containers, repeated keys and integer-like keys.
+const MANUAL=`{
+  "tweaks": [{"id":"accent","type":"color","default":"#4f46e5","name":"Accent colour","list":[1.0,2.50,-0,1e21,1e-7,0.1,123456789012345680000,1E3,-1.5e-9,[],{}]}],
+  "kind":"slides",
+  "title":"  Manual   design\\t\\u0001x ",
+  "3":"three","1":"one","b":{"z":1,"a":{"y":[true,false,null],"x":"\\u00e9\\u2028\\ud83d\\ude00\\u007f"},"1":0},
+  "entry":"home.html","createdAt":"2026-01-02T03:04:05.678Z","updatedAt":"2026-03-04T05:06:07Z",
+  "system":"app-a","showcaseFor":"app-a","dup":1,"dup":2,
+  "escapes":"quote\\" back\\\\ nl\\n tab\\t bell\\u0007 del\\u007f",
+  "bigint":12345678901234567890,"neg":-0.0,"exp":1.5E+30,"small":0.000001,"tiny":1.5e-7
+}`;
+
+const sides=[];
+for(const [name,port,home,file,lookup] of [
+  ["ts",process.env.PPM_TS_PORT,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
+  ["rs",process.env.PPM_RS_PORT,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+]){
+  assert(home.startsWith("/scratch/"));
+  const db=new Database(home+"/"+file,{readonly:true});
+  const {token}=db.query(lookup).get();
+  db.close();
+  sides.push({name,port,base:"http://127.0.0.1:"+port,token,path:"/tmp/crud-"+port,link:"/tmp/crud-link-"+port,outside:"/tmp/crud-outside-"+port,auth:{Authorization:"Bearer "+token,"Content-Type":"application/json"}});
+}
+
+// Times near "now" differ per server; everything else (the dates a manifest pins) must match.
+function normalise(v){
+  if(typeof v==="string"){
+    if(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(v)){
+      const t=Date.parse(v);
+      if(t>=T0-60000&&t<=Date.now()+3600000)return "<now>";
+    }
+    return v.replaceAll("/tmp/crud-"+sides[0].port,"<project>").replaceAll("/tmp/crud-"+sides[1].port,"<project>");
+  }
+  if(Array.isArray(v))return v.map(normalise);
+  if(v&&typeof v==="object")return Object.fromEntries(Object.entries(v).map(([k,x])=>[k,normalise(x)]));
+  return v;
+}
+const stamp=text=>text.replace(/("(?:createdAt|updatedAt)": ")(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)(")/g,(m,a,t,c)=>{
+  const ms=Date.parse(t);return a+(ms>=T0-60000&&ms<=Date.now()+3600000?"<now>":t)+c;
+});
+
+function seed(side){
+  const d=side.path+"/designs";
+  const put=(rel,text,mtime)=>{
+    mkdirSync((d+"/"+rel).replace(/\/[^/]*$/,""),{recursive:true});
+    writeFileSync(d+"/"+rel,text);
+    if(mtime!==undefined)utimesSync(d+"/"+rel,mtime,mtime);
+  };
+  // Everything below is seeded after the empty-project steps (see run()).
+  return {d,put};
+}
+function seedDesigns(side){
+  const {d,put}=seed(side);
+  const old=1609459200; // 2021-01-01
+  put("tokens.css",":root{--x:1}");
+  put("systems/app-a/system.json",JSON.stringify({label:"App A",root:"apps/a",platform:"mobile",builtFrom:{commit:"abcdef1",at:"2026-05-06T07:08:09.000Z"}}));
+  put("systems/app-a/tokens.css",":root{--a:1}");
+  put("systems/app-a/DESIGN.md","# a");
+  put("systems/zeta/system.json",JSON.stringify({label:"  zeta   app ",root:"..",platform:"nope"}));
+  put("systems/Beta/system.json","{}");
+  put("systems/beta/system.json",'{"label":"beta","root":"\\\\win\\\\path","platform":"web"}');
+  put("systems/ghost/readme.txt","no system.json: not an app");
+  put("systems/abs/system.json",'{"label":"Abs","root":"/etc"}');
+  put("systems/big/system.json",JSON.stringify({label:"x".repeat(70000)}));
+  put("systems/lower/system.json",'{"label":"alpha"}');
+  put("systems/upper/system.json",'{"label":"Alpha"}');
+  put("systems/digits/system.json",'{"label":"10 apps"}');
+  put("systems/digits2/system.json",'{"label":"9 apps"}');
+  put("manual/home.html",INDEX,old);
+  writeFileSync(d+"/manual/design.json",MANUAL);
+  put("bare/index.html",INDEX,old+10);
+  put("broken/index.html",INDEX,old+20);writeFileSync(d+"/broken/design.json","not json {");
+  put("arraymanifest/index.html",INDEX,old+30);writeFileSync(d+"/arraymanifest/design.json","[]");
+  put("bigmanifest/index.html",INDEX,old+40);writeFileSync(d+"/bigmanifest/design.json",JSON.stringify({title:"Big",pad:"x".repeat(300*1024)}));
+  put("dates/index.html",INDEX,old+50);
+  writeFileSync(d+"/dates/design.json",JSON.stringify({title:"Dates",createdAt:"garbage",updatedAt:"2026-12-01T10:00:00+07:00"}));
+  put("dates2/index.html",INDEX,old+60);
+  writeFileSync(d+"/dates2/design.json",JSON.stringify({title:"Dates 2",createdAt:"2026-02-30",updatedAt:"2022-06-07T08:09:10.1234567Z"}));
+  put("dates3/index.html",INDEX,old+70);
+  writeFileSync(d+"/dates3/design.json",JSON.stringify({title:"Dates 3",createdAt:"2023-04-05",updatedAt:"2023-04-05T24:00:00Z",kind:"nope"}));
+  // The entry file's mtime wins over an older manifest timestamp, truncated to the millisecond.
+  put("mtimewins/index.html",INDEX,1700000000.1239);
+  writeFileSync(d+"/mtimewins/design.json",JSON.stringify({title:"Mtime wins",createdAt:"2020-01-01T00:00:00.000Z",updatedAt:"2020-01-01T00:00:00.000Z"}));
+  put("entries/home.html",INDEX,old+80);
+  writeFileSync(d+"/entries/design.json",JSON.stringify({title:"Entries",entry:"home.html",createdAt:"2020-02-01T00:00:00.000Z"}));
+  for(const [i,e] of ["../x.html",".hidden.html","a b.html","x.txt","pages/home.html","a//b.html","-ok.htm"].entries()){
+    put("badentry"+i+"/index.html",INDEX,old+90+i);
+    writeFileSync(d+"/badentry"+i+"/design.json",JSON.stringify({title:"Bad entry "+i,entry:e,createdAt:"2020-03-01T00:00:00.000Z"}));
+  }
+  put("variants/index.html",INDEX,old+100);
+  for(const f of ["b.html","c.html","d.htm","g.html"])put("variants/"+f,INDEX);
+  symlinkSync("b.html",d+"/variants/f.html");
+  writeFileSync(d+"/variants/design.json",JSON.stringify({title:"Variants",createdAt:"2020-04-01T00:00:00.000Z",variants:[
+    {file:"b.html",label:"  Bold\n one "},{file:"index.html"},{file:"B.HTML"},{file:"c.html",label:"x".repeat(60)},"str",{file:""},{file:"../x.html"},
+    {file:"d.htm",label:"D"},{file:"e.html"},{file:"f.html"},{file:"g.html"},{file:"a".repeat(120)+".html"},{file:"ctl\u0001"+"y".repeat(80)+".txt"}]}));
+  put("variantsnolist/index.html",INDEX,old+110);
+  writeFileSync(d+"/variantsnolist/design.json",JSON.stringify({title:"Not a list",createdAt:"2020-05-01T00:00:00.000Z",variants:{file:"b.html"}}));
+  put("variantsubentry/pages/home.html",INDEX,old+120);
+  put("variantsubentry/index.html",INDEX,old+120);
+  writeFileSync(d+"/variantsubentry/design.json",JSON.stringify({title:"Sub entry",createdAt:"2020-05-02T00:00:00.000Z",entry:"pages/home.html",variants:[{file:"a.html"}]}));
+  put("variantnotentry/index.html",INDEX,old+130);put("variantnotentry/a.html",INDEX);
+  writeFileSync(d+"/variantnotentry/design.json",JSON.stringify({title:"Entry missing",createdAt:"2020-05-03T00:00:00.000Z",variants:[{file:"a.html",label:"A"}]}));
+  put("showcase/index.html",INDEX,old+140);
+  writeFileSync(d+"/showcase/design.json",JSON.stringify({title:"Showcase",createdAt:"2020-06-01T00:00:00.000Z",system:"systems",showcaseFor:"app-a"}));
+  put("tie-a/index.html","a",old+200);writeFileSync(d+"/tie-a/design.json",JSON.stringify({title:"Tie A",createdAt:"2020-07-01T00:00:00.000Z",updatedAt:"2020-07-01T00:00:00.000Z"}));
+  put("tie-b/index.html","b",old+200);writeFileSync(d+"/tie-b/design.json",JSON.stringify({title:"Tie B",createdAt:"2020-07-01T00:00:00.000Z",updatedAt:"2020-07-01T00:00:00.000Z"}));
+  // Folders that are not designs, or must not be followed.
+  mkdirSync(d+"/empty");
+  put("onlyother/other.html",INDEX);
+  put("Bad_Name/index.html",INDEX);put("UPPER/index.html",INDEX);put("-lead/index.html",INDEX);put("dot.name/index.html",INDEX);
+  writeFileSync(d+"/afile","x");
+  mkdirSync(side.outside,{recursive:true});
+  writeFileSync(side.outside+"/keep.txt","keep");
+  mkdirSync(side.outside+"/real/.design",{recursive:true});writeFileSync(side.outside+"/real/index.html",INDEX);
+  symlinkSync(side.outside+"/real",d+"/linked");
+  // A delete must not follow a link inside the design.
+  put("withlink/index.html",INDEX,old+150);
+  symlinkSync(side.outside+"/keep.txt",d+"/withlink/outside.txt");
+  symlinkSync(side.outside,d+"/withlink/outsidedir");
+  // An interrupted restore (swapping): the next locked operation must finish it first.
+  const id="20261201-090000-beef";
+  put("interrupted/index.html","OLD",old+160);put("interrupted/stale.html","stale");
+  writeFileSync(d+"/interrupted/design.json",JSON.stringify({title:"Old title",createdAt:"2020-08-01T00:00:00.000Z"}));
+  mkdirSync(d+"/interrupted/.design/tmp-"+id,{recursive:true});
+  writeFileSync(d+"/interrupted/.design/tmp-"+id+"/index.html","RESTORED");
+  writeFileSync(d+"/interrupted/.design/tmp-"+id+"/design.json",JSON.stringify({title:"Restored title",createdAt:"2020-08-02T00:00:00.000Z"}));
+  writeFileSync(d+"/interrupted/.design/restore-journal.json",JSON.stringify({id,tmp:"tmp-"+id,phase:"swapping",names:["index.html","design.json"]})+"\n");
+  // Share links for the delete scenario (a snapshot to pin).
+  for(const slug of ["manual","bare"]){
+    const history=d+"/"+slug+"/.design/history/"+VERSION;
+    mkdirSync(history+"/files",{recursive:true});
+    writeFileSync(history+"/meta.json",JSON.stringify({id:VERSION,createdAt:"2026-12-01T00:00:00.000Z",reason:"manual",fileCount:1,bytes:2,treeHash:"a".repeat(64)}));
+    writeFileSync(history+"/files/index.html",INDEX);
+  }
+  // 205 more, newest first by mtime, to see the cap of 200.
+  for(let i=0;i<205;i++)put("many-"+String(i).padStart(3,"0")+"/index.html",INDEX,1800000000-i);
+}
+function tree(dir,rel=""){
+  const out={};
+  for(const n of readdirSync(dir).sort()){
+    const p=dir+"/"+n,st=lstatSync(p);
+    if(st.isSymbolicLink())out[rel+n]="->";
+    else if(st.isDirectory())Object.assign(out,{[rel+n+"/"]:"dir"},tree(p,rel+n+"/"));
+    else out[rel+n]=stamp(readFileSync(p,"utf8"));
+  }
+  return out;
+}
+
+async function run(side){
+  const log=[];
+  const call=async(method,url,{body,raw,headers=side.auth}={})=>{
+    const res=await fetch(side.base+url,{method,headers,body:raw??(body===undefined?undefined:JSON.stringify(body))});
+    const text=await res.text();
+    let json=null;try{json=JSON.parse(text);}catch{}
+    return {status:res.status,json,text};
+  };
+  const step=(name,res,extra)=>{
+    log.push({name,status:res.status,body:normalise(res.json??res.text),...(extra!==undefined?{disk:extra}:{})});
+    return res;
+  };
+  const D="/api/project/studio/designs";
+  const post=(url,body)=>call("POST",url,{body});
+
+  rmSync(side.path,{recursive:true,force:true});
+  mkdirSync(side.path,{recursive:true});
+  assert((await post("/api/projects",{name:"studio",path:side.path})).status<300);
+
+  // ---- no designs folder yet ----
+  step("list: no designs folder",await call("GET",D));
+  step("get: no designs folder",await call("GET",D+"/nope"));
+  step("unknown project: list",await call("GET","/api/project/ghost/designs"));
+  step("unknown project: create",await post("/api/project/ghost/designs",{title:"x"}));
+  step("unknown project: delete",await call("DELETE","/api/project/ghost/designs/x"));
+
+  // ---- create: refusals change nothing (not even the designs folder) ----
+  for(const [name,raw] of [["array","[]"],["string",'"x"'],["null","null"],["bad json","{"],["empty",""],["number","5"]])
+    step("create refused: body "+name,await call("POST",D,{raw}));
+  for(const [name,body] of [["no title",{}],["title number",{title:5}],["title blank",{title:" \t\n "}],["title controls only",{title:"\u0001\u0002"}],
+      ["kind number",{title:"x",kind:5}],["kind null",{title:"x",kind:null}],["kind unknown",{title:"x",kind:"foo"}],
+      ["system null",{title:"x",system:null}],["system number",{title:"x",system:5}],["system traversal",{title:"x",system:"../x"}],
+      ["system reserved",{title:"x",system:"systems"}],["system upper",{title:"x",system:"App"}],["system undeclared",{title:"x",system:"ghost"}]])
+    step("create refused: "+name,await post(D,body),{designs:existsSync(side.path+"/designs")});
+  step("list: still nothing",await call("GET",D));
+
+  // ---- create ----
+  const created=[];
+  const make=async(name,body)=>{
+    const res=await post(D,body);
+    const slug=res.json?.data?.slug;
+    const r=step("create: "+name,res,slug&&existsSync(side.path+"/designs/"+slug)?tree(side.path+"/designs/"+slug):null);
+    created.push(slug);
+    await sleep(25);
+    return r;
+  };
+  await make("plain",{title:"Landing page — v2"});
+  await make("same title again",{title:"Landing page — v2"});
+  await make("same title third",{title:"Landing page — v2",kind:"page"});
+  await make("slides with markup",{title:"Đẹp & <b>Quote</b> \"x\" 'y'",kind:"slides"});
+  await make("vietnamese",{title:"Trang chủ đẹp Đà Nẵng"});
+  await make("symbols only",{title:"!!! ???"});
+  await make("symbols only again",{title:"---"});
+  await make("long title",{title:("Long title word ".repeat(12)).trim()});
+  await make("long title again",{title:("Long title word ".repeat(12)).trim()});
+  await make("hyphen at the cut",{title:"a".repeat(62)+" tail"});
+  await make("hyphen at the cut again",{title:"a".repeat(62)+" tail"});
+  await make("63 letters",{title:"b".repeat(63)});
+  await make("63 letters again",{title:"b".repeat(63)});
+  await make("controls and spaces",{title:"\u0001  Spaced\t\tout\u007f \n title  "});
+  await make("emoji and math",{title:"😀 𝒳 ﬁne İstanbul ǅ"});
+  await make("reserved word",{title:"Systems"});
+  await make("title over 120 chars",{title:"é".repeat(130)});
+  await make("explicit default app",{title:"Default app",system:"default"});
+  await sleep(5);
+  // The next ones need the declared apps and a legacy tokens.css, which the seed below adds.
+  seedDesigns(side);
+  await make("declared app",{title:"With app",system:"app-a"});
+  await make("declared app, slides",{title:"With app slides",system:"app-a",kind:"slides"});
+  await make("default app with tokens",{title:"Tokens default"});
+  step("create refused: undeclared app (after seed)",await post(D,{title:"x",system:"ghost"}));
+  step("create refused: app with no system.json",await post(D,{title:"x",system:"abs-missing"}));
+  log.push({name:"created slugs",body:created});
+
+  // ---- list and read ----
+  const list=await call("GET",D);
+  step("list: designs and apps",list);
+  log.push({name:"list: count",body:list.json.data.designs.length});
+  for(const slug of ["manual","bare","broken","arraymanifest","bigmanifest","dates","dates2","dates3","mtimewins","entries","badentry0","badentry4","badentry6",
+      "variants","variantsnolist","variantsubentry","variantnotentry","showcase","tie-a","tie-b","interrupted","withlink","landing-page-v2","landing-page-v2-3","many-000"])
+    step("get: "+slug,await call("GET",D+"/"+slug));
+  for(const slug of ["linked","afile","empty","onlyother","ghost","BAD","Bad_Name","systems","a%2Fb","a%5Cb","a%00b","-lead","dot.name"])
+    step("get refused: "+slug,await call("GET",D+"/"+slug));
+
+  for(const id of ["app-a","default","zeta","beta","ghost","App","systems","big","ghost%2Fx","abs"])
+    step("app: "+id,await call("GET",D+"/systems/"+id));
+  step("apps: list",await call("GET",D+"/systems"));
+
+  // ---- rename ----
+  step("rename refused: array body",await call("PATCH",D+"/manual",{raw:"[]"}));
+  step("rename refused: bad json",await call("PATCH",D+"/manual",{raw:"{"}));
+  step("rename refused: no title",await call("PATCH",D+"/manual",{body:{}}));
+  step("rename refused: blank title",await call("PATCH",D+"/manual",{body:{title:"  "}}));
+  step("rename refused: title number",await call("PATCH",D+"/manual",{body:{title:5}}));
+  step("rename refused: bad slug, no title",await call("PATCH",D+"/BAD",{body:{}}));
+  step("rename refused: bad slug",await call("PATCH",D+"/BAD",{body:{title:"x"}}));
+  step("rename refused: unknown design",await call("PATCH",D+"/ghost",{body:{title:"x"}}));
+  step("rename refused: symlinked design",await call("PATCH",D+"/linked",{body:{title:"x"}}));
+  step("rename refused: unknown project",await call("PATCH","/api/project/ghost/designs/manual",{body:{title:"x"}}));
+  const before=tree(side.path+"/designs/manual");
+  const manual=step("rename: manual design",await call("PATCH",D+"/manual",{body:{title:"  Renamed \t manual\u0001 title  "}}),tree(side.path+"/designs/manual"));
+  log.push({name:"rename: only design.json changed",body:Object.keys(before).filter(k=>JSON.stringify(before[k])!==JSON.stringify(tree(side.path+"/designs/manual")[k]))});
+  step("rename: again",await call("PATCH",D+"/manual",{body:{title:"é".repeat(130)}}),tree(side.path+"/designs/manual"));
+  step("rename: broken manifest is refused",await call("PATCH",D+"/broken",{body:{title:"x"}}),tree(side.path+"/designs/broken"));
+  step("rename: array manifest is refused",await call("PATCH",D+"/arraymanifest",{body:{title:"x"}}),tree(side.path+"/designs/arraymanifest"));
+  step("rename: oversized manifest",await call("PATCH",D+"/bigmanifest",{body:{title:"x"}}),tree(side.path+"/designs/bigmanifest"));
+  step("rename: no manifest",await call("PATCH",D+"/bare",{body:{title:"Bare renamed"}}),tree(side.path+"/designs/bare"));
+  step("rename: dates",await call("PATCH",D+"/dates",{body:{title:"Dates renamed"}}),tree(side.path+"/designs/dates"));
+  step("rename: variants keep their list",await call("PATCH",D+"/variants",{body:{title:"Variants renamed"}}),tree(side.path+"/designs/variants"));
+  step("rename: finishes an interrupted restore first",await call("PATCH",D+"/interrupted",{body:{title:"After restore"}}),tree(side.path+"/designs/interrupted"));
+  assert.equal(readFileSync(side.path+"/designs/interrupted/index.html","utf8"),"RESTORED",side.name+": the interrupted restore was finished before the rename");
+  assert(!existsSync(side.path+"/designs/interrupted/stale.html")&&!existsSync(side.path+"/designs/interrupted/.design/restore-journal.json"));
+  assert.equal(JSON.parse(readFileSync(side.path+"/designs/interrupted/design.json","utf8")).title,"After restore");
+  step("get: after rename",await call("GET",D+"/manual"));
+  step("list: after renames",await call("GET",D));
+
+  // ---- delete, share links, links inside the design ----
+  const share=async(slug,label)=>{
+    const r=await post(D+"/"+slug+"/shares",{version:VERSION,expiresAt:null,label});
+    assert.equal(r.status,201,r.text);
+    return r;
+  };
+  await share("manual","Client A");await share("manual","Client B");await share("bare","Other design");
+  const count=async slug=>(await call("GET",D+"/"+slug+"/shares")).json?.data?.links?.length;
+  log.push({name:"shares before delete",body:[await count("manual"),await count("bare")]});
+  assert.deepEqual([await count("manual"),await count("bare")],[2,1]);
+  step("delete refused: no confirm",await call("DELETE",D+"/manual"));
+  step("delete refused: wrong confirm",await call("DELETE",D+"/manual?confirm=bare"));
+  step("delete refused: empty confirm",await call("DELETE",D+"/manual?confirm="));
+  step("delete refused: no confirm, unknown design",await call("DELETE",D+"/ghost"));
+  step("delete refused: unknown design",await call("DELETE",D+"/ghost?confirm=ghost"));
+  step("delete refused: bad slug",await call("DELETE",D+"/BAD?confirm=BAD"));
+  step("delete refused: symlinked design",await call("DELETE",D+"/linked?confirm=linked"));
+  log.push({name:"nothing changed by refusals",body:[await count("manual"),existsSync(side.path+"/designs/manual"),existsSync(side.outside+"/real/index.html")]});
+  step("delete",await call("DELETE",D+"/manual?confirm=manual"));
+  log.push({name:"delete: gone, siblings kept",body:[existsSync(side.path+"/designs/manual"),existsSync(side.path+"/designs/bare"),await count("bare")]});
+  step("get: deleted",await call("GET",D+"/manual"));
+  // A later design with the same slug must not inherit the old links.
+  mkdirSync(side.path+"/designs/manual",{recursive:true});
+  writeFileSync(side.path+"/designs/manual/index.html",INDEX);
+  log.push({name:"same slug again: no inherited links",body:await count("manual")});
+  assert.equal(await count("manual"),0,side.name+": a later design with the slug inherited the old links");
+  assert.equal(await count("bare"),1);
+  step("delete: design holding links to outside files",await call("DELETE",D+"/withlink?confirm=withlink"));
+  log.push({name:"delete: outside files survive",body:[existsSync(side.outside+"/keep.txt"),readFileSync(side.outside+"/keep.txt","utf8"),existsSync(side.path+"/designs/withlink")]});
+  assert.equal(readFileSync(side.outside+"/keep.txt","utf8"),"keep");
+  for(const slug of created.filter(Boolean).slice(0,4))step("delete created: "+slug,await call("DELETE",D+"/"+slug+"?confirm="+slug));
+  step("delete again",await call("DELETE",D+"/"+created[0]+"?confirm="+created[0]));
+  step("list: at the end",await call("GET",D));
+
+  // ---- a project whose designs/ cannot be trusted ----
+  for(const [n,[name,make]] of [
+    ["symlinked designs/",p=>{mkdirSync(side.outside+"/elsewhere/x",{recursive:true});writeFileSync(side.outside+"/elsewhere/x/index.html",INDEX);symlinkSync(side.outside+"/elsewhere",p+"/designs");}],
+    ["designs is a file",p=>writeFileSync(p+"/designs","x")],
+  ].entries()){
+    const at=side.link+"-"+n;rmSync(at,{recursive:true,force:true});mkdirSync(at,{recursive:true});make(at);
+    assert((await post("/api/projects",{name:"linked"+n,path:at})).status<300);
+    const L="/api/project/linked"+n+"/designs";
+    step(name+": list",await call("GET",L));
+    step(name+": get",await call("GET",L+"/x"));
+    step(name+": create",await post(L,{title:"x"}));
+    step(name+": rename",await call("PATCH",L+"/x",{body:{title:"x"}}));
+    step(name+": delete",await call("DELETE",L+"/x?confirm=x"));
+  }
+  return log;
+}
+
+// design:list_changed must reach another device after create, rename and delete (and only then).
+async function events(side){
+  const frames=[];
+  const ws=new WebSocket("ws://127.0.0.1:"+side.port+"/ws/global?token="+encodeURIComponent(side.token));
+  await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
+  ws.onmessage=({data})=>{const f=JSON.parse(data);if(f.type==="design:list_changed")frames.push(f);};
+  const D="/api/project/studio/designs";
+  const call=(m,u,b)=>fetch(side.base+u,{method:m,headers:side.auth,body:b&&JSON.stringify(b)});
+  const seen=[];
+  const mark=async label=>{await sleep(300);seen.push([label,frames.length]);};
+  await call("GET",D);await mark("list");
+  await call("POST",D,{title:"Event design"});await mark("create");
+  await call("POST",D,{title:""});await mark("refused create");
+  await call("PATCH",D+"/event-design",{title:"Event renamed"});await mark("rename");
+  await call("PATCH",D+"/ghost",{title:"x"});await mark("refused rename");
+  await call("DELETE",D+"/event-design");await mark("refused delete");
+  await call("DELETE",D+"/event-design?confirm=event-design");await mark("delete");
+  ws.close();
+  return {seen,frames:frames.map(f=>f.projectName)};
+}
+
+const logs=[],evs=[];
+for(const side of sides){logs.push(await run(side));evs.push(await events(side));}
+const [ts,rs]=logs;
+assert.equal(ts.length,rs.length);
+let failures=0;
+for(let i=0;i<ts.length;i++){
+  try{assert.deepEqual(rs[i],ts[i]);console.log("PASS",ts[i].name);}
+  catch(e){
+    failures++;
+    console.log("FAIL",ts[i].name);
+    console.log("  ts:",JSON.stringify(ts[i]).slice(0,1500));
+    console.log("  rs:",JSON.stringify(rs[i]).slice(0,1500));
+  }
+}
+try{assert.deepEqual(evs[1],evs[0]);console.log("PASS design:list_changed events");}
+catch{failures++;console.log("FAIL design:list_changed events\n  ts:",JSON.stringify(evs[0]),"\n  rs:",JSON.stringify(evs[1]));}
+assert.deepEqual(evs[0].seen.map(([l,n])=>n),[0,1,1,2,2,2,3],"TS reference sends one event per accepted create, rename and delete");
+if(failures){console.log(failures+" paired checks differ");process.exit(1);}
+console.log("all "+(ts.length+1)+" paired checks match");

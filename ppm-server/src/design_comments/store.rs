@@ -101,7 +101,7 @@ impl State {
     }
 }
 
-fn private(s: &Server, p: &Path) -> bool {
+pub(crate) fn private(s: &Server, p: &Path) -> bool {
     p.starts_with(&*s.home)
         || p.components().any(|c| {
             matches!(
@@ -110,10 +110,10 @@ fn private(s: &Server, p: &Path) -> bool {
             )
         })
 }
-fn design_path_refusal(m: &str) -> Refusal {
+pub(crate) fn design_path_refusal(m: &str) -> Refusal {
     refuse(403, "EDESIGNPATH", m)
 }
-fn lstat(p: &Path) -> Result<Option<fs::Metadata>, Refusal> {
+pub(crate) fn lstat(p: &Path) -> Result<Option<fs::Metadata>, Refusal> {
     match fs::symlink_metadata(p) {
         Ok(m) => Ok(Some(m)),
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound) || e.raw_os_error() == Some(20) => Ok(None),

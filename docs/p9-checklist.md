@@ -11,7 +11,7 @@ Each item stays open until the paired fixtures pass after rebasing on main. HEAD
 - [x] Canvas token hard-cap rotation tested
 - [x] Print preview (page and slide HTML, CSP, refresh refusal)
 - [x] Owner and guest preview design system aliases
-- [ ] Project design CRUD and listing
+- [x] Project design CRUD and listing (list, read, create, rename, delete, apps list/read; 154 paired checks, p9-design-crud)
 - [x] Valid share links and guest scope
 - [x] Owner and guest comments
 - [x] Design snapshots and restore (history, pre-restore backup, undo and interrupted swap recovery)

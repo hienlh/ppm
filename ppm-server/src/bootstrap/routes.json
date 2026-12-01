@@ -8,20 +8,7 @@
   {
     "route": "/api/project/{name}/designs",
     "phase": 9,
-    "data": {
-      "designs": [],
-      "systems": [
-        {
-          "id": "default",
-          "label": "Default",
-          "root": ".",
-          "platform": "web",
-          "declared": false,
-          "hasDesignMd": false,
-          "hasTokensCss": false
-        }
-      ]
-    }
+    "deferred": true
   },
   {
     "route": "/api/chat/sessions/running",
