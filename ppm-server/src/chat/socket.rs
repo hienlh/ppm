@@ -589,12 +589,13 @@ impl Turn {
     async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut mpsc::Receiver<Value>)->io::Result<()> {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
-        let (mode,thread,design)=api::db(self.server.clone(),move|db|{
+        let (mode,thread,design,extension)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project=?2)",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design))
+            let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
+            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
@@ -604,7 +605,13 @@ impl Turn {
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
-        let mut rpc=crate::codex::Client::open(&self.cwd).await?;
+        let spec_access = if !design && !extension && self.project != "__assistant__" {
+            Some(crate::specs::mcp::Access::new(&self.server, &self.project, &self.id)?)
+        } else { None };
+        if let Some(access) = &spec_access {
+            params["config"]["mcp_servers.ppm_specs"] = access.thread_config();
+        }
+        let mut rpc=crate::codex::Client::open_with_specs(&self.cwd,spec_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};

@@ -16,16 +16,18 @@ pub(crate) struct Tokens(Arc<Mutex<HashMap<String, (String, String)>>>);
 pub(crate) struct Access {
     tokens: Tokens,
     token: String,
+    url: String,
     file: tempfile::NamedTempFile,
 }
 impl Access {
     pub(crate) fn new(s: &Server, project: &str, session: &str) -> io::Result<Self> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
+        let url = format!("http://127.0.0.1:{port}/api/specs-mcp");
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
         serde_json::to_writer(
             &mut file,
-            &json!({"mcpServers":{"ppm-specs":{"type":"http","url":format!("http://127.0.0.1:{port}/api/specs-mcp"),"headers":{"Authorization":format!("Bearer {token}")}}}}),
+            &json!({"mcpServers":{"ppm-specs":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}}),
         )?;
         let mut store = s.spec_tokens.0.lock().unwrap();
         if store.len() >= 256 {
@@ -35,8 +37,18 @@ impl Access {
         Ok(Self {
             tokens: s.spec_tokens.clone(),
             token,
+            url,
             file,
         })
+    }
+    pub(crate) fn configure_child(&self, cmd: &mut tokio::process::Command) {
+        cmd.env("PPM_SPECS_MCP_TOKEN", &self.token);
+    }
+    pub(crate) fn thread_config(&self) -> Value {
+        let tools: Vec<Value> = serde_json::from_str(include_str!("mcp-tools.json")).unwrap();
+        let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
+        json!({"url":self.url,"bearer_token_env_var":"PPM_SPECS_MCP_TOKEN","enabled_tools":names,
+               "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
@@ -130,7 +142,8 @@ async fn call(
     let create = tool == "spec_create";
     let data=api::db(s.clone(),move|db|{
         let path=api::project_path(db,&project)?;
-        let bound:Option<String>=db.query_row("SELECT slug FROM spec_session_bindings WHERE project=? AND session_id=?",rusqlite::params![project,session],|r|r.get(0)).optional()?;
+        let session=db.query_row("SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE c.id=? AND s.project=? AND c.thread_id IS NOT NULL",rusqlite::params![session,project],|r|r.get::<_,String>(0)).optional()?.unwrap_or(session);
+        let bound:Option<String>=db.query_row("SELECT slug FROM spec_session_bindings WHERE project=?1 AND session_id IN (?2,(SELECT id FROM codex_sessions WHERE thread_id=?2))",rusqlite::params![project,session],|r|r.get(0)).optional()?;
         if create{
             if let Some(slug)=bound{return Ok(text_result(&format!("This chat already works on spec \"{slug}\"; finish it, or ask the user to start a new chat for another."),true));}
             let title:String=field(&args,"title").chars().take(120).collect();

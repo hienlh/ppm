@@ -31,6 +31,7 @@ for line in sys.stdin:
     def reply(result): emit({"id":i,"result":result})
     if method=="initialize": reply({"userAgent":"ppm-replay","platformFamily":"unix","platformOs":"linux"})
     elif method in ("thread/start","thread/resume"):
+        config=p.get("config") or {}
         thread=p.get("threadId",str(uuid.uuid4()))
         if method=="thread/resume": (Path.cwd()/"resumed-thread").write_text(thread)
         reply({"thread":{"id":thread,"turns":[],"cwd":str(Path.cwd())},"model":"fixture","reasoningEffort":"low"})
@@ -63,6 +64,20 @@ for line in sys.stdin:
             done()
         elif scenario.endswith("approval fixture"):
             emit({"id":"approval-fixture","method":"item/commandExecution/requestApproval","params":{"threadId":thread,"turnId":turn,"itemId":"marker","command":"printf fixture","cwd":str(Path.cwd()),"reason":"fixture decision"}})
+        elif scenario.endswith("specs fixture"):
+            import urllib.request
+            server=config["mcp_servers.ppm_specs"]
+            assert server["bearer_token_env_var"] == "PPM_SPECS_MCP_TOKEN"
+            assert {"spec_create","spec_status"} <= set(server["enabled_tools"])
+            headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["PPM_SPECS_MCP_TOKEN"]}
+            for tool,args,expected in [("spec_create",{"title":"Codex plan"},"started in specs/codex-plan/"),("spec_status",{},"Phase: requirements.")]:
+                body={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}
+                req=urllib.request.Request(server["url"],data=json.dumps(body).encode(),headers=headers)
+                with urllib.request.urlopen(req,timeout=5) as response:
+                    result=json.load(response)["result"]
+                    assert expected in result["content"][0]["text"]
+            notice("item/agentMessage/delta",{"delta":"spec tools verified","itemId":"a","turnId":turn})
+            done()
         elif scenario.endswith("routing fixture"):
             emit({"method":"item/agentMessage/delta","params":{"threadId":str(uuid.uuid4()),"itemId":"foreign","turnId":turn,"delta":"foreign-thread"}})
             notice("error",{"willRetry":True,"error":{"message":"Retry fixture"}})

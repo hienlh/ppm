@@ -46,8 +46,16 @@ pub(crate) struct Client {
 }
 impl Client {
     pub async fn open(cwd: &Path) -> io::Result<Self> {
+        Self::open_with_specs(cwd, None).await
+    }
+
+    pub async fn open_with_specs(cwd: &Path, access: Option<&crate::specs::mcp::Access>) -> io::Result<Self> {
         let mut cmd =
             Command::new(std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into()));
+        cmd.env_remove("PPM_SPECS_MCP_TOKEN");
+        if let Some(access) = access {
+            access.configure_child(&mut cmd);
+        }
         // Managed account environments belong to the running TS host. The default login is the CLI's.
         if std::env::var_os("CODEX_HOME")
             .is_some_and(|p| Path::new(&p).components().any(|c| c.as_os_str() == ".ppm"))
