@@ -310,6 +310,7 @@ async fn run() -> storage::Result<()> {
         Some(std::sync::Arc::new(move |id|chats.assistant_canonical(id))),
     );
     assistant::card_followup::start((*root).clone());
+    assistant::startup::start((*root).clone());
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));

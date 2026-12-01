@@ -63,6 +63,7 @@ pub(crate) use managers::current_or_retired_project as manager_project_key;
 pub(crate) mod digest_cards;
 pub(crate) mod telegram;
 pub mod digest;
+pub mod startup;
 pub mod restart_news;
 pub mod wake;
 pub mod watch;
