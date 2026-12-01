@@ -11,6 +11,7 @@
 //! The modules here are platform-independent and unit-tested on a developer machine. Everything
 //! that needs Win32 lives under `windows/` and is only proven by running the installed service.
 
+pub mod annexb;
 pub mod config;
 pub mod credential_store;
 pub mod dev_screen;
@@ -25,6 +26,7 @@ pub mod http;
 pub mod input_approval;
 pub mod limits;
 pub mod media_header;
+pub mod nv12;
 pub mod lifecycle;
 pub mod log_rotation;
 pub mod path_lockout;
