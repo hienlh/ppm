@@ -63,7 +63,7 @@ pub(crate) fn binary_value(bytes: &[u8]) -> Value {
     v
 }
 
-fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn hex_bytes(text: &str) -> Option<Vec<u8>> {
     let hex = text.strip_prefix("\\x")?;
     if hex.len() % 2 != 0 {
         return None;
@@ -265,7 +265,7 @@ fn text_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn is_binary_string(c: &Column) -> bool {
+pub(crate) fn is_binary_string(c: &Column) -> bool {
     c.character_set() == 63
 }
 

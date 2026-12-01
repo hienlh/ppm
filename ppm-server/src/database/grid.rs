@@ -441,6 +441,46 @@ pub(crate) fn parse_page(body: &Value, default_schema: Option<&str>, counting: b
     Ok(PageRequest { scope, sort, offset, limit, exact })
 }
 
+pub(crate) const GRID_EXPORT_MAX_COLUMNS: usize = 4_096;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ExportRequest {
+    pub scope: Scope,
+    pub sort: Vec<Sort>,
+    pub columns: Vec<String>,
+    pub format: String,
+}
+
+/// `parseGridExportRequest`; the format is checked against `is_format`, which the export module owns.
+pub(crate) fn parse_export(body: &Value, default_schema: Option<&str>, is_format: impl Fn(&str) -> bool) -> R<ExportRequest> {
+    let scope = parse_scope(body, default_schema)?;
+    if body.get("sort").is_some_and(|v| !v.is_array()) {
+        return fail("sort must be a list");
+    }
+    let format = match body.get("format") {
+        Some(Value::String(f)) if is_format(f) => f.clone(),
+        _ => return fail("format is not one Export writes"),
+    };
+    let listed = match body.get("columns") {
+        Some(Value::Array(a)) if !a.is_empty() => a,
+        _ => return fail("columns must list at least one column"),
+    };
+    if listed.len() > GRID_EXPORT_MAX_COLUMNS {
+        return fail(format!("columns may list at most {GRID_EXPORT_MAX_COLUMNS} columns"));
+    }
+    let mut columns = Vec::new();
+    for c in listed {
+        match c {
+            Value::String(name) if !name.is_empty() => columns.push(name.clone()),
+            _ => return fail("Every column must be a name"),
+        }
+    }
+    if columns.iter().collect::<std::collections::HashSet<_>>().len() != columns.len() {
+        return fail("A column is listed twice");
+    }
+    Ok(ExportRequest { scope, sort: parse_sorts(body)?, columns, format })
+}
+
 pub(crate) fn parse_values(body: &Value, default_schema: Option<&str>) -> R<ValuesRequest> {
     let scope = parse_scope(body, default_schema)?;
     let column = match body.get("column") {
@@ -801,6 +841,24 @@ pub(crate) fn build_select(d: Dialect, columns: &[GridColumn], req: &PageRequest
     let sql = rebuild(&mut p)?;
     let display_where = render_where(d, columns, &req.scope, &mut Literals(d))?;
     Ok(Built { sql, display_sql: assemble(&[select, from, display_where, order]), rebuild: Box::new(rebuild), params: p.values })
+}
+
+/// What Export reads: the grid's SELECT without its paging, of the columns it shows in its order.
+pub(crate) fn build_export_select(d: Dialect, columns: &[GridColumn], req: &ExportRequest) -> R<(Built, Vec<GridColumn>)> {
+    let chosen: Vec<GridColumn> = req.columns.iter().map(|name| find(columns, name).cloned()).collect::<R<_>>()?;
+    let select = format!("SELECT {}", chosen.iter().map(|c| d.quote_ident(&c.name)).collect::<Vec<_>>().join(", "));
+    let from = format!("FROM {}", d.qualify(&req.scope.table, req.scope.schema.as_deref()));
+    let (cols, scope) = (columns.to_vec(), req.scope.clone());
+    let order = render_order_by(d, columns, &req.sort)?;
+    let (s2, f2, o2) = (select.clone(), from.clone(), order.clone());
+    let rebuild = move |bind: &mut dyn Bind| -> R<String> {
+        let wh = render_where(d, &cols, &scope, bind)?;
+        Ok(assemble(&[s2.clone(), f2.clone(), wh, o2.clone()]))
+    };
+    let mut p = Params { d, values: vec![] };
+    let sql = rebuild(&mut p)?;
+    let display_where = render_where(d, columns, &req.scope, &mut Literals(d))?;
+    Ok((Built { sql, display_sql: assemble(&[select, from, display_where, order]), rebuild: Box::new(rebuild), params: p.values }, chosen))
 }
 
 /// COUNT(*) over the same filters: sort and paging do not change a count.

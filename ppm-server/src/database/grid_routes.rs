@@ -128,9 +128,9 @@ fn pg_typed_literal(oid: u32, v: &Value) -> String {
     pg_literal(&text)
 }
 
-struct PgTyped {
-    types: Vec<Type>,
-    next: usize,
+pub(super) struct PgTyped {
+    pub(super) types: Vec<Type>,
+    pub(super) next: usize,
 }
 impl Bind for PgTyped {
     fn bind(&mut self, v: &Value) -> String {

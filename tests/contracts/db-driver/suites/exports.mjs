@@ -1,4 +1,34 @@
 // Exports: the one-click CSV/JSON download and the grid export in every format, each fetched through its one-use ticket.
+import { inflateRawSync } from "node:zlib";
+
+// An .xlsx is a zip, and two deflate implementations (the oracle's Bun and a Rust one) write different bytes for the same
+// content, so the compressed size says nothing: the files inside are compared instead, by name, size, CRC and text.
+function unzip(bytes) {
+  const buffer = Buffer.from(bytes);
+  let end = buffer.length - 22;
+  while (end >= 0 && buffer.readUInt32LE(end) !== 0x06054b50) end--;
+  if (end < 0) return { error: "no end of central directory" };
+  const count = buffer.readUInt16LE(end + 10);
+  let at = buffer.readUInt32LE(end + 16);
+  const files = {};
+  for (let i = 0; i < count; i++) {
+    const method = buffer.readUInt16LE(at + 10);
+    const crc = buffer.readUInt32LE(at + 16);
+    const compressed = buffer.readUInt32LE(at + 20);
+    const size = buffer.readUInt32LE(at + 24);
+    const nameLength = buffer.readUInt16LE(at + 28);
+    const extraLength = buffer.readUInt16LE(at + 30);
+    const commentLength = buffer.readUInt16LE(at + 32);
+    const local = buffer.readUInt32LE(at + 42);
+    const name = buffer.toString("utf8", at + 46, at + 46 + nameLength);
+    const start = local + 30 + buffer.readUInt16LE(local + 26) + buffer.readUInt16LE(local + 28);
+    const data = buffer.subarray(start, start + compressed);
+    const text = (method === 8 ? inflateRawSync(data) : data).toString("utf8");
+    files[name] = { method, crc, size, text };
+    at += 46 + nameLength + extraLength + commentLength;
+  }
+  return { files };
+}
 export default async function (ctx) {
   const { engine, step, sides } = ctx;
   const base = "/api/db/connections/{main}";
@@ -53,7 +83,7 @@ export default async function (ctx) {
       const response = await fetch("http://127.0.0.1:" + side.port + "/api/db/grid-export/" + ticket, { headers: { Authorization: "Bearer " + side.token } });
       const bytes = new Uint8Array(await response.arrayBuffer());
       const out = { status: response.status, type: (response.headers.get("content-type") ?? "").split(";")[0], disposition: response.headers.get("content-disposition") };
-      if (binary) return { ...out, size: bytes.length, magic: Buffer.from(bytes.slice(0, 2)).toString("hex") };
+      if (binary) return { ...out, magic: Buffer.from(bytes.slice(0, 2)).toString("hex"), zip: unzip(bytes) };
       return { ...out, text: new TextDecoder().decode(bytes).replaceAll(side.database, "<db>") };
     }));
     return results;
