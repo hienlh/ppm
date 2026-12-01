@@ -92,15 +92,15 @@ pub(super) async fn duplicate(State(s): State<Server>, Param(id): Param<String>)
         if let Some(row) = servers::find(db, &id)? {
             return servers::duplicate(&state, db, row);
         }
-        let file = db
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let file = tx
             .query_row("SELECT id,name,path,group_name,color,readonly,ai_access FROM saved_sqlite WHERE id=?1 OR name=?1 ORDER BY id=?1 DESC LIMIT 1", [&id], |r| {
-                Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?))
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?))
             })
             .optional()?;
-        let Some((name, path, group, color, readonly, ai)) = file else {
+        let Some((original_id, name, path, group, color, readonly, ai)) = file else {
             return Ok(refuse(StatusCode::NOT_FOUND, "Connection not found"));
         };
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut n = 1;
         let copy = loop {
             let candidate = if n == 1 { format!("{name} (copy)") } else { format!("{name} (copy {n})") };
@@ -114,7 +114,9 @@ pub(super) async fn duplicate(State(s): State<Server>, Param(id): Param<String>)
             "INSERT INTO saved_sqlite(name,path,group_name,color,readonly,ai_access,sort_order) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![copy, path, group, color, readonly, ai, sort],
         )?;
-        let created = saved::json_by_id(&tx, tx.last_insert_rowid())?;
+        let copy_id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO saved_sqlite_imports(connection_id,config) SELECT ?1,config FROM saved_sqlite_imports WHERE connection_id=?2",params![copy_id,original_id])?;
+        let created = saved::json_by_id(&tx, copy_id)?;
         tx.commit()?;
         let _ = state.events.send(json!({"type":"db:connections_changed"}).to_string());
         Ok((StatusCode::CREATED, Json(json!({"ok":true,"data":created}))).into_response())

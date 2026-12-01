@@ -147,6 +147,18 @@ const savedResults=await Promise.all(listeners.map(async ([port,home,file,lookup
   const cleared = await fetch(settingsUrl+"/logs",{method:"DELETE",headers}).then(r=>r.json());
   assert.equal(cleared.data.deleted,initial.data.entry_count);
   assert.equal((await settings("GET"))[1].data.entry_count,0);
+  const transfer = async (route,body) =>
+    (await fetch(base+route,{method:"POST",headers,body:JSON.stringify(body)})).json();
+  const original = JSON.stringify({path,extra:{format:"fixture",nested:[null,3]},type:"sqlite"});
+  const imported = await transfer("/import",{connections:[{type:"sqlite",name:"Round trip",connection_config:original}]});
+  assert.equal(imported.data.imported,1);
+  const importedId = imported.data.connections[0].id;
+  const copy = await transfer("/"+importedId+"/duplicate",{});
+  const getConfigs = async () => (await transfer("/export",{ppmPassword:token})).data.connections
+    .filter(c=>c.name.startsWith("Round trip")).map(c=>c.connection_config);
+  assert.deepEqual(await getConfigs(),[original,original]);
+  await fetch(base+"/"+copy.data.id,{method:"PUT",headers,body:JSON.stringify({connectionConfig:{type:"sqlite",path}})});
+  assert.deepEqual(await getConfigs(),[original,JSON.stringify({type:"sqlite",path})]);
   const removed=await fetch(base+"/"+saved.id,{headers,method:"DELETE"}).then(r=>r.json());
   assert.deepEqual(removed,{ok:true,data:{deleted:true}});
   assert.equal((await fetch(base+"/"+saved.id,{headers})).status,404);

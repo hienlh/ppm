@@ -55,6 +55,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
 
 pub(super) fn schema(db: &Connection) -> Result<(), Failure> {
     saved::schema(db)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS saved_sqlite_imports(connection_id INTEGER PRIMARY KEY REFERENCES saved_sqlite(id) ON DELETE CASCADE, config TEXT NOT NULL)")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS saved_servers(id INTEGER PRIMARY KEY,type TEXT NOT NULL CHECK(type IN ('postgres','mysql','mariadb')),name TEXT NOT NULL UNIQUE,config TEXT NOT NULL,group_name TEXT,color TEXT,readonly INTEGER NOT NULL DEFAULT 1,ai_access INTEGER NOT NULL DEFAULT 1,sort_order INTEGER NOT NULL,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP)")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS saved_server_tables(connection_id INTEGER NOT NULL,schema_name TEXT NOT NULL,table_name TEXT NOT NULL,row_count INTEGER NOT NULL,cached_at TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(connection_id,schema_name,table_name))")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS saved_driver_state(id TEXT PRIMARY KEY,removed INTEGER NOT NULL)")?;
@@ -347,18 +348,19 @@ pub(super) fn export_rows(s: &Server, db: &Connection, body: &Value) -> Result<R
             json!({"type":r.kind,"name":r.name,"group_name":r.group_name,"color":r.color,"readonly":r.readonly,"ai_access":r.ai_access,"connection_config":cfg.json()}),
         ));
     }
-    let mut files = db.prepare("SELECT id,name,path,group_name,color,readonly,ai_access,sort_order FROM saved_sqlite")?;
-    let sqlite = files.query_map([], |r| {
-        let path: String = r.get(2)?;
-        Ok((
+    let mut files = db.prepare("SELECT s.id,name,path,group_name,color,readonly,ai_access,sort_order,i.config FROM saved_sqlite s LEFT JOIN saved_sqlite_imports i ON i.connection_id=s.id")?;
+    let mut rows = files.query([])?;
+    while let Some(r) = rows.next()? {
+        let config = match r.get::<_,Option<String>>(8)? {
+            Some(ciphertext) => secret_box::open(&key, &ciphertext).map_err(fail500)?,
+            None => Cfg(vec![("type".into(), J::str("sqlite")), ("path".into(), J::Str(r.get(2)?))]).json(),
+        };
+        items.push((
             r.get::<_, i64>(7)?,
             r.get::<_, i64>(0)?,
             json!({"type":"sqlite","name":r.get::<_,String>(1)?,"group_name":r.get::<_,Option<String>>(3)?,"color":r.get::<_,Option<String>>(4)?,"readonly":r.get::<_,i64>(5)?,"ai_access":r.get::<_,i64>(6)?,
-                "connection_config":Cfg(vec![("type".into(),J::str("sqlite")),("path".into(),J::Str(path))]).json()}),
-        ))
-    })?;
-    for item in sqlite {
-        items.push(item?);
+                "connection_config":config}),
+        ));
     }
     items.sort_by_key(|(sort, id, _)| (*sort, *id));
     let exported_at = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -427,6 +429,7 @@ pub(super) fn import_rows(s: &Server, db: &mut Connection, body: &Value) -> Resu
                 "INSERT INTO saved_sqlite(id,name,path,group_name,color,readonly,ai_access,sort_order) VALUES(?1,?2,?3,?4,?5,COALESCE(?6,1),COALESCE(?7,1),?8)",
                 params![id, name, path, entry["group_name"].as_str(), entry["color"].as_str(), (entry.get("readonly").and_then(Value::as_i64) == Some(0)).then_some(0), (entry.get("ai_access").and_then(Value::as_i64) == Some(0)).then_some(0), sort],
             )?;
+            tx.execute("INSERT INTO saved_sqlite_imports(connection_id,config) VALUES(?,?)",params![id,seal(&key,&cfg)?])?;
             names.insert(name);
             created.push(saved::json_by_id(&tx, id)?);
             continue;

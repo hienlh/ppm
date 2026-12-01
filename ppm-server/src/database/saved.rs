@@ -177,6 +177,9 @@ pub(super) async fn update(
         let path=match body.get("connectionConfig"){Some(v)=>match checked_path(&state,v){Ok(path)=>path,Err(r)=>return Ok(r)},None=>saved["server"].as_str().unwrap()};
         let flag=|input:&str,key:&str|body.get(input).map(|v|v!=false&&!v.is_null()&&v.as_i64()!=Some(0)).unwrap_or(saved[key]==1);
         tx.execute("UPDATE saved_sqlite SET name=?,path=?,group_name=?,color=?,readonly=?,ai_access=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![name,path,body.get("groupName").unwrap_or(&saved["group_name"]).as_str(),body.get("color").unwrap_or(&saved["color"]).as_str(),flag("readonly","readonly"),flag("aiAccess","ai_access"),id])?;
+        if body.get("connectionConfig").is_some() {
+            tx.execute("DELETE FROM saved_sqlite_imports WHERE connection_id=?", [id])?;
+        }
         let updated=one(&tx,&id.to_string())?;
         tx.commit()?;
         let _=state.events.send(json!({"type":"db:connections_changed"}).to_string());
