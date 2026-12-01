@@ -3,6 +3,7 @@
 //! (an H.264 delta frame needs every frame before it); the session decides what to skip.
 
 use crate::protocol::{CaptureMethod, ServerMsg};
+use crate::audio_feed::AudioFeed;
 use crate::surface::SurfaceKind;
 use crate::displays::DisplayInfo;
 use crate::video_feed::{Pending, VideoFeed, VideoUnit};
@@ -50,6 +51,9 @@ struct Inner {
     clipboard_reply: Option<Option<String>>,
     /// Whether the worker has privacy mode up, and a count of its answers so each one reaches the session.
     privacy: (bool, u64),
+    /// Whether a session wants the machine's sound, handed again to a worker that replaces the last one.
+    audio_on: bool,
+    audio: AudioFeed,
     /// Which worker the hub listens to. Reports from a replaced worker carry an older number and
     /// are ignored, so its last surface or frame can never stand in for the new worker's.
     generation: u64,
@@ -77,7 +81,7 @@ impl Hub {
             refused_target: 0,
             refused_image: String::new(),
         };
-        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, wanted_display: None, cursor: true, clipboard_reply: None, privacy: (false, 0), generation: 0 };
+        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, wanted_display: None, cursor: true, clipboard_reply: None, privacy: (false, 0), audio_on: false, audio: AudioFeed::default(), generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
     }
 
@@ -121,6 +125,9 @@ impl Hub {
             let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Quality { ratio, fps });
         }
         let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Cursor(inner.cursor));
+        if inner.audio_on {
+            let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Audio(true));
+        }
         let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Stream(inner.streaming));
         inner.down = Some(down);
         inner.generation += 1;
@@ -160,6 +167,10 @@ impl Hub {
         }
         if let WorkerCommand::Cursor(on) = cmd {
             inner.cursor = *on;
+        }
+        if let WorkerCommand::Audio(on) = cmd {
+            inner.audio_on = *on;
+            inner.audio.clear();
         }
         if let Some(down) = inner.down.as_mut() {
             if wire::write_json(down, KIND_COMMAND, cmd).is_err() {
@@ -252,6 +263,21 @@ impl Hub {
 
     pub fn privacy_state(&self) -> (bool, u64) {
         self.lock().privacy
+    }
+
+    pub fn push_audio(&self, generation: u64, packet: Vec<u8>) {
+        let mut inner = self.lock();
+        if inner.generation == generation && inner.audio_on {
+            inner.audio.push(packet);
+        }
+    }
+
+    pub fn audio_last(&self) -> u64 {
+        self.lock().audio.last()
+    }
+
+    pub fn audio_since(&self, seen: u64) -> Vec<(u64, Vec<u8>)> {
+        self.lock().audio.since(seen)
     }
 
     pub fn take_clipboard_reply(&self) -> Option<Option<String>> {

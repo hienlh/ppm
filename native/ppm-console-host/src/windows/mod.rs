@@ -3,6 +3,7 @@
 //! `capture`, `cursor`, `input`) runs inside the console session. `session`, `pipes` and `log` serve both.
 
 pub mod admin_pipe;
+pub mod audio_capture;
 pub mod capture;
 pub mod clipboard;
 pub mod cursor;

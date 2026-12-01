@@ -5,6 +5,7 @@
 //! When the service's pipe closes, the worker exits.
 
 use super::capture::{capture_gdi, list_displays, virtual_screen, Duplication, Frame};
+use super::audio_capture::AudioCapture;
 use super::cursor::CursorReader;
 use super::privacy::{block_local_input, Curtain};
 use crate::displays::{pick, DisplayInfo};
@@ -17,8 +18,9 @@ use crate::input_approval::{allowed, Approval, Seen};
 use crate::picture_encoder::PictureEncoder;
 use crate::quality::{ratio_and_fps, Choice, DEFAULT_TIER};
 use crate::surface::{classify, Observation, SurfaceKind, LOCK_CURTAIN_IMAGE};
-use crate::wire::{self, WorkerCommand, WorkerReport, KIND_COMMAND, KIND_FRAME, KIND_REPORT};
+use crate::wire::{self, WorkerCommand, WorkerReport, KIND_AUDIO, KIND_COMMAND, KIND_FRAME, KIND_REPORT};
 use std::fs::File;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -34,7 +36,8 @@ const OBSERVE_EVERY: Duration = Duration::from_millis(250);
 const DISPLAYS_EVERY: Duration = Duration::from_secs(2);
 
 struct State {
-    up: File,
+    /// Shared with the sound thread, which writes its packets between the main loop's messages.
+    up: Arc<Mutex<File>>,
     follower: DesktopFollower,
     session: u32,
     streaming: bool,
@@ -67,6 +70,8 @@ struct State {
     cursor: CursorReader,
     /// Privacy mode: the black window and the virtual-screen rectangle it covers.
     curtain: Option<(Curtain, (i32, i32, i32, i32))>,
+    /// The machine's sound while a session asks for it.
+    audio: Option<AudioCapture>,
 }
 
 pub fn run(up_name: &str, down_name: &str) -> i32 {
@@ -103,7 +108,7 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         let _ = ProcessIdToSessionId(std::process::id(), &mut session);
     }
     let mut st = State {
-        up,
+        up: Arc::new(Mutex::new(up)),
         follower: DesktopFollower::new(),
         session,
         streaming: false,
@@ -133,6 +138,7 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         cursor_on: true,
         cursor: CursorReader::default(),
         curtain: None,
+        audio: None,
     };
     st.log(&format!("worker started in session {session}"));
     let mut next_observe = Instant::now();
@@ -158,12 +164,16 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
     }
 }
 
+fn lock(up: &Mutex<File>) -> std::sync::MutexGuard<'_, File> {
+    up.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Marks an instance taken from the appearance counter, so it can never equal a process id.
 const APPEARANCE_TAG: u64 = 1 << 40;
 
 impl State {
     fn send_report(&mut self, report: &WorkerReport) {
-        let _ = wire::write_json(&mut self.up, KIND_REPORT, report);
+        let _ = wire::write_json(&mut *lock(&self.up), KIND_REPORT, report);
     }
 
     fn log(&mut self, line: &str) {
@@ -216,6 +226,24 @@ impl State {
                 match super::clipboard::set_text(&text) {
                     Ok(()) => self.log(&format!("clipboard: {} characters pasted in", text.chars().count())),
                     Err(e) => self.log(&format!("clipboard paste failed: {e}")),
+                }
+            }
+            WorkerCommand::Audio(true) if self.audio.is_none() => {
+                let (packets, logs) = (self.up.clone(), self.up.clone());
+                self.audio = Some(AudioCapture::start(
+                    Box::new(move |p| {
+                        let _ = wire::write_message(&mut *lock(&packets), KIND_AUDIO, &p);
+                    }),
+                    Box::new(move |line| {
+                        let _ = wire::write_json(&mut *lock(&logs), KIND_REPORT, &WorkerReport::Log { line: line.to_string() });
+                    }),
+                ));
+                self.log("sound capture started");
+            }
+            WorkerCommand::Audio(true) => {}
+            WorkerCommand::Audio(false) => {
+                if self.audio.take().is_some() {
+                    self.log("sound capture stopped");
                 }
             }
             WorkerCommand::Privacy(on) => {
@@ -606,7 +634,7 @@ impl State {
         self.last_rect = (frame.left, frame.top, frame.width, frame.height);
         self.last_frame = frame.bgra;
         for unit in units {
-            let _ = wire::write_message(&mut self.up, KIND_FRAME, &unit.to_wire());
+            let _ = wire::write_message(&mut *lock(&self.up), KIND_FRAME, &unit.to_wire());
         }
     }
 }

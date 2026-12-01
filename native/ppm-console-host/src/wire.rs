@@ -14,6 +14,8 @@ use std::io::{Read, Write};
 pub const KIND_REPORT: u8 = 1;
 /// One encoded picture, as [crate::video_feed::VideoUnit::to_wire] lays it out.
 pub const KIND_FRAME: u8 = 2;
+/// One Opus packet of the machine's sound (stereo, 48 kHz, 20 ms), as it is.
+pub const KIND_AUDIO: u8 = 3;
 pub const KIND_COMMAND: u8 = 10;
 /// A 4K BGRA frame is ~33 MB raw but only encoded pictures cross; 16 MB is a generous ceiling.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -78,6 +80,8 @@ pub enum WorkerCommand {
     ClipboardGet,
     /// Black screen and blocked mouse and keyboard at the machine (security design D16), or back to normal.
     Privacy(bool),
+    /// Capture the machine's sound and send it as `KIND_AUDIO` packets, or stop (security design D14).
+    Audio(bool),
 }
 
 impl<'de> Deserialize<'de> for SurfaceKind {

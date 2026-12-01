@@ -183,6 +183,21 @@ impl Screen for DevScreen {
         self.lock().cursor_on = on;
     }
 
+    /// The test pattern makes no sound.
+    fn has_audio(&self) -> bool {
+        false
+    }
+
+    fn audio(&self, _on: bool) {}
+
+    fn audio_last(&self) -> u64 {
+        0
+    }
+
+    fn audio_since(&self, _seen: u64) -> Vec<(u64, Vec<u8>)> {
+        Vec::new()
+    }
+
     fn privacy(&self, on: bool) {
         let mut st = self.lock();
         st.privacy = (on, st.privacy.1 + 1);

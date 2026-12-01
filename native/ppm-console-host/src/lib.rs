@@ -12,6 +12,8 @@
 //! that needs Win32 lives under `windows/` and is only proven by running the installed service.
 
 pub mod annexb;
+pub mod audio_feed;
+pub mod audio_frames;
 pub mod config;
 pub mod control_api;
 pub mod credential_store;

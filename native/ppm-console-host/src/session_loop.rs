@@ -8,10 +8,10 @@ use crate::handshake::Path;
 use crate::handshake_checks::{b64, unb64};
 use crate::input_approval::Approval;
 use crate::limits::InputLimiter;
-use crate::media_header::{VideoHeader, VIDEO_FLAG_KEY, VIDEO_FLAG_RESET};
+use crate::media_header::{AudioHeader, VideoHeader, AUDIO_CODEC_OPUS, VIDEO_FLAG_KEY, VIDEO_FLAG_RESET};
 use crate::protocol;
 use crate::quality::{ratio_and_fps, Choice, DEFAULT_TIER};
-use crate::sealed_frame::{KIND_CONTROL, KIND_VIDEO, MAX_SERVICE_FRAME, MAX_VIEWER_FRAME};
+use crate::sealed_frame::{KIND_AUDIO, KIND_CONTROL, KIND_VIDEO, MAX_SERVICE_FRAME, MAX_VIEWER_FRAME};
 use crate::service_messages::*;
 use crate::session_policy::{clipboard_decision, privacy_decision, Decision, RELAY_CONFIRMATIONS};
 use crate::surface::SurfaceKind;
@@ -38,6 +38,14 @@ pub trait Screen {
     fn draws_cursor(&self) -> bool;
     /// Draw the pointer into the pictures, or stop.
     fn cursor(&self, on: bool);
+    /// Whether the machine's sound can be sent (`caps.audio`).
+    fn has_audio(&self) -> bool;
+    /// Capture the machine's sound, or stop.
+    fn audio(&self, on: bool);
+    /// Number of the newest Opus packet.
+    fn audio_last(&self) -> u64;
+    /// Opus packets (stereo, 48 kHz, 20 ms each) after number `seen`, oldest first.
+    fn audio_since(&self, seen: u64) -> Vec<(u64, Vec<u8>)>;
     /// Privacy mode at the machine on or off; the outcome comes back in `ScreenView::privacy`.
     fn privacy(&self, on: bool);
     /// Put text on the console's clipboard.
@@ -140,6 +148,10 @@ impl Out<'_> {
 /// Returns why it ended.
 pub fn run(link: &mut dyn FrameLink, mut g: Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> ByeReason {
     let reason = serve(link, &mut g, gate, screen, clock, stopping, log);
+    // Sound is off at the start of every session (security design D14); stop capturing it.
+    if screen.has_audio() {
+        screen.audio(false);
+    }
     // Privacy mode never outlives the session that asked for it (security design D16).
     if screen.view().privacy {
         screen.privacy(false);
@@ -180,7 +192,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         control: gate.control(g),
         displays: displays(&view),
         display: shown(&view) as u16,
-        caps: Caps { codecs: screen.codecs(), audio: false, clipboard: true, privacy: true, sas: true, cursor: screen.draws_cursor(), enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
+        caps: Caps { codecs: screen.codecs(), audio: screen.has_audio(), clipboard: true, privacy: true, sas: true, cursor: screen.draws_cursor(), enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
         quality,
         expires_at: gate.expires_at_ms(g),
         core_version: gate.core_version(),
@@ -212,6 +224,8 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     // When the pending clipboard read was asked for; an answer with none pending is thrown away.
     let mut pull_since: Option<u64> = None;
     let mut seen_privacy = view.privacy_version;
+    // The last Opus packet sent while sound is on; `None` while it is off (the default).
+    let mut audio_seen: Option<u64> = None;
     let _ = screen.clipboard_reply();
     loop {
         let now = clock();
@@ -314,8 +328,17 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 pacer.sent(s.seq, &s.unit, now);
             }
         }
-        if let Some(st) = pacer.stats(now) {
-            let m = ServiceMsg::Stats { fps: st.fps, kbps: st.kbps, encoder: v.encoder.clone(), width: st.width, height: st.height, queue_ms: st.queue_ms, dropped: st.dropped };
+        if let Some(seen) = audio_seen {
+            for (n, packet) in screen.audio_since(seen) {
+                let h = AudioHeader { codec: AUDIO_CODEC_OPUS, channels: 2, seq: n as u32, ts_us: now * 1000 };
+                let f = out.g.sealer.seal(KIND_AUDIO, &[&h.encode()[..], &packet[..]].concat()).expect("audio is sealed");
+                if out.link.send(&f).is_err() {
+                    return ByeReason::Closed;
+                }
+                audio_seen = Some(n);
+            }
+        }
+        if let Some(st) = pacer.stats(now) {            let m = ServiceMsg::Stats { fps: st.fps, kbps: st.kbps, encoder: v.encoder.clone(), width: st.width, height: st.height, queue_ms: st.queue_ms, dropped: st.dropped };
             if !out.msg(&m) {
                 return ByeReason::Closed;
             }
@@ -441,8 +464,14 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                     screen.privacy(true);
                 }
             },
-            ViewerMsg::Audio { .. } => {                blocked(&mut out, BlockedReason::Unsupported)
+            ViewerMsg::Audio { on } if screen.has_audio() => {
+                screen.audio(*on);
+                // Only sound from now on: a backlog from before would only arrive late.
+                audio_seen = on.then(|| screen.audio_last());
+                log(&format!("sound turned {}", if *on { "on" } else { "off" }));
+                out.msg(&ServiceMsg::Audio { on: *on });
             }
+            ViewerMsg::Audio { .. } => blocked(&mut out, BlockedReason::Unsupported),
             ViewerMsg::ConfirmBegin {} => {
                 let fresh = refused_click.take().filter(|(_, _, t)| now.saturating_sub(*t) <= REFUSED_TARGET_FOR_MS);
                 let (target_pid, target_image) = fresh.map(|(p, i, _)| (p, Some(i))).unwrap_or((0, None));

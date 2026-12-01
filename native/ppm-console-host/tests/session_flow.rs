@@ -48,6 +48,8 @@ struct FakeScreen {
     clipboard: Mutex<Option<String>>,
     clipboard_reply: Mutex<Option<Option<String>>>,
     privacy: Mutex<(bool, u64)>,
+    audio_on: Mutex<bool>,
+    audio: Mutex<ppm_console_host::audio_feed::AudioFeed>,
 }
 
 impl Screen for FakeScreen {
@@ -90,6 +92,18 @@ impl Screen for FakeScreen {
     }
     fn cursor(&self, on: bool) {
         self.cursor.lock().unwrap().push(on);
+    }
+    fn has_audio(&self) -> bool {
+        true
+    }
+    fn audio(&self, on: bool) {
+        *self.audio_on.lock().unwrap() = on;
+    }
+    fn audio_last(&self) -> u64 {
+        self.audio.lock().unwrap().last()
+    }
+    fn audio_since(&self, seen: u64) -> Vec<(u64, Vec<u8>)> {
+        self.audio.lock().unwrap().since(seen)
     }
     /// Like the worker, which answers every privacy command with the state it ended in.
     fn privacy(&self, on: bool) {
@@ -142,7 +156,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)), audio_on: Mutex::new(false), audio: Mutex::new(Default::default()) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
 
     fn now(&self) -> u64 {
@@ -544,4 +558,33 @@ fn privacy_mode_is_direct_only_and_ends_with_the_session() {
     next(&mut r, &mut rv, "control");
     r.send(&rv.seal(&json!({"t":"privacy","on":true}))).unwrap();
     assert_eq!(next(&mut r, &mut rv, "blocked")["reason"], "needs-direct");
+}
+/// Sound is off until the viewer asks; then each Opus packet goes out as one audio frame with
+/// its header, nothing from before the request, and it is off again for the next session.
+#[test]
+fn sound_is_off_by_default_and_sent_in_audio_frames_once_asked_for() {
+    let w = World::new(SurfaceKind::Lock);
+    let (mut link, mut v, session, svc) = enroll(&w, Path::Direct, Some("nPHONE"), 12, &Authenticator::new(12));
+    assert_eq!(session["caps"]["audio"], true);
+    w.screen.audio.lock().unwrap().push(vec![0xAA]);
+    link.send(&v.seal(&json!({"t":"audio","on":true}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "audio")["on"], true);
+    assert!(*w.screen.audio_on.lock().unwrap());
+    w.screen.audio.lock().unwrap().push(vec![0xFC, 1, 2]);
+    let end = Instant::now() + Duration::from_secs(5);
+    let frame = loop {
+        assert!(Instant::now() < end, "no audio frame within 5 s");
+        if let Some(f) = link.recv(Duration::from_millis(50)).unwrap() {
+            let (kind, pt) = v.open_any(&f);
+            if kind == ppm_console_host::sealed_frame::KIND_AUDIO {
+                break pt;
+            }
+        }
+    };
+    let h = ppm_console_host::media_header::AudioHeader::decode(&frame).unwrap();
+    assert_eq!((h.codec, h.channels, h.seq), (1, 2, 2), "Opus, stereo, the packet after the request");
+    assert_eq!(&frame[16..], &[0xFC, 1, 2]);
+    drop(link);
+    svc.join().unwrap();
+    assert!(!*w.screen.audio_on.lock().unwrap(), "the session ended, so capture stopped");
 }

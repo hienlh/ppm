@@ -75,6 +75,22 @@ impl Screen for Hub {
         self.send(&WorkerCommand::Cursor(on));
     }
 
+    fn has_audio(&self) -> bool {
+        true
+    }
+
+    fn audio(&self, on: bool) {
+        self.send(&WorkerCommand::Audio(on));
+    }
+
+    fn audio_last(&self) -> u64 {
+        Hub::audio_last(self)
+    }
+
+    fn audio_since(&self, seen: u64) -> Vec<(u64, Vec<u8>)> {
+        Hub::audio_since(self, seen)
+    }
+
     fn privacy(&self, on: bool) {
         self.send(&WorkerCommand::Privacy(on));
     }

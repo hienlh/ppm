@@ -170,3 +170,55 @@ fn the_privacy_curtain_is_left_out_of_the_capture() {
         None => println!("DXGI handed out no picture in 3 s (a still screen); not judged"),
     }
 }
+/// The loopback capture opens the default output device and reports its format; packets only
+/// come while something plays. Counts packets, keeps nothing.
+#[test]
+#[ignore]
+fn the_speakers_can_be_captured_by_loopback() {
+    use std::sync::{Arc, Mutex};
+    let packets = Arc::new(Mutex::new(0usize));
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (p, l) = (packets.clone(), logs.clone());
+    let capture = ppm_console_host::windows::audio_capture::AudioCapture::start(
+        Box::new(move |pkt| {
+            assert!(!pkt.is_empty() && pkt[0] >> 3 == 31, "CELT fullband 20 ms");
+            *p.lock().unwrap() += 1;
+        }),
+        Box::new(move |line| l.lock().unwrap().push(line.to_string())),
+    );
+    // Something must play for loopback to hand anything out: two seconds of digital silence,
+    // which keeps the device running without a sound in the room.
+    play_silence(std::time::Duration::from_secs(2));
+    drop(capture);
+    let logs = logs.lock().unwrap();
+    println!("{} packets in 2 s; log: {:?}", packets.lock().unwrap(), *logs);
+    assert!(logs.iter().any(|l| l.starts_with("sound capture: ") && l.contains("Hz")), "the device opened");
+    assert!(*packets.lock().unwrap() >= 50, "about one packet per 20 ms while the device plays");
+}
+/// Plays zeros on the default output device for `d`.
+fn play_silence(d: std::time::Duration) {
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        let dev = e.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+        let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).unwrap();
+        let fmt = client.GetMixFormat().unwrap();
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, fmt, None).unwrap();
+        let render: IAudioRenderClient = client.GetService().unwrap();
+        let size = client.GetBufferSize().unwrap();
+        client.Start().unwrap();
+        let end = std::time::Instant::now() + d;
+        while std::time::Instant::now() < end {
+            let free = size - client.GetCurrentPadding().unwrap();
+            if free > 0 {
+                let _ = render.GetBuffer(free).unwrap();
+                render.ReleaseBuffer(free, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        client.Stop().unwrap();
+        CoTaskMemFree(Some(fmt as *const _));
+    }
+}
