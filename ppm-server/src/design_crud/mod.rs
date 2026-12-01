@@ -9,6 +9,7 @@ mod jsdate;
 mod manifest;
 mod starter;
 mod store;
+mod system_writes;
 mod systems;
 #[cfg(test)]
 mod tests;
@@ -143,8 +144,18 @@ async fn remove(State(s): State<Server>, Path((name, slug)): Path<(String, Strin
     }
 }
 
-/// `GET /designs/systems`: the apps of the project. Only the two reads are served here; declaring, editing and
-/// removing an app, its staleness and its showcase are not.
+/// Hono answers a path it has no route for with this body, whatever the method.
+/// `/designs/systems` is also a design slug to every method the systems routes do not take (TS routes `PATCH` and
+/// `DELETE` there to the design handlers, which then answer for a design named `systems`).
+async fn rename_systems(State(s): State<Server>, Path(name): Path<String>, body: Bytes) -> Response {
+    rename(State(s), Path((name, "systems".to_owned())), body).await
+}
+async fn remove_systems(State(s): State<Server>, Path(name): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    remove(State(s), Path((name, "systems".to_owned())), Query(q)).await
+}
+async fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
+}
 async fn apps(State(s): State<Server>, Path(name): Path<String>) -> Response {
     let p = scope!(s, name);
     let srv = s.clone();
@@ -161,11 +172,72 @@ async fn app(State(s): State<Server>, Path((name, id)): Path<(String, String)>) 
         Err(r) => fail(r),
     }
 }
+async fn create_app(State(s): State<Server>, Path(name): Path<String>, body: Bytes) -> Response {
+    let p = scope!(s, name);
+    let Some(input) = body_object(&body) else { return expected_object() };
+    let srv = s.clone();
+    match blocking(move || system_writes::create(&srv, &p, &input)).await {
+        Ok(v) => (StatusCode::CREATED, api::ok(v)).into_response(),
+        Err(r) => fail(r),
+    }
+}
+async fn update_app(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
+    let p = scope!(s, name);
+    let Some(input) = body_object(&body) else { return expected_object() };
+    if let Err(r) = system_writes::checked_id(&id) {
+        return fail(r);
+    }
+    // The designs folder is resolved (and made) before the app's lock is taken, as in TS.
+    let _held = s.design_comments.lock(&p, &system_writes::lock_name(&id)).await;
+    let srv = s.clone();
+    match blocking(move || system_writes::update(&srv, &p, &id, &input)).await {
+        Ok(v) => api::ok(v).into_response(),
+        Err(r) => fail(r),
+    }
+}
+async fn delete_app(State(s): State<Server>, Path((name, id)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let p = scope!(s, name);
+    if q.get("confirm") != Some(&id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "Confirm the removal with ?confirm=<id>"}))).into_response();
+    }
+    if let Err(r) = system_writes::deletable_id(&id) {
+        return fail(r);
+    }
+    let _held = s.design_comments.lock(&p, &system_writes::lock_name(&id)).await;
+    let (srv, target) = (s.clone(), id.clone());
+    let files = q.get("deleteFiles").map(String::as_str) == Some("1");
+    match blocking(move || system_writes::delete(&srv, &p, &target, files)).await {
+        Ok(()) => api::ok(json!({"deleted": id})).into_response(),
+        Err(r) => fail(r),
+    }
+}
+async fn stale_app(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Response {
+    let p = scope!(s, name);
+    let (srv, project_path, target) = (s.clone(), p.clone(), id);
+    let system = match blocking(move || systems::get(store::designs_root(&srv, &project_path, false)?.as_deref(), &target)).await {
+        Ok(v) => v,
+        Err(r) => return fail(r),
+    };
+    match system_writes::staleness(&p, &system).await {
+        Ok(v) => api::ok(v).into_response(),
+        Err(r) => fail(r),
+    }
+}
+async fn showcase_app(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Response {
+    let p = scope!(s, name);
+    let srv = s.clone();
+    match blocking(move || system_writes::ensure_showcase(&srv, &p, &id)).await {
+        Ok(v) => api::ok(v).into_response(),
+        Err(r) => fail(r),
+    }
+}
 
 pub fn routes() -> Router<Server> {
     Router::new()
-        .route("/api/project/{name}/designs/systems", get(apps))
-        .route("/api/project/{name}/designs/systems/{id}", get(app))
+        .route("/api/project/{name}/designs/systems", get(apps).post(create_app).patch(rename_systems).delete(remove_systems).fallback(not_found))
+        .route("/api/project/{name}/designs/systems/{id}", get(app).patch(update_app).delete(delete_app).fallback(not_found))
+        .route("/api/project/{name}/designs/systems/{id}/stale", get(stale_app).fallback(not_found))
+        .route("/api/project/{name}/designs/systems/{id}/showcase", axum::routing::post(showcase_app).fallback(not_found))
         .route("/api/project/{name}/designs", get(list).post(create))
         .route("/api/project/{name}/designs/{slug}", get(show).patch(rename).delete(remove))
 }

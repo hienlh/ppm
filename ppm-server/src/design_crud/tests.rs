@@ -99,3 +99,20 @@ fn variants() {
     assert_eq!(warnings.last().unwrap(), "design.json lists 6 variants; only the first 5 are shown.");
     assert_eq!(parse_variants(None, "a.html").0, [("a.html".to_string(), String::new())]);
 }
+
+#[test]
+fn staleness_classification() {
+    use super::system_writes::{is_theme_config_file, stale_from_changed_paths};
+    let v = |p: &[&str]| stale_from_changed_paths(&p.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    for yes in ["tailwind.config.ts", "web/Tailwind.Config.JS", "postcss.config.cjs", "design/tokens.json", "src/my-theme.txt", "a/Variables.scss", "styles/_vars.scss", "theme/_x.LESS"] {
+        assert!(is_theme_config_file(yes), "{yes}");
+    }
+    for no in ["src/Theme_notes.txt", "tokens_x.json", "styles/vars.scss", "styles/sub/_x.scss", "xtailwind.config.ts", "tailwind.config", "src/th\\303\\251me.txt"] {
+        assert!(!is_theme_config_file(no), "{no}");
+    }
+    let many = |n: usize| (0..n).map(|i| format!("ui/{i}.TSX")).collect::<Vec<_>>();
+    assert_eq!(stale_from_changed_paths(&many(19)), serde_json::json!({"stale": false, "changedFiles": 19, "unknown": false}));
+    assert_eq!(stale_from_changed_paths(&many(20))["stale"], true);
+    assert_eq!(v(&["README.md"]), serde_json::json!({"stale": false, "changedFiles": 1, "unknown": false}));
+    assert_eq!(v(&[]), serde_json::json!({"stale": false, "changedFiles": 0, "unknown": false}));
+}

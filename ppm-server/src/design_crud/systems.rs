@@ -36,7 +36,7 @@ pub fn files_dir(designs: &Path, id: &str) -> PathBuf {
 pub fn is_regular(path: &Path) -> bool {
     lstat(path).ok().flatten().is_some_and(|m| m.is_file())
 }
-fn read_file(dir: &Path) -> Option<String> {
+pub fn read_file(dir: &Path) -> Option<String> {
     let path = dir.join("system.json");
     let m = lstat(&path).ok()??;
     if m.file_type().is_symlink() || !m.is_file() || m.len() > MAX_FILE {
@@ -46,7 +46,10 @@ fn read_file(dir: &Path) -> Option<String> {
 }
 /// A relative folder, `.` for the project itself; `None` for anything that could leave it.
 fn normalize_root(raw: Option<&J>) -> Option<String> {
-    let trimmed = raw?.str()?.trim_matches(crate::design_comments::quote::js_space).replace('\\', "/");
+    normalize_root_str(raw?.str()?)
+}
+pub fn normalize_root_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(crate::design_comments::quote::js_space).replace('\\', "/");
     if trimmed.is_empty() || trimmed == "." {
         return Some(".".into());
     }
@@ -63,13 +66,13 @@ fn normalize_root(raw: Option<&J>) -> Option<String> {
     }
     Some(segs.join("/"))
 }
-struct File {
-    label: String,
-    root: String,
-    platform: &'static str,
-    built_from: Option<(String, String)>,
+pub struct File {
+    pub label: String,
+    pub root: String,
+    pub platform: &'static str,
+    pub built_from: Option<(String, String)>,
 }
-fn parse_file(raw: &str, id: &str) -> File {
+pub fn parse_file(raw: &str, id: &str) -> File {
     let data = if raw.encode_utf16().count() <= MAX_FILE as usize { json::parse(raw) } else { None };
     let obj = match data {
         Some(o @ J::Obj(_)) => o,
@@ -144,4 +147,14 @@ pub fn list(designs: Option<&Path>) -> Result<Vec<Value>, Refusal> {
         _ => collator.compare(a["label"].as_str().unwrap_or(""), b["label"].as_str().unwrap_or("")),
     });
     Ok(out)
+}
+
+/// `JSON.stringify({ label, root, platform, builtFrom? }, null, 2)`.
+pub fn serialize_file(f: &File) -> String {
+    use super::json::{stringify, J};
+    let mut pairs = vec![("label".to_owned(), J::Str(f.label.clone())), ("root".to_owned(), J::Str(f.root.clone())), ("platform".to_owned(), J::Str(f.platform.into()))];
+    if let Some((commit, at)) = &f.built_from {
+        pairs.push(("builtFrom".into(), J::Obj(vec![("commit".into(), J::Str(commit.clone())), ("at".into(), J::Str(at.clone()))])));
+    }
+    format!("{}\n", stringify(&J::Obj(pairs)))
 }

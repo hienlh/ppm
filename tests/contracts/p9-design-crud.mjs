@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import {mkdirSync,writeFileSync,readFileSync,readdirSync,existsSync,symlinkSync,utimesSync,lstatSync,rmSync,readlinkSync} from "node:fs";
 import {createHash} from "node:crypto";
+import {execFileSync} from "node:child_process";
 import {Database} from "bun:sqlite";
 
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -345,6 +346,134 @@ async function run(side){
   step("delete again",await call("DELETE",D+"/"+created[0]+"?confirm="+created[0]));
   step("list: at the end",await call("GET",D));
 
+  // ---- app (design system) writes ----
+  const S=D+"/systems";
+  const sysTree=()=>tree(side.path+"/designs/systems");
+  for(const [name,raw] of [["array","[]"],["string",'"x"'],["null","null"],["bad json","{"],["empty",""]])
+    step("app create refused: body "+name,await call("POST",S,{raw}));
+  for(const [name,body] of [["no label",{platform:"web"}],["label number",{label:5,platform:"web"}],["label blank",{label:" \t ",platform:"web"}],
+      ["label controls",{label:"\u0001\u0002",platform:"web"}],["no platform",{label:"x"}],["platform unknown",{label:"x",platform:"desktop"}],
+      ["platform upper",{label:"x",platform:"Web"}],["root absolute",{label:"x",platform:"web",root:"/etc"}],["root dotdot",{label:"x",platform:"web",root:"../x"}],
+      ["root number",{label:"x",platform:"web",root:5}],["root backslash",{label:"x",platform:"web",root:"a\\b"}],["root null byte",{label:"x",platform:"web",root:"a\u0000b"}]])
+    step("app create refused: "+name,await post(S,body),sysTree());
+  step("app create refused: unknown project",await post("/api/project/ghost/designs/systems",{label:"x",platform:"web"}));
+  for(const [name,body] of [["plain",{label:"Checkout App",platform:"web"}],["again (suffix)",{label:"Checkout App",platform:"web"}],["third",{label:"Checkout App",platform:"mobile",root:"apps/m"}],
+      ["root dot-slash",{label:"Dotted",platform:"web",root:"./apps//web/"}],["root null",{label:"Nulled",platform:"web",root:null}],
+      ["label only emoji",{label:"🎉🎉",platform:"web"}],["label punctuation",{label:"  ---  ",platform:"web"}],["explicit id",{label:"Named",platform:"web",id:"my-app"}],
+      ["explicit id again",{label:"Named",platform:"web",id:"my-app"}],["explicit id invalid",{label:"Named Bad",platform:"web",id:"My App"}],
+      ["explicit id reserved",{label:"Named Res",platform:"web",id:"systems"}],["explicit id default",{label:"Default Again",platform:"mobile",root:"apps/x",id:"default"}],
+      ["label 80 units",{label:"é".repeat(90),platform:"web"}],["label with astral",{label:"😀".repeat(50),platform:"web"}],["long id",{label:"l",platform:"web",id:"a".repeat(63)}],
+      ["long id again",{label:"l",platform:"web",id:"a".repeat(63)}],["long id 3",{label:"l",platform:"web",id:"a".repeat(63)}],
+      ["extra fields",{label:"Extra",platform:"web",builtFrom:{commit:"abc",at:"x"},evil:1}]])
+    step("app create: "+name,await post(S,body),sysTree());
+  step("apps: list after create",await call("GET",S));
+
+  for(const [name,raw] of [["array","[]"],["bad json","{"],["null","null"]])
+    step("app update refused: body "+name,await call("PATCH",S+"/app-a",{raw}));
+  step("app update refused: bad id",await call("PATCH",S+"/BAD",{body:{label:"x"}}));
+  step("app update refused: bad id, bad body",await call("PATCH",S+"/BAD",{raw:"[]"}));
+  step("app update refused: unknown id",await call("PATCH",S+"/nobody",{body:{label:"x"}}),sysTree());
+  step("app update refused: ghost without system.json",await call("PATCH",S+"/ghost",{body:{label:"x"}}),sysTree());
+  step("app update refused: blank label",await call("PATCH",S+"/app-a",{body:{label:"  "}}));
+  step("app update refused: label number",await call("PATCH",S+"/app-a",{body:{label:5}}));
+  step("app update refused: label null",await call("PATCH",S+"/app-a",{body:{label:null}}));
+  step("app update refused: bad root",await call("PATCH",S+"/app-a",{body:{root:"/abs"}}));
+  step("app update refused: root null",await call("PATCH",S+"/app-a",{body:{root:null}}));
+  step("app update refused: bad platform",await call("PATCH",S+"/app-a",{body:{platform:"tv"}}));
+  step("app update refused: platform null",await call("PATCH",S+"/app-a",{body:{platform:null}}));
+  step("app update refused: unknown project",await call("PATCH","/api/project/ghost/designs/systems/app-a",{body:{label:"x"}}));
+  step("app update: nothing changes",await call("PATCH",S+"/app-a",{body:{}}),sysTree()["app-a/system.json"]);
+  step("app update: keeps builtFrom",await call("PATCH",S+"/app-a",{body:{label:"  App\tA 2 ",platform:"web",root:"apps/a2/",ignored:1}}),sysTree()["app-a/system.json"]);
+  step("app update: tolerant read of a damaged file",await call("PATCH",S+"/zeta",{body:{label:"Zeta fixed"}}),sysTree()["zeta/system.json"]);
+  step("app update: label from an oversized file",await call("PATCH",S+"/big",{body:{platform:"web"}}));
+  step("app update: default with no file",await call("PATCH",S+"/default",{body:{label:"Main",platform:"mobile",root:"ignored"}}),sysTree());
+  step("app update: default again",await call("PATCH",S+"/default",{body:{label:"Main 2"}}),sysTree()["default/system.json"]);
+  step("app: after updates",await call("GET",S+"/app-a"));
+  step("apps: list after updates",await call("GET",S));
+
+  step("app delete refused: no confirm",await call("DELETE",S+"/lower"));
+  step("app delete refused: wrong confirm",await call("DELETE",S+"/lower?confirm=upper"));
+  step("app delete refused: default",await call("DELETE",S+"/default?confirm=default"));
+  step("app delete refused: default, no confirm",await call("DELETE",S+"/default"));
+  step("app delete refused: bad id",await call("DELETE",S+"/BAD?confirm=BAD"));
+  step("app delete refused: unknown",await call("DELETE",S+"/nobody?confirm=nobody"));
+  step("app delete refused: no system.json but a folder",await call("DELETE",S+"/ghost?confirm=ghost&deleteFiles=1"),sysTree());
+  step("app delete refused: unknown project",await call("DELETE","/api/project/ghost/designs/systems/lower?confirm=lower"));
+  mkdirSync(side.path+"/designs/real-sys",{recursive:true});
+  symlinkSync(side.path+"/designs/real-sys",side.path+"/designs/systems/linkedsys");
+  step("app delete refused: symlinked app",await call("DELETE",S+"/linkedsys?confirm=linkedsys&deleteFiles=1"),sysTree());
+  step("app delete: declaration only",await call("DELETE",S+"/app-a?confirm=app-a"),sysTree());
+  step("app delete: declaration again",await call("DELETE",S+"/app-a?confirm=app-a"),sysTree());
+  step("app delete: files too",await call("DELETE",S+"/lower?confirm=lower&deleteFiles=1"),sysTree());
+  step("app delete: deleteFiles=true is not 1",await call("DELETE",S+"/upper?confirm=upper&deleteFiles=true"),sysTree());
+  step("apps: list after deletes",await call("GET",S));
+
+  // ---- staleness: a real repository, deterministic commits ----
+  const repo=side.path+"/apps/gitapp";
+  mkdirSync(repo,{recursive:true});
+  const gitEnv={...process.env,GIT_AUTHOR_NAME:"t",GIT_AUTHOR_EMAIL:"t@t",GIT_COMMITTER_NAME:"t",GIT_COMMITTER_EMAIL:"t@t",GIT_AUTHOR_DATE:"2026-01-01T00:00:00Z",GIT_COMMITTER_DATE:"2026-01-01T00:00:00Z",GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_SYSTEM:"/dev/null"};
+  const git=(...a)=>execFileSync("git",a,{cwd:repo,env:gitEnv,encoding:"utf8"}).trim();
+  const commit=(msg,files)=>{for(const [f,t] of Object.entries(files)){mkdirSync((repo+"/"+f).replace(/\/[^/]*$/,""),{recursive:true});writeFileSync(repo+"/"+f,t);}git("add","-A");git("commit","-q","-m",msg);return git("rev-parse","HEAD");};
+  const declare=(id,commitId,root="apps/gitapp")=>{mkdirSync(side.path+"/designs/systems/"+id,{recursive:true});
+    writeFileSync(side.path+"/designs/systems/"+id+"/system.json",JSON.stringify({label:id,root,platform:"web",...(commitId?{builtFrom:{commit:commitId,at:"2026-05-06T07:08:09.000Z"}}:{})}));};
+  git("init","-q","-b","main");
+  const c1=commit("one",{"README.md":"a"});
+  declare("st-same",c1);declare("st-none",null);declare("st-badcommit","deadbee");declare("st-noroot","abcdef1","apps/missing");
+  mkdirSync(side.path+"/apps/plain",{recursive:true});declare("st-plain",c1,"apps/plain");declare("st-root",c1,".");
+  step("stale: unknown app",await call("GET",S+"/nobody/stale"));
+  step("stale: bad id",await call("GET",S+"/BAD/stale"));
+  step("stale: unknown project",await call("GET","/api/project/ghost/designs/systems/st-same/stale"));
+  step("stale: no builtFrom",await call("GET",S+"/st-none/stale"));
+  step("stale: default app",await call("GET",S+"/default/stale"));
+  step("stale: same commit",await call("GET",S+"/st-same/stale"));
+  step("stale: commit git cannot find",await call("GET",S+"/st-badcommit/stale"));
+  step("stale: root is not a repository",await call("GET",S+"/st-plain/stale"));
+  step("stale: root folder missing",await call("GET",S+"/st-noroot/stale"));
+  step("stale: root of the project",await call("GET",S+"/st-root/stale"));
+  const c2=commit("two",{"src/a.txt":"a"});
+  step("stale: one plain file",await call("GET",S+"/st-same/stale"));
+  const files={};for(let i=0;i<10;i++)files["ui/c"+i+".tsx"]="x";for(let i=0;i<9;i++)files["ui/d"+i+".TSX"]="x";
+  commit("nineteen",files);
+  step("stale: 19 UI files",await call("GET",S+"/st-same/stale"));
+  const c4=commit("twenty",{"ui/x.css":"x"});
+  step("stale: 20 UI files",await call("GET",S+"/st-same/stale"));
+  declare("st-theme",c4);const c5=commit("theme",{"design/tokens.json":"{}"});
+  step("stale: theme word in a path",await call("GET",S+"/st-theme/stale"));
+  declare("st-bound",c5);const c6=commit("notes",{"src/Theme_notes.txt":"x","src/théme.txt":"x","src/other.md":"x"});
+  step("stale: no word boundary",await call("GET",S+"/st-bound/stale"));
+  declare("st-partial",c6);const c7=commit("partial",{"styles/_vars.scss":"x"});
+  step("stale: scss partial",await call("GET",S+"/st-partial/stale"));
+  declare("st-tw",c7);commit("tailwind",{"web/Tailwind.Config.TS":"x"});
+  step("stale: tailwind config, case-insensitive",await call("GET",S+"/st-tw/stale"));
+  declare("st-sub",c1,"apps/gitapp/src");
+  step("stale: root is a subfolder",await call("GET",S+"/st-sub/stale"));
+  step("stale: a repeat is not cached wrongly",await call("GET",S+"/st-same/stale"));
+  for(const [m,u] of [["PUT",S],["DELETE",S],["POST",S+"/app-b"],["PUT",S+"/app-b"],["POST",S+"/app-b/stale"],["DELETE",S+"/app-b/stale"],["PATCH",S+"/app-b/showcase"],["PATCH",S]])
+    step("app route method: "+m+" "+u.replace(D,""),await call(m,u,m==="GET"?{}:{body:{}}));
+
+  // ---- showcase ----
+  step("showcase: unknown app",await call("POST",S+"/nobody/showcase"));
+  step("showcase: bad id",await call("POST",S+"/BAD/showcase"));
+  step("showcase: unknown project",await call("POST","/api/project/ghost/designs/systems/default/showcase"));
+  step("showcase: long id makes an invalid slug",await call("POST",S+"/"+"a".repeat(63)+"/showcase"));
+  step("showcase: default",await call("POST",S+"/default/showcase"),tree(side.path+"/designs/system-default"));
+  step("showcase: default again",await call("POST",S+"/default/showcase"));
+  step("showcase: app with tokens.css",await call("POST",S+"/beta/showcase"),tree(side.path+"/designs/system-beta"));
+  writeFileSync(side.path+"/designs/systems/st-same/tokens.css",":root{}");
+  declare("sc-html",null);writeFileSync(side.path+"/designs/systems/sc-html/system.json",JSON.stringify({label:'<b>"Q" & </title>',root:"apps/x",platform:"mobile"}));
+  writeFileSync(side.path+"/designs/systems/sc-html/tokens.css",":root{}");
+  step("showcase: escaped label, mobile, tokens",await call("POST",S+"/sc-html/showcase"),tree(side.path+"/designs/system-sc-html"));
+  step("showcase: web app with tokens",await call("POST",S+"/st-same/showcase"),tree(side.path+"/designs/system-st-same"));
+  step("showcase: apps: reflected in the design list",await call("GET",D));
+  writeFileSync(side.path+"/designs/system-st-none","a file");
+  step("showcase: a file in the way",await call("POST",S+"/st-none/showcase"));
+  symlinkSync(side.path+"/designs/real-sys",side.path+"/designs/system-st-plain");
+  step("showcase: a symlink in the way",await call("POST",S+"/st-plain/showcase"),sysTree()["st-plain/system.json"]);
+  mkdirSync(side.path+"/designs/system-st-badcommit");
+  step("showcase: folder already there without a manifest",await call("POST",S+"/st-badcommit/showcase"),tree(side.path+"/designs/system-st-badcommit"));
+  step("apps: final list",await call("GET",S));
+  step("designs: final list",await call("GET",D));
+
   // ---- a project whose designs/ cannot be trusted ----
   for(const [n,[name,make]] of [
     ["symlinked designs/",p=>{mkdirSync(side.outside+"/elsewhere/x",{recursive:true});writeFileSync(side.outside+"/elsewhere/x/index.html",INDEX);symlinkSync(side.outside+"/elsewhere",p+"/designs");}],
@@ -379,12 +508,17 @@ async function events(side){
   await call("PATCH",D+"/ghost",{title:"x"});await mark("refused rename");
   await call("DELETE",D+"/event-design");await mark("refused delete");
   await call("DELETE",D+"/event-design?confirm=event-design");await mark("delete");
+  await call("POST",D+"/systems",{label:"Event app",platform:"web"});await mark("app create");
+  await call("PATCH",D+"/systems/event-app",{label:"Event app 2"});await mark("app update");
+  await call("POST",D+"/systems/event-app/showcase");await mark("app showcase");
+  await call("DELETE",D+"/systems/event-app?confirm=event-app&deleteFiles=1");await mark("app delete");
   ws.close();
   return {seen,frames:frames.map(f=>f.projectName)};
 }
 
 const logs=[],evs=[];
-for(const side of sides){logs.push(await run(side));evs.push(await events(side));}
+try{for(const side of sides){logs.push(await run(side));evs.push(await events(side));}}
+catch(e){for(const f of ["/scratch/rust.log"])try{console.log("--- "+f+"\n"+readFileSync(f,"utf8").slice(-3000));}catch{}throw e;}
 const [ts,rs]=logs;
 assert.equal(ts.length,rs.length);
 let failures=0;
@@ -399,7 +533,7 @@ for(let i=0;i<ts.length;i++){
 }
 try{assert.deepEqual(evs[1],evs[0]);console.log("PASS design:list_changed events");}
 catch{failures++;console.log("FAIL design:list_changed events\n  ts:",JSON.stringify(evs[0]),"\n  rs:",JSON.stringify(evs[1]));}
-assert.deepEqual(evs[0].seen.map(([l,n])=>n),[0,1,1,2,2,2,3],"TS reference sends one event per accepted create, rename and delete");
+assert.deepEqual(evs[0].seen.map(([l,n])=>n),[0,1,1,2,2,2,3,3,3,3,3],"TS reference sends one event per accepted create, rename and delete, none for apps");
 // Documented deviation (docs/deviations.md): TS replaces an unreadable design.json, Rust refuses and preserves it.
 const [tsDev,rsDev]=[sides[0].deviations,sides[1].deviations];
 for(const slug of Object.keys(rsDev)){
