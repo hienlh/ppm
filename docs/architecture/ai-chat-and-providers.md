@@ -1350,9 +1350,9 @@ as **Smart** and is the default for new installs.
    `sqlite3 …/ppm.db` an isolated test, not a permission change; the real `~/.ppm`, `ppm.db` and
    `PPM_LIVE_HOME` still ask. A secret file named only in a listing, an existence test or a search
    pattern (`ls ~/.ppm`, `Test-Path .env.test`, `grep "\.env"`) is not read, so it does not count.
-   A GraphQL query through `gh api` and a comment or reply on a pull request (`pulls/<n>/comments…`)
-   are not writes to people; a mutation is, and so is `issues/<n>/comments`, which the API cannot
-   tell apart from a comment on a real issue. PowerShell commands are split without bash's backslash escapes.
+   A GraphQL query through `gh api` and a comment or reply on a pull request or an issue
+   (`pulls/<n>/comments…`, `issues/<n>/comments`, the same comments `gh pr comment` and `gh issue
+   comment` post) are not writes to people; a mutation is, and so is opening an issue. PowerShell commands are split without bash's backslash escapes.
    A `cd` earlier in the command moves the folder deletes are judged from, and `bash -c`/`eval` are
    read as commands of their own. MCP inputs are searched for SQL that deletes, messaging hosts and
    PPM's permission routes; only PPM's own servers, by exact name, are trusted. Asks in Smart, Ask

@@ -162,9 +162,9 @@ export function shellHardLimits(command: string, ctx: { projectRoot?: string; cw
       const writes = (has(args, /^(-X|--method)$/) && has(args, /^(POST|PATCH|PUT|DELETE)$/i)) || has(args, /^(-f|-F|--field|--raw-field|--input)$|^--(raw-)?field=/);
       // A GraphQL query sends its fields with -f/-F and changes nothing; a mutation does.
       const graphqlRead = rest[0] === "graphql" && !/\bmutation\b/i.test(joined);
-      // A review comment or a reply on a pull request: the user chose not to be asked about those.
-      // `issues/<n>/comments` stays a message: through the API it cannot be told from a real issue.
-      const prComment = rest.some((a) => /(^|\/)pulls\/\d+\/comments(\/\d+\/replies)?$|(^|\/)pulls\/comments\/\d+\/replies$/.test(a));
+      // A comment or a reply on a pull request or an issue: the user chose not to be asked about those,
+      // and through the API it is the same comment `gh issue comment` posts. Opening an issue asks.
+      const prComment = rest.some((a) => /(^|\/)(pulls|issues)\/\d+\/comments(\/\d+\/replies)?$|(^|\/)pulls\/comments\/\d+\/replies$/.test(a));
       if (sub === "api" && writes && !graphqlRead && !prComment) add("message", "gh api writes to GitHub");
       if (sub === "release" && rest[0] === "create") add("production", "gh release create publishes a release");
       if ((sub === "repo" || sub === "release") && rest[0] === "delete") add("destructive", `gh ${sub} delete cannot be undone`);

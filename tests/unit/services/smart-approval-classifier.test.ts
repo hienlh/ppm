@@ -144,7 +144,7 @@ describe("gaps the security review found", () => {
     ["aws ec2 terminate-instances --instance-ids i-1", "destructive"],
     ["prisma migrate reset --force", "destructive"],
     ["psql -c 'DELETE FROM users WHERE 1=1'", "destructive"],
-    ["gh api repos/o/r/issues/1/comments -f body=hi", "message"],
+    ["gh api -X PATCH repos/o/r/issues/1 -f title=hi", "message"],
     ["./deploy.sh production", "production"],
     ["bun run release.ts --env production", "production"],
   ];
@@ -284,6 +284,9 @@ describe("hard-limit cards of 30/11 that were false (ppm/131)", () => {
   it("a GraphQL query and a reply on a pull request are not messages; a mutation and other writes are", () => {
     expect(categories(`gh api graphql -F owner=o -F name=r -f query='query($owner:String!){repository(owner:$owner){id}}' --jq .data`)).toEqual([]);
     expect(categories(`gh api -X POST repos/o/r/pulls/11255/comments/99/replies -f body='Fixed in c4c5cec.'`)).toEqual([]);
+    // A comment on an issue through the API is the comment `gh issue comment` posts: no card either.
+    expect(categories(`gh api repos/o/r/issues/12/comments -f body='Done in 0.26.52.'`)).toEqual([]);
+    expect(smartFacts(bash(`gh api repos/o/r/issues/12/comments -f body=x`), ctx).prDiscussion).not.toBeNull();
     expect(categories(`gh api graphql -f query='mutation { addComment(input:{subjectId:"x", body:"hi"}) { clientMutationId } }'`)).toContain("message");
     expect(categories(`gh api -X POST repos/o/r/issues -f title=x -f body=y`)).toContain("message");
   });
