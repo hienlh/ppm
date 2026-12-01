@@ -1,3 +1,4 @@
+pub(crate) mod address;
 mod assets;
 mod info;
 pub(crate) mod limits;

@@ -200,6 +200,7 @@ async fn run() -> storage::Result<()> {
         .merge(database::routes())
         .merge(design_comments::owner::routes())
         .merge(design_crud::routes())
+        .route("/api/design-shares/address",get(design_share::address::get))
         .route("/api/project/{name}/designs/{slug}/history",get(design_share::restore::list))
         .route("/api/project/{name}/designs/{slug}/history/{id}/restore",axum::routing::post(design_share::restore::apply))
         .route("/api/design-shots/{name}",get(design_shots::content))

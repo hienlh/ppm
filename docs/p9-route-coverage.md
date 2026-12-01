@@ -63,7 +63,7 @@ The fixture enumerates the Hono routes mounted by the TypeScript reference at `b
 | `/api/design-mcp` | ALL | 401 | 401 | p9-route-coverage |
 | `/api/design-preview` | POST | 400 | 400 | p9-route-coverage |
 | `/api/design-preview/content/:token/*` | GET | 404 | 404 | p9-route-coverage |
-| `/api/design-shares/address` | GET | 501 | 200 | p9-route-coverage |
+| `/api/design-shares/address` | GET | 200 | 200 | p9-guest, p9-route-coverage |
 | `/api/design-shots/:file` | GET | 404 | 404 | p9-route-coverage |
 | `/api/project/:name/designs` | GET | 200 | 200 | p9-route-coverage |
 | `/api/project/:name/designs` | POST | 400 | 400 | p9-route-coverage |
