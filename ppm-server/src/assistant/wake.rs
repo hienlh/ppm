@@ -699,3 +699,193 @@ pub mod tests {
         assert!(!r.queue.reporting("a2"));
     }
 }
+
+/// Replays the scenarios in `tests/contracts/wake-traces` (the golden traces come from the pinned TypeScript queue,
+/// `tests/contracts/wake-trace.ts`) and requires the same events, step by step.
+#[cfg(test)]
+mod wake_trace {
+    use super::*;
+    use crate::assistant::telegram::ports::{BoxFut, Delivery, Live, SendRequest};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    #[derive(Default)]
+    struct Shared {
+        log: Mutex<Vec<Value>>,
+        live: Mutex<Option<Live>>,
+        next: Mutex<String>,
+    }
+
+    struct Control {
+        s: Arc<Shared>,
+        tx: broadcast::Sender<Lifecycle>,
+    }
+    impl ChatControl for Control {
+        fn send_user_message(&self, _: SendRequest) -> BoxFut<Result<Delivery, String>> {
+            Box::pin(async { Ok(Delivery::Started) })
+        }
+        fn cancel_turn(&self, _: &str, _: &'static str) -> BoxFut<bool> {
+            Box::pin(async { false })
+        }
+        fn is_running(&self, _: &str) -> bool {
+            false
+        }
+        fn live_state(&self, _: &str) -> Option<Live> {
+            self.s.live.lock().unwrap().clone()
+        }
+        fn send_wake(&self, r: WakeSend) -> BoxFut<Result<String, WakeError>> {
+            let key = |v: &Vec<Value>, k: &str| -> Vec<Value> { v.iter().map(|x| x[k].clone()).collect() };
+            self.s.log.lock().unwrap().push(json!({
+                "e": "send", "id": r.session_id, "text": r.opener,
+                "watch": key(&r.watch_events, "watchId"), "news": key(&r.wake_news, "key"),
+            }));
+            let mode = std::mem::replace(&mut *self.s.next.lock().unwrap(), "ok".into());
+            let (tx, id) = (self.tx.clone(), r.session_id.clone());
+            Box::pin(async move {
+                match mode.as_str() {
+                    "busy" => Err(WakeError::Busy),
+                    m if m.starts_with("error:") => Err(WakeError::Other(m[6..].to_owned())),
+                    m => {
+                        if m == "early" {
+                            let _ = tx.send(Lifecycle::TurnEnded {
+                                session_id: id.clone(), outcome: Outcome::Done, final_text: Some("early answer".into()), error: None,
+                                cancelled_by: None, turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(),
+                            });
+                            // The TypeScript emit is synchronous: the end is heard before the send answers.
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Ok(m.strip_prefix("rename:").map(str::to_owned).unwrap_or(id))
+                    }
+                }
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct Item {
+        key: String,
+        urgent: bool,
+        cap_exempt: bool,
+        kind: String,
+    }
+    struct Source {
+        s: Arc<Shared>,
+        items: Mutex<Vec<Item>>,
+        retry: Mutex<bool>,
+    }
+    fn keys(list: &[WakeItem]) -> Vec<Value> {
+        list.iter().map(|i| json!(i.key)).collect()
+    }
+    impl Source {
+        fn drop_items(&self, list: &[WakeItem]) {
+            self.items.lock().unwrap().retain(|i| !list.iter().any(|d| d.key == i.key));
+        }
+    }
+    impl WakeSource for Source {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn sessions(&self) -> Vec<String> {
+            if self.items.lock().unwrap().is_empty() { vec![] } else { vec!["a1".into()] }
+        }
+        fn pending(&self, _: &str) -> Vec<WakeItem> {
+            self.items
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|i| WakeItem {
+                    key: i.key.clone(), at: 0, urgent: i.urgent, cap_exempt: i.cap_exempt,
+                    watch: (i.kind == "watch").then(|| json!({"watchId": i.key})),
+                    news: (i.kind != "watch").then(|| json!({"kind": i.kind, "key": i.key})),
+                })
+                .collect()
+        }
+        fn delivered(&self, id: &str, list: &[WakeItem], text: &str) {
+            self.s.log.lock().unwrap().push(json!({"e":"delivered","id":id,"text":text,"keys":keys(list)}));
+            self.drop_items(list);
+        }
+        fn failed(&self, id: &str, list: &[WakeItem], _: &str) -> bool {
+            self.s.log.lock().unwrap().push(json!({"e":"failed","id":id,"keys":keys(list)}));
+            *self.retry.lock().unwrap()
+        }
+        fn ended(&self, id: &str, list: &[WakeItem], by: &str) {
+            self.s.log.lock().unwrap().push(json!({"e":"ended","id":id,"by":by,"keys":keys(list)}));
+            self.drop_items(list);
+        }
+    }
+
+    async fn replay(scenario: &str) -> Value {
+        let scenario: Value = serde_json::from_str(scenario).unwrap();
+        let s = Arc::new(Shared { next: Mutex::new("ok".into()), ..Default::default() });
+        let (tx, rx) = broadcast::channel(64);
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let quiet = Arc::new(Mutex::new(false));
+        let mut deps = WakeDeps::new(Arc::new(Control { s: s.clone(), tx: tx.clone() }), { let c = clock.clone(); Arc::new(move || c.load(Ordering::SeqCst)) });
+        { let q = quiet.clone(); deps.quiet = Arc::new(move || Ok(*q.lock().unwrap())); }
+        { let s = s.clone(); deps.interrupt_waits = Arc::new(move |id| s.log.lock().unwrap().push(json!({"e":"interrupt","id":id}))); }
+        deps.tick = Duration::from_secs(1_000_000_000);
+        deps.provider = Arc::new(|_| Some("claude".into()));
+        let queue = WakeQueue::new(deps);
+        let source = Arc::new(Source { s: s.clone(), items: Mutex::default(), retry: Mutex::new(false) });
+        queue.add_source(source.clone());
+        queue.start(rx);
+        let mut out = vec![];
+        for (n, step) in scenario["steps"].as_array().unwrap().iter().enumerate() {
+            s.log.lock().unwrap().clear();
+            let op = step["op"].as_str().unwrap();
+            let session = step["session"].as_str().unwrap_or("a1").to_owned();
+            match op {
+                "setQuiet" => *quiet.lock().unwrap() = step["value"].as_bool().unwrap(),
+                "setLive" => {
+                    *s.live.lock().unwrap() = step["running"].as_bool().map(|running| Live { running, card: step["card"].as_bool().unwrap_or(false), provider_id: Some("claude".into()) })
+                }
+                "setItems" => {
+                    *source.items.lock().unwrap() = step["items"].as_array().unwrap().iter().map(|i| Item {
+                        key: i["key"].as_str().unwrap().to_owned(), urgent: i["urgent"].as_bool().unwrap_or(false),
+                        cap_exempt: i["capExempt"].as_bool().unwrap_or(false), kind: i["kind"].as_str().unwrap_or("watch").to_owned(),
+                    }).collect()
+                }
+                "sourceRetry" => *source.retry.lock().unwrap() = step["value"].as_bool().unwrap(),
+                "nextSend" => *s.next.lock().unwrap() = step["value"].as_str().unwrap().to_owned(),
+                "advance" => { clock.fetch_add(step["ms"].as_i64().unwrap(), Ordering::SeqCst); }
+                "pump" => queue.pump(&session).await,
+                "tick" => queue.tick(),
+                "turnEnded" => {
+                    let outcome = match step["outcome"].as_str().unwrap_or("done") { "failed" => Outcome::Failed, "stopped" => Outcome::Stopped, _ => Outcome::Done };
+                    let text = |k: &str| step[k].as_str().map(str::to_owned);
+                    let _ = tx.send(Lifecycle::TurnEnded {
+                        session_id: session, outcome, final_text: text("text"), error: text("error"), cancelled_by: text("cancelledBy"),
+                        turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(),
+                    });
+                }
+                "approvalResolved" => { let _ = tx.send(Lifecycle::ApprovalResolved { session_id: session, request_id: String::new(), approved: true, reason: String::new() }); }
+                "migrated" => { let _ = tx.send(Lifecycle::Migrated { old_session_id: step["old"].as_str().unwrap().into(), new_session_id: step["new"].as_str().unwrap().into() }); }
+                other => panic!("unknown op {other}"),
+            }
+            for _ in 0..6 {
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+            let reporting: Vec<&str> = ["a1", "a2"].into_iter().filter(|id| queue.reporting(id)).collect();
+            out.push(json!({"step": n, "op": op, "events": s.log.lock().unwrap().clone(), "reporting": reporting}));
+        }
+        queue.stop();
+        Value::Array(out)
+    }
+
+    macro_rules! scenario {
+        ($name:ident, $file:literal) => {
+            #[tokio::test]
+            async fn $name() {
+                let got = replay(include_str!(concat!("../../../tests/contracts/wake-traces/", $file, ".json"))).await;
+                let want: Value = serde_json::from_str(include_str!(concat!("../../../tests/contracts/wake-traces/", $file, ".golden.json"))).unwrap();
+                assert_eq!(got, want, "{} differs from the pinned TypeScript queue", $file);
+            }
+        };
+    }
+    scenario!(basic_matches_ts, "basic");
+    scenario!(quiet_and_busy_match_ts, "quiet-and-busy");
+    scenario!(cap_matches_ts, "cap");
+    scenario!(failure_and_stop_match_ts, "failure-and-stop");
+    scenario!(timeout_rename_early_match_ts, "timeout-rename-early");
+}

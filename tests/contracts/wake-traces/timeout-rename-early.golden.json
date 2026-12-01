@@ -1,0 +1,141 @@
+[
+ {
+  "step": 0,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 1,
+  "op": "nextSend",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 2,
+  "op": "pump",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w1"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a2"
+  ]
+ },
+ {
+  "step": 3,
+  "op": "advance",
+  "events": [],
+  "reporting": [
+   "a2"
+  ]
+ },
+ {
+  "step": 4,
+  "op": "tick",
+  "events": [
+   {
+    "e": "failed",
+    "id": "a2",
+    "keys": [
+     "w1"
+    ]
+   },
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w1"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 5,
+  "op": "setItems",
+  "events": [],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 6,
+  "op": "nextSend",
+  "events": [],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 7,
+  "op": "pump",
+  "events": [],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 8,
+  "op": "setItems",
+  "events": [],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 9,
+  "op": "pump",
+  "events": [],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 10,
+  "op": "migrated",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 11,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w3"
+    ],
+    "news": []
+   },
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "early answer",
+    "keys": [
+     "w3"
+    ]
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 12,
+  "op": "approvalResolved",
+  "events": [],
+  "reporting": []
+ }
+]

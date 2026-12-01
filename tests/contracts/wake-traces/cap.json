@@ -1,0 +1,164 @@
+{
+ "steps": [
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w0"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "ok"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w1"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "ok"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w2"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "ok"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w3"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "ok"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w4"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "ok"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w5"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "ok"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "late"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "late"
+    },
+    {
+     "key": "rs",
+     "kind": "restart",
+     "capExempt": true
+    },
+    {
+     "key": "w9",
+     "capExempt": true
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "exempt told"
+  },
+  {
+   "op": "advance",
+   "ms": 3600001
+  },
+  {
+   "op": "tick"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "after the hour"
+  }
+ ]
+}

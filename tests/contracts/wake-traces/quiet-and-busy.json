@@ -1,0 +1,97 @@
+{
+ "steps": [
+  {
+   "op": "setQuiet",
+   "value": true
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w1"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w1"
+    },
+    {
+     "key": "w2",
+     "urgent": true
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "told"
+  },
+  {
+   "op": "setQuiet",
+   "value": false
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w3"
+    }
+   ]
+  },
+  {
+   "op": "setLive",
+   "running": true,
+   "card": false
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "setLive",
+   "running": false,
+   "card": true
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "setLive",
+   "running": false,
+   "card": false
+  },
+  {
+   "op": "nextSend",
+   "value": "busy"
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "the turn in the way ended"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "then the news answer"
+  }
+ ]
+}

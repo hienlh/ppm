@@ -1,0 +1,70 @@
+{
+ "steps": [
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w1"
+    }
+   ]
+  },
+  {
+   "op": "nextSend",
+   "value": "rename:a2"
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "advance",
+   "ms": 1260000
+  },
+  {
+   "op": "tick"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w2"
+    }
+   ]
+  },
+  {
+   "op": "nextSend",
+   "value": "early"
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w3"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "migrated",
+   "old": "a1",
+   "new": "a9"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "after migrate"
+  },
+  {
+   "op": "approvalResolved",
+   "session": "a1"
+  }
+ ]
+}

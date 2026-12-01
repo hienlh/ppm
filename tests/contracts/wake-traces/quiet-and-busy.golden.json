@@ -1,0 +1,163 @@
+[
+ {
+  "step": 0,
+  "op": "setQuiet",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 1,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 2,
+  "op": "pump",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 3,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 4,
+  "op": "pump",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w1",
+     "w2"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 5,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "told",
+    "keys": [
+     "w1",
+     "w2"
+    ]
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 6,
+  "op": "setQuiet",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 7,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 8,
+  "op": "setLive",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 9,
+  "op": "pump",
+  "events": [
+   {
+    "e": "interrupt",
+    "id": "a1"
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 10,
+  "op": "setLive",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 11,
+  "op": "pump",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 12,
+  "op": "setLive",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 13,
+  "op": "nextSend",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 14,
+  "op": "pump",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w3"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 15,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w3"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 16,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "then the news answer",
+    "keys": [
+     "w3"
+    ]
+   }
+  ],
+  "reporting": []
+ }
+]

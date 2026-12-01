@@ -1,0 +1,64 @@
+{
+ "steps": [
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w1"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "  All good.  "
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w2",
+     "kind": "report"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "[no reply]"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "r1",
+     "kind": "restart"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done",
+   "text": "back"
+  }
+ ]
+}

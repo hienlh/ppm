@@ -1,0 +1,329 @@
+[
+ {
+  "step": 0,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 1,
+  "op": "pump",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w0"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 2,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "ok",
+    "keys": [
+     "w0"
+    ]
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 3,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 4,
+  "op": "pump",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w1"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 5,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "ok",
+    "keys": [
+     "w1"
+    ]
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 6,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 7,
+  "op": "pump",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w2"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 8,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "ok",
+    "keys": [
+     "w2"
+    ]
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 9,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 10,
+  "op": "pump",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w3"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 11,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "ok",
+    "keys": [
+     "w3"
+    ]
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 12,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 13,
+  "op": "pump",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w4"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 14,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "ok",
+    "keys": [
+     "w4"
+    ]
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 15,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 16,
+  "op": "pump",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w5"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 17,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "ok",
+    "keys": [
+     "w5"
+    ]
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 18,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 19,
+  "op": "pump",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 20,
+  "op": "setItems",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 21,
+  "op": "pump",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "w9"
+    ],
+    "news": [
+     "rs"
+    ]
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 22,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "exempt told",
+    "keys": [
+     "rs",
+     "w9"
+    ]
+   }
+  ],
+  "reporting": []
+ },
+ {
+  "step": 23,
+  "op": "advance",
+  "events": [],
+  "reporting": []
+ },
+ {
+  "step": 24,
+  "op": "tick",
+  "events": [
+   {
+    "e": "send",
+    "id": "a1",
+    "text": "[PPM] News about a chat you asked me to watch — details are in the context.",
+    "watch": [
+     "late"
+    ],
+    "news": []
+   }
+  ],
+  "reporting": [
+   "a1"
+  ]
+ },
+ {
+  "step": 25,
+  "op": "turnEnded",
+  "events": [
+   {
+    "e": "delivered",
+    "id": "a1",
+    "text": "after the hour",
+    "keys": [
+     "late"
+    ]
+   }
+  ],
+  "reporting": []
+ }
+]
