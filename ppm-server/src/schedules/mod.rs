@@ -2,6 +2,7 @@
 //! the scheduler in `scheduler.rs`. Prompt and script schedules are served; session schedules
 //! answer 501 until they are built (docs/p8-schedules.md lists every gap).
 pub(crate) mod cron;
+mod backfill;
 mod definition;
 mod dispatch;
 mod edit;
@@ -23,7 +24,7 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{any, get, patch, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use serde_json::{json, Map, Value};
@@ -37,7 +38,7 @@ type Reply = Result<Out, api::Failure>;
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/schedules", get(list).post(create))
-        .route("/api/schedules/owners", any(backfill_unavailable))
+        .route("/api/schedules/owners", get(backfill::dry_run).post(backfill::link))
         .route("/api/schedules/import", post(script_routes::import))
         .route("/api/schedules/{id}", get(read).patch(update).delete(remove))
         .route("/api/schedules/{id}/dismiss", post(dismiss))
@@ -92,9 +93,6 @@ fn session_failure(e: session::Error) -> Out {
 }
 pub(super) fn announce(s: &Server) {
     let _ = s.events.send(json!({"type":"schedules:changed"}).to_string());
-}
-async fn backfill_unavailable() -> Out {
-    fail(StatusCode::NOT_IMPLEMENTED, "Linking schedules to chats from the session trace is unavailable in this build")
 }
 /// The schedule an id names; a non-numeric path segment is not a schedule route at all.
 pub(super) fn numeric(id: &str) -> Option<i64> {

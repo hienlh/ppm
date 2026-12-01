@@ -82,7 +82,7 @@ async function drive(port, home, file, query) {
     assert.equal(runs.length, 2, port + " 31-day-old run kept");
     assert.equal(byName["Disabled stays off"].enabled, 0);
     assert.notEqual(byName["Timed tick"].last_run_at, null, port + " lost the timed run's last_run_at");
-    note("restart-list", listed.data.map(s => ({name: s.name, enabled: s.enabled, status: s.status, mode: s.mode, kind: s.kind, next: s.name === "Timed tick" ? typeof s.next_fire_at : s.next_fire_at})));
+    note("restart-list", listed.data.map(s => ({name: s.name, enabled: s.enabled, status: s.status, mode: s.mode, kind: s.kind, next: s.name === "Timed tick" ? typeof s.next_fire_at : s.cron_expr.trim().split(/\s+/).length > 5 ? "<second cron: " + typeof s.next_fire_at + ">" : s.next_fire_at})));
     db.close();
     return record;
   }
@@ -688,12 +688,43 @@ async function drive(port, home, file, query) {
   note("script deleted logs", (await call("GET", "/schedules/" + sid + "/logs"))[0]);
   assert.equal(db.query("SELECT count(*) n FROM schedule_runtime WHERE schedule_id=?").get(sid).n, 0);
 
-  // Rust-only: what is not built answers 501 rather than pretending (docs/p8-schedules.md).
-  if (port === 8303) {
-    for (const [method, path, body] of [
-      ["GET", "/schedules/owners"], ["POST", "/schedules/owners"],
-    ]) assert.equal((await call(method, path, body))[0], 501, method + " " + path);
-  }
+  // Owner backfill: a chat's AI made these before schedules knew their owner; the session trace says which.
+  const uuid = n => "00000000-0000-4000-8000-00000000000" + n;
+  const trace = new Database(home + "/session-trace.db");
+  trace.exec("PRAGMA busy_timeout = 10000");
+  trace.exec(`CREATE TABLE IF NOT EXISTS session_events (trace_id TEXT NOT NULL, seq INTEGER NOT NULL, turn_id TEXT, ts INTEGER NOT NULL, source TEXT NOT NULL, origin TEXT NOT NULL, provider_id TEXT, ref_id TEXT, type TEXT NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (trace_id, seq))`);
+  let seq = 0;
+  const emit = (traceId, type, payload, ts = Date.now()) => trace.query("INSERT INTO session_events(trace_id,seq,ts,source,origin,type,payload_json) VALUES(?,?,?,?,?,?,?)").run(traceId, ++seq, ts, "t", "t", type, JSON.stringify(payload));
+  const traced = (traceId, tool, id, output, ts) => {
+    const toolUseId = "use-" + seq;
+    emit(traceId, "tool_use", {tool, toolUseId}, ts);
+    emit(traceId, "tool_result", {toolUseId, output}, ts);
+  };
+  const plain = async (name, extra = {}) => (await call("POST", "/schedules", {...valid, name, enabled: false, ...extra}))[1].data;
+  const [bfA, bfB, bfC, bfD, bfE, bfF, bfG] = [await plain("Traced A"), await plain("Traced B"), await plain("Traced C"), await plain("Traced D"), await plain("Traced E"),
+    await plain("Traced F", {created_by_session_id: chat}), await plain("Traced G")];
+  const said = (id, name) => JSON.stringify({created: true, schedule: {id, name}});
+  traced(uuid(1), "mcp__ppm-sessions__session_schedule_propose_script", bfA.id, JSON.stringify([{type: "text", text: said(bfA.id, "Traced A")}]));
+  traced(uuid(2), "schedule_save", bfB.id, said(bfB.id, "Traced B"));
+  traced(uuid(3), "ppm_sessions.schedule_propose_script", bfC.id, said(bfC.id, "Another name"));
+  traced(uuid(4), "schedule_save", bfD.id, said(bfD.id, "Traced D"));
+  traced(uuid(5), "schedule_save", bfE.id, said(bfE.id, "Traced E"));
+  traced(uuid(6), "schedule_save", bfF.id, said(bfF.id, "Traced F"));
+  traced(uuid(7), "schedule_list", bfG.id, said(bfG.id, "Traced G"));
+  traced(uuid(7), "schedule_save", bfG.id, JSON.stringify({created: false, schedule: {id: bfG.id, name: "Traced G"}}));
+  traced(uuid(7), "schedule_save", 999999, said(999999, "Nobody"));
+  // E reports to another chat of its own project: that chat owns it, the AI that proposed it does not.
+  db.query("UPDATE schedules SET created_at=datetime('now','-3 hours') WHERE id=?").run(bfD.id);
+  db.query("UPDATE schedules SET inputs_json=?, input_values_json=? WHERE id=?").run(JSON.stringify([{key: "chat", label: "Chat", type: "text", default: chat}]), JSON.stringify({}), bfE.id);
+  db.query("INSERT INTO session_titles(session_id,title) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET title=excluded.title").run(uuid(1), "The proposer");
+  note("backfill dry run", await call("GET", "/schedules/owners"));
+  const ownerOf = id => db.query("SELECT created_by_session_id o FROM schedules WHERE id=?").get(id).o;
+  note("backfill dry run wrote nothing", [bfA, bfB, bfE].map(x => ownerOf(x.id)));
+  note("backfill link", await changed("backfill", () => call("POST", "/schedules/owners")));
+  note("backfill linked", [bfA, bfB, bfC, bfD, bfE, bfF, bfG].map(x => ownerOf(x.id)));
+  assert.deepEqual([bfA, bfB, bfC, bfD, bfE, bfF, bfG].map(x => ownerOf(x.id)), [uuid(1), uuid(2), null, null, chat, chat, null]);
+  note("backfill again", await call("POST", "/schedules/owners"));
+  for (const x of [bfA, bfB, bfC, bfD, bfE, bfF, bfG]) await call("DELETE", "/schedules/" + x.id);
 
   // The seeds the restart phase reads, and a cron that fires on the real minute.
   const keep = (await call("POST", "/schedules", {...valid, name: "Disabled stays off", enabled: false}))[1].data;
