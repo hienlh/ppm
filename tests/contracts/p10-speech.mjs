@@ -568,4 +568,130 @@ await compare("GET /api/speech/status after uninstall is not ready", "/api/speec
   normalize: normStatus,
 });
 
+// 8. Simultaneous POST /api/speech/install race + throttled synthetic download streaming progress & checksum failure
+const PEER_CONTROL = "http://127.0.0.1:18465/state";
+async function peerSet(patch) {
+  const r = await fetch(PEER_CONTROL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  return r.json();
+}
+async function peerGet() {
+  const r = await fetch(PEER_CONTROL);
+  return r.json();
+}
+
+stageWhisper(false);
+for (const side of ["ts", "rs"]) {
+  const modelDir = join(HOMES[side], "whisper", "models");
+  truncateSync(join(modelDir, "ggml-base-q5_1.bin"), 59_707_625);
+  rmSync(join(modelDir, "ggml-silero-v5.1.2.bin"), { force: true });
+  rmSync(join(modelDir, "ggml-silero-v5.1.2.bin.part"), { force: true });
+}
+
+async function runGatedDownloadRace(side) {
+  await peerSet({ reset: true, totalBytes: 65536 });
+  const [r1, r2] = await Promise.all([
+    call(side, "/api/speech/install", "POST", { model: "base-q5_1", build: "cpu" }),
+    call(side, "/api/speech/install", "POST", { model: "base-q5_1", build: "cpu" }),
+  ]);
+  const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+
+  let snap1 = null;
+  for (let i = 0; i < 120; i++) {
+    const st = await call(side, "/api/speech/status", "GET");
+    const job = st.body?.data?.install;
+    if (job && job.phase === "vad" && job.done === false && job.receivedBytes >= 16384 && job.totalBytes === 65536) {
+      snap1 = job;
+      break;
+    }
+    await Bun.sleep(25);
+  }
+  const peerStage1 = await peerGet();
+  const uninstMid = await call(side, "/api/speech/uninstall", "POST", {});
+  const stAfterUninst = await call(side, "/api/speech/status", "GET");
+
+  await peerSet({ stage: 2 });
+  let snap2 = null;
+  for (let i = 0; i < 120; i++) {
+    const st = await call(side, "/api/speech/status", "GET");
+    const job = st.body?.data?.install;
+    if (job && job.done === false && snap1 && job.receivedBytes > snap1.receivedBytes && job.totalBytes === 65536) {
+      snap2 = job;
+      break;
+    }
+    await Bun.sleep(25);
+  }
+
+  await peerSet({ stage: 3 });
+  let snapDone = null;
+  for (let i = 0; i < 120; i++) {
+    const st = await call(side, "/api/speech/status", "GET");
+    const job = st.body?.data?.install;
+    if (job && job.done === true) {
+      snapDone = job;
+      break;
+    }
+    await Bun.sleep(25);
+  }
+  const peerEnd = await peerGet();
+  const modelDir = join(HOMES[side], "whisper", "models");
+  return {
+    statuses,
+    snap1,
+    hitsAtStage1: peerStage1.hits,
+    uninstStatus: uninstMid.status,
+    statusPreserved: stAfterUninst.body?.data?.install?.done === false && (stAfterUninst.body?.data?.install?.receivedBytes ?? 0) >= 16384,
+    snap2,
+    snapDone,
+    finalHits: peerEnd.hits,
+    vadExists: existsSync(join(modelDir, "ggml-silero-v5.1.2.bin")),
+    partExists: existsSync(join(modelDir, "ggml-silero-v5.1.2.bin.part")),
+  };
+}
+
+const dlTs = await runGatedDownloadRace("ts");
+const dlRs = await runGatedDownloadRace("rs");
+
+check(
+  "simultaneous POST /api/speech/install yields exactly one 200 and one 409 on both TS and Rust",
+  JSON.stringify(dlTs.statuses) === "[200,409]" && JSON.stringify(dlRs.statuses) === "[200,409]",
+  { ts: dlTs.statuses, rs: dlRs.statuses },
+);
+check(
+  "simultaneous POST /api/speech/install starts exactly one downloader per server",
+  dlTs.hitsAtStage1 === 1 && dlTs.finalHits === 1 && dlRs.hitsAtStage1 === 1 && dlRs.finalHits === 1,
+  { ts: { s1: dlTs.hitsAtStage1, end: dlTs.finalHits }, rs: { s1: dlRs.hitsAtStage1, end: dlRs.finalHits } },
+);
+check(
+  "mid-download stage 1 reports nonzero receivedBytes and totalBytes TS==Rust",
+  dlTs.snap1 !== null && dlRs.snap1 !== null && JSON.stringify(dlTs.snap1) === JSON.stringify(dlRs.snap1),
+  { ts: dlTs.snap1, rs: dlRs.snap1 },
+);
+check(
+  "mid-download uninstall returns 409 and preserves running install status on both servers",
+  dlTs.uninstStatus === 409 && dlRs.uninstStatus === 409 && dlTs.statusPreserved && dlRs.statusPreserved,
+  { ts: { status: dlTs.uninstStatus, preserved: dlTs.statusPreserved }, rs: { status: dlRs.uninstStatus, preserved: dlRs.statusPreserved } },
+);
+check(
+  "mid-download stage 2 reports strictly increasing receivedBytes and exact totalBytes TS==Rust",
+  dlTs.snap2 !== null && dlRs.snap2 !== null
+    && dlTs.snap2.receivedBytes > dlTs.snap1.receivedBytes
+    && dlRs.snap2.receivedBytes > dlRs.snap1.receivedBytes
+    && JSON.stringify(dlTs.snap2) === JSON.stringify(dlRs.snap2),
+  { ts: dlTs.snap2, rs: dlRs.snap2 },
+);
+check(
+  "throttled download checksum failure settles done=true with identical error and removes .part TS==Rust",
+  dlTs.snapDone !== null && dlRs.snapDone !== null
+    && dlTs.snapDone.done === true && dlRs.snapDone.done === true
+    && typeof dlTs.snapDone.error === "string" && dlTs.snapDone.error.includes("checksum mismatch")
+    && JSON.stringify(dlTs.snapDone) === JSON.stringify(dlRs.snapDone)
+    && !dlTs.vadExists && !dlRs.vadExists
+    && !dlTs.partExists && !dlRs.partExists,
+  { ts: dlTs, rs: dlRs },
+);
+
 finish("p10-speech");

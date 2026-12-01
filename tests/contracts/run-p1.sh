@@ -82,9 +82,10 @@ if [ "$suite" = p10-proxy ]; then
 fi
 if [ "$suite" = p10-speech ]; then
     mkdir -p "$scratch/speech-bin"
+    printf '127.0.0.1 localhost github.com huggingface.co\n' > "$scratch/speech-hosts"
     install -m 700 "$repo/tests/contracts/speech-fixture-claude.py" "$scratch/speech-bin/claude"
     install -m 700 "$repo/tests/contracts/speech-fixture-ffmpeg.py" "$scratch/speech-bin/ffmpeg"
-    set -- "$@" --ro-bind "$scratch/speech-bin/claude" /tools/claude --ro-bind "$scratch/speech-bin/claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+    set -- "$@" --ro-bind "$scratch/speech-hosts" /etc/hosts --ro-bind "$scratch/speech-bin/claude" /tools/claude --ro-bind "$scratch/speech-bin/claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
     set -- "$@" --ro-bind "$scratch/speech-bin/ffmpeg" /tools/ffmpeg
 fi
 if [ "$suite" = p10-jira ]; then
@@ -226,6 +227,14 @@ fi
       cp /contracts/local-language-go.sh /scratch/bin/go
       chmod +x /scratch/bin/go
       export PATH=/scratch/bin:$PATH
+    fi
+    if [ "$PPM_CONTRACT" = p10-speech ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=huggingface.co -addext subjectAltName=DNS:huggingface.co,DNS:github.com -keyout /scratch/speech-peer.key -out /scratch/speech-peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/speech-peer.pem NODE_EXTRA_CA_CERTS=/scratch/speech-peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18464 https_proxy=http://127.0.0.1:18464 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+      bun /contracts/speech-fake-peer.mjs &
+      fake=$!
+      for i in $(seq 1 100); do curl -fs https://huggingface.co/health >/dev/null && break; sleep .05; done
     fi
     if [ "$PPM_CONTRACT" = p10-upgrade ]; then
       openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=registry.npmjs.org -addext subjectAltName=DNS:registry.npmjs.org,DNS:github.com -keyout /scratch/upgrade-peer.key -out /scratch/upgrade-peer.pem 2>/dev/null

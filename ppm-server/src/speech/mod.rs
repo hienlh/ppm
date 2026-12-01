@@ -23,9 +23,16 @@ const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 const MAX_TEST_AUDIO_BYTES: usize = 1_100_000;
 const AUDIO_BODY_LIMIT: usize = 26 * 1024 * 1024;
 
+#[derive(Default)]
+pub struct InstallSlot {
+    pub job: Option<install::InstallJobState>,
+    pub uninstalling: bool,
+    pub generation: u64,
+}
+
 #[derive(Clone, Default)]
 pub struct SpeechState {
-    pub install: Arc<Mutex<Option<install::InstallJobState>>>,
+    pub install: Arc<Mutex<InstallSlot>>,
     pub probing: Arc<AtomicBool>,
     pub nvidia_cache: Arc<tokio::sync::Mutex<Option<(Instant, Option<gpu::NvidiaGpu>)>>>,
 }
@@ -116,8 +123,7 @@ async fn post_gpu(State(s): State<Server>, body: Bytes) -> Response {
 }
 
 async fn post_gpu_check(State(s): State<Server>) -> Response {
-    let status = install::get_whisper_status(&s.speech, &s.home);
-    if status["install"].is_object() && status["install"]["done"] != true {
+    if install::is_busy(&s.speech) {
         return err_resp(StatusCode::CONFLICT, "An install is running");
     }
     let platform = catalog::current_platform();
