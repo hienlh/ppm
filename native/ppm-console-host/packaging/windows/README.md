@@ -47,9 +47,11 @@ Start-Service PPMConsoleHost                                              # elev
 .\update.ps1 -Source <folder with the new exe> -Sha256 <hash from the card>
 ```
 
-Refuses if the hash differs. Keeps the running build as `.prev`, starts the new one, and waits 60 s
-for the service to run, answer on its control pipe and answer on port 8444. If any of the three
-fails, it puts `.prev` back, starts it, keeps the failed build as `.failed`, and exits 1.
+Refuses if the hash differs or a test install has expired. Holds off restart-after-failure during the
+swap, keeps the running build as `.prev`, starts the new one, and waits up to 120 s for it to run,
+answer on its control pipe and (if it answered before the update) on port 8444, and stay that way for
+10 s. If anything after the swap fails, it puts `.prev` back, starts it, keeps the failed build as
+`.failed`, and exits 1. A service that was stopped before the update is stopped again after it.
 
 ## Remove
 
