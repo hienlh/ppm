@@ -6,6 +6,7 @@
 import { describe, expect, it } from "bun:test";
 import { formatManagerCard, cardEndLine } from "../../../src/services/assistant-telegram/assistant-telegram-card-kinds.ts";
 import { cardOkOffered } from "../../../src/services/assistant-cards/card-ok-rule.ts";
+import { pressedToast } from "../../../src/services/assistant-telegram/assistant-telegram-card-replies.ts";
 import { parseTelegramHtml } from "../../helpers/fake-telegram-bot-api.ts";
 import type { AssistantCard } from "../../../src/shared/assistant-cards.ts";
 
@@ -146,5 +147,54 @@ describe("the end of a card", () => {
   it("says how it ended", () => {
     expect(visible(cardEndLine(card({ status: "answered", answer: { by: "user", channel: "ppm", at: 1, note: "OK given in PPM" } })))).toBe("OK given in PPM");
     expect(visible(cardEndLine(card({ status: "gone" })))).toBe("No longer waiting.");
+  });
+
+  const AT = Date.UTC(2026, 11, 1, 13, 33, 12);
+  const opts = { zone: "Asia/Saigon", now: AT + 60_000 };
+  const choices = {
+    options: [{ id: "tonight", label: "Ship tonight", description: "Merge and release tonight" }, { id: "wait", label: "Wait <review>" }],
+  };
+
+  it("says plainly which choice the user pressed, numbered as listed, with where and when", () => {
+    const pressed = card({ status: "answered", payload: choices, answer: { by: "user", channel: "telegram", at: AT, choice: { id: "wait", label: "Wait <review>" }, note: "x" } });
+    expect(visible(cardEndLine(pressed, opts))).toBe("✅ You chose: 2. Wait <review>\non Telegram · 20:33");
+    // The list on the card marks it too.
+    const listed = visible(formatManagerCard(pressed, "full").html);
+    expect(listed).toContain("✅ 2. Wait <review>");
+    expect(listed).not.toContain("✅ 1.");
+  });
+
+  it("says what an OK approved: sending the draft to its recipient, or the card's title", () => {
+    const ok = card({ status: "answered", answer: { by: "user", channel: "ppm", at: AT - 86_400_000, ok: true, note: "OK given in PPM" } });
+    expect(visible(cardEndLine(ok, opts))).toBe("✅ You gave your OK: send this draft to #culi-devs\nin PPM · 30 Nov 20:33");
+    const noDraft = card({ status: "answered", payload: {}, answer: { by: "user", channel: "telegram", at: AT, ok: true } });
+    expect(visible(cardEndLine(noDraft, opts))).toBe("✅ You gave your OK: Slack draft to Top\non Telegram · 20:33");
+  });
+
+  it("names no choice or recipient for a project that shows titles only on Telegram", () => {
+    const pressed = card({ status: "answered", payload: choices, answer: { by: "user", channel: "ppm", at: AT, choice: { id: "tonight", label: "Ship tonight" } } });
+    expect(visible(cardEndLine(pressed, { ...opts, detail: "title" }))).toBe("✅ You chose one of its choices\nin PPM · 20:33");
+    const ok = card({ status: "answered", answer: { by: "user", channel: "ppm", at: AT, ok: true } });
+    expect(visible(cardEndLine(ok, { ...opts, detail: "title" }))).toBe("✅ You gave your OK on its draft\nin PPM · 20:33");
+  });
+
+  it("keeps the old ending for a reply, a dismissal and a press PPM undid", () => {
+    expect(visible(cardEndLine(card({ status: "answered", answer: { by: "user", channel: "telegram", at: AT, note: "You replied on Telegram" } }), opts))).toBe("You replied on Telegram");
+    expect(visible(cardEndLine(card({ status: "dismissed", answer: { by: "user", channel: "ppm", at: AT } }), opts))).toBe("Dismissed.");
+  });
+});
+
+describe("the toast of a pressed button", () => {
+  const answered = (answer: AssistantCard["answer"]) => card({ status: "answered", answer });
+  it("names what was pressed before where it went", () => {
+    expect(pressedToast(answered({ by: "user", channel: "telegram", at: 1, choice: { id: "a", label: "Ship\n tonight" } }), "Sent to the nxsys manager."))
+      .toBe('You chose "Ship tonight". Sent to the nxsys manager.');
+    expect(pressedToast(answered({ by: "user", channel: "telegram", at: 1, ok: true }), "Sent to the nxsys manager.")).toBe("You gave your OK. Sent to the nxsys manager.");
+  });
+
+  it("fits Telegram's 200 characters, keeping where it went whole", () => {
+    const toast = pressedToast(answered({ by: "user", channel: "telegram", at: 1, choice: { id: "a", label: "x".repeat(300) } }), "Sent to the nxsys manager.");
+    expect(toast.length).toBeLessThanOrEqual(200);
+    expect(toast.endsWith('…". Sent to the nxsys manager.')).toBe(true);
   });
 });

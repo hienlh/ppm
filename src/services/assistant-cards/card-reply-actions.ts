@@ -24,6 +24,7 @@ import { getAssistantSettings } from "../assistant/assistant-settings.service.ts
 import { CARD_REPLY_MAX_CHARS, STALE_REPLY_MS } from "../../shared/assistant-limits.ts";
 import { cardWithdrawal, OK_CARD_KINDS, type AssistantCard, type AssistantCardAnswer } from "../../shared/assistant-cards.ts";
 import { cardOkOffered } from "./card-ok-rule.ts";
+import { cardTimeText } from "../../shared/card-time-text.ts";
 import { forwardUserWords, repliesToManager, type CardActor, type ForwardHow, type ForwardResult, type SpokenWords } from "./forward-verbatim.ts";
 import { isStoredVoicePath, VOICE_MAX_SECONDS } from "../../shared/voice-message.ts";
 import { verifyVoiceUploadReceipt } from "../voice-message/voice-upload-receipt.ts";
@@ -95,25 +96,7 @@ export function followupOrigin(actor: CardActor): FollowupOrigin | null {
 const where = (channel: string): string => (channel === "telegram" ? "on Telegram" : channel === "chat" ? "in the manager chat" : "in PPM");
 
 /** "14:02" today, "9 Nov 14:02" another day, in the user's zone. */
-export function cardTimeText(ms: number, now: number, zone?: string): string {
-  const fmt = (opts: Intl.DateTimeFormatOptions) => {
-    try {
-      return new Intl.DateTimeFormat("en-GB", { ...opts, ...(zone ? { timeZone: zone } : {}) }).format(ms);
-    } catch {
-      return new Intl.DateTimeFormat("en-GB", opts).format(ms);
-    }
-  };
-  const time = fmt({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-  return dayKey(ms, zone) === dayKey(now, zone) ? time : `${fmt({ day: "numeric", month: "short" })} ${time}`;
-}
-
-function dayKey(ms: number, zone?: string): string {
-  try {
-    return new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit", ...(zone ? { timeZone: zone } : {}) }).format(ms);
-  } catch {
-    return new Date(ms).toDateString();
-  }
-}
+export { cardTimeText };
 
 /** "Already answered on Telegram at 22:41": what a second answer is told. */
 export function alreadyAnsweredText(card: AssistantCard, now: number, zone?: string): string {

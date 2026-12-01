@@ -177,7 +177,7 @@ export class AssistantTelegramCardReplies {
       // A forward that failed opened the card again, with a note that sends it out once more with
       // fresh buttons; these codes are spent with the card's old copy either way.
       if (result.ok || result.status !== 502) this.deps.codes.dropGroup(group);
-      if (result.ok) return result.to === "manager" ? `Sent to the ${result.projectName ?? "project"} manager.` : "Sent.";
+      if (result.ok) return pressedToast(result.card, result.to === "manager" ? `Sent to the ${result.projectName ?? "project"} manager.` : "Sent.");
       return (result.question ?? result.error).slice(0, 180);
     }
     this.deps.codes.dropGroup(group);
@@ -211,6 +211,23 @@ export class AssistantTelegramCardReplies {
       return ((e as Error).message || "Could not decide the change.").slice(0, 180);
     }
   }
+}
+
+/** Telegram cuts a button's toast at 200 characters. */
+const TOAST_MAX = 200;
+
+/**
+ * The toast a pressed OK or choice shows at once: what was pressed, then where it went, so a
+ * mis-tap is caught before the card's message is rewritten. Plain text (a toast takes no HTML).
+ */
+export function pressedToast(card: AssistantCard, sent: string): string {
+  const choice = card.answer?.choice;
+  const label = choice ? choice.label.replace(/\s+/g, " ").trim() : "";
+  const what = choice ? `You chose "${label}".` : card.answer?.ok ? "You gave your OK." : "";
+  const room = TOAST_MAX - sent.length - 1;
+  // A cut label keeps its closing quote: `…".` is three characters.
+  const head = what.length > room ? `${what.slice(0, Math.max(0, room - 3))}…".` : what;
+  return (head ? `${head} ${sent}` : sent).slice(0, TOAST_MAX);
 }
 
 /**

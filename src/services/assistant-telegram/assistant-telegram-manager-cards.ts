@@ -14,6 +14,7 @@ import { chatControl, type LiveApprovalCard } from "../chat-control/chat-control
 import { getSessionProvider, getSessionTitle } from "../db.service.ts";
 import { projectTelegramDetail } from "../assistant-managers/manager-chats-db.ts";
 import { getMainSession } from "../assistant/assistant-main-session.ts";
+import { getAssistantSettings } from "../assistant/assistant-settings.service.ts";
 import { addCardTelegramRef, setCardOutboundError } from "../assistant-cards/assistant-cards-outbound-db.ts";
 import type { CardOutboundSink } from "../assistant-cards/card-outbound.ts";
 import type { AssistantCard } from "../../shared/assistant-cards.ts";
@@ -91,6 +92,15 @@ const MAX_THREADED = 500;
  * cards with no project (the digest, a budget pause) are shown in full; the digest keeps each
  * project's own level inside it.
  */
+/** The user's time zone (Settings), for the time under an answered card; undefined when unreadable. */
+function userZone(): string | undefined {
+  try {
+    return getAssistantSettings().timezone;
+  } catch {
+    return undefined;
+  }
+}
+
 function realDetail(card: AssistantCard): CardDetail {
   if (!card.projectKey) return "full";
   return projectTelegramDetail(card.projectKey) ?? "title";
@@ -443,7 +453,7 @@ export class AssistantTelegramManagerCards implements CardOutboundSink {
     const body = isLinkOnlyCard(card)
       ? waitingNoticeHtml(card, card.payload.answerInPpm as WaitingNoticeKind)
       : formatManagerCard({ ...cardForTelegram(card), fileLinkBase: this.fileLinkBase }, this.detail(card)).html;
-    const html = `${body}\n\n${cardEndLine(card)}`;
+    const html = `${body}\n\n${cardEndLine(card, { detail: this.detail(card), zone: userZone(), now: assistantClock.now() })}`;
     for (const ref of refs) {
       this.deps.codes.dropGroup(groupOf(card.id, ref.chatId));
       if (!canSendTo(ref.chatId)) continue;
