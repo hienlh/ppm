@@ -21,7 +21,7 @@ impl<'a> Subject<'a> {
 /// Who made a request, read once: a script is logged long after its request was answered.
 #[derive(Clone)]
 pub(super) struct Caller {
-    actor: &'static str,
+    pub(super) actor: &'static str,
     ip: Option<String>,
     ua: Option<String>,
 }

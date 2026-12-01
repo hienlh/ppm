@@ -21,6 +21,8 @@ mod script_run;
 mod query_routes;
 mod grid;
 mod grid_routes;
+mod table_opens;
+pub(crate) use table_opens::TableOpens;
 mod ovalue;
 mod cs_build;
 mod changeset_routes;

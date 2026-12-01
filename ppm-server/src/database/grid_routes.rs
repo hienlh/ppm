@@ -439,7 +439,13 @@ pub(super) async fn page(State(s): State<Server>, Param(id): Param<String>, Quer
     let d = dialect_of(&r);
     let scope = &req.scope;
     let filtered = !scope.filters.is_empty() || !scope.any_column.is_empty();
-    let caller = Caller::of(&headers);
+    let database = q.get("database").map(|d| d.trim()).filter(|d| !d.is_empty());
+    let agent_opened = s.table_opens.take(r.id, database, scope.schema.as_deref(), &scope.table);
+    let audited = filtered || agent_opened;
+    let mut caller = Caller::of(&headers);
+    if agent_opened {
+        caller.actor = "agent";
+    }
     let mut params = scope_params(&q, scope);
     params.insert("filters".into(), groups_json(&scope.filters));
     params.insert("anyColumn".into(), groups_json(&scope.any_column));
@@ -475,7 +481,7 @@ pub(super) async fn page(State(s): State<Server>, Param(id): Param<String>, Quer
     match result {
         Ok((table, built, (rows, has_more))) => {
             let columns = grid_columns_json(&table.columns);
-            if filtered {
+            if audited {
                 let sql = format!("{}\n{}", built.display_sql, d.limit_offset(&(req.limit + 1).to_string(), &req.offset.to_string()));
                 let sample = json!({"columns": columns, "rows": rows});
                 let failed = entry(&sql, "ok", None, Some(rows.len() as u64), Some(&sample));
@@ -486,7 +492,7 @@ pub(super) async fn page(State(s): State<Server>, Param(id): Param<String>, Quer
         Err(f) => {
             let (status, message) = f.answer();
             let mut failed = None;
-            if filtered && (status == StatusCode::INTERNAL_SERVER_ERROR || status == StatusCode::FORBIDDEN) {
+            if audited && (status == StatusCode::INTERNAL_SERVER_ERROR || status == StatusCode::FORBIDDEN) {
                 let sql = format!("SELECT * FROM {} WHERE …", d.qualify(&scope.table, scope.schema.as_deref()));
                 failed = entry(&sql, if status == StatusCode::FORBIDDEN { "blocked" } else { "error" }, Some(&message), None, None);
             }
