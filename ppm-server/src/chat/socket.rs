@@ -154,7 +154,7 @@ pub(super) async fn open(s:Server,project:String,session:String,requested_codex:
 
 pub(crate) async fn send_project_turn(s:Server,project:String,session:String,text:String)->Result<bool,api::Failure>{
     let handle=open_session(s,project,session,false,true).await?;
-    handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text})).map_err(|e|api::bad(e.to_string()))
+    handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text,"_systemTurn":true})).map_err(|e|api::bad(e.to_string()))
 }
 
 pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
@@ -219,7 +219,7 @@ async fn attach(mut ws: WebSocket, h: Handle) {
     loop {
         tokio::select! {
             input=ws.recv()=>match input{
-                Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.insert("_fromUserSocket".into(),Value::Bool(true));}if h.commands.send(v).await.is_err(){return}},
+                Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.insert("_fromUserSocket".into(),Value::Bool(true));}if h.commands.send(v).await.is_err(){return}},
                 Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return,_=>{}
             },
             output=rx.recv()=>match output{Ok(v)=>if ws.send(Message::Text(v.to_string().into())).await.is_err(){return},Err(_)=>return}
@@ -304,7 +304,11 @@ impl Turn {
     }
     fn enqueue(&mut self, msg: Value) {
         if msg["_fromUserSocket"] == true {
-            self.server.collab_waits.user_message(&self.id);
+            let mut by = json!({"kind":"user"});
+            if msg["queued"] == true && msg["sendNow"] != true { by["queued"] = json!(true); }
+            self.server.collab_waits.incoming(&self.id, by);
+        } else if msg["_systemTurn"] == true {
+            self.server.collab_waits.incoming(&self.id, json!({"kind":"ppm","queued":true}));
         }
         let entry=json!({"id":uuid::Uuid::new_v4().to_string(),"queuedAt":jiff::Timestamp::now().to_string(),
             "imageCount":msg["images"].as_array().map_or(0,Vec::len),"content":msg["content"],"clientMessageId":msg["clientMessageId"]});

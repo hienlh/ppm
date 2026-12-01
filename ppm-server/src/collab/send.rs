@@ -163,6 +163,13 @@ pub(crate) async fn call(
             None,
         )
         .await?;
+        let title: String = from.title.chars().scan(0, |units, c| {
+            *units += c.len_utf16();
+            (*units <= 160).then_some(c)
+        }).collect();
+        let mut by = json!({"kind":"session","sessionId":from.id});
+        if !title.is_empty() { by["title"] = json!(title); }
+        s.collab_waits.incoming(&to.original, by);
         Ok::<_, Failure>((if queued { "queued" } else { "started" }, wait))
     }
     .await;
