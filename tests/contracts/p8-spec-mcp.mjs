@@ -55,7 +55,20 @@ for (const [port,home,file,query] of [
   assert.ok(outputs.some(t=>t.includes("Phase: requirements.") && t.includes("requirements.md: draft")),JSON.stringify(outputs));
   assert.ok(outputs.some(t=>t.includes("finish it, or ask the user to start a new chat")),JSON.stringify(outputs));
   assert.ok(outputs.some(t=>t.includes("Name the task")),JSON.stringify(outputs));
+  const draw=async(args,expected)=>{
+    const results=await turn(chat.data.id,"SPEC: drawing "+JSON.stringify(args));
+    assert.ok(results.some(text=>text.includes(expected)),JSON.stringify(results));
+  };
+  await draw({},"so this spec has no drawing");
+  writeFileSync(path+"/specs/planner/requirements.md","# Planner\n\nUI: yes\n");
+  await draw({design:"missing"},"in this project (designs/<slug>/)");
+  await draw({},"The drawing is designs/planner-screens/");
+  await draw({},"The drawing is designs/planner-screens/");
+  assert.ok(existsSync(path+"/designs/planner-screens/index.html"));
+  assert.equal(existsSync(path+"/designs/planner-screens-2"),false);
+  await draw({design:"planner-screens"},"existing design designs/planner-screens/");
   const refusals=await turn(taskId,"SPECTASK: 2");
+  assert.ok(refusals.some(t=>t.includes("A task chat does not open the drawing")),JSON.stringify(refusals));
   for(const message of ["A task chat does not submit documents","This chat runs task 1 only; task 2 belongs to another chat.","A task chat does not start a run"]){
     assert.ok(refusals.some(t=>t.includes(message)),JSON.stringify(refusals));
   }

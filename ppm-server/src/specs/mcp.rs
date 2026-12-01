@@ -170,6 +170,7 @@ async fn call(
 ) -> Result<Value, Failure> {
     let create = tool == "spec_create";
     let submit = tool == "spec_submit";
+    let open_design = tool == "spec_open_design";
     let start = tool == "task_start";
     let finish = tool == "task_done";
     let suite=tool=="suite_check";
@@ -189,6 +190,34 @@ async fn call(
             let first=&v["phases"][v["order"][0].as_str().unwrap()]["file"];
             Ok(text_result(&format!("Spec \"{title}\" started in {}/ ({}, checks: {}). Next: write {} — the template is already there.",v["folder"].as_str().unwrap(),v["kind"].as_str().unwrap(),v["checks"].as_str().unwrap(),first.as_str().unwrap()),false))
         }else if let Some((slug,task))=bound{
+            if open_design {
+                if task.is_some(){return Ok(text_result("A task chat does not open the drawing; the spec's own chat does.",true));}
+                let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let mut input=read::load(&s,&project,&path,&slug)?;
+                let view=tokio::runtime::Handle::current().block_on(read::view(input.clone()))?;
+                if view["needsDrawing"]!=true{return Ok(text_result("The requirements do not say \"UI: yes\", so this spec has no drawing.",true));}
+                let existing=args.get("design");
+                let drawing=if let Some(value)=existing {
+                    let Some(design)=value.as_str() else{return Ok(text_result("design must be the slug of a design in this project.",true))};
+                    if crate::design_comments::resolve_design_dir(&s,&path,design).and_then(|dir|crate::design_crud::store::get(&dir,design)).is_err(){
+                        return Ok(text_result(&format!("There is no design \"{design}\" in this project (designs/<slug>/)."),true));
+                    }
+                    design.to_owned()
+                }else if let Some(design)=view["designSlug"].as_str(){design.to_owned()}else{
+                    let body=json!({"title":format!("{} — screens",view["title"].as_str().unwrap_or_default()),"kind":"page"});
+                    let design=crate::design_crud::store::create(&s,&path,body.as_object().unwrap()).map_err(|e|internal(e.message))?;
+                    design["slug"].as_str().ok_or_else(||internal("Missing design slug"))?.to_owned()
+                };
+                if view["designSlug"]!=drawing {
+                    input["state"]["designSlug"]=json!(drawing);
+                    input["state"]["updatedAt"]=json!(format!("{:.3}",jiff::Timestamp::now()));
+                    tasks::persist(&s,&path,&slug,&input["state"])?;
+                    let _=s.events.send(json!({"type":"spec:changed","projectName":project,"slug":slug}).to_string());
+                }
+                tx.commit()?;
+                let _=s.events.send(json!({"type":"spec:open-design","projectName":project,"slug":slug,"designSlug":drawing}).to_string());
+                return Ok(text_result(&if existing.is_some(){format!("The spec's drawing is now the existing design designs/{drawing}/, open in PPM for the user. Do not redraw it; tell the user to approve the drawing in the Spec pane, and design.md waits for that.")}else{format!("The drawing is designs/{drawing}/ and is open in PPM for the user. Draw the screens in designs/{drawing}/index.html as one self-contained page (no network requests). When it is ready, tell the user: they approve the drawing in the Spec pane, and design.md waits for that.")},false));
+            }
             if schedule {
                 if task.is_some(){return Ok(text_result("A task chat does not start a run; the spec's own chat does.",true));}
                 let codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",[&session],|r|r.get::<_,bool>(0))?;

@@ -87,12 +87,14 @@ function callsOf(kind: string, rest: string): ToolCall[] {
   if(kind==="ASSISTANT" && rest.startsWith("sets ")) return Array.from({length:Number(rest.slice(5))},(_,i)=>({name:"mcp__ppm-assistant__settings_set",input:{changes:[{key:"device_name",value:`Probe ${i+1}`}]}}));
   if(kind==="ASSISTANT")return [{name:"mcp__ppm-assistant__projects_list",input:{}}];
   if (kind === "SPECTASK") return [
+    {name:"mcp__ppm-specs__spec_open_design",input:{}},
     {name:"mcp__ppm-specs__spec_submit",input:{phase:"requirements"}},
     {name:"mcp__ppm-specs__task_start",input:{task:rest}},
     {name:"mcp__ppm-specs__spec_run_sessions",input:{}},
   ];
   if (kind === "CANVAS") return [{name:"mcp__ppm-design__design_check",input:{screenshot:rest==="image"}}];
   if (kind === "DBTOOL") { const {name,input}=JSON.parse(rest); return [{name:"mcp__ppm-db__"+name,input}]; }
+  if (kind === "SPEC" && rest.startsWith("drawing ")) return [{name:"mcp__ppm-specs__spec_open_design",input:JSON.parse(rest.slice(8))}];
   if (kind === "SPEC") return [
     {name:"mcp__ppm-specs__spec_create",input:{title:rest}},
     {name:"mcp__ppm-specs__spec_status",input:{}},
