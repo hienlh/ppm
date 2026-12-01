@@ -121,22 +121,7 @@
   {
     "route": "/api/tunnel/named/status",
     "phase": 10,
-    "data": {
-      "mode": "quick",
-      "liveMode": null,
-      "hostname": null,
-      "tunnelName": null,
-      "tokenMasked": null,
-      "certState": "none",
-      "dismissed": false,
-      "login": {
-        "state": "idle",
-        "url": null,
-        "message": null
-      },
-      "tunnelWarning": null,
-      "authEnabled": true
-    }
+    "deferred": true
   },
   {
     "route": "/api/tasks",

@@ -75,6 +75,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE TABLE IF NOT EXISTS slash_recents(project TEXT NOT NULL,name TEXT NOT NULL,used INTEGER NOT NULL,PRIMARY KEY(project,name));
         CREATE TABLE IF NOT EXISTS codex_sessions(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,thread_id TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS antigravity_sessions(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,acp_id TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS cursor_sessions(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,cli_id TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS chat_receipts(project TEXT NOT NULL,session TEXT NOT NULL,client_id TEXT NOT NULL,content TEXT NOT NULL,PRIMARY KEY(project,session,client_id));
         CREATE TABLE IF NOT EXISTS chat_recovery_turns(session TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,turn TEXT NOT NULL,user TEXT NOT NULL,answer TEXT NOT NULL,tools TEXT NOT NULL,UNIQUE(session,turn));
         CREATE TABLE IF NOT EXISTS chat_branches(child TEXT PRIMARY KEY,parent TEXT NOT NULL);
@@ -116,6 +117,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
     db.execute_batch(include_str!("org/schema.sql"))?;
     db.execute_batch(include_str!("assistant/schema.sql"))?;
     db.execute_batch(include_str!("vault/schema.sql"))?;
+    db.execute_batch(include_str!("proxy/schema.sql"))?;
     if known.is_none() {
         db.execute_batch(include_str!("tasks/schema.sql"))?;
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_chats') WHERE name='approves')", [], |r| r.get::<_,bool>(0))? {

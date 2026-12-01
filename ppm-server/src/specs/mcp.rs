@@ -113,6 +113,12 @@ impl Access {
         cmd.env("PPM_SESSIONS_MCP_TOKEN", &self.sessions_token);
         cmd.env("PPM_SPECS_MCP_TOKEN", &self.token);
     }
+    pub(crate) fn configure_cursor_child(&self, cmd: &mut tokio::process::Command) {
+        if self.specs_on {
+            cmd.env("PPM_SPEC_URL", &self.url);
+            cmd.env("PPM_SPEC_TOKEN", &self.token);
+        }
+    }
     pub(crate) fn thread_config(&self) -> Value {
         let tools: Vec<Value> = serde_json::from_str(include_str!("mcp-tools.json")).unwrap();
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();

@@ -18,8 +18,9 @@ use crate::{
 };
 use axum::{
     body::Bytes,
-    extract::{Path as UrlPath, RawQuery, State},
-    http::StatusCode,
+    extract::{OriginalUri, Path as UrlPath, RawQuery, State},
+    http::{HeaderMap, Method, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
@@ -28,22 +29,36 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, io::{Read, Seek, SeekFrom}, sync::LazyLock};
 use store::LogQuery;
 
+async fn unmatched(
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    if method == Method::GET {
+        return crate::app_shell(uri, headers).await;
+    }
+    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
+}
+
 pub fn routes() -> Router<Server> {
-    Router::new()
-        .route("/api/logs", get(query))
-        .route("/api/logs/around", get(around))
-        .route("/api/logs/recent", get(recent))
-        .route("/api/logs/issues", get(issues_list))
-        .route("/api/logs/issues/summary", get(issues_summary))
-        .route("/api/logs/issues/analyze", post(issues_analyze))
-        .route("/api/logs/issues/auto", post(issues_auto))
-        .route("/api/logs/issues/undismiss-all", post(issues_undismiss_all))
-        .route("/api/logs/issues/{id}/dismiss", post(issue_dismiss))
-        .route("/api/logs/issues/{id}/undismiss", post(issue_undismiss))
-        .route("/api/logs/report/draft", post(report_draft))
-        .route("/api/logs/environment", get(environment))
-        .route("/api/logs/github/labels", get(github_labels))
-        .route("/api/logs/github/duplicates", get(github_duplicates))
+    let logs = Router::new()
+        .route("/", get(query))
+        .route("/around", get(around))
+        .route("/recent", get(recent))
+        .route("/issues", get(issues_list))
+        .route("/issues/summary", get(issues_summary))
+        .route("/issues/analyze", post(issues_analyze))
+        .route("/issues/auto", post(issues_auto))
+        .route("/issues/undismiss-all", post(issues_undismiss_all))
+        .route("/issues/{id}/dismiss", post(issue_dismiss))
+        .route("/issues/{id}/undismiss", post(issue_undismiss))
+        .route("/report/draft", post(report_draft))
+        .route("/environment", get(environment))
+        .route("/github/labels", get(github_labels))
+        .route("/github/duplicates", get(github_duplicates))
+        .fallback(unmatched)
+        .method_not_allowed_fallback(unmatched);
+    Router::new().nest("/api/logs", logs)
 }
 
 fn blocking_failure(e: tokio::task::JoinError) -> Failure {

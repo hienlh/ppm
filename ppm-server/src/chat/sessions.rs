@@ -48,6 +48,7 @@ async fn create(
     let provider = body["providerId"].as_str().filter(|p|!p.is_empty()).unwrap_or("claude");
     let codex=provider=="codex";
     let mock=provider=="mock";
+    let cursor=provider=="cursor" && crate::cursor::is_available();
     let antigravity=provider=="antigravity" && crate::antigravity::connection::is_available(Some(&s.home));
     let assistant=name==crate::assistant::sessions::PROJECT;
     if body.get("assistant").is_some_and(|v|v.as_bool()!=Some(assistant)) {
@@ -55,11 +56,11 @@ async fn create(
     }
     if assistant && !body["designSlug"].is_null(){return Err(api::bad("An Assistant session cannot be a design session"));}
     let design=body.get("designSlug").filter(|v|!v.is_null()).map(|v|v.as_str().filter(|slug|crate::design_preview::slug_ok(slug)).map(str::to_owned).ok_or_else(||api::bad("Invalid designSlug"))).transpose()?;
-    if !codex && !mock && !antigravity && provider != "claude" {
+    if !codex && !mock && !cursor && !antigravity && provider != "claude" {
         return Err(api::bad(format!("Provider \"{provider}\" not found")));
     }
-    if (mock || antigravity) && design.is_some(){return Err(api::bad(format!("Provider \"{provider}\" does not support design sessions")));}
-    if (mock || antigravity) && assistant{return Err(api::bad(format!("Provider \"{provider}\" does not support PPM Assistant sessions")));}
+    if (mock || cursor || antigravity) && design.is_some(){return Err(api::bad(format!("Provider \"{provider}\" does not support design sessions")));}
+    if (mock || cursor || antigravity) && assistant{return Err(api::bad(format!("Provider \"{provider}\" does not support PPM Assistant sessions")));}
     if assistant {
         return crate::assistant::sessions::create(s,body["title"].as_str().unwrap_or("New Chat").into(),provider.into()).await;
     }
@@ -75,8 +76,9 @@ async fn create(
         let tx=db.transaction()?;
         let (id, created)=insert_session(&tx,&name,&title,codex)?;
         if let Some(slug)=design{tx.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?,?)",rusqlite::params![id,slug])?;}
-        let provider=if codex{"codex"}else if mock{"mock"}else if antigravity{"antigravity"}else{"claude"};
-        if mock || antigravity {tx.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?,?)",rusqlite::params![id,provider])?;}
+        let provider=if codex{"codex"}else if mock{"mock"}else if cursor{"cursor"}else if antigravity{"antigravity"}else{"claude"};
+        if mock || cursor || antigravity {tx.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?,?)",rusqlite::params![id,provider])?;}
+        if cursor {tx.execute("INSERT INTO cursor_sessions(id) VALUES(?)",[&id])?;}
         if antigravity {tx.execute("INSERT INTO antigravity_sessions(id) VALUES(?)",[&id])?;}
         if let Some(account)=body["accountId"].as_str(){let _=crate::accounts::bind(&tx,&id,provider,account);}
         tx.commit()?;
@@ -103,11 +105,11 @@ async fn list(
         let offset=q.get("offset").and_then(|v|v.parse::<i64>().ok()).unwrap_or(0).max(0);
         let provider_id = q.get("providerId").map(String::as_str).unwrap_or("claude");
         let search_q = q.get("q").map(|v|v.trim()).unwrap_or("");
-        let mut query=db.prepare("SELECT coalesce(c.thread_id,ag.acp_id,s.id),title,created,
-            EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id=coalesce(c.thread_id,ag.acp_id,s.id)),
-            (SELECT json_object('id',t.id,'name',t.name,'color',t.color) FROM session_tags st JOIN project_tags t ON t.id=st.tag_id WHERE st.session_id=coalesce(c.thread_id,ag.acp_id,s.id)),
-            (SELECT state FROM session_archive a WHERE a.session_id=coalesce(c.thread_id,ag.acp_id,s.id))
-            FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id LEFT JOIN antigravity_sessions ag ON s.id=ag.id LEFT JOIN other_chat_providers o ON o.id=s.id WHERE project=? AND ?=coalesce(o.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END) AND instr(lower(title),lower(?))>0 ORDER BY 4 DESC,created DESC,s.rowid DESC LIMIT ? OFFSET ?")?;
+        let mut query=db.prepare("SELECT coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id),title,created,
+            EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
+            (SELECT json_object('id',t.id,'name',t.name,'color',t.color) FROM session_tags st JOIN project_tags t ON t.id=st.tag_id WHERE st.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
+            (SELECT state FROM session_archive a WHERE a.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id))
+            FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id LEFT JOIN antigravity_sessions ag ON s.id=ag.id LEFT JOIN cursor_sessions cur ON s.id=cur.id LEFT JOIN other_chat_providers o ON o.id=s.id WHERE project=? AND ?=coalesce(o.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END) AND instr(lower(title),lower(?))>0 ORDER BY 4 DESC,created DESC,s.rowid DESC LIMIT ? OFFSET ?")?;
         let mut rows=query.query_map(rusqlite::params![name,provider_id,search_q,limit+1,offset],|r|{
             let tag=r.get::<_,Option<String>>(4)?.and_then(|t|serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
             Ok(json!({"id":r.get::<_,String>(0)?,"providerId":provider_id,"title":r.get::<_,String>(1)?,"projectName":name,"projectPath":path,"createdAt":r.get::<_,String>(2)?,"pinned":r.get::<_,bool>(3)?,"tag":tag,"archive":r.get::<_,Option<String>>(5)?}))
@@ -119,6 +121,14 @@ async fn list(
                 if !seen.insert(sid.clone()) { continue; }
                 if !q_lower.is_empty() && !title.to_lowercase().contains(&q_lower) { continue; }
                 rows.push(json!({"id":sid,"providerId":"antigravity","title":title,"projectName":name,"projectPath":path,"createdAt":created_at,"updatedAt":updated_at,"pinned":false,"tag":null,"archive":null}));
+            }
+        } else if provider_id == "cursor" && offset == 0 {
+            let mut seen: std::collections::HashSet<String> = rows.iter().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect();
+            let q_lower = search_q.to_lowercase();
+            for (sid, title, created_at) in crate::cursor::list_disk_sessions() {
+                if !seen.insert(sid.clone()) { continue; }
+                if !q_lower.is_empty() && !title.to_lowercase().contains(&q_lower) { continue; }
+                rows.push(json!({"id":sid,"providerId":"cursor","title":title,"projectName":name,"projectPath":path,"createdAt":created_at,"pinned":false,"tag":null,"archive":null}));
             }
         }
         let more=rows.len()>limit as usize; rows.truncate(limit as usize);

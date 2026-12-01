@@ -1,5 +1,6 @@
 mod mcp_http;
 mod loopback;
+mod network;
 mod group_chat;
 mod notifications;
 mod schedules;
@@ -14,6 +15,7 @@ mod chat;
 mod claude;
 mod accounts;
 mod antigravity;
+mod cursor;
 mod specs;
 mod org;
 mod assistant;
@@ -46,6 +48,7 @@ mod design_shots;
 mod design_preview;
 mod database;
 mod vault;
+mod proxy;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -53,6 +56,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    network:network::NetworkState,
     schedules:schedules::Scheduler,
     group_runs:group_chat::engine::Runs,
     memory_install:memory::install::Installer,
@@ -110,6 +114,7 @@ pub struct Server {
     watches: files::watch::Registry,
     leases: metrics::Leases,
     vault: vault::VaultState,
+    proxy: proxy::ProxyState,
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
@@ -156,6 +161,7 @@ async fn run() -> storage::Result<()> {
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     extensions::catalog::seed(&db)?;
     let _ = vault::service::sweep_files(&db, &home);
+    let _ = proxy::cleanup_old_requests(&db, 30);
     drop(db);
     let user_home=std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?);
     let protected=std::sync::Arc::new(protected::Protected::new(&home,&user_home)?);
@@ -168,6 +174,7 @@ async fn run() -> storage::Result<()> {
     let minimal_mode = std::env::args().any(|a| a == "--minimal");
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
+        network:Default::default(),
         schedules:Default::default(),
         group_runs:Default::default(),
         memory_install:Default::default(),
@@ -225,6 +232,7 @@ async fn run() -> storage::Result<()> {
         watches: Default::default(),
         leases: Default::default(),
         vault: Default::default(),
+        proxy: Default::default(),
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
@@ -235,6 +243,7 @@ async fn run() -> storage::Result<()> {
     let state=(*root).clone();
     state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
     let protected = Router::new()
+        .merge(network::routes())
         .merge(bootstrap::routes())
         .merge(basic::routes())
         .merge(ops::debug_crash::routes())
@@ -324,13 +333,17 @@ async fn run() -> storage::Result<()> {
         .route("/api/mcp-auth/callback",get(basic::mcp_auth::callback))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .merge(design_share::routes())
+        .merge(proxy::routes())
         .route("/api/design-preview/content/{token}/{*asset}",get(design_preview::content))
         .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/loopback/callback",axum::routing::post(loopback::callback))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
         .merge(ops::cli_hello::routes())
-        .route("/api/info",get(move ||async move{api::ok(json!({"version":"0.26.48","minimal_mode":minimal_mode,"device_name":null,"tunnel_active":false}))}))
+        .route("/api/info",get(|axum::extract::State(s): axum::extract::State<Server>|async move{
+            let active = s.network.tunnel_service.get_tunnel_url(&s.home).is_some();
+            api::ok(json!({"version":"0.26.48","minimal_mode":s.minimal_mode,"device_name":null,"tunnel_active":active}))
+        }))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
         .route("/ws/project/{project}/group/{id}",get(group_chat::socket::upgrade))
@@ -369,6 +382,11 @@ async fn run() -> storage::Result<()> {
     tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
+    tokio::spawn(network::tunnel_spawn::run_ghost_cleanup(
+        root.network.active_tunnels.clone(),
+        (*root.home).clone(),
+        root.network.frame_ancestors.clone(),
+    ));
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }
