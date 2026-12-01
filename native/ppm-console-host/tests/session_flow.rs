@@ -732,3 +732,28 @@ fn junk_before_a_valid_hello_never_locks_the_tunnel_door() {
     let (_link, _v, session, _svc) = enroll(&w, Path::Tunnel, None, 31, &Authenticator::new(31));
     assert_eq!(session["path"], "tunnel", "the door is still open to the owner");
 }
+/// A session with privacy mode on is replaced by a sign-in whose connection drops at once, before
+/// its first message. No session is left, so privacy mode must not be either (security design D16).
+#[test]
+fn privacy_mode_does_not_outlive_a_replaced_session_whose_successor_drops_at_once() {
+    let w = World::new(SurfaceKind::None);
+    let auth = Authenticator::new(40);
+    let (mut a, mut av, _, a_svc) = enroll(&w, Path::Direct, Some("nPHONE"), 40, &auth);
+    a.send(&av.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut a, &mut av, "control");
+    a.send(&av.seal(&json!({"t":"privacy","on":true}))).unwrap();
+    assert_eq!(next(&mut a, &mut av, "privacy")["on"], true);
+
+    // The same passkey signs in again and the connection is dropped right after the assertion.
+    let (mut b, theirs) = memory_pair();
+    let b_svc = w.serve(theirs, Path::Direct, Some("nPHONE"));
+    let mut bv = Viewer::new(Path::Direct, 41);
+    handshake(&mut b, &mut bv);
+    let mut auth = auth;
+    b.send(&bv.seal(&auth.assert(&bv.th(), RP, ORIGIN))).unwrap();
+    drop(b);
+    let _ = b_svc.join().unwrap();
+    assert_eq!(next(&mut a, &mut av, "bye")["reason"], "replaced");
+    assert_eq!(a_svc.join().unwrap(), Some(ByeReason::Replaced));
+    assert!(!w.screen.privacy.lock().unwrap().0, "no session is left, and neither is privacy mode");
+}

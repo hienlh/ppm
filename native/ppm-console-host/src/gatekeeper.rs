@@ -85,6 +85,8 @@ pub struct Gatekeeper {
     random: Mutex<Random>,
     /// Handshakes in progress, one count per door (indexed by `Path::byte() - 1`).
     pending: [AtomicUsize; 3],
+    /// The session that last turned privacy mode on (security design D16).
+    privacy_owner: Mutex<Option<String>>,
     /// (minute, logged, skipped): someone hammering the doors must not flush the log.
     refusal_log: Mutex<(u64, u32, u32)>,
 }
@@ -107,7 +109,7 @@ pub struct Grant {
 impl Gatekeeper {
     pub fn new(identity: ServiceIdentity, credentials: CredentialStore, lockouts: Lockouts, files: Option<StateFiles>, random: Random) -> Self {
         let state = State { credentials, codes: EnrollCodes::default(), tickets: vec![], lockouts, current: None, next_holder: 1 };
-        Self { identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)], refusal_log: Mutex::new((0, 0, 0)) }
+        Self { identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)], privacy_owner: Mutex::new(None), refusal_log: Mutex::new((0, 0, 0)) }
     }
 
     /// The MagicDNS name and `https://<name>:<port>` direct passkeys are enrolled under.
@@ -309,6 +311,28 @@ impl Gatekeeper {
         let capped = st.current.as_ref().filter(|c| c.id == session_id).is_none_or(|c| c.policy.capped());
         drop(st);
         Some(Grant { session_id, holder, path, capped, resumed, ticket, sealer: o.sealer, opener: o.opener, th: o.th })
+    }
+
+    /// `g`'s session turned privacy mode on: it is that session's to turn off.
+    pub fn claim_privacy(&self, g: &Grant) {
+        *self.privacy_owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(g.session_id.clone());
+    }
+
+    /// `g`'s session is ending: whether privacy mode, if on, is left with nobody to answer for it,
+    /// because `g`'s session owns it or its owner is no longer the open session. A newer session that
+    /// turned it on since keeps it. Clears the owner when the answer is yes.
+    pub fn privacy_left_behind(&self, g: &Grant) -> bool {
+        let current = self.lock().current.as_ref().map(|c| c.id.clone());
+        let mut owner = self.privacy_owner.lock().unwrap_or_else(|e| e.into_inner());
+        let left = match owner.as_deref() {
+            None => true,
+            Some(o) if o == g.session_id => true,
+            Some(o) => current.as_deref() != Some(o),
+        };
+        if left {
+            *owner = None;
+        }
+        left
     }
 
     /// Whether `g` is still the open session (expired or not): false once another sign-in has replaced it.

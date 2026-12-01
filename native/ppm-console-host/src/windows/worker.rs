@@ -34,6 +34,9 @@ extern "system" {
 const OBSERVE_EVERY: Duration = Duration::from_millis(250);
 /// Monitors are looked at again this often (plugging one in or out, a resolution change).
 const DISPLAYS_EVERY: Duration = Duration::from_secs(2);
+/// Privacy mode with nobody watching for this long is turned off by the worker itself: whatever
+/// went wrong in the service, the machine is never left black and blocked with no session.
+const PRIVACY_UNWATCHED: Duration = Duration::from_secs(10);
 
 struct State {
     /// Shared with the sound thread, which writes its packets between the main loop's messages.
@@ -72,6 +75,8 @@ struct State {
     curtain: Option<(Curtain, (i32, i32, i32, i32))>,
     /// The machine's sound while a session asks for it.
     audio: Option<AudioCapture>,
+    /// Since when no viewer has been watching (`Stream(false)`), for the privacy-mode safety net.
+    unwatched_since: Option<Instant>,
 }
 
 pub fn run(up_name: &str, down_name: &str) -> i32 {
@@ -139,6 +144,7 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         cursor: CursorReader::default(),
         curtain: None,
         audio: None,
+        unwatched_since: Some(Instant::now()),
     };
     st.log(&format!("worker started in session {session}"));
     let mut next_observe = Instant::now();
@@ -184,6 +190,7 @@ impl State {
         match cmd {
             WorkerCommand::Stream(on) => {
                 self.streaming = on;
+                self.unwatched_since = if on { None } else { Some(Instant::now()) };
                 self.last_frame.clear();
                 // A viewer that just started watching needs a picture it can decode on its own.
                 self.encoder.request_keyframe();
@@ -454,6 +461,11 @@ impl State {
     }
 
     fn observe(&mut self) {
+        if self.curtain.is_some() && self.unwatched_since.is_some_and(|t| t.elapsed() >= PRIVACY_UNWATCHED) {
+            self.privacy_off();
+            self.log("privacy mode turned off: nobody has been watching");
+            self.send_report(&WorkerReport::Privacy { on: false });
+        }
         if self.follower.refresh() {
             self.on_desktop_switch();
         }
