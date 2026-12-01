@@ -28,6 +28,7 @@ pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/project/{name}/specs/{slug}/approve/{phase}", post(submit::approve))
         .route("/api/project/{name}/specs/{slug}/submit/{phase}", post(submit::route))
+        .route("/api/project/{name}/specs/{slug}/tasks/{id}/done", post(tasks::done))
         .route("/api/project/{name}/specs/{slug}/tasks/{id}/start", post(tasks::start))
         .route("/api/project/{name}/specs/{slug}/tasks/{id}/run", post(tasks::run))
         .route("/api/project/{name}/specs/{slug}/request-changes/{phase}", post(request_changes))

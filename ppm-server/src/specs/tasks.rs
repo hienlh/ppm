@@ -215,3 +215,69 @@ pub(super) fn start_in_project(
         .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
     Ok(json!({"message":format!("Task {id} started. {step}"),"spec":view}))
 }
+
+pub(super) async fn done(
+    State(s): State<Server>,
+    Path((name, slug, id)): Path<(String, String, String)>,
+    raw: Bytes,
+) -> api::Reply {
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(api::bad("Unknown task"));
+    }
+    let body = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    let result = api::db(s.clone(), move |db| {
+        finish_in_project(db, &s, &name, &slug, &id, field(&body, "summary"))
+    })
+    .await?;
+    Ok(api::ok(result))
+}
+pub(super) fn finish_in_project(
+    db: &mut rusqlite::Connection,
+    s: &Server,
+    name: &str,
+    slug: &str,
+    id: &str,
+    summary: &str,
+) -> Result<Value, Failure> {
+    let path = api::project_path(db, name)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut input = read::load(s, name, &path, slug)?;
+    input["format"] = json!("done");
+    input["task"] = json!(id);
+    let handle = tokio::runtime::Handle::current();
+    let decision = handle.block_on(read::view(input.clone()))?;
+    if let Some(error) = decision["error"].as_str() {
+        return Err(Failure(StatusCode::CONFLICT, error.into()));
+    }
+    let now = format!("{:.3}", jiff::Timestamp::now());
+    input["state"]["tasks"][id]["status"] = json!("done");
+    input["state"]["tasks"][id]["summary"] = json!(summary.chars().take(2000).collect::<String>());
+    input["state"]["tasks"][id]["finishedAt"] = json!(now);
+    input["state"]["updatedAt"] = json!(now);
+    input["format"] = Value::Null;
+    let changed = input["docs"]["tasks"] != decision["doc"];
+    input["docs"]["tasks"] = decision["doc"].clone();
+    let view = handle.block_on(read::view(input.clone()))?;
+    if changed {
+        let project = Project::open(path.clone().into(), &s.home, name, s.protected.clone())?;
+        let dir = directory(&directory(&project.directory(".")?, "specs")?, slug)?;
+        let root = PathBuf::from(format!(
+            "/proc/self/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&dir)
+        ));
+        let mut temp = tempfile::NamedTempFile::new_in(&root).map_err(internal)?;
+        let meta = fs::symlink_metadata(root.join("tasks.md")).map_err(internal)?;
+        temp.as_file()
+            .set_permissions(meta.permissions())
+            .map_err(internal)?;
+        temp.write_all(decision["doc"].as_str().unwrap().as_bytes())
+            .map_err(internal)?;
+        temp.persist(root.join("tasks.md")).map_err(internal)?;
+    }
+    persist(s, &path, slug, &input["state"])?;
+    tx.commit()?;
+    let _ = s
+        .events
+        .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
+    Ok(json!({"message":format!("Task {id} done."),"spec":view}))
+}

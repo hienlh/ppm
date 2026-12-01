@@ -142,6 +142,7 @@ async fn call(
     let create = tool == "spec_create";
     let submit = tool == "spec_submit";
     let start = tool == "task_start";
+    let finish = tool == "task_done";
     let data=api::db(s.clone(),move|db|{
         let path=api::project_path(db,&project)?;
         let session=db.query_row("SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE c.id=? AND s.project=? AND c.thread_id IS NOT NULL",rusqlite::params![session,project],|r|r.get::<_,String>(0)).optional()?.unwrap_or(session);
@@ -155,12 +156,13 @@ async fn call(
             let first=&v["phases"][v["order"][0].as_str().unwrap()]["file"];
             Ok(text_result(&format!("Spec \"{title}\" started in {}/ ({}, checks: {}). Next: write {} — the template is already there.",v["folder"].as_str().unwrap(),v["kind"].as_str().unwrap(),v["checks"].as_str().unwrap(),first.as_str().unwrap()),false))
         }else if let Some((slug,task))=bound{
-            if start {
+            if start || finish {
                 let requested=field(&args,"task");
                 let id=if requested.is_empty(){task.as_deref().unwrap_or("")}else{requested};
                 if id.is_empty(){return Ok(text_result(r#"Name the task: {"task": "<number>"}."#,true));}
                 if let Some(own)=task.as_deref() {
                     if own!=id {return Ok(text_result(&format!("This chat runs task {own} only; task {id} belongs to another chat."),true));}
+                    if start {
                     let input=read::load(&s,&project,&path,&slug)?;
                     let view=tokio::runtime::Handle::current().block_on(read::view(input))?;
                     if let Some(t)=view["tasks"].as_array().and_then(|rows|rows.iter().find(|t|t["id"]==id)) {
@@ -168,6 +170,11 @@ async fn call(
                             return Ok(text_result(&format!("Task {id} is already started for this chat; next: {}.",t["next"].as_str().unwrap()),false));
                         }
                     }
+                }
+                    }
+                if finish {
+                    let result=tasks::finish_in_project(db,&s,&project,&slug,id,field(&args,"summary"))?;
+                    return Ok(text_result(result["message"].as_str().unwrap(),false));
                 }
                 let result=tasks::start_in_project(db,&s,&project,&slug,id,&session)?;
                 return Ok(text_result(result["message"].as_str().unwrap(),false));

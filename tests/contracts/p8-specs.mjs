@@ -160,6 +160,13 @@ for(const [port,home,file,sql] of [
     assert.equal(started.data.spec.tasks[0].status,"running");
     assert.equal(started.data.message,"Task 1 started. Implement it, then call task_done with a short summary.");
     assert.equal((await startTask())[0],409);
+    const finishTask=()=>post("project/demo/specs/fixture-2/tasks/1/done",{summary:"Verified"});
+    const [finishedStatus,finished]=await finishTask();
+    assert.equal(finishedStatus,200,JSON.stringify(finished));
+    assert.equal(finished.data.spec.tasks[0].run.summary,"Verified");
+    assert.equal(finished.data.spec.tasks[0].done,true);
+    assert.deepEqual(finished.data.spec,(await get("fixture-2"))[1].data);
+    assert.equal((await finishTask())[0],409);
     if(port===8303){
         const base="a".repeat(63);
         const stateRoot=home+"/specs/"+new Bun.CryptoHasher("sha256").update(project).digest("hex").slice(0,16);

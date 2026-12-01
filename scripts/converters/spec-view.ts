@@ -1,3 +1,4 @@
+import { setTaskChecked } from "../../src/shared/spec-format.ts";
 import { evaluateSpec, type GateDocs } from "./spec-gates.ts";
 import { phaseFileName, SPECS_DIR, type SpecPhase, type SpecState } from "../../src/shared/spec-types.ts";
 import type {SpecView} from "../../src/shared/spec-view.ts";
@@ -134,9 +135,20 @@ function submission(state: SpecState, docs: GateDocs, phase: SpecPhase, approve:
   return {state, approved: quick || approve, next: (quick || approve) && next && docs[next] === null ? next : null};
 }
 
+function finishTask(state: SpecState,docs: GateDocs,id:string) {
+  const ev=evaluateSpec(docs,state,{drawingHash:null});
+  const step=ev.nextStep(id);
+  if (step !== "done") return {error:step === "red" ? "This spec is Thorough: call task_red once the task's tests fail, then task_green."
+    : step === "green" ? "Call task_green: PPM runs the tests and finishes the task when they pass."
+    : step === "finished" ? `Task ${id} is already done.` : `Task ${id} is not running; call task_start first.`};
+  const task=ev.task(id);
+  return {doc:task && !task.heading && docs.tasks !== null ? setTaskChecked(docs.tasks,task.line,true) : docs.tasks};
+}
+
 const input = await Bun.stdin.json();
 const result = Array.isArray(input)
   ? input.map(({state,docs})=>summary(toView(state,docs))).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
+  : input.format === "done" ? finishTask(input.state,input.docs,input.task)
   : input.format === "start" ? evaluateSpec(input.docs,input.state,{drawingHash:null}).canStartTask(input.task)
   : input.format === "approvalMessage" ? approvalMessage(input.view,input.phase)
   : ["submit","approve"].includes(input.format) ? submission(input.state,input.docs,input.phase,input.format === "approve")

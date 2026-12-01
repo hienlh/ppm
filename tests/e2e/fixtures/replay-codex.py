@@ -70,7 +70,7 @@ for line in sys.stdin:
             assert server["bearer_token_env_var"] == "PPM_SPECS_MCP_TOKEN"
             assert {"spec_create","spec_status"} <= set(server["enabled_tools"])
             headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["PPM_SPECS_MCP_TOKEN"]}
-            for tool,args,expected in [("spec_create",{"title":"Codex plan"},"started in specs/codex-plan/"),("spec_status",{},"Phase: requirements."),("spec_submit",{"phase":"requirements"},"requirements is submitted"),("task_start",{"task":"1"},"Tasks start once every phase is approved")]:
+            for tool,args,expected in [("spec_create",{"title":"Codex plan"},"started in specs/codex-plan/"),("spec_status",{},"Phase: requirements."),("spec_submit",{"phase":"requirements"},"requirements is submitted"),("task_start",{"task":"1"},"Tasks start once every phase is approved"),("task_done",{"task":"1"},"is not running")]:
                 body={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}
                 req=urllib.request.Request(server["url"],data=json.dumps(body).encode(),headers=headers)
                 with urllib.request.urlopen(req,timeout=5) as response:

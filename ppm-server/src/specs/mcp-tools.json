@@ -105,5 +105,32 @@
       "readOnlyHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "task_done",
+    "title": "Finish a task",
+    "description": "Finish a started task (Standard checks, or a Thorough task marked _Test: none_). PPM ticks its box in tasks.md — do not tick boxes yourself.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string",
+          "description": "The top-level task number from tasks.md, e.g. \"2\"."
+        },
+        "summary": {
+          "type": "string",
+          "description": "One or two sentences on what changed."
+        }
+      },
+      "required": [
+        "task",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
   }
 ]
