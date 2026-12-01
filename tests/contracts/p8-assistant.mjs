@@ -33,6 +33,14 @@ for (const [port,home,file,query] of [
   await request("POST","notes",{text:"a".repeat(101)});
   assert.ok((await request("POST","notes",{text:"a".repeat(100)})).ok);
   assert.equal((await request("GET","notes")).data.used,4000);
+  assert.deepEqual((await request("GET","waiting")).data,{total:0,byProject:{}});
+  const seed=new Database(home+"/"+file);
+  const insert=seed.query("INSERT INTO assistant_cards(id,kind,status,title,payload_json,created_at,updated_at) VALUES(?,?,?,'Fixture',?,1,1)");
+  for(const [kind,status,projectName] of [["approval","open","alpha"],["question","open","alpha"],["urgent","open","beta"],["budget","open",null],["done","open","beta"],["approval","answered","alpha"]]){
+    insert.run(crypto.randomUUID(),kind,status,JSON.stringify({projectName}));
+  }
+  seed.close();
+  assert.deepEqual((await request("GET","waiting")).data,{total:4,byProject:{alpha:2,beta:1}});
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant notebook",port,transcript.length,"steps");

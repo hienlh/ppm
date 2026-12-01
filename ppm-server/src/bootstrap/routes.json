@@ -35,14 +35,6 @@
     }
   },
   {
-    "route": "/api/assistant/waiting",
-    "phase": 8,
-    "data": {
-      "total": 0,
-      "byProject": {}
-    }
-  },
-  {
     "route": "/api/logs/issues/summary",
     "phase": 10,
     "data": {

@@ -1,0 +1,27 @@
+CREATE TABLE IF NOT EXISTS assistant_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  text TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('user','assistant')),
+  unverified INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assistant_cards (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('needs_decision','urgent','approval','question','done','failed','digest','rules_note','rules_change','budget')),
+  project_key TEXT,
+  session_id TEXT,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  payload_json TEXT,
+  status TEXT NOT NULL CHECK (status IN ('open','answered','dismissed','resolved','gone','info')),
+  answer_json TEXT,
+  outbound TEXT NOT NULL DEFAULT 'pending' CHECK (outbound IN ('pending','held','sent','skipped')),
+  wake TEXT NOT NULL DEFAULT 'none' CHECK (wake IN ('none','pending','delivered')),
+  telegram_refs_json TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_cards_open ON assistant_cards(status, kind);
+CREATE INDEX IF NOT EXISTS idx_assistant_cards_created ON assistant_cards(created_at);
