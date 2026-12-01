@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-const MAX_NOTES: usize = 20;
+const MAX_NOTES: usize = 30;
 
 fn notes() -> &'static Mutex<HashMap<String, Vec<String>>> {
     static NOTES: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
@@ -229,11 +229,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_newest_twenty_notes_are_kept() {
-        for n in 0..25 {
+    fn only_the_newest_thirty_notes_are_kept() {
+        for n in 0..35 {
             note_card_answered("main-note-cap", &format!("n{n}"));
         }
         let text = take_card_answer_notes("main-note-cap").unwrap();
-        assert!(!text.contains("- n4\n") && text.contains("- n5\n") && text.ends_with("- n24"));
+        assert!(!text.contains("- n4\n") && text.contains("- n5\n") && text.ends_with("- n34"));
     }
 }

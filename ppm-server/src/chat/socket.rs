@@ -23,6 +23,15 @@ fn assistant_tool_allowed(name: &Value) -> bool {
 
 #[derive(Clone, Default)]
 pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>);
+
+fn with_card_notes(project: &str, session: &str, original: &Value, rendered: &Value) -> Value {
+    if project == "__assistant__" && original.as_str().is_some_and(|s| !s.trim_start().starts_with('/')) {
+        if let Some(notes) = crate::assistant::card_live::take_card_answer_notes(session) {
+            return json!(format!("<ppm-shared-context>\n{notes}\n</ppm-shared-context>\n\n{}", rendered.as_str().unwrap_or("")));
+        }
+    }
+    rendered.clone()
+}
 impl Chats {
     pub(crate) fn stream_predates(&self, project: &str, id: &str, assigned_at: i64) -> bool {
         self.0.lock().unwrap().get(&format!("{project}/{id}")).is_some_and(|handle| {
@@ -566,6 +575,7 @@ impl Turn {
         }
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
+        user_content=with_card_notes(&self.project,&self.id,&msg["content"],&user_content);
         let mut steered=std::collections::VecDeque::new();
         if let Some(images)=msg["images"].as_array().filter(|v|!v.is_empty()){
             let mut blocks=vec![json!({"type":"text","text":user_content})];
@@ -623,7 +633,8 @@ impl Turn {
                             if requested!=selected_mode || msg["_extension"].is_string() || self.queue[steered.len()].0["_extension"].is_string() {break;}
                             let next=self.queue[steered.len()].0.clone();
                             steered.push_back((steer_id.clone(),next.clone()));
-                            conn.send(&json!({"type":"user","uuid":steer_id,"priority":"next","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":next["content"]}})).await?;
+                            let content=with_card_notes(&self.project,&self.id,&next["content"],&next["content"]);
+                            conn.send(&json!({"type":"user","uuid":steer_id,"priority":"next","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":content}})).await?;
                         }
                         if expedite && steered.is_empty() {
                             // Switching grants needs a new process. Interrupt before opening it
@@ -884,8 +895,10 @@ impl Turn {
             self.emit(json!({"type":"session_migrated","oldSessionId":self.id,"newSessionId":canonical}));
         }
         self.store_mode(&msg).await?;
+        let (project,session)=(self.project.clone(),self.id.clone());
         let input=|v:&Value|{
-            let mut items=vec![json!({"type":"text","text":v["content"],"text_elements":[]})];
+            let text=with_card_notes(&project,&session,&v["content"],&v["content"]);
+            let mut items=vec![json!({"type":"text","text":text,"text_elements":[]})];
             items.extend(v["images"].as_array().into_iter().flatten().map(|img|json!({"type":"image","url":format!("data:{};base64,{}",img["mediaType"].as_str().unwrap_or(""),img["data"].as_str().unwrap_or(""))})));
             json!(items)
         };
