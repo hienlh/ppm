@@ -6,14 +6,19 @@
  * - parent → frame: `fit` (the box size) and nothing else. The frame takes no other instruction
  *   from the page around it: everything that acts on the machine is pressed inside the frame.
  *
- * The values are the ones PPM's container uses (`src/shared/console-host.ts` on the PPM side).
+ * The values and shapes are PPM's own (`src/shared/console-host.ts`), so the two sides cannot
+ * drift apart.
  */
+import {
+  CONSOLE_HOST_FILE_DROP_MESSAGE, CONSOLE_HOST_FILE_PULL_MESSAGE, CONSOLE_HOST_FRAME_MESSAGE,
+  type ConsoleHostFrameFit,
+} from "../../shared/console-host";
 
-export const CONSOLE_HOST_MESSAGE_TYPE = "ppm-console-host";
-export const FILE_DROP_MESSAGE_TYPE = "ppm-file-drop";
-export const FILE_PULL_MESSAGE_TYPE = "ppm-file-pull";
+export const CONSOLE_HOST_MESSAGE_TYPE = CONSOLE_HOST_FRAME_MESSAGE;
+export const FILE_DROP_MESSAGE_TYPE = CONSOLE_HOST_FILE_DROP_MESSAGE;
+export const FILE_PULL_MESSAGE_TYPE = CONSOLE_HOST_FILE_PULL_MESSAGE;
 
-export interface FitMessage { type: typeof CONSOLE_HOST_MESSAGE_TYPE; event: "fit"; width: number; height: number }
+export type FitMessage = ConsoleHostFrameFit;
 
 /** A `fit` from the frame's own parent, or null for anything else. */
 export function parseParentMessage(ev: { source: unknown; data: unknown }, parent: unknown): FitMessage | null {
