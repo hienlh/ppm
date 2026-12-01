@@ -140,6 +140,14 @@ fn sent(opts: &Options) {
 }
 
 async fn deliver(s: &Server, kind: &str, mut event: Payload, tag_key: Option<&str>, own_tag: bool) {
+    if s.vault.scrubber.any() {
+        event.title = s.vault.scrubber.scrub(&event.title, None);
+        event.body = s.vault.scrubber.scrub(&event.body, None);
+        event.session_title = event
+            .session_title
+            .map(|t| s.vault.scrubber.scrub(&t, None));
+        event.detail = event.detail.map(|d| s.vault.scrubber.scrub(&d, None));
+    }
     let kind = kind.to_owned();
     let loaded = {
         let event = event.clone();

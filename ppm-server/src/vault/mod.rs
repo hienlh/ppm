@@ -4,6 +4,8 @@ pub mod broker;
 pub mod crypto;
 pub mod files;
 pub mod grants;
+pub mod redactor;
+pub mod scrubber;
 pub mod service;
 pub mod tools;
 
@@ -35,6 +37,8 @@ pub struct VaultState {
     pub kdf_lock: Arc<tokio::sync::Mutex<()>>,
     pub grants: Arc<VaultGrants>,
     pub broker: Arc<VaultUnlockBroker>,
+    pub scrubber: scrubber::TurnSecretScrubber,
+    pub redactor: redactor::TranscriptRedactor,
 }
 
 pub fn routes() -> Router<Server> {

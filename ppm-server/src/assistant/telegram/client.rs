@@ -132,6 +132,7 @@ pub struct Client {
     options: Options,
     bot_id: String,
     last_edit: Mutex<HashMap<String, Instant>>,
+    scrubber: Option<crate::vault::scrubber::TurnSecretScrubber>,
 }
 
 /// Telegram's HTML subset, turned into the text it reads as: tags dropped, entities decoded.
@@ -161,18 +162,45 @@ fn failure(v: &Value) -> Failure {
 impl Client {
     pub fn new(token: &str, transport: Arc<dyn Transport>, options: Options) -> Self {
         let bot_id = token.split(':').next().unwrap_or("").to_owned();
-        Self { transport, options, bot_id, last_edit: Mutex::default() }
+        Self { transport, options, bot_id, last_edit: Mutex::default(), scrubber: None }
     }
     pub fn curl(token: &str) -> Self {
         Self::new(token, Arc::new(Curl { token: token.to_owned() }), Options::default())
+    }
+    pub fn curl_with_scrubber(token: &str, scrubber: crate::vault::scrubber::TurnSecretScrubber) -> Self {
+        let mut client = Self::curl(token);
+        client.scrubber = Some(scrubber);
+        client
     }
     /// The bot's id: the digits before the token's colon. Safe to log.
     pub fn bot_id(&self) -> &str {
         &self.bot_id
     }
 
+    fn without_vault_values(&self, body: &Value) -> Value {
+        let Some(scrubber) = &self.scrubber else {
+            return body.clone();
+        };
+        if !scrubber.any() {
+            return body.clone();
+        }
+        let mut out = body.clone();
+        if let Some(obj) = out.as_object_mut() {
+            for key in ["text", "caption"] {
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    let scrubbed = scrubber.scrub_telegram_html(s);
+                    if scrubbed != s {
+                        obj.insert(key.into(), Value::String(scrubbed));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     async fn once(&self, method: &str, body: &Value, timeout_s: u64) -> Reply {
-        let v = self.transport.call(method, body.clone(), timeout_s).await?;
+        let payload = self.without_vault_values(body);
+        let v = self.transport.call(method, payload, timeout_s).await?;
         if v["ok"] == true { Ok(v["result"].clone()) } else { Err(failure(&v)) }
     }
 

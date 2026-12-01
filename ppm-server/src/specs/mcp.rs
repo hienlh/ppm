@@ -230,6 +230,11 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     let result=if sessions {
                         if crate::vault::tools::is_vault_tool(tool) {
                             crate::vault::tools::call(s,project,session,tool,args).await
+                        } else if let Some(leaked) = s.vault.scrubber.find_in(&args, None) {
+                            Ok(text_result(
+                                &format!("Refused: this contains the value of the vault item \"{leaked}\". Vault values never go to another chat, a report or a schedule; refer to the item by name instead."),
+                                true,
+                            ))
                         } else {
                             crate::collab::call(s,project,session,tool,args).await
                         }

@@ -39,10 +39,16 @@ fn is_uuid(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
 }
 
-/// The row id a session is known by here: its own, or the one whose Codex thread it names.
+/// The row id a session is known by here: its own, or the one whose Codex/Antigravity/Cursor provider id it names.
 fn row_id(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool, String)>> {
     c.query_row(
-        "SELECT s.id, c.id IS NOT NULL, s.project FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1 LIMIT 1",
+        "SELECT s.id, c.id IS NOT NULL, s.project
+         FROM chat_sessions s
+         LEFT JOIN codex_sessions c ON c.id=s.id
+         LEFT JOIN antigravity_sessions a ON a.id=s.id
+         LEFT JOIN cursor_sessions u ON u.id=s.id
+         WHERE s.id=?1 OR c.thread_id=?1 OR a.acp_id=?1 OR u.cli_id=?1
+         LIMIT 1",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
@@ -303,22 +309,27 @@ async fn running(State(s): State<Server>, Path(name): Path<String>) -> Reply {
 // ---- deleting ----
 
 /// Every row PPM keeps about the chat, then its conversation file. The chat's own tables go with it by cascade.
-/// Returns every session ID (row id, mapped Codex thread id, and requested id) that was deleted.
+/// Returns every session ID (row id, mapped Codex/Antigravity/Cursor provider id, and requested id) that was deleted.
 pub(crate) fn delete_session(c: &Connection, tabs: &crate::tab_tools::Tokens, project: &str, path: &str, id: &str) -> Result<Vec<String>, Failure> {
     let row = row_id(c, id)?;
     let mut rows: Vec<String> = row.iter().map(|(r, _, _)| r.clone()).chain(std::iter::once(id.to_owned())).collect();
-    if let Some((r, true, _)) = &row {
-        if let Ok(Some(thread)) = c
-            .query_row("SELECT thread_id FROM codex_sessions WHERE id=?1", [r], |x| x.get::<_, Option<String>>(0))
-            .optional()
-        {
-            if let Some(t) = thread {
-                if !rows.contains(&t) {
-                    rows.push(t);
+    if let Some((r, _, _)) = &row {
+        for sql in [
+            "SELECT thread_id FROM codex_sessions WHERE id=?1",
+            "SELECT acp_id FROM antigravity_sessions WHERE id=?1",
+            "SELECT cli_id FROM cursor_sessions WHERE id=?1",
+        ] {
+            if let Ok(Some(mapped)) = c.query_row(sql, [r], |x| x.get::<_, Option<String>>(0)).optional() {
+                if let Some(m) = mapped {
+                    if !rows.contains(&m) {
+                        rows.push(m);
+                    }
                 }
             }
         }
     }
+    rows.sort();
+    rows.dedup();
     let transcript = super::transcript_of(path, id);
     for id in &rows {
         // The chat's tab-tools token stops working with it, and its tab calls' rate window goes.
@@ -387,6 +398,8 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
             .vault
             .broker
             .revoke_session(&events.vault.grants, sid, "The chat was deleted.");
+        events.vault.scrubber.release(sid);
+        events.vault.redactor.forget(sid);
     }
     if !manager_projects.is_empty() {
         crate::assistant::announce_managers_for(&events, &manager_projects).await;
@@ -451,7 +464,101 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
             .vault
             .broker
             .revoke_session(&events.vault.grants, sid, "The chat was deleted.");
+        events.vault.scrubber.release(sid);
+        events.vault.redactor.forget(sid);
     }
     announce_list(&events, &project, None);
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::{redactor::TranscriptRedactor, scrubber::TurnSecretScrubber};
+
+    #[test]
+    fn migrated_session_single_and_bulk_delete_release_only_deleted_vault_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::open(dir.path()).unwrap();
+        let proj_path = dir.path().to_string_lossy().into_owned();
+        db.execute("INSERT INTO projects(name,path,sort_order) VALUES('demo',?1,0)", [&proj_path]).unwrap();
+
+        for (id, title, created) in [
+            ("orig-codex", "Codex chat", "2020-01-01T00:00:00.000Z"),
+            ("orig-agy", "Agy chat", "2020-01-01T00:00:00.000Z"),
+            ("orig-cursor", "Cursor chat", "2020-01-01T00:00:00.000Z"),
+            ("active-keep", "Active chat", "2026-12-01T00:00:00.000Z"),
+        ] {
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?1,'demo',?2,?3)", params![id, title, created]).unwrap();
+        }
+        db.execute("INSERT INTO codex_sessions(id,thread_id) VALUES('orig-codex','thread-codex-99')", []).unwrap();
+        db.execute("INSERT INTO antigravity_sessions(id,acp_id) VALUES('orig-agy','acp-agy-88')", []).unwrap();
+        db.execute("INSERT INTO cursor_sessions(id,cli_id) VALUES('orig-cursor','cli-cur-77')", []).unwrap();
+
+        let tabs = crate::tab_tools::Tokens::default();
+        let scrubber = TurnSecretScrubber::default();
+        let redactor = TranscriptRedactor::default();
+
+        scrubber.hold("orig-codex", &[("CodexKey".into(), "SYNTH-CODEX-1111".into())]);
+        redactor.note("orig-codex", &[("CodexKey".into(), "SYNTH-CODEX-1111".into())]);
+        scrubber.rekey("orig-codex", "thread-codex-99");
+        redactor.rekey("orig-codex", "thread-codex-99");
+
+        scrubber.hold("orig-agy", &[("AgyKey".into(), "SYNTH-AGY-2222".into())]);
+        redactor.note("orig-agy", &[("AgyKey".into(), "SYNTH-AGY-2222".into())]);
+        scrubber.rekey("orig-agy", "acp-agy-88");
+        redactor.rekey("orig-agy", "acp-agy-88");
+
+        scrubber.hold("orig-cursor", &[("CurKey".into(), "SYNTH-CUR-3333".into())]);
+        redactor.note("orig-cursor", &[("CurKey".into(), "SYNTH-CUR-3333".into())]);
+        scrubber.rekey("orig-cursor", "cli-cur-77");
+        redactor.rekey("orig-cursor", "cli-cur-77");
+
+        scrubber.hold("active-keep", &[("ActiveKey".into(), "SYNTH-KEEP-4444".into())]);
+        redactor.note("active-keep", &[("ActiveKey".into(), "SYNTH-KEEP-4444".into())]);
+
+        // 1. Single delete by migrated Antigravity ID (`acp-agy-88`).
+        let agy_ids = delete_session(&db, &tabs, "demo", &proj_path, "acp-agy-88").unwrap();
+        assert!(agy_ids.contains(&"orig-agy".to_owned()) && agy_ids.contains(&"acp-agy-88".to_owned()));
+        for sid in &agy_ids {
+            scrubber.release(sid);
+            redactor.forget(sid);
+        }
+        assert_eq!(scrubber.find("SYNTH-AGY-2222", None), None);
+        assert!(redactor.values_for("acp-agy-88").is_empty());
+        assert_eq!(scrubber.find("SYNTH-KEEP-4444", None).as_deref(), Some("ActiveKey"));
+
+        // 2. Single delete by migrated Cursor ID (`cli-cur-77`).
+        let cur_ids = delete_session(&db, &tabs, "demo", &proj_path, "cli-cur-77").unwrap();
+        assert!(cur_ids.contains(&"orig-cursor".to_owned()) && cur_ids.contains(&"cli-cur-77".to_owned()));
+        for sid in &cur_ids {
+            scrubber.release(sid);
+            redactor.forget(sid);
+        }
+        assert_eq!(scrubber.find("SYNTH-CUR-3333", None), None);
+        assert!(redactor.values_for("cli-cur-77").is_empty());
+
+        // 3. Bulk-delete path (`delete_old` query selecting `(row, coalesce(thread_id, row))` for codex).
+        let old: Vec<(String, String)> = db
+            .prepare("SELECT s.id, coalesce(x.thread_id,s.id) FROM chat_sessions s LEFT JOIN codex_sessions x ON x.id=s.id WHERE s.project='demo' AND x.id IS NOT NULL")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(old, vec![("orig-codex".to_owned(), "thread-codex-99".to_owned())]);
+        let mut bulk_ids = Vec::new();
+        for (row, shown) in &old {
+            bulk_ids.extend(delete_session(&db, &tabs, "demo", &proj_path, shown).unwrap());
+            bulk_ids.extend(delete_session(&db, &tabs, "demo", &proj_path, row).unwrap());
+        }
+        for sid in &bulk_ids {
+            scrubber.release(sid);
+            redactor.forget(sid);
+        }
+        assert_eq!(scrubber.find("SYNTH-CODEX-1111", None), None);
+        assert!(redactor.values_for("thread-codex-99").is_empty());
+        assert_eq!(scrubber.find("SYNTH-KEEP-4444", None).as_deref(), Some("ActiveKey"));
+        assert!(!redactor.values_for("active-keep").is_empty());
+    }
 }

@@ -144,6 +144,10 @@ impl CardDeps for LiveCards {
     fn sink(&self) -> Option<Arc<dyn CardFollowupSink>> {
         SINK.lock().unwrap().clone()
     }
+
+    fn scrub(&self, text: &str) -> String {
+        self.0.vault.scrubber.scrub(text, None)
+    }
 }
 
 /// What the tracker asks of this server: chat state from the chat engine, the clock, timers on the runtime.
