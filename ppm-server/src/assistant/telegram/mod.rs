@@ -13,6 +13,7 @@ pub mod connect;
 pub mod inbound;
 pub mod markdown;
 pub mod mirror;
+pub mod photos;
 pub mod poller;
 pub mod ports;
 pub mod redact;
@@ -20,6 +21,8 @@ pub mod send_queue;
 pub mod settings;
 pub mod state;
 pub mod turn_renderer;
+pub mod voice;
+pub mod voice_card;
 
 use crate::{
     api::{self, Failure, Reply},

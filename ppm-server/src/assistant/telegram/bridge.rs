@@ -139,6 +139,8 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         delivered,
         now_ms: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
         scale,
+        // This build has no Whisper pipeline yet: a voice message is answered as on a PPM that has none installed.
+        voice: Arc::new(super::voice::NoVoice),
     });
     let dispatch = {
         let inbound = inbound.clone();

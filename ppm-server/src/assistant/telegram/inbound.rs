@@ -7,27 +7,31 @@
 //! it reached the Assistant (or was answered): until then the poller does not confirm it to Telegram, so a crash
 //! mid-debounce loses nothing.
 //!
-//! Not in this build (Rust has no cards, tasks, voice or photo services yet): replies to cards, task words, the
-//! card desk, photos and voice. A photo or a voice message is answered plainly, never silently dropped.
+//! Not in this build (Rust has no cards or tasks services yet): replies to cards, task words, the card desk, and a voice
+//! message that answers a card or a task. Photos and voice messages are read here (`photos.rs`, `voice.rs`).
 use super::{
-    backend::Backend,
+    backend::{Backend, Bound},
     buttons::{Codes, Take},
     client::{Client, SendOptions},
     commands::{self, Ctx},
-    ports::{self, Delivery, SendRequest},
+    photos::{fetch_photo, DEFAULT_CAP},
+    ports::{self, BoxFut, Delivery, Image, SendRequest},
     redact::redact_for_telegram,
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
+    voice::{Bundle, Pending as PendingVoices, Voice, VoiceDeps},
+    voice_card::*,
 };
 use crate::notifications::escape_html;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 /// A message older than this was sent while PPM was off: asked about rather than run.
 pub const BACKLOG_AGE_MS: i64 = 10 * 60_000;
+const MAX_IMAGES: usize = 5;
 const MAX_PENDING_BACKLOG: usize = 50;
 const MAX_REFUSALS: usize = 1000;
 
@@ -36,29 +40,32 @@ pub enum Action {
     Switch { session_id: String },
     Quiet { on: bool },
     Backlog { pending_id: String, run: bool },
+    /// Send or Cancel on a voice message's review card.
+    Voice { id: String, send: bool },
+    /// "Turn on voice messages" under the reply to one sent while the feature was off.
+    VoiceEnable,
 }
 
 struct Pending {
     chat_id: String,
     text: String,
+    images: Vec<Image>,
 }
 
-#[derive(Default)]
-struct Gathered {
-    update_ids: Vec<i64>,
-    parts: Vec<String>,
-}
+/// Work that runs on a chat's lane, after what is queued before it.
+type Work = Box<dyn FnOnce(Arc<Inbound>) -> BoxFut<()> + Send>;
 
 enum Job {
     Update(Value),
     Flush,
+    Work(Work),
 }
 
 #[derive(Default)]
 struct Lane {
     queue: VecDeque<Job>,
     running: bool,
-    gathered: Option<Gathered>,
+    gathered: Option<Bundle>,
     timer: Option<tokio::task::AbortHandle>,
 }
 
@@ -73,6 +80,8 @@ pub struct Deps {
     pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Waits are scaled down in tests.
     pub scale: fn(Duration) -> Duration,
+    /// Voice messages (Whisper + clean-up); `NoVoice` when this build has no pipeline.
+    pub voice: Arc<dyn VoiceDeps>,
 }
 
 pub struct Inbound {
@@ -81,6 +90,9 @@ pub struct Inbound {
     refused: Mutex<HashSet<String>>,
     backlog: Mutex<Vec<(String, Pending)>>,
     stopped: Mutex<bool>,
+    pub(super) voice: Arc<Voice>,
+    /// When each chat last sent the Assistant a photo, so a voice arriving after it says it follows it.
+    photo_sent_at: Mutex<HashMap<String, i64>>,
 }
 
 /// Who a forwarded message came from; None when the sender wrote it.
@@ -150,7 +162,100 @@ pub fn backlog_question(date: i64, text: &str) -> String {
 
 impl Inbound {
     pub fn new(deps: Deps) -> Arc<Self> {
-        Arc::new(Self { deps, lanes: Mutex::default(), refused: Mutex::default(), backlog: Mutex::default(), stopped: Mutex::new(false) })
+        Arc::new_cyclic(|weak: &Weak<Inbound>| {
+            let me = weak.clone();
+            // An expired card still owes the chat what came with its voice; the end runs on the chat's lane.
+            let pending = PendingVoices::new(
+                deps.now_ms.clone(),
+                Arc::new(move |job| {
+                    if let Some(inbound) = me.upgrade() {
+                        let (chat, voice) = (job.chat.clone(), inbound.voice.clone());
+                        inbound.push_work(&chat, move |h| Box::pin(async move { voice.expired(&h, job).await }));
+                    }
+                }),
+            );
+            let voice = Arc::new(Voice { deps: deps.voice.clone(), pending });
+            Self {
+                deps,
+                lanes: Mutex::default(),
+                refused: Mutex::default(),
+                backlog: Mutex::default(),
+                stopped: Mutex::new(false),
+                voice,
+                photo_sent_at: Mutex::default(),
+            }
+        })
+    }
+
+    // What the voice messages borrow from the router: its clock, its client and queue, its lanes and its delivery.
+    pub(super) fn now(&self) -> i64 {
+        (self.deps.now_ms)()
+    }
+    pub(super) fn client(&self) -> Arc<Client> {
+        self.deps.client.clone()
+    }
+    pub(super) fn queue(&self) -> SendQueue {
+        self.deps.queue.clone()
+    }
+    pub(super) fn bound(&self, chat: &str) -> Option<Bound> {
+        self.deps.backend.bound(chat)
+    }
+    pub(super) fn drop_group(&self, group: &str) {
+        self.deps.codes.drop_group(group);
+    }
+    pub(super) fn mint(&self, chat: &str, group: &str, action: Action) -> String {
+        self.deps.codes.mint(chat, group, action)
+    }
+
+    /// Runs `work` on the chat's lane, after what is queued before it.
+    pub(super) fn push_work(self: &Arc<Self>, chat: &str, work: impl FnOnce(Arc<Inbound>) -> BoxFut<()> + Send + 'static) {
+        if !*self.stopped.lock().unwrap() {
+            self.push(chat, Job::Work(Box::new(work)));
+        }
+    }
+
+    /// The bundle stops gathering: what arrives next starts a new one.
+    pub(super) fn release(&self, chat: &str, bundle: &Bundle) {
+        let mut lanes = self.lanes.lock().unwrap();
+        let Some(lane) = lanes.get_mut(chat) else { return };
+        if lane.gathered.as_ref().is_some_and(|g| Arc::ptr_eq(g, bundle)) {
+            lane.gathered = None;
+            if let Some(t) = lane.timer.take() {
+                t.abort();
+            }
+        }
+    }
+
+    /// The bundle's updates are handed on (it now waits in memory for the user's answer).
+    pub(super) fn confirm(&self, bundle: &Bundle) {
+        let ids: Vec<i64> = bundle.lock().unwrap().update_ids.drain(..).collect();
+        for id in ids {
+            (self.deps.delivered)(id);
+        }
+    }
+
+    /// "16:10" when a photo went to the Assistant a moment ago, so the voice is its follow-up.
+    pub(super) fn recent_photo_at(&self, chat: &str) -> Option<String> {
+        let at = *self.photo_sent_at.lock().unwrap().get(chat)?;
+        (self.now() - at < BACKLOG_AGE_MS).then(|| hhmm(at / 1000))
+    }
+
+    /// Sends a bundle as one message, the voice part (if any) last, and confirms its updates.
+    pub(super) async fn deliver_bundle(&self, chat: &str, bundle: &Bundle, voice: Option<VoicePart>) {
+        let (mut parts, images) = {
+            let b = bundle.lock().unwrap();
+            (b.parts.clone(), b.images.clone())
+        };
+        if let Some(v) = &voice {
+            parts.push(encode_voice_part(v));
+        }
+        if !images.is_empty() {
+            self.photo_sent_at.lock().unwrap().insert(chat.to_owned(), self.now());
+        }
+        if !parts.is_empty() || !images.is_empty() {
+            self.deliver(chat, parts.join("\n\n"), images).await;
+        }
+        self.confirm(bundle);
     }
 
     pub fn dispatch(self: &Arc<Self>, update: Value) {
@@ -197,6 +302,7 @@ impl Inbound {
             match job {
                 Job::Update(update) => self.handle(&chat, update).await,
                 Job::Flush => self.flush(&chat).await,
+                Job::Work(work) => work(self.clone()).await,
             }
         }
     }
@@ -204,7 +310,8 @@ impl Inbound {
     /// Waits for every chat's work so far (tests, a clean stop).
     pub async fn settle(&self) {
         for _ in 0..200 {
-            if self.lanes.lock().unwrap().is_empty() {
+            // A voice message being read holds its chat's burst open, so its lane stays until the transcript is back.
+            if self.lanes.lock().unwrap().is_empty() && !self.voice.reading() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -217,24 +324,27 @@ impl Inbound {
         for c in chats {
             self.forget_chat(&c);
         }
+        self.voice.stop();
     }
 
     /// Drops what a chat had gathered; its updates are confirmed so they are not read again.
     pub fn forget_chat(&self, chat: &str) {
-        let ids = {
+        let gathered = {
             let mut lanes = self.lanes.lock().unwrap();
-            lanes.get_mut(chat).map(|lane| {
+            lanes.get_mut(chat).and_then(|lane| {
                 if let Some(t) = lane.timer.take() {
                     t.abort();
                 }
-                lane.gathered.take().map(|g| g.update_ids).unwrap_or_default()
+                lane.gathered.take()
             })
         };
-        for id in ids.unwrap_or_default() {
-            (self.deps.delivered)(id);
+        if let Some(bundle) = gathered {
+            self.confirm(&bundle);
         }
         self.backlog.lock().unwrap().retain(|(_, p)| p.chat_id != chat);
         self.forget_refusals(chat);
+        self.photo_sent_at.lock().unwrap().remove(chat);
+        self.voice.forget_chat(chat);
     }
 
     fn forget_refusals(&self, chat: &str) {
@@ -242,7 +352,7 @@ impl Inbound {
         self.refused.lock().unwrap().retain(|k| !k.starts_with(&prefix));
     }
 
-    fn reply(&self, chat: &str, html: String, markup: Option<Value>) {
+    pub(super) fn reply(&self, chat: &str, html: String, markup: Option<Value>) {
         let msg = Message { html, markup, fallback_html: None, reply_to: None };
         self.deps.queue.enqueue(chat, send_message_task(&self.deps.queue, chat, msg, SendTaskOptions::new("reply")));
     }
@@ -297,20 +407,42 @@ impl Inbound {
             self.run_command(chat, update_id, &cmd).await;
             return false;
         }
+        // A reply to a voice message's review card replaces its transcript.
+        if self.voice.replace(self, chat, m) {
+            return false;
+        }
         if m["voice"].is_object() || m["audio"].is_object() {
-            self.reply(chat, "🔇 Voice messages are turned off in PPM, so this one was not read and nothing was sent.\n<i>Install Whisper and turn them on in PPM → Settings → Voice.</i>".into(), None);
-            if text.trim().is_empty() {
-                return false;
+            let caption_empty = m["caption"].as_str().unwrap_or("").trim().is_empty();
+            if from.is_some() {
+                // Someone else's voice is not the user's words; with a caption, the caption still goes as text.
+                if caption_empty {
+                    self.reply(chat, escape_html(VOICE_FORWARDED_TEXT), None);
+                    return false;
+                }
+            } else if !self.deps.voice.enabled() {
+                self.voice_off(chat, update_id);
+                if caption_empty {
+                    return false;
+                }
+            } else {
+                return self.voice_message(chat, m, update_id).await;
             }
-        } else if m["photo"].as_array().is_some_and(|p| !p.is_empty()) {
-            self.reply(chat, "⚠️ Photos are not supported by this PPM build yet.".into(), None);
+        }
+
+        let has_photo = m["photo"].as_array().is_some_and(|p| !p.is_empty());
+        let mut image = None;
+        if has_photo {
+            match fetch_photo(&self.deps.client, m["photo"].as_array().unwrap(), DEFAULT_CAP).await {
+                Ok(i) => image = Some(i),
+                Err(reason) => self.reply(chat, format!("⚠️ {}", escape_html(&reason)), None),
+            }
         }
         let part = match &from {
             Some(f) => wrap_forwarded(f, text),
             None => text.to_owned(),
         };
-        if part.trim().is_empty() {
-            if m["photo"].as_array().is_none_or(|p| p.is_empty()) && !(m["voice"].is_object() || m["audio"].is_object()) {
+        if part.trim().is_empty() && image.is_none() {
+            if !has_photo {
                 self.reply(chat, "I can read text and photos only.".into(), None);
             }
             return false;
@@ -318,7 +450,7 @@ impl Inbound {
         let date = m["date"].as_i64().unwrap_or(0);
         if (self.deps.now_ms)() - date * 1000 > BACKLOG_AGE_MS {
             self.flush(chat).await;
-            self.ask_about_backlog(chat, date, part, update_id);
+            self.ask_about_backlog(chat, date, part, image.into_iter().collect(), update_id);
             return false;
         }
         let debounce = self.deps.backend.debounce_ms();
@@ -326,11 +458,22 @@ impl Inbound {
         let chat_owned = chat.to_owned();
         let mut lanes = self.lanes.lock().unwrap();
         let lane = lanes.get_mut(chat).expect("a running lane exists");
-        let g = lane.gathered.get_or_insert_with(Gathered::default);
-        g.update_ids.push(update_id);
-        g.parts.push(part);
+        let bundle = lane.gathered.get_or_insert_with(Bundle::default).clone();
+        let voice_owned = {
+            let mut g = bundle.lock().unwrap();
+            g.update_ids.push(update_id);
+            if !part.trim().is_empty() {
+                g.parts.push(part);
+            }
+            g.images.extend(image);
+            g.voice.is_some()
+        };
         if let Some(t) = lane.timer.take() {
             t.abort();
+        }
+        // A voice being read holds the burst open: it is sent when the transcript is ready.
+        if voice_owned {
+            return true;
         }
         let wait = (self.deps.scale)(Duration::from_millis(debounce));
         lane.timer = Some(
@@ -365,25 +508,74 @@ impl Inbound {
             lane.gathered.take()
         };
         let Some(g) = gathered else { return };
-        if !g.parts.is_empty() {
-            self.deliver(chat, g.parts.join("\n\n")).await;
+        // A burst a voice is still being read for is the voice's to send: it only stops gathering, and whatever comes
+        // next is a message of its own.
+        if g.lock().unwrap().voice.is_some() {
+            return;
         }
-        for id in g.update_ids {
-            (self.deps.delivered)(id);
-        }
+        self.deliver_bundle(chat, &g, None).await;
     }
 
-    async fn deliver(&self, chat: &str, text: String) {
+    /// A voice message: refused when too long, too large or sent while PPM was off; otherwise it joins (or starts) the
+    /// chat's burst and is read off the lane. True: its update is confirmed later.
+    async fn voice_message(self: &Arc<Self>, chat: &str, m: &Value, update_id: i64) -> bool {
+        let is_voice = m["voice"].is_object();
+        let audio_ext = if is_voice { None } else { audio_file_ext(&m["audio"]) };
+        let date = m["date"].as_i64().unwrap_or(0);
+        let refusal = if self.now() - date * 1000 > BACKLOG_AGE_MS {
+            Some(VOICE_OLD_TEXT.to_owned())
+        } else if is_voice {
+            voice_refusal(&m["voice"], "voice message")
+        } else if audio_ext.is_some() {
+            voice_refusal(&m["audio"], "audio file")
+        } else {
+            Some(AUDIO_FORMAT_TEXT.to_owned())
+        };
+        if let Some(r) = refusal {
+            self.reply(chat, escape_html(&r), None);
+            return false;
+        }
+        // One voice per message: a burst a voice already owns is sent as it is.
+        let held_voice = self.lanes.lock().unwrap().get(chat).and_then(|l| l.gathered.as_ref()).is_some_and(|b| b.lock().unwrap().voice.is_some());
+        if held_voice {
+            self.flush(chat).await;
+        }
+        let bundle = {
+            let mut lanes = self.lanes.lock().unwrap();
+            let lane = lanes.get_mut(chat).expect("a running lane exists");
+            let bundle = lane.gathered.get_or_insert_with(Bundle::default).clone();
+            bundle.lock().unwrap().update_ids.push(update_id);
+            if let Some(t) = lane.timer.take() {
+                t.abort();
+            }
+            bundle
+        };
+        self.voice.start(self, chat, m, bundle, audio_ext);
+        true
+    }
+
+    /// A voice message while the feature is off: said plainly, with a button to turn it on when Whisper is there.
+    fn voice_off(&self, chat: &str, update_id: i64) {
+        let ready = self.deps.voice.whisper_ready();
+        let markup = ready.then(|| json!({"inline_keyboard":[[{"text":"Turn on voice messages","callback_data":self.deps.codes.mint(chat, &format!("voice_enable:{chat}:{update_id}"), Action::VoiceEnable)}]]}));
+        self.reply(chat, voice_off_html(ready), markup);
+    }
+
+    async fn deliver(&self, chat: &str, text: String, mut images: Vec<Image>) {
         let Some(ports) = ports::get() else {
             return self.reply(chat, "⚠️ PPM's chat service is not running.".into(), None);
         };
+        if images.len() > MAX_IMAGES {
+            self.reply(chat, format!("Only the first {MAX_IMAGES} photos were sent."), None);
+            images.truncate(MAX_IMAGES);
+        }
         let bound = match self.deps.backend.ensure_bound(chat).await {
             Ok(b) => b,
             Err(e) => return self.reply(chat, format!("⚠️ {}", escape_html(&e)), None),
         };
         let sent = ports
             .control
-            .send_user_message(SendRequest { session_id: bound.session_id, text, origin: "telegram", provider_id: bound.provider_id, images: vec![] })
+            .send_user_message(SendRequest { session_id: bound.session_id, text, origin: "telegram", provider_id: bound.provider_id, images })
             .await;
         match sent {
             Ok(Delivery::Inserted | Delivery::Queued | Delivery::Started) => {}
@@ -391,14 +583,14 @@ impl Inbound {
         }
     }
 
-    fn ask_about_backlog(&self, chat: &str, date: i64, text: String, update_id: i64) {
+    fn ask_about_backlog(&self, chat: &str, date: i64, text: String, images: Vec<Image>, update_id: i64) {
         let pending_id = format!("{chat}:{update_id}");
         {
             let mut all = self.backlog.lock().unwrap();
             while all.len() >= MAX_PENDING_BACKLOG {
                 all.remove(0);
             }
-            all.push((pending_id.clone(), Pending { chat_id: chat.to_owned(), text: text.clone() }));
+            all.push((pending_id.clone(), Pending { chat_id: chat.to_owned(), text: text.clone(), images }));
         }
         let group = format!("backlog:{pending_id}");
         let button = |label: &str, run: bool| json!({"text":label,"callback_data":self.deps.codes.mint(chat, &group, Action::Backlog { pending_id: pending_id.clone(), run })});
@@ -417,11 +609,28 @@ impl Inbound {
             let _ = client.answer_callback_query(id, Some("This button is no longer valid.")).await;
             return;
         };
+        // A voice card's own buttons: the voice drops the group itself, and edits the card instead of stripping it.
+        if let Action::Voice { id: voice_id, send } = &action {
+            let toast = self.voice.press(self, chat, voice_id, *send, &group).await;
+            let _ = client.answer_callback_query(id, Some(&toast)).await;
+            return;
+        }
         self.deps.codes.drop_group(&group);
         if let Some(message_id) = cq["message"]["message_id"].as_i64() {
             self.remove_buttons(chat, message_id);
         }
         match action {
+            Action::Voice { .. } => {}
+            Action::VoiceEnable => {
+                let toast = match self.deps.voice.enable() {
+                    Ok(()) => "Voice messages are on. Send the voice message again.",
+                    Err(e) => {
+                        eprintln!("[telegram] Telegram chat {chat}: could not turn voice messages on: {e}");
+                        "Could not turn them on; see PPM's log."
+                    }
+                };
+                let _ = client.answer_callback_query(id, Some(toast)).await;
+            }
             Action::Switch { session_id } => {
                 let toast = match self.deps.backend.switch(chat, &session_id) {
                     Ok(title) => {
@@ -449,7 +658,7 @@ impl Inbound {
                 let toast = if pending.is_none() { "This button is no longer valid." } else if run { "Sending it now." } else { "Skipped." };
                 let _ = client.answer_callback_query(id, Some(toast)).await;
                 if let (Some(p), true) = (pending, run) {
-                    self.deliver(chat, p.text).await;
+                    self.deliver(chat, p.text, p.images).await;
                 }
             }
         }
@@ -579,11 +788,14 @@ pub mod tests {
     #[derive(Default)]
     pub struct FakeControl {
         pub sent: Mutex<Vec<(String, String, &'static str)>>,
+        /// The images of each message in `sent`, by position.
+        pub images: Mutex<Vec<Vec<Image>>>,
         pub running: Mutex<bool>,
         pub cancelled: Mutex<Vec<String>>,
     }
     impl ChatControl for FakeControl {
         fn send_user_message(&self, r: SendRequest) -> BoxFut<Result<Delivery, String>> {
+            self.images.lock().unwrap().push(r.images);
             self.sent.lock().unwrap().push((r.session_id, r.text, r.origin));
             Box::pin(async { Ok(Delivery::Started) })
         }
@@ -607,6 +819,10 @@ pub mod tests {
     }
 
     pub fn rig() -> Rig {
+        rig_with(Arc::new(super::super::voice::NoVoice))
+    }
+
+    pub fn rig_with(voice: Arc<dyn VoiceDeps>) -> Rig {
         let fake = Fake::new();
         let backend = Arc::new(FakeBackend { allowed_user: Mutex::new(Some(5)), ..Default::default() });
         let control = Arc::new(FakeControl::default());
@@ -627,6 +843,7 @@ pub mod tests {
             delivered: Arc::new(move |id| log.lock().unwrap().push(id)),
             now_ms: Arc::new(move || clock.load(Ordering::Relaxed)),
             scale: |_| Duration::ZERO,
+            voice,
         });
         Rig { inbound, fake, backend, control, delivered, now, queue }
     }
@@ -787,7 +1004,8 @@ pub mod tests {
         assert_eq!(t[0], "PPM Assistant cannot run on \"gemini\". Try: <code>claude</code>, <code>codex</code>.");
         assert_eq!(t[1], "🆕 New conversation on <b>CODEX</b>. Send a message to begin.");
         assert_eq!(t[2], "Unknown command /bogus. Send /help for the list.");
-        assert_eq!(t[3], "⚠️ Photos are not supported by this PPM build yet.");
+        // The photo's file is unknown to Telegram, so the user is told and nothing is sent.
+        assert_eq!(t[3], "⚠️ Telegram did not hand over the photo.");
         assert!(r.control.sent.lock().unwrap().is_empty());
     }
 }
