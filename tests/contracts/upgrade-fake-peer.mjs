@@ -16,18 +16,23 @@ const state = {
   npmVersion: null,
   ghAssetPresent: false,
   ghBadChecksum: false,
+  ghBadWalkDir: false,
   ghPayloadVersion: "0.26.100",
   npmHits: 0,
   ghHeadHits: 0,
   ghDownloadHits: 0,
 };
 
-function buildFakeTarball(version) {
+function buildFakeTarball(version, badWalkDir) {
   const dir = "/scratch/fake-release-build";
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(`${dir}/web`, { recursive: true });
   writeFileSync(`${dir}/ppm`, `#!/bin/sh\necho fake-upgraded-ppm-${version}\n`, { mode: 0o755 });
-  writeFileSync(`${dir}/ppm-walk`, `#!/bin/sh\necho fake-upgraded-walk-${version}\n`, { mode: 0o755 });
+  if (badWalkDir) {
+    mkdirSync(`${dir}/ppm-walk`, { recursive: true });
+  } else {
+    writeFileSync(`${dir}/ppm-walk`, `#!/bin/sh\necho fake-upgraded-walk-${version}\n`, { mode: 0o755 });
+  }
   writeFileSync(`${dir}/web/index.html`, `<html>upgraded-${version}</html>`);
   const tarPath = "/scratch/fake-release.tar.gz";
   execFileSync("tar", ["-czf", tarPath, "-C", dir, "ppm", "ppm-walk", "web"]);
@@ -38,8 +43,16 @@ function buildFakeTarball(version) {
 
 let cachedArtifact = null;
 function currentArtifact() {
-  if (!cachedArtifact || cachedArtifact.version !== state.ghPayloadVersion) {
-    cachedArtifact = { version: state.ghPayloadVersion, ...buildFakeTarball(state.ghPayloadVersion) };
+  if (
+    !cachedArtifact
+    || cachedArtifact.version !== state.ghPayloadVersion
+    || cachedArtifact.badWalkDir !== state.ghBadWalkDir
+  ) {
+    cachedArtifact = {
+      version: state.ghPayloadVersion,
+      badWalkDir: state.ghBadWalkDir,
+      ...buildFakeTarball(state.ghPayloadVersion, state.ghBadWalkDir),
+    };
   }
   return cachedArtifact;
 }

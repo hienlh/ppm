@@ -1,6 +1,6 @@
 // Paired fixture: GET /api/upgrade and POST /api/upgrade/apply using a synthetic HTTPS registry
 // + GitHub release peer and a disposable staged Rust binary (never touches real binaries or services).
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { HOMES, call, check, compare, finish } from "/contracts/basic-lib.mjs";
 
 const CONTROL = "http://127.0.0.1:18455/state";
@@ -79,37 +79,56 @@ await compare("newer registry beats older status.json", "/api/upgrade", "GET", u
 writeStatus(null);
 
 // ---- binary upgrade apply (staged disposable copy in /scratch/upgrade-stage, fake GitHub + fake supervisor)
-const stageBin = "/scratch/upgrade-stage/ppm-server";
-const stageWeb = "/scratch/upgrade-stage/web/index.html";
-const stageWalk = "/scratch/upgrade-stage/ppm-walk";
+const stageDir = "/scratch/upgrade-stage";
+const stageBin = `${stageDir}/ppm-server`;
+const stageWeb = `${stageDir}/web/index.html`;
+const stageWalk = `${stageDir}/ppm-walk`;
 const origBinHead = readFileSync(stageBin).subarray(0, 16);
+const origBinMode = statSync(stageBin).mode & 0o777;
 const origWeb = readFileSync(stageWeb, "utf8");
+const hasLeftovers = () =>
+  readdirSync(stageDir).some((n) => n.endsWith(".old") || n.startsWith(".ppm-upgrade-stage-"));
 
 // 1. Missing GitHub asset (404 HEAD)
-await setPeer({ npmStatus: 200, npmVersion: "0.26.100", ghAssetPresent: false, ghBadChecksum: false });
+await setPeer({ npmStatus: 200, npmVersion: "0.26.100", ghAssetPresent: false, ghBadChecksum: false, ghBadWalkDir: false });
 const missingAsset = await call("rs", "/api/upgrade/apply", "POST", {});
 check("missing GitHub asset returns 500 with TS message and leaves binary untouched",
   missingAsset.status === 500
     && missingAsset.body.error === "Release asset not yet available on GitHub — try again shortly"
     && Buffer.compare(readFileSync(stageBin).subarray(0, 16), origBinHead) === 0
-    && readFileSync(stageWeb, "utf8") === origWeb,
+    && readFileSync(stageWeb, "utf8") === origWeb
+    && !hasLeftovers(),
   missingAsset);
 
 // 2. Bad SHA256SUMS refuses before extracting and leaves binary untouched
-await setPeer({ ghAssetPresent: true, ghBadChecksum: true, ghPayloadVersion: "0.26.100" });
+await setPeer({ ghAssetPresent: true, ghBadChecksum: true, ghBadWalkDir: false, ghPayloadVersion: "0.26.100" });
 const badSum = await call("rs", "/api/upgrade/apply", "POST", {});
 check("bad SHA256SUMS returns 500 checksum mismatch and leaves binary untouched",
   badSum.status === 500
     && typeof badSum.body.error === "string" && badSum.body.error.includes("checksum mismatch")
     && Buffer.compare(readFileSync(stageBin).subarray(0, 16), origBinHead) === 0
-    && readFileSync(stageWeb, "utf8") === origWeb,
+    && readFileSync(stageWeb, "utf8") === origWeb
+    && !hasLeftovers(),
   badSum);
 
-// 3. Valid release, no supervisorPid -> swaps staged binary + web + ppm-walk, restart=false
-await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghPayloadVersion: "0.26.100" });
+// 3. Invalid payload (ppm-walk is a directory) refuses during staging before touching live files
+await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: true, ghPayloadVersion: "0.26.100" });
+const badPayload = await call("rs", "/api/upgrade/apply", "POST", {});
+check("invalid payload ppm-walk dir returns 500 and preserves original files, modes, and no leftovers",
+  badPayload.status === 500
+    && typeof badPayload.body.error === "string" && badPayload.body.error.includes("ppm-walk must be a regular file")
+    && Buffer.compare(readFileSync(stageBin).subarray(0, 16), origBinHead) === 0
+    && (statSync(stageBin).mode & 0o777) === origBinMode
+    && readFileSync(stageWeb, "utf8") === origWeb
+    && !existsSync(stageWalk)
+    && !hasLeftovers(),
+  badPayload);
+
+// 4. Valid release retry after failed attempt, no supervisorPid -> swaps staged binary + web + ppm-walk, restart=false
+await setPeer({ ghAssetPresent: true, ghBadChecksum: false, ghBadWalkDir: false, ghPayloadVersion: "0.26.100" });
 writeFileSync(`${HOMES.rs}/status.json`, JSON.stringify({ availableVersion: "0.26.100" }));
 const noSup = await call("rs", "/api/upgrade/apply", "POST", {});
-check("valid binary upgrade without supervisorPid swaps staged files and returns restart=false",
+check("valid binary upgrade without supervisorPid swaps staged files (0755) and returns restart=false",
   noSup.status === 200
     && noSup.body.ok === true
     && noSup.body.data.success === true
@@ -117,11 +136,33 @@ check("valid binary upgrade without supervisorPid swaps staged files and returns
     && noSup.body.data.restart === false
     && noSup.body.data.message === "Upgraded to v0.26.100. Restart manually: ppm restart (signal failed: No supervisor PID)"
     && readFileSync(stageBin, "utf8").includes("fake-upgraded-ppm-0.26.100")
+    && (statSync(stageBin).mode & 0o777) === 0o755
     && readFileSync(stageWeb, "utf8") === "<html>upgraded-0.26.100</html>"
-    && readFileSync(stageWalk, "utf8").includes("fake-upgraded-walk-0.26.100"),
+    && readFileSync(stageWalk, "utf8").includes("fake-upgraded-walk-0.26.100")
+    && (statSync(stageWalk).mode & 0o777) === 0o755
+    && !hasLeftovers(),
   noSup);
 
-// 4. Valid release with disposable fake supervisor process -> receives SIGUSR1 and returns restart=true
+// 5. Out-of-range supervisorPid (e.g. u32::MAX that would narrow to -1) rejected before any signal
+for (const [label, rawJson] of [
+  ["negative -1", '{"supervisorPid": -1}'],
+  ["i32::MAX + 1", '{"supervisorPid": 2147483648}'],
+  ["u32::MAX (wraps to -1 if cast)", '{"supervisorPid": 4294967295}'],
+  ["2^32 (wraps to 0 if cast)", '{"supervisorPid": 4294967296}'],
+]) {
+  writeFileSync(`${HOMES.rs}/status.json`, rawJson);
+  const badPid = await call("rs", "/api/upgrade/apply", "POST", {});
+  check(`out-of-range supervisorPid (${label}) returns restart=false without signaling`,
+    badPid.status === 200
+      && badPid.body.ok === true
+      && badPid.body.data.success === true
+      && badPid.body.data.restart === false
+      && badPid.body.data.message === "Upgraded to v0.26.100. Restart manually: ppm restart (signal failed: Invalid supervisor PID)"
+      && !hasLeftovers(),
+    badPid);
+}
+
+// 6. Valid release with disposable fake supervisor process -> receives SIGUSR1 and returns restart=true
 rmSync("/scratch/got-usr1", { force: true });
 const fakeSup = Bun.spawn(
   ["bun", "-e", 'process.on("SIGUSR1", () => { require("node:fs").writeFileSync("/scratch/got-usr1", "got"); process.exit(0); }); setInterval(() => {}, 1000);'],
