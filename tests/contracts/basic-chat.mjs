@@ -81,7 +81,7 @@ await compareIds("cancel needs login", one, (id) => c + "/sessions/" + id + "/ca
   const two = await make("proj");
   const slow = { ts: false, rs: false };
   const live = {};
-  for (const side of ["ts", "rs"]) live[side] = turn(side, "proj", two[side], "slow fixture answer", { closeAfter: false, onFrame: (f) => { if (f.type === "text") slow[side] = true; } });
+  for (const side of ["ts", "rs"]) live[side] = turn(side, "proj", two[side], "slow fixture answer", { onFrame: (f) => { if (f.type === "text") slow[side] = true; } });
   for (let i = 0; i < 100 && !(slow.ts && slow.rs); i++) await Bun.sleep(50);
   await compareIds("cancel a turn in flight", two, (id) => c + "/sessions/" + id + "/cancel", "POST");
   const ended = await Promise.all(Object.values(live).map((p) => p.then((r) => r.frames.at(-1).type, () => "closed")));
@@ -165,7 +165,7 @@ await compare("strip in an unknown project", "/api/project/nope/chat/sessions/x/
   const two = await make("proj");
   const slow = { ts: false, rs: false };
   const live = {};
-  for (const side of ["ts", "rs"]) live[side] = turn(side, "proj", two[side], "slow fixture answer", { closeAfter: false, onFrame: (f) => { if (f.type === "text") slow[side] = true; } });
+  for (const side of ["ts", "rs"]) live[side] = turn(side, "proj", two[side], "slow fixture answer", { onFrame: (f) => { if (f.type === "text") slow[side] = true; } });
   for (let i = 0; i < 100 && !(slow.ts && slow.rs); i++) await Bun.sleep(50);
   await compareIds("strip a running chat is refused", two, (id) => c + "/sessions/" + id + "/images/strip", "POST", {});
   await compareIds("images of a running chat are still read", two, (id) => c + "/sessions/" + id + "/images", "GET", undefined, { normalize: statusOnly });
