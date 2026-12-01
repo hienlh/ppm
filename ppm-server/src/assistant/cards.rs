@@ -41,7 +41,7 @@ async fn transition(s:Server,id:String,restore:bool)->ActionReply{
     }).await
 }
 
-fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
+pub(super) fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
     let string=|name:&str|row.get::<_,String>(name);
     let optional=|name:&str|row.get::<_,Option<String>>(name);
     let mut payload:Value=optional("payload_json")?.and_then(|s|serde_json::from_str(&s).ok()).unwrap_or(json!({}));

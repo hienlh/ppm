@@ -1,6 +1,9 @@
 mod settings;
 mod cards;
 mod card_ok;
+pub(crate) mod card_actions;
+mod card_images;
+pub(crate) mod card_store;
 pub(crate) mod sessions;
 mod managers;
 pub(crate) use managers::current_or_retired_project as manager_project_key;
