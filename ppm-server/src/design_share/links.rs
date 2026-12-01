@@ -151,11 +151,9 @@ pub(crate) async fn create(
         let project=api::project_path(db,&name)?;
         if !body.is_object(){return Err(bad("Expected a JSON object"));}
         let fail=|msg:&str|Ok(refusal(StatusCode::BAD_REQUEST,msg,"bad-input"));
-        let label=match &body["label"]{Value::Null=>"",Value::String(v)=>v.trim(),_=>return fail("The label must be text")};
-        if label.chars().any(|c|c.is_control()||matches!(c,'\u{2028}'|'\u{2029}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return fail("The label may not contain control characters");}
-        if label.chars().count()>60{return fail("The label may be at most 60 characters");}
         let time=now();
-        let exp=match body.get("expiresAt"){None=>return fail("expiresAt is required (null for never)"),Some(Value::Null)=>None,Some(v)=>match v.as_i64(){Some(n) if n<=time=>return fail("The expiry must be in the future"),Some(n) if n>time+366*86400000=>return fail("The expiry may be at most a year ahead"),Some(n)=>Some(n),None=>return fail("expiresAt must be null or a time in milliseconds")}};
+        let label=match label(&body["label"]){Ok(v)=>v,Err(msg)=>return fail(msg)};
+        let exp=match expiry(body.get("expiresAt"),time){Ok(v)=>v,Err(msg)=>return fail(msg)};
         let version=body["version"].as_str().unwrap_or("");
         if !regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$").unwrap().is_match(version){return fail("version must be \"current\" or a snapshot id");}
         let Some(pin)=pin(&state,&project,&slug,version)else{return Ok(refusal(StatusCode::NOT_FOUND,&format!("Snapshot not found: {version}"),"not-found"));};
@@ -209,19 +207,105 @@ pub(crate) async fn list(
         let mut rows = stmt.query(params![project,slug])?;
         let mut links = Vec::new();
         while let Some(row) = rows.next()? {
-            let id:String = row.get(0)?;
-            let token = code(&state,&id,row.get(2)?)?;
-            let current = hash(&token) == row.get::<_,String>(1)?;
-            let version:String = row.get(3)?;
-            let snapshot = pin(&state,&project,&slug,&version);
-            let exp:Option<i64> = row.get(7)?;
-            let rev:Option<i64> = row.get(8)?;
-            let status = if rev.is_some() { "revoked" } else if !current { "needs-new-code" } else if snapshot.is_none() { "design-missing" } else if exp.is_some_and(|t| t <= now()) { "expired" } else { "active" };
-            links.push(json!({"id":id,"label":row.get::<_,String>(4)?,"snapshotId":version,
-                "snapshotCreatedAt":snapshot.map(|v|v.created),"createdAt":row.get::<_,i64>(5)?,
-                "updatedAt":row.get::<_,i64>(6)?,"expiresAt":exp,"revokedAt":rev,"status":status,
-                "path":(current && rev.is_none()).then(||format!("/s/{token}"))}));
+            links.push(view(&state, &project, &slug, row)?);
         }
         Ok(api::ok(json!({"links":links})).into_response())
+    }).await
+}
+
+fn view(state: &Server, project: &str, slug: &str, row: &rusqlite::Row) -> Result<Value, Failure> {
+    let id: String = row.get(0)?;
+    let token = code(&state, &id, row.get(2)?)?;
+    let current = hash(&token) == row.get::<_, String>(1)?;
+    let version: String = row.get(3)?;
+    let snapshot = pin(&state, &project, &slug, &version);
+    let exp: Option<i64> = row.get(7)?;
+    let rev: Option<i64> = row.get(8)?;
+    let status = if rev.is_some() {
+        "revoked"
+    } else if !current {
+        "needs-new-code"
+    } else if snapshot.is_none() {
+        "design-missing"
+    } else if exp.is_some_and(|t| t <= now()) {
+        "expired"
+    } else {
+        "active"
+    };
+    Ok(
+        json!({"id":id,"label":row.get::<_,String>(4)?,"snapshotId":version,
+                "snapshotCreatedAt":snapshot.map(|v|v.created),"createdAt":row.get::<_,i64>(5)?,
+                "updatedAt":row.get::<_,i64>(6)?,"expiresAt":exp,"revokedAt":rev,"status":status,
+                "path":(current && rev.is_none()).then(||format!("/s/{token}"))}),
+    )
+}
+
+fn label(value: &Value) -> Result<&str, &'static str> {
+    let label = match value {
+        Value::Null => "",
+        Value::String(v) => v.trim(),
+        _ => return Err("The label must be text"),
+    };
+    if label.chars().any(|c| {
+        c.is_control()
+            || matches!(c,'\u{2028}'|'\u{2029}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+    }) {
+        return Err("The label may not contain control characters");
+    }
+    if label.chars().count() > 60 {
+        return Err("The label may be at most 60 characters");
+    }
+    Ok(label)
+}
+
+fn expiry(value: Option<&Value>, time: i64) -> Result<Option<i64>, &'static str> {
+    let exp = match value {
+        None => return Err("expiresAt is required (null for never)"),
+        Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) if n <= time => return Err("The expiry must be in the future"),
+            Some(n) if n > time + 366 * 86400000 => {
+                return Err("The expiry may be at most a year ahead")
+            }
+            Some(n) => Some(n),
+            None => return Err("expiresAt must be null or a time in milliseconds"),
+        },
+    };
+    Ok(exp)
+}
+pub(crate) async fn update(
+    State(s): State<Server>,
+    Path((name, slug, id)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, Failure> {
+    let state = s.clone();
+    api::db(s,move|db| {
+        let project=api::project_path(db,&name)?;
+        schema(db)?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row=tx.query_row("SELECT code_version,revoked_at FROM design_share_links WHERE project_path=? AND slug=? AND id=?",params![project,slug,id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?))).optional()?;
+        let Some((version,revoked))=row else{return Ok(refusal(StatusCode::NOT_FOUND,"Share link not found","not-found"))};
+        let invalid=|msg:&str|Ok(refusal(StatusCode::BAD_REQUEST,msg,"bad-input"));
+        for flag in ["revoke","repin","newCode"] {
+            if body.get(flag).is_some_and(|v| v!=true) {return invalid(&format!("{flag} must be true when given"));}
+        }
+        let time=now();
+        let label=match body.get("label").map(label).transpose(){Ok(v)=>v,Err(msg)=>return invalid(msg)};
+        let expiry=match body.get("expiresAt").map(|v|expiry(Some(v),time)).transpose(){Ok(v)=>v,Err(msg)=>return invalid(msg)};
+        let revoke=body["revoke"]==true;
+        let rotate=body["newCode"]==true;
+        let repin=body["repin"]==true;
+        if !(revoke||rotate||repin||label.is_some()||expiry.is_some()){return invalid("Nothing to change");}
+        if (repin||rotate)&&(revoke||revoked.is_some()){return Ok(refusal(StatusCode::CONFLICT,"A revoked link cannot be re-pinned or given a new code","revoked"));}
+        if repin {return Err(bad("Snapshot re-pin unavailable"));}
+        let new_hash=if rotate {Some(hash(&code(&state,&id,version+1)?))}else{None};
+        tx.execute("UPDATE design_share_links SET label=coalesce(?,label),expires_at=CASE WHEN ? THEN ? ELSE expires_at END,revoked_at=coalesce(revoked_at,?),code_version=code_version+?,code_hash=coalesce(?,code_hash),updated_at=? WHERE id=?",params![label,expiry.is_some(),expiry.flatten(),revoke.then_some(time),rotate,new_hash,time,id])?;
+        let link={
+            let mut stmt=tx.prepare("SELECT id,code_hash,code_version,snapshot_id,label,created_at,updated_at,expires_at,revoked_at FROM design_share_links WHERE id=?")?;
+            let mut rows=stmt.query([&id])?;
+            view(&state,&project,&slug,rows.next()?.ok_or_else(||bad("Missing updated link"))?)?
+        };
+        tx.commit()?;
+        Ok(api::ok(json!({"link":link})).into_response())
     }).await
 }

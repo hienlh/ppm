@@ -64,13 +64,36 @@ for(const [port,home,file,lookup] of [
     const remove=u=>fetch(u,{method:"DELETE",headers});
     const foreign=await remove(url.replace("/sample/","/different/")+"/"+id);
     assert.equal(foreign.status,404);
+    const patch=async body=>{
+      const r=await fetch(url+"/"+id,{method:"PATCH",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify(body)});
+      return [r.status,await r.json()];
+    };
+    const [changed,updated]=await patch({label:"  review  ",expiresAt:null,newCode:true});
+    assert.equal(changed,200);
+    const fresh=updated.data.link;
+    assert.equal(fresh.label,"review");
+    assert.equal(fresh.status,"active");
+    assert.notEqual(link,fresh.path);
+    assert.equal((await fetch(base+link)).status,404);
+    assert.equal((await fetch(base+fresh.path)).status,200);
+    const [status,revoked]=await patch({revoke:true});
+    assert.equal(status,200);
+    assert.equal(revoked.data.link.status,"revoked");
+    assert.equal(revoked.data.link.path,null);
+    assert.equal((await fetch(base+fresh.path)).status,404);
+    const refusals=[];
+    for(const [body,expected] of [[{newCode:true},409],[{revoke:false},400],[{},400]]) {
+      const [status,data]=await patch(body);
+      assert.equal(status,expected);
+      refusals.push(data);
+    }
     const deleted=await remove(url+"/"+id);
     assert.equal(deleted.status,200);
     assert.deepEqual((await deleted.json()).data,{deleted:id});
     assert.equal((await fetch(base+link+"/f/systems/default/tokens.css")).status,404);
     const empty=await fetch(url,{headers});
     assert.deepEqual((await empty.json()).data.links,[]);
-    return foreign.json();
+    return [await foreign.json(),refusals];
   });
   guests.push(async(tail,kitIsDesign=false)=>{
     if(kitIsDesign)writeFileSync(path+"/designs/kit/design.json","{}");
