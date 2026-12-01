@@ -6,7 +6,7 @@ use crate::{
     api::{self, Failure},
     database::{
         audit, export_routes,
-        export_text::{writer, ExCol, Format},
+        export_text::{job_writer, ExCol, Format,WriterOptions},
         grid::{self, Dialect},
         grid_routes,
         introspect_routes::{self, Ready},
@@ -86,14 +86,13 @@ pub(crate) async fn start(
             "Feature unavailable in this build".into(),
         )
     };
-    if !body["zip"].is_null() || body["options"].as_object().is_some_and(|m| !m.is_empty()) {
+    let options=request::export_options(&body).map_err(api::bad)?;
+    if format==Format::Xlsx && options.single_workbook {
         return Err(unsupported());
     }
     let src = &body["source"];
-    if src["type"] == "query" {
-        return Err(unsupported());
-    }
-    if src["type"] != "database" {
+    let is_query = src["type"] == "query";
+    if !is_query && src["type"] != "database" {
         return Err(api::bad("source.type must be database or query"));
     }
     let schema = request::text(src, "schema", "schema").map_err(api::bad)?;
@@ -102,10 +101,18 @@ pub(crate) async fn start(
     } else {
         Some(schema.to_owned())
     };
-    let tables = src["tables"]
+    let query_item;
+    let mut query = None;
+    let tables = if is_query {
+        let sql = src["sql"].as_str().filter(|q| !q.trim().is_empty()).ok_or_else(||api::bad("The query is empty"))?;
+        if sql.encode_utf16().count()>1_000_000 {return Err(api::bad("The query is longer than 1,000,000 characters"))}
+        query=Some(sql.to_owned());
+        query_item=vec![json!({"name":"query","target":src["target"],"columns":src["columns"]})];
+        &query_item
+    } else {src["tables"]
         .as_array()
         .filter(|a| !a.is_empty())
-        .ok_or_else(|| api::bad("Choose at least one table or view"))?;
+        .ok_or_else(|| api::bad("Choose at least one table or view"))?};
     if tables.len() > 1000 {
         return Err(api::bad("At most 1000 tables can be exported at once"));
     }
@@ -117,7 +124,7 @@ pub(crate) async fn start(
         if name.is_empty() {
             return Err(api::bad(format!("Table {} needs a name", i + 1)));
         }
-        let label = format!("\"{name}\"");
+        let label = if is_query {"The query".into()}else{format!("\"{name}\"")};
         let file = file_name(&t["target"], &label)?;
         if !seen.insert(file.to_lowercase()) {
             return Err(api::bad(format!(
@@ -132,16 +139,40 @@ pub(crate) async fn start(
         mappings.push(map);
         pairs.push((name.to_owned(), file.to_owned()));
     }
+    let caller = audit::Caller::of(&headers);
+    if let Some(raw)=&query {
+        use crate::database::{sqlsplit, readonly::is_read_only_query};
+        let dialect=if r.sqlite.is_some(){sqlsplit::Dialect::Sqlite}else if r.postgres{sqlsplit::Dialect::Postgres}else{sqlsplit::Dialect::Mysql};
+        let statements=sqlsplit::split_sql_statements(raw,dialect,Default::default());
+        if statements.len()!=1{return Err(api::bad("Export runs one query: remove the statements after the first"))}
+        if !is_read_only_query(raw,dialect){
+            if r.readonly{
+                let message="Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.";
+                let mut params=json!({"format":format.extension(),"target":pairs[0].1});
+                if let Some(d)=q.get("database").filter(|s|!s.is_empty()){params["database"]=json!(d);}
+                audit::insert(&s.home,&r.subject(),&caller,&audit::Entry{sql:raw,source:"export",operation:"select",params:Some(params),status:"blocked",error:Some(message),count:None,result:None,duration:0})?;
+                return Err(Failure(StatusCode::FORBIDDEN,message.into()))
+            }
+            return Err(api::bad("Export runs a query that only reads — SELECT, WITH, VALUES, SHOW — and never one that writes"))
+        }
+        query=statements.into_iter().next();
+    }
+    let zip=if body["zip"].is_null(){None}else{
+        if !body["zip"].is_object(){return Err(api::bad("zip must be an object"))}
+        let n=file_name(&body["zip"]["name"],"zip")?;
+        Some(if n.to_ascii_lowercase().ends_with(".zip"){n.to_owned()}else{format!("{n}.zip")})
+    };
     let dir = tempfile::tempdir().map_err(internal)?;
     let path = dir.path().to_owned();
     let (id, job) = s.impexp_jobs.start("export", &pairs)?;
     job.lock().unwrap().directory = Some(dir);
-    let caller = audit::Caller::of(&headers);
     let answer = api::ok(json!({"jobId":id}));
     tokio::spawn(async move {
         for (i, ((table, file), map)) in pairs.into_iter().zip(mappings).enumerate() {
             let started = Instant::now();
             let mut params = json!({"job":id,"format":format.extension(),"target":file,"table":table,"schema":schema});
+            if let Some(name)=&zip{params["zip"]=json!(name)}
+            if is_query {let obj=params.as_object_mut().unwrap();obj.remove("table");obj.remove("schema");}
             if !map.is_empty() {
                 params["columns"] = json!(map
                     .iter()
@@ -155,10 +186,10 @@ pub(crate) async fn start(
                 postgres: r.postgres,
                 sqlite: r.sqlite.is_some(),
             };
-            let mut sql = format!(
+            let mut sql = query.clone().unwrap_or_else(||format!(
                 "SELECT * FROM {}",
                 dialect.qualify(&table, schema.as_deref())
-            );
+            ));
             {
                 let mut j = job.lock().unwrap();
                 j.items[i]["state"] = json!("running");
@@ -166,10 +197,10 @@ pub(crate) async fn start(
                     "info",
                     &format!(
                         "Reading {}",
-                        schema
+                        if is_query {"query".to_owned()}else{schema
                             .as_ref()
                             .map(|s| format!("{s}.{table}"))
-                            .unwrap_or_else(|| table.clone())
+                            .unwrap_or_else(|| table.clone())}
                     ),
                 );
             }
@@ -178,12 +209,14 @@ pub(crate) async fn start(
                 &job,
                 i,
                 &table,
+                query.as_deref(),
                 schema.clone(),
                 &map,
                 &file,
                 path.join(i.to_string()),
                 format,
                 &mut sql,
+                &options,
             )
             .await;
             let (err, n, stopped) = {
@@ -233,6 +266,14 @@ pub(crate) async fn start(
                 return;
             }
         }
+        if let Some(name)=zip {
+            let handle=job.clone();
+            let result=tokio::task::spawn_blocking(move||archive(handle,path,&name)).await;
+            if !matches!(result,Ok(Ok(()))){
+                let stopped=*job.lock().unwrap().stop.borrow();
+                s.impexp_jobs.finish(&job,if stopped{"stopped"}else{"error"});return
+            }
+        }
         job.lock().unwrap().message("info", "Finished job");
         s.impexp_jobs.finish(&job, "done");
     });
@@ -243,26 +284,76 @@ fn internal(e: std::io::Error) -> Failure {
     Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 
+fn archive(job:Arc<Mutex<Job>>,dir:PathBuf,name:&str)->Result<(),String>{
+    use std::io::{Read,Write};
+    let (files,stop)={
+        let mut j=job.lock().unwrap();
+        j.message("info",&format!("Writing file {name}"));
+        (j.files.iter().map(|f|(f.name.clone(),f.path.clone())).collect::<Vec<_>>(),j.stop.subscribe())
+    };
+    let out=dir.join("zip");
+    let result=(||->Result<u64,std::io::Error>{
+        let mut zip=zip::ZipWriter::new_stream(std::fs::File::create(&out)?);
+        let options=zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).compression_level(Some(5));
+        let mut bytes=[0;65536];
+        for (filename,path) in &files{
+            zip.start_file(filename,options)?;
+            let mut input=std::fs::File::open(path)?;
+            loop{
+                if *stop.borrow(){return Err(std::io::Error::other("Stopped"))}
+                let n=input.read(&mut bytes)?;
+                if n==0{break}
+                zip.write_all(&bytes[..n])?;
+            }
+        }
+        zip.finish()?;
+        Ok(std::fs::metadata(&out)?.len())
+    })();
+    match result{
+        Ok(size)=>{
+            let mut j=job.lock().unwrap();
+            j.files=vec![Output{name:name.into(),size,path:out,content_type:"application/zip"}];
+            let digits=size.to_string();
+            let number=digits.as_bytes().rchunks(3).rev().map(|c|std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(",");
+            j.message("info",&format!("ZIP file created ({number} total bytes)"));
+            drop(j);
+            for (_,path) in files{let _=std::fs::remove_file(path);}
+            Ok(())
+        }
+        Err(e)=>{
+            let _=std::fs::remove_file(out);
+            if !*stop.borrow(){job.lock().unwrap().message("error",&format!("{name}: {e}"))}
+            Err(e.to_string())
+        }
+    }
+}
+
 async fn write_table(
     r: &Ready,
     job: &Arc<Mutex<Job>>,
     i: usize,
     table: &str,
+    query: Option<&str>,
     schema: Option<String>,
     map: &[(String, String)],
     file: &str,
     path: PathBuf,
     format: Format,
     sql: &mut String,
+    options: &WriterOptions,
 ) -> Result<Output, String> {
-    let mut conn = grid_routes::open(r).await.map_err(|e| e.message)?;
-    let found = grid_routes::load_table(&mut conn, table, schema.as_deref()).await;
-    grid_routes::close(conn).await;
-    let found = found.map_err(|e| e.answer().1)?;
     let d = Dialect {
         postgres: r.postgres,
         sqlite: r.sqlite.is_some(),
     };
+    let (built, mut cols) = if let Some(query)=query{
+        let owned=query.to_owned();
+        (grid::Built{sql:owned.clone(),display_sql:owned.clone(),rebuild:Box::new(move |_|Ok(owned.clone())),params:vec![]},vec![])
+    } else {
+    let mut conn = grid_routes::open(r).await.map_err(|e| e.message)?;
+    let found = grid_routes::load_table(&mut conn, table, schema.as_deref()).await;
+    grid_routes::close(conn).await;
+    let found = found.map_err(|e| e.answer().1)?;
     let req = grid::ExportRequest {
         scope: grid::Scope {
             table: table.to_owned(),
@@ -274,8 +365,21 @@ async fn write_table(
         format: format.extension().into(),
         sort: vec![],
     };
-    let (built, cols) = grid::build_export_select(d, &found.columns, &req).map_err(|e| e.0)?;
+    let (built, columns) = grid::build_export_select(d, &found.columns, &req).map_err(|e| e.0)?;
+    (built,columns.into_iter().map(|c|ExCol{name:c.name,kind:c.kind}).collect())};
     *sql = built.display_sql.clone();
+    let mut stop = job.lock().unwrap().stop.subscribe();
+    let mut read = tokio::select! {r=export_routes::start_reading(r,built)=>r.map_err(|e|e.message)?,_=stop.wait_for(|v|*v)=>return Err("Stopped".into())};
+    if query.is_some(){
+        cols=std::mem::take(&mut read.columns);
+        if cols.is_empty(){return Err("The statement gives no result to export".into())}
+        let mut used=HashSet::new();
+        for (i,c) in cols.iter_mut().enumerate(){
+            if c.name.is_empty(){c.name=format!("col{}",i+1)}
+            let base=c.name.clone();
+            for n in 1..{if used.insert(c.name.clone()){break}c.name=format!("{base}_{n}");}
+        }
+    }
     let picked = if map.is_empty() {
         cols.iter()
             .enumerate()
@@ -291,13 +395,13 @@ async fn write_table(
             })
             .collect::<Result<Vec<_>, _>>()?
     };
-    let mut stop = job.lock().unwrap().stop.subscribe();
-    let mut read = tokio::select! {r=export_routes::start_reading(r,built)=>r.map_err(|e|e.message)?,_=stop.wait_for(|v|*v)=>return Err("Stopped".into())};
-    let mut encoder = writer(
+    let mut encoder = job_writer(
         format,
         d,
         if format == Format::Xlsx {
             "Sheet1"
+        } else if query.is_some(){
+            file.strip_suffix(&format!(".{}",format.extension())).filter(|s|!s.is_empty()).unwrap_or(file)
         } else {
             table
         },
@@ -308,6 +412,7 @@ async fn write_table(
                 kind: cols[*i].kind,
             })
             .collect(),
+        options,
     );
     job.lock()
         .unwrap()

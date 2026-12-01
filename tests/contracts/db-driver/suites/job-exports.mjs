@@ -2,9 +2,15 @@ import assert from "node:assert/strict";
 
 export default async function(ctx) {
   await ctx.connect("catalog",{readonly:true});
-  for(const format of ["csv","json","jsonl","sql","xml"]){
+  for(const [format,query,options] of [...["csv","json","jsonl","sql","xml"].map(f=>[f,false]),["json",true],["sql",true],
+    ["csv",true,{csv:{header:false,quoted:true,bom:true,delimiter:";",recordDelimiter:"\r\n",booleanFormat:"1_0"}}],
+    ["json",true,{json:{style:"object",keyField:"n",rootField:"authors"}}],
+    ["xml",false,{xml:{rootElement:"all writers",itemElement:"a writer"}}]]){
     const name="writers."+format;
-    const body={format,source:{type:"database",tables:[{name:"authors",target:name,columns:[{src:"name",dst:"writer"}]}]}};
+    const body={format,source:query
+      ? {type:"query",sql:"SELECT id AS n, name AS n FROM authors ORDER BY id;",target:name}
+      : {type:"database",tables:[{name:"authors",target:name,columns:[{src:"name",dst:"writer"}]}]}};
+    if(options)body.options=options;
     const results=await Promise.all(ctx.sides.map(async side=>{
       const http=(method,path,body)=>ctx.http(side.name,method,path,body);
       const created=await http("POST","/api/db/connections/{catalog}/impexp/export",body);
@@ -25,6 +31,9 @@ export default async function(ctx) {
       assert.equal(spent.status,404);
       return {data:{...data,id:"job",startedAt:"time",endedAt:"time",messages:data.messages.map(m=>({...m,time:"time"}))},download:result,spent};
     }));
-    ctx.record("export job and download "+format,body,...results);
+    ctx.record((query?"query":"table")+" export job and download "+format+(options?" custom":""),body,...results);
+  }
+  for(const [sql,expect] of [["SELECT 1; SELECT 2",400],["DELETE FROM authors",403]]){
+    await ctx.step("refuse "+sql,"POST","/api/db/connections/{catalog}/impexp/export",{format:"json",source:{type:"query",sql,target:"query.json"}},{expect});
   }
 }

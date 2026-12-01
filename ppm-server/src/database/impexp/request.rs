@@ -12,7 +12,7 @@ pub(super) struct Preview<'a> {
     pub columns: Vec<(&'a str, &'a str)>,
 }
 
-fn section<'a>(obj: &'a Value, key: &str, label: &str) -> Result<&'a Value, String> {
+pub(super) fn section<'a>(obj: &'a Value, key: &str, label: &str) -> Result<&'a Value, String> {
     match obj.get(key) {
         None => Ok(&Value::Null),
         Some(v) if v.is_object() => Ok(v),
@@ -141,4 +141,38 @@ impl<'a> Preview<'a> {
             columns: columns(&body["columns"], "Preview")?,
         })
     }
+}
+
+pub(super) fn export_options(body:&Value)->Result<crate::database::export_text::WriterOptions,String>{
+    use crate::database::export_text::WriterOptions;
+    let options=section(body,"options","options")?;
+    let csv=section(options,"csv","options.csv")?;
+    let xml=section(options,"xml","options.xml")?;
+    fn pick(obj:&Value,key:&str,label:&str,allowed:&[&'static str])->Result<&'static str,String>{
+        match obj.get(key){
+            None=>Ok(allowed[0]),
+            Some(v)=>allowed.iter().copied().find(|s|Some(*s)==v.as_str()).ok_or_else(||format!("{label} is not one of its choices"))
+        }
+    }
+    fn flag(obj:&Value,key:&str,label:&str,default:bool)->Result<bool,String>{
+        match obj.get(key){None=>Ok(default),Some(v)=>v.as_bool().ok_or_else(||format!("{label} must be true or false"))}
+    }
+    let mut o=WriterOptions::default();
+    o.delimiter=pick(csv,"delimiter","Delimiter",&[",",";","\t","|"])?;
+    o.quoted=flag(csv,"quoted","Quoted",false)?;
+    o.header=flag(csv,"header","Has header row",true)?;
+    o.bom=flag(csv,"bom","Write BOM",false)?;
+    o.record=pick(csv,"recordDelimiter","Record Delimiter",&["\n","\r\n","\r"])?;
+    o.booleans=match pick(csv,"booleanFormat","Boolean Format",&["true_false","true_false_upper","1_0"])?{"true_false_upper"=>("TRUE","FALSE"),"1_0"=>("1","0"),_=>("true","false")};
+    let root=text(xml,"rootElement","Root element name")?;
+    if !root.is_empty(){o.xml_root=root.into()}
+    let item=text(xml,"itemElement","Item element name")?;
+    if !item.is_empty(){o.xml_item=item.into()}
+    let json=section(options,"json","options.json")?;
+    o.object=pick(json,"style","JSON style",&["array","object"])?=="object";
+    let key=text(json,"keyField","Key field")?;
+    if !key.is_empty(){o.key=key.into()}
+    o.root=text(json,"rootField","Root field")?.into();
+    o.single_workbook=flag(options,"xlsxSingleFile","Create single file",false)?;
+    Ok(o)
 }

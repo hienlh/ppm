@@ -429,6 +429,38 @@ struct CsvOptions {
     excel: bool,
 }
 
+#[derive(Clone)]
+pub(super) struct WriterOptions {
+    pub delimiter: &'static str,
+    pub record: &'static str,
+    pub booleans: (&'static str,&'static str),
+    pub quoted: bool,
+    pub bom: bool,
+    pub header: bool,
+    pub object: bool,
+    pub key: String,
+    pub root: String,
+    pub xml_item: String,
+    pub xml_root: String,
+    pub single_workbook: bool,
+}
+
+impl Default for WriterOptions {
+    fn default()->Self {
+        Self {delimiter:",",record:"\n",booleans:("true","false"),quoted:false,bom:false,header:true,object:false,key:"_key".into(),root:String::new(),xml_item:"row".into(),xml_root:"root".into(),single_workbook:false}
+    }
+}
+
+pub(super) fn job_writer(format:Format,d:super::grid::Dialect,table:&str,columns:Vec<ExCol>,options:&WriterOptions)->Box<dyn Out>{
+    if format==Format::Xlsx{return writer(format,d,table,columns)}
+    let mut out=Text::new(format,d,table,columns);
+    if let Kinds::Csv(csv)=&mut out.kind{csv.delimiter=options.delimiter;csv.record=options.record;csv.booleans=options.booleans;}
+    out.options=options.clone();
+    out.options.xml_item=xml_element_names(&[options.xml_item.clone()]).remove(0);
+    out.options.xml_root=xml_element_names(&[options.xml_root.clone()]).remove(0);
+    Box::new(out)
+}
+
 enum Kinds {
     Csv(CsvOptions),
     Json,
@@ -438,6 +470,7 @@ enum Kinds {
 }
 
 struct Text {
+    options: WriterOptions,
     kind: Kinds,
     columns: Vec<ExCol>,
     d: super::grid::Dialect,
@@ -448,6 +481,10 @@ struct Text {
 }
 
 impl Text {
+    fn json_open(&self)->String{
+        let open=if self.options.object{"{"}else{"["};
+        if self.options.root.is_empty(){open.into()}else{format!("{{{}: {open}",quote_json(&self.options.root))}
+    }
     fn new(format: Format, d: super::grid::Dialect, table: &str, columns: Vec<ExCol>) -> Text {
         let kind = match format {
             Format::Csv => Kinds::Csv(CsvOptions { delimiter: ",", record: "\n", booleans: ("true", "false"), excel: false }),
@@ -462,7 +499,7 @@ impl Text {
         };
         let keys = columns.iter().map(|c| quote_json(&c.name)).collect();
         let names = xml_element_names(&columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
-        Text { kind, columns, d, table: table.into(), keys, names, rows: 0 }
+        Text { kind, columns, d, table: table.into(), keys, names, rows: 0, options:WriterOptions::default() }
     }
 
     fn encode(&self, text: &str) -> Vec<u8> {
@@ -472,8 +509,8 @@ impl Text {
         }
     }
 
-    fn csv_quote(o: &CsvOptions, text: &str) -> String {
-        if text.is_empty() || text.contains(o.delimiter) || text.contains(['"', '\r', '\n']) {
+    fn csv_quote(&self,o: &CsvOptions, text: &str) -> String {
+        if self.options.quoted || text.is_empty() || text.contains(o.delimiter) || text.contains(['"', '\r', '\n']) {
             format!("\"{}\"", text.replace('"', "\"\""))
         } else {
             text.to_string()
@@ -486,12 +523,29 @@ impl Text {
                 let fields: Vec<String> = (0..self.columns.len())
                     .map(|i| match values.get(i).unwrap_or(&XV::Null) {
                         XV::Null => String::new(),
-                        v => Self::csv_quote(o, &export_text(v, o.booleans)),
+                        v => self.csv_quote(o, &export_text(v, o.booleans)),
                     })
                     .collect();
                 format!("{}{}", fields.join(o.delimiter), o.record)
             }
-            Kinds::Json => format!("{}{}", if index > 0 { ",\n" } else { "[\n" }, json_object(&self.columns, &self.keys, values)),
+            Kinds::Json => {
+                let mut line=if index==0 {self.json_open()+"\n"}else{",\n".into()};
+                if self.options.object {
+                    let key=self.columns.iter().position(|c|c.name==self.options.key);
+                    let own=key.and_then(|i|values.get(i)).filter(|v|!matches!(v,XV::Null)).or_else(||values.first());
+                    let name=own.filter(|v|!matches!(v,XV::Null)).map(|v|export_text(v,("true","false"))).unwrap_or_default();
+                    line.push_str(&quote_json(&name));
+                    line.push_str(": {");
+                    let mut first=true;
+                    for (i,c) in self.columns.iter().enumerate(){
+                        if Some(i)==key {continue}
+                        if !first{line.push(',')}first=false;
+                        line.push_str(&self.keys[i]);line.push(':');line.push_str(&export_json(values.get(i).unwrap_or(&XV::Null),c.kind));
+                    }
+                    line.push('}');
+                }else{line.push_str(&json_object(&self.columns,&self.keys,values))}
+                line
+            },
             Kinds::Jsonl => format!("{}\n", json_object(&self.columns, &self.keys, values)),
             Kinds::Sql => {
                 let head = format!(
@@ -503,14 +557,14 @@ impl Text {
                 format!("{head}{});\n", literals.join(", "))
             }
             Kinds::Xml => {
-                let mut out = String::from("<row>\n");
+                let mut out = format!("<{}>\n",self.options.xml_item);
                 for (i, value) in values.iter().enumerate() {
                     if matches!(value, XV::Null) {
                         continue;
                     }
                     out.push_str(&format!("<{n}>{}</{n}>\n", xml_value(value), n = self.names[i]));
                 }
-                out.push_str("</row>\n");
+                out.push_str(&format!("</{}>\n",self.options.xml_item));
                 out
             }
         }
@@ -521,15 +575,16 @@ impl Out for Text {
     fn start(&mut self) -> Vec<u8> {
         let text = match &self.kind {
             Kinds::Csv(o) => {
-                let header: Vec<String> = self.columns.iter().map(|c| Self::csv_quote(o, &c.name)).collect();
+                let header: Vec<String> = self.columns.iter().map(|c| self.csv_quote(o, &c.name)).collect();
                 let sep = if o.excel { format!("sep={}{}", o.delimiter, o.record) } else { String::new() };
-                format!("{sep}{}{}", header.join(o.delimiter), o.record)
+                if self.options.header{format!("{sep}{}{}", header.join(o.delimiter), o.record)}else{sep}
             }
-            Kinds::Xml => "<root>\n".into(),
+            Kinds::Xml => format!("<{}>\n",self.options.xml_root),
             _ => String::new(),
         };
         let mut out = match &self.kind {
             Kinds::Csv(o) if o.excel => vec![0xff, 0xfe],
+            Kinds::Csv(_) if self.options.bom => vec![0xef,0xbb,0xbf],
             _ => Vec::new(),
         };
         out.extend(self.encode(&text));
@@ -547,9 +602,8 @@ impl Out for Text {
 
     fn finish(&mut self) -> Vec<u8> {
         let text = match &self.kind {
-            Kinds::Json if self.rows > 0 => "\n]\n".to_string(),
-            Kinds::Json => "[]\n".to_string(),
-            Kinds::Xml => "</root>\n".to_string(),
+            Kinds::Json => format!("{}{}{}\n",if self.rows==0{self.json_open()}else{"\n".into()},if self.options.object{"}"}else{"]"},if self.options.root.is_empty(){""}else{"}"}),
+            Kinds::Xml => format!("</{}>\n",self.options.xml_root),
             _ => String::new(),
         };
         self.encode(&text)

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
+import {inflateRawSync} from "node:zlib";
 
 const transcripts=[];
 for (const [port,home,file,lookup] of [
@@ -150,6 +151,39 @@ for (const [port,home,file,lookup] of [
     assert.equal((await fetch(link)).status,401);
     assert.equal((await fetch(link,{headers})).status,404);
   }
+  const archive=await request("/connections/file/impexp/export?path="+library,"POST",{
+    format:"csv",zip:{name:"writers"},source:{type:"database",tables:[{name:"people",target:"people.csv"},{name:"initial",target:"empty.csv"}]}
+  });
+  assert.equal(archive[0],200);
+  const job="/impexp/jobs/"+archive[1].data.jobId;
+  let state;
+  for(let i=0;i<200;i++){
+    state=(await request(job))[1].data;
+    if(state.state!=="running")break;
+    await Bun.sleep(25);
+  }
+  assert.equal(state.state,"done",JSON.stringify(state));
+  assert.deepEqual(state.files.map(f=>f.name),["writers.zip"]);
+  const ticket=(await request(job+"/download","POST",{name:"writers.zip"}))[1].data.ticket;
+  const download=await fetch(address+"/grid-export/"+ticket);
+  assert.equal(download.headers.get("content-type"),"application/zip");
+  const zip=Buffer.from(await download.arrayBuffer());
+  assert.equal(zip.length,state.files[0].size);
+  const end=zip.lastIndexOf(Buffer.from([0x50,0x4b,5,6]));
+  assert.equal(zip.readUInt16LE(end+10),2);
+  let at=zip.readUInt32LE(end+16);
+  const entries=[];
+  for(let i=0;i<2;i++){
+    assert.equal(zip.readUInt32LE(at),0x02014b50);
+    const size=zip.readUInt32LE(at+20),length=zip.readUInt16LE(at+28),offset=zip.readUInt32LE(at+42);
+    const start=offset+30+zip.readUInt16LE(offset+26)+zip.readUInt16LE(offset+28);
+    const raw=zip.subarray(start,start+size);
+    const content=zip.readUInt16LE(at+10)===8?inflateRawSync(raw):raw;
+    entries.push([zip.toString("utf8",at+46,at+46+length),content.toString()]);
+    at+=46+length+zip.readUInt16LE(at+30)+zip.readUInt16LE(at+32);
+  }
+  assert.deepEqual(entries,[["people.csv","id,name\n1,Ada\n2,An\n"],["empty.csv","x\n"]]);
+  steps.push(entries);
   transcripts.push(steps);
 }
 assert.deepEqual(...transcripts);

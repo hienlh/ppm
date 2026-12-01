@@ -313,13 +313,15 @@ pub(super) async fn download(Param(ticket): Param<String>, method: Method) -> Re
 
 /// Waits for the first batch (or the end, or a failure) of a read that goes on in a task of its own.
 pub(super) struct Reading {
+    pub(super) columns: Vec<ExCol>,
     pub(super) rx: mpsc::Receiver<Result<Batch, String>>,
     pub(super) task: tokio::task::AbortHandle,
 }
 
 struct Sender {
     tx: mpsc::Sender<Result<Batch, String>>,
-    ready: Option<oneshot::Sender<Result<(), DbErr>>>,
+    ready: Option<oneshot::Sender<Result<Vec<ExCol>, DbErr>>>,
+    columns: Vec<ExCol>,
 }
 
 impl Sender {
@@ -327,7 +329,7 @@ impl Sender {
     async fn send(&mut self, batch: Batch) -> bool {
         let sent = self.tx.send(Ok(batch)).await.is_ok();
         if let Some(ready) = self.ready.take() {
-            let _ = ready.send(Ok(()));
+            let _ = ready.send(Ok(std::mem::take(&mut self.columns)));
         }
         sent
     }
@@ -344,7 +346,7 @@ impl Sender {
     fn send_blocking(&mut self, batch: Batch) -> bool {
         let sent = self.tx.blocking_send(Ok(batch)).is_ok();
         if let Some(ready) = self.ready.take() {
-            let _ = ready.send(Ok(()));
+            let _ = ready.send(Ok(std::mem::take(&mut self.columns)));
         }
         sent
     }
@@ -361,7 +363,7 @@ impl Sender {
     /// The read ended without a failure; a request still waiting hears it works.
     fn done(&mut self) {
         if let Some(ready) = self.ready.take() {
-            let _ = ready.send(Ok(()));
+            let _ = ready.send(Ok(std::mem::take(&mut self.columns)));
         }
     }
 }
@@ -371,6 +373,7 @@ async fn run_pg(cfg: &config::Cfg, readonly: bool, built: &grid::Built, out: &mu
     client.batch_execute("BEGIN READ ONLY").await.map_err(|e| pg_err(&e))?;
     client.batch_execute("SET LOCAL cursor_tuple_fraction = 1").await.map_err(|e| pg_err(&e))?;
     let stmt = client.prepare(&built.sql).await.map_err(|e| pg_err(&e))?;
+    out.columns = stmt.columns().iter().map(|c| ExCol { name: c.name().into(), kind: grid::classify_postgres(&super::rows::pg_type_name(c.type_())) }).collect();
     let types: Vec<tokio_postgres::types::Type> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
     let mut binder = PgTyped { types: stmt.params().to_vec(), next: 0 };
     let sql = (built.rebuild)(&mut binder).map_err(|e| DbErr { message: e.0, state: String::new(), errno: 0 })?;
@@ -406,6 +409,7 @@ async fn run_my(cfg: &config::Cfg, readonly: bool, built: &grid::Built, out: &mu
         let bound = if built.params.is_empty() { MyParams::Empty } else { MyParams::Positional(built.params.iter().enumerate().map(|(i, v)| my_param(v, stmt.params().get(i))).collect()) };
         let mut result = conn.exec_iter(stmt, bound).await.map_err(|e| my_err(&e))?;
         let columns = result.columns().unwrap_or_else(|| std::sync::Arc::from(Vec::new()));
+        out.columns = columns.iter().map(|c| ExCol { name: c.name_str().into_owned(), kind: grid::classify_mysql(&super::rows::my_type_name(c)) }).collect();
         let mut batch: Batch = Vec::new();
         let mut bytes = 0usize;
         while let Some(row) = result.next().await.map_err(|e| my_err(&e))? {
@@ -434,6 +438,7 @@ fn run_sqlite(t: &super::sqlite_target::Target, built: &grid::Built, out: &mut S
     let db = t.open(true).map_err(|f| DbErr { message: f.1, state: String::new(), errno: 0 })?;
     let err = |e: rusqlite::Error| DbErr { message: Failure::from(e).1, state: String::new(), errno: 0 };
     let mut stmt = db.prepare(&built.sql).map_err(err)?;
+    out.columns = stmt.columns().map(|c| ExCol { name: c.name().into(), kind: grid::classify_sqlite(c.decl_type().unwrap_or("")) }).collect();
     let count = stmt.column_count();
     let bound: Vec<rusqlite::types::Value> = built.params.iter().map(super::sqlite_run::bind).collect();
     let mut cursor = stmt.query(rusqlite::params_from_iter(bound)).map_err(err)?;
@@ -462,7 +467,7 @@ pub(super) async fn start_reading(r: &Ready, built: grid::Built) -> Result<Readi
     let (cfg, readonly, postgres) = (r.cfg.clone(), r.readonly, r.postgres);
     let task = if let Some(t) = r.sqlite.clone() {
         tokio::task::spawn_blocking(move || {
-            let mut out = Sender { tx, ready: Some(ready_tx) };
+            let mut out = Sender { tx, ready: Some(ready_tx), columns: Vec::new() };
             match run_sqlite(&t, &built, &mut out) {
                 Ok(()) => out.done(),
                 Err(e) => out.fail_blocking(e),
@@ -470,7 +475,7 @@ pub(super) async fn start_reading(r: &Ready, built: grid::Built) -> Result<Readi
         })
     } else {
         tokio::spawn(async move {
-        let mut out = Sender { tx, ready: Some(ready_tx) };
+        let mut out = Sender { tx, ready: Some(ready_tx), columns: Vec::new() };
         let finished = if postgres { run_pg(&cfg, readonly, &built, &mut out).await } else { run_my(&cfg, readonly, &built, &mut out).await };
         match finished {
             Ok(()) => out.done(),
@@ -479,7 +484,7 @@ pub(super) async fn start_reading(r: &Ready, built: grid::Built) -> Result<Readi
         })
     };
     match ready_rx.await {
-        Ok(Ok(())) => Ok(Reading { rx, task: task.abort_handle() }),
+        Ok(Ok(columns)) => Ok(Reading { rx, task: task.abort_handle(), columns }),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(DbErr { message: "The export's read stopped".into(), state: String::new(), errno: 0 }),
     }
