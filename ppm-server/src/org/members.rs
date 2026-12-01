@@ -35,7 +35,7 @@ pub(super) fn row(db: &Connection, id: &str) -> Result<Value, Failure> {
         "createdAt":r.get::<_,i64>("created_at")?,"updatedAt":r.get::<_,i64>("updated_at")?,"archivedAt":r.get::<_,Option<i64>>("archived_at")?
     }))).optional()?.ok_or_else(||missing("That chat is not an agent"))
 }
-fn capacity(db: &Connection, key: &str, name: &str) -> Result<(), Failure> {
+pub(super) fn capacity(db: &Connection, key: &str, name: &str) -> Result<(), Failure> {
     if db.query_row(
         "SELECT COUNT(*) FROM org_members WHERE project_key=? AND archived_at IS NULL",
         [key],
@@ -46,13 +46,13 @@ fn capacity(db: &Connection, key: &str, name: &str) -> Result<(), Failure> {
     }
     Ok(())
 }
-fn department(db: &Connection, key: &str, req: Option<String>) -> Result<Option<String>, Failure> {
+pub(super) fn department(db: &Connection, key: &str, req: Option<String>) -> Result<Option<String>, Failure> {
     if let Some(id) = &req {
         if !db.query_row("SELECT EXISTS(SELECT 1 FROM org_departments WHERE id=? AND project_key=? AND archived_at IS NULL)",params![id,key],|r|r.get::<_,bool>(0))?{return Err(missing("No such department in this project"));}
     }
     Ok(req)
 }
-fn superior(
+pub(super) fn superior(
     db: &Connection,
     key: &str,
     id: &str,
@@ -273,7 +273,7 @@ async fn lifecycle(s: Server, id: String, action: &'static str) -> Reply {
     }).await
 }
 
-const ICONS: &[&str] = &[
+pub(super) const ICONS: &[&str] = &[
     "bot",
     "users",
     "user-round",

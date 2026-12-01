@@ -34,8 +34,18 @@ for(const [port,home,file,sql] of [
           if(f.type==="approval_request" && f.tool==="ppm:session_collab"){
             if(i)return;
             try {
+              if(f.input.kind==="org"){
+                assert.equal(f.input.action,"create_agent");
+                assert.equal(f.input.summary.body.text,"paired role child\n\n--- Rules for this agent ---\nCheck fixtures.");
+                assert(f.input.summary.facts.some(x=>x.label==="Reports to" && x.value==="Team lead"));
+                await post("/api/sessions-collab/approvals/"+f.requestId,{answer:"allow_once"});
+                return;
+              }
               if(f.input.kind==="create"){
                 assert.equal(f.input.title,"Fixture child");
+                const setting=await fetch("http://127.0.0.1:"+port+"/api/org/settings",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({enabled:true})});
+                assert.equal(setting.status,200);
+                await post("/api/org/members",{project:"controls",sessionId:thread,title:"Team lead",providerId:"codex"});
                 assert.equal(f.input.depth,1);
                 assert.equal(f.input.providerId,"codex");
                 await post("/api/sessions-collab/approvals/"+f.requestId,{answer:"allow_once"});

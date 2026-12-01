@@ -77,9 +77,12 @@ pub(super) async fn call(
     if args.get("wait").is_some_and(|v| !v.is_boolean()) {
         return Err(api::bad("`wait` must be true or false."));
     }
-    if args.get("role").is_some() || args.get("design").is_some() {
+    if args.get("role").is_some() && args.get("design").is_some() {
+        return Err(api::bad("`role` and `design` cannot go together: an agent is an ordinary chat."));
+    }
+    if args.get("design").is_some() {
         return Err(api::bad(
-            "Role and Design session creation is unavailable in this build.",
+            "Design session creation is unavailable in this build.",
         ));
     }
     if args.get("model").is_some_and(|v| {
@@ -93,11 +96,13 @@ pub(super) async fn call(
     let preferred = args.get("provider").cloned();
     let child = uuid::Uuid::new_v4().to_string();
     let reserved = child.clone();
-    let (parent,provider,depth,ask,minutes,mut slot)=api::db(s.clone(),move|db|{
+    let requested_role = args.get("role").cloned();
+    let (parent,provider,depth,ask,minutes,role,mut slot)=api::db(s.clone(),move|db|{
         let ai=crate::chat::prepare::config(db)?;
         let parent=super::send::session(db,&scope,&caller,&ai)?;
         let provider=preferred.as_ref().map_or(Some(parent.provider),Value::as_str).unwrap_or("").to_owned();
         if !crate::chat::prepare::available().as_array().unwrap().iter().any(|p|p["id"]==provider){return Err(api::bad("`provider` must be claude, codex or antigravity, and available in this PPM."))}
+        let role=requested_role.as_ref().map(|v|crate::org::role::Role::parse(db,&scope,&parent.id,v)).transpose()?;
         let settings=&ai["session_collab"];
         let max=settings["maxDepth"].as_i64().unwrap_or(3);
         let depth=db.query_row("WITH RECURSIVE parents(id,d) AS (SELECT ?1,1 UNION ALL SELECT p.parent,d+1 FROM chat_spawns p JOIN parents ON p.child=parents.id WHERE d<=64) SELECT max(d) FROM parents",[&parent.original],|r|r.get::<_,i64>(0))?;
@@ -112,7 +117,7 @@ pub(super) async fn call(
         if active.len()>=max{return Err(api::bad(format!("{max} AI-created sessions of this project are already running, the most the user allows at once. Wait for one to finish (session_status shows which), or do the work yourself.")))}
         pending.insert(reserved.clone());drop(slots);
         let slot=Reservation{slots:state.spawn_slots.clone(),project:scope,id:reserved,handed_off:false};
-        Ok((parent,provider,depth,ask,settings["waitTimeoutMinutes"].as_u64().unwrap_or(10),slot))
+        Ok((parent,provider,depth,ask,settings["waitTimeoutMinutes"].as_u64().unwrap_or(10),role,slot))
     }).await?;
     let inherited = s.chats.collab_status(&project, &parent.original);
     let model = args["model"].as_str().map(str::trim).or_else(|| {
@@ -122,9 +127,9 @@ pub(super) async fn call(
             None
         }
     });
-    let grant = if ask {
-        let card = json!({"kind":"create","title":title,"providerId":provider,"model":model,"task":task,"depth":depth});
-        match approvals::ask(&s, &project, &parent.original, card, true).await {
+    let grant = if ask || role.is_some() {
+        let card = if let Some(role) = &role { role.card(&project,&parent.title,&provider,&parent.mode,task) } else {json!({"kind":"create","title":title,"providerId":provider,"model":model,"task":task,"depth":depth})};
+        match approvals::ask(&s, &project, &parent.original, card, role.is_none()).await {
             Ok(a) => a == "allow_session",
             Err(e) => {
                 return Ok(text_result(
@@ -142,6 +147,7 @@ pub(super) async fn call(
     let name = title.clone();
     let mode = parent.mode.clone();
     let codex = provider == "codex";
+    let approved_role=role.clone();
     api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,scope,name])?;
@@ -153,9 +159,11 @@ pub(super) async fn call(
         let pair=if id<parent_id{[&id,&parent_id]}else{[&parent_id,&id]};
         tx.execute("INSERT INTO chat_pairs(first,second,last_at) VALUES(?,?,?)",params![pair[0],pair[1],jiff::Timestamp::now().as_millisecond()])?;
         tx.execute("INSERT INTO collab_budget(first,second,used) VALUES(?,?,1)",params![pair[0],pair[1]])?;
+        if let Some(role)=approved_role {role.insert(&tx,&scope,&id,if codex {"codex"}else{"claude"})?;}
         tx.commit()?;Ok(())
     }).await?;
     let _=s.events.send(json!({"type":"session:created","sessionId":child,"providerId":provider,"projectName":project,"title":title,"spawnedBy":parent.id,"parentTitle":parent.title,"parentProviderId":parent.provider,"depth":depth,"createdAt":format!("{:.3}",jiff::Timestamp::now())}).to_string());
+    if role.is_some(){let _=s.events.send(json!({"type":"org:changed","projects":[project]}).to_string());}
     let delivery = uuid::Uuid::new_v4().to_string();
     let wait = if args["wait"] == true {
         Some(
@@ -192,6 +200,9 @@ pub(super) async fn call(
     let view = super::status(s, project, parent.original, json!({"session_ids":[child]}),reply.is_some()).await?;
     let data: Value = serde_json::from_str(view["content"][0]["text"].as_str().unwrap_or("{}"))?;
     let mut result = json!({"sessionId":child,"title":title,"providerId":provider,"model":model,"status":data["sessions"][0]});
+    if let Some(role)=role {
+        result["agent"]=json!({"title":role.title,"icon":role.icon,"department":role.department,"reportsTo":role.reports_to});
+    }
     if let Some(reply) = reply {
         result["reply"] = reply
     }

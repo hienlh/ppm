@@ -165,6 +165,13 @@ for line in sys.stdin:
                 with urllib.request.urlopen(request,timeout=10) as response:
                     outcome=json.loads(json.load(response)["result"]["content"][0]["text"])
                     assert outcome["reply"]=={"replied":False,"reason":"waiting_for_user","card":{"kind":"approval","title":"Bash"}}, outcome
+                role_args={"title":"Role fixture","task":"paired role child","role":{"title":"Reviewer","rules":"Check fixtures."}}
+                req=urllib.request.Request(sessions["url"],data=json.dumps(dict(create,params={"name":"create_session","arguments":role_args})).encode(),headers=session_headers)
+                with urllib.request.urlopen(req,timeout=10) as response:
+                    result=json.load(response)["result"]
+                    assert not result.get("isError"), result
+                    agent=json.loads(result["content"][0]["text"])["agent"]
+                    assert agent=={"title":"Reviewer","icon":"bot","department":None,"reportsTo":"Team lead"},agent
                 try:
                     urllib.request.urlopen(urllib.request.Request(sessions["url"],data=wire,headers=headers),timeout=5)
                     raise AssertionError("sessions endpoint accepted a specs token")

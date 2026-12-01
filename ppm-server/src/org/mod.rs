@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 mod members;
+pub(crate) mod role;
 mod view;
 pub fn routes() -> Router<Server> {
     Router::new()
