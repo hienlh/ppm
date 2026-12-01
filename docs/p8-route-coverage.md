@@ -47,9 +47,9 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/assistant/notes/:id` | DELETE | 404 | p8-route-coverage |
 | `/api/assistant/notes/:id` | PATCH | 400 | p8-route-coverage |
 | `/api/assistant/settings` | GET | 200 | p8-route-coverage |
-| `/api/assistant/settings` | PUT | 405 | p8-route-coverage |
-| `/api/assistant/settings-changes` | GET | 501 | p8-route-coverage |
-| `/api/assistant/settings-changes/:id/undo` | POST | 501 | p8-route-coverage |
+| `/api/assistant/settings` | PUT | 400 with an empty body (200 with a valid one) | p8-assistant-settings |
+| `/api/assistant/settings-changes` | GET | 200 | p8-assistant-settings |
+| `/api/assistant/settings-changes/:id/undo` | POST | 404 for an unknown id (409 blocked, 200 undone) | p8-assistant-settings |
 | `/api/assistant/telegram` | GET | 200 | p8-route-coverage |
 | `/api/assistant/telegram/bind` | POST | 400 | p8-route-coverage |
 | `/api/assistant/telegram/legacy-memories` | GET | 200 | p8-route-coverage |

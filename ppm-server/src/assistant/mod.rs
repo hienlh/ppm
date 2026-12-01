@@ -1,4 +1,22 @@
 mod settings;
+mod settings_read;
+mod settings_changes;
+// The settings tools' core: the Assistant's MCP endpoint calls `settings_tools` (see docs/p8-assistant-settings.md).
+// Until that endpoint lands only the routes and the tests use it.
+#[allow(dead_code)]
+pub(crate) mod settings_catalog;
+#[allow(dead_code)]
+pub(crate) mod settings_entries;
+#[allow(dead_code)]
+pub(crate) mod settings_refused;
+#[allow(dead_code)]
+pub(crate) mod settings_log;
+#[allow(dead_code)]
+pub(crate) mod settings_route;
+#[allow(dead_code)]
+pub(crate) mod settings_apply;
+#[allow(dead_code)]
+pub(crate) mod settings_tools;
 mod cards;
 pub(crate) mod sessions;
 mod managers;
@@ -17,7 +35,7 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, patch},
+    routing::{get, patch, post},
     Router,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -28,7 +46,9 @@ pub fn routes() -> Router<Server> {
         .merge(cards::routes())
         .merge(managers::routes())
         .merge(telegram::routes())
-        .route("/api/assistant/settings",get(settings::get))
+        .route("/api/assistant/settings",get(settings::get).put(settings::put))
+        .route("/api/assistant/settings-changes",get(settings_changes::list))
+        .route("/api/assistant/settings-changes/{id}/undo",post(settings_changes::undo))
         .merge(sessions::routes())
         .route("/api/assistant/waiting", get(waiting))
         .route("/api/assistant/notes", get(list).post(add))

@@ -1,5 +1,5 @@
 // Temporary read contracts. Each entry in routes.json names its replacement phase.
-mod choices;
+pub(crate) mod choices;
 use crate::{api, Server};
 use axum::{
     extract::{Path, State},

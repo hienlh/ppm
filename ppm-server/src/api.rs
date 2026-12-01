@@ -10,6 +10,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 pub type Reply = std::result::Result<Json<Value>, Failure>;
+#[derive(Debug)]
 pub struct Failure(pub(crate) StatusCode, pub(crate) String);
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
