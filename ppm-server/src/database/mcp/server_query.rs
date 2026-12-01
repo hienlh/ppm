@@ -273,6 +273,19 @@ pub(super) async fn read(
     Ok(text_result(&text, summary.status != "ok"))
 }
 
+/// The catalog reader the Assistant's table proof asks (`connectionCatalogReader`): the pinned `runQuery` on a read-only session,
+/// opened on the first read, not here, so a lookup that fails (no driver, no login held) is the read's failure, which the
+/// proof already treats as "not proven". Not audited: the read is PPM's own.
+pub(crate) fn catalog_reader(s: Server, id: i64, name: String, database: Option<String>) -> crate::database::assistant_proof::CatalogReader {
+    std::sync::Arc::new(move |sql: String| {
+        let (s, name, database) = (s.clone(), name.clone(), database.clone());
+        Box::pin(async move {
+            let cfg = target(&s, &json!({"id": id, "name": name}), database.as_deref()).await.map_err(|e| e.1)?;
+            super::super::query_session::run_query(&cfg, true, &sql).await.map(|r| r.rows).map_err(|e| e.message)
+        })
+    })
+}
+
 pub(super) async fn target(
     s: &Server,
     conn: &Value,
