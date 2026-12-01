@@ -15,8 +15,8 @@ use openssl::{
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    io::{Read,Write},
+    os::fd::AsRawFd,
     path::Path,
 };
 
@@ -137,6 +137,27 @@ fn codex_home(home: &Path, id: &str) -> Result<std::path::PathBuf, api::Failure>
     }
     Ok(home.join("codex-accounts").join(id))
 }
+fn account_files(home:&Path,id:&str,create:bool)->Result<fs::File,api::Failure>{
+    use rustix::fs::{mkdirat,openat,Mode,OFlags};
+    if !safe_id(id){return Err(api::bad("Invalid account id"))}
+    let mut directory=fs::File::open(home).map_err(|e|api::bad(e.to_string()))?;
+    for name in ["codex-accounts",id]{
+        if create {
+            match mkdirat(&directory,name,Mode::RWXU){Ok(())|Err(rustix::io::Errno::EXIST)=>{},Err(e)=>return Err(api::bad(e.to_string()))}
+        }
+        directory=openat(&directory,name,OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::RDONLY|OFlags::CLOEXEC,Mode::empty()).map(fs::File::from).map_err(|e|api::bad(e.to_string()))?;
+    }
+    Ok(directory)
+}
+fn read_auth(home:&Path,id:&str)->Option<String>{
+    use rustix::fs::{openat,Mode,OFlags};
+    let dir=account_files(home,id,false).ok()?;
+    let mut file=fs::File::from(openat(&dir,"auth.json",OFlags::RDONLY|OFlags::CLOEXEC|OFlags::NOFOLLOW|OFlags::NONBLOCK,Mode::empty()).ok()?);
+    if !file.metadata().ok()?.is_file(){return None}
+    let mut raw=String::new();
+    file.read_to_string(&mut raw).ok()?;
+    Some(raw)
+}
 fn portable(a: &Value, t: &Value, refresh: bool) -> Value {
     json!({"id":a["id"],"label":a["label"],"email":a["email"],"access_token":t["accessToken"],"refresh_token":if refresh{t["refreshToken"].clone()}else{json!("")},"expires_at":a["expiresAt"],"status":a["status"],"cooldown_until":a["cooldownUntil"],"priority":a["priority"],"total_requests":a["totalRequests"],"last_used_at":a["lastUsedAt"],"created_at":a["createdAt"],"profile_json":a.get("profileData").filter(|v|!v.is_null()).map(Value::to_string),"granted_at":a["grantedAt"],"refresh_expires_at":a["refreshExpiresAt"],"reauth_required":i32::from(a["reauthRequired"]==true),"last_refresh_attempt_at":null})
 }
@@ -185,7 +206,7 @@ pub(super) async fn export(
             let id=a["id"].as_str().unwrap_or_default();
             let t=store::tokens(db,&home,provider,id)?.unwrap_or_default();
             if provider=="claude"{rows.push(portable(&a,&t,body["includeRefreshToken"]==true))}else{
-                rows.push(json!({"id":id,"label":a["label"],"type":a["type"],"planType":a["planType"],"dailyGuardEnabled":a["dailyGuardEnabled"],"authJson":fs::read_to_string(codex_home(&home,id)?.join("auth.json")).ok(),"creds":t}));
+                rows.push(json!({"id":id,"label":a["label"],"type":a["type"],"planType":a["planType"],"dailyGuardEnabled":a["dailyGuardEnabled"],"authJson":read_auth(&home,id),"creds":t}));
             }
         }
         let (data,filename)=if provider=="claude"{(json!(rows),"ppm-accounts-backup.json")}else{(json!({"magic":"ppm-codex-accounts-backup","accounts":rows}),"ppm-codex-accounts-backup.json")};
@@ -197,14 +218,29 @@ pub(super) async fn test_export(State(s): State<Server>, Json(body): Json<Value>
     if body["accountIds"].as_array().is_none_or(Vec::is_empty) {
         return Err(api::bad("accountIds required"));
     }
+    let ids=body["accountIds"].clone();
+    let before_ids=ids.clone();
+    let home=s.home.clone();
+    let before=api::db(s.clone(),move|db|{
+        let mut records=std::collections::HashMap::new();
+        for a in selected(db,"claude",&before_ids)?{
+            let id=a["id"].as_str().unwrap_or_default();
+            let tokens=store::tokens(db,&home,"claude",id)?.unwrap_or_default();
+            records.insert(id.to_owned(),(tokens["accessToken"].clone(),a["expiresAt"].clone()));
+        }
+        Ok(records)
+    }).await?;
+    refresh_selected(&s,ids.clone()).await?;
     let home = s.home.clone();
     api::db(s,move|db|{
         let mut rows=Vec::new();
-        for a in selected(db,"claude",&body["accountIds"])?{
+        for a in selected(db,"claude",&ids)?{
             let t=store::tokens(db,&home,"claude",a["id"].as_str().unwrap_or_default())?.unwrap_or_default();
             let token=&t["accessToken"];
             let short=format!("{}...",token.as_str().unwrap_or_default().chars().take(20).collect::<String>());
-            rows.push(json!({"id":a["id"],"label":a["label"],"email":a["email"],"preExportToken":short,"preExportTokenFull":token,"exportedToken":short,"exportedTokenFull":token,"postExportToken":short,"postExportTokenFull":token,"preExportExpires":a["expiresAt"],"exportedExpires":a["expiresAt"],"postExportExpires":a["expiresAt"],"tokenChanged":false}));
+            let Some((old,expiry))=before.get(a["id"].as_str().unwrap_or_default())else{continue};
+            let old_short=format!("{}...",old.as_str().unwrap_or_default().chars().take(20).collect::<String>());
+            rows.push(json!({"id":a["id"],"label":a["label"],"email":a["email"],"preExportToken":old_short,"preExportTokenFull":old,"exportedToken":short,"exportedTokenFull":token,"postExportToken":short,"postExportTokenFull":token,"preExportExpires":expiry,"exportedExpires":a["expiresAt"],"postExportExpires":a["expiresAt"],"tokenChanged":old!=token}));
         }
         Ok(api::ok(json!(rows)))
     }).await
@@ -237,9 +273,12 @@ pub(super) async fn import(
                 let id=row["id"].as_str().unwrap_or_default();
                 if !safe_id(id) || row["type"].as_str().is_none() || store::account(db,provider,id)?.is_some(){skipped+=1;continue}
                 let dir=codex_home(&home,id)?;
-                fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e|api::bad(e.to_string()))?;
+                let directory=account_files(&home,id,true)?;
                 if let Some(raw)=row["authJson"].as_str().filter(|v|!v.is_empty()){
-                    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(dir.join("auth.json")).and_then(|mut f|f.write_all(raw.as_bytes())).map_err(|e|api::bad(e.to_string()))?;
+                    let held=std::path::PathBuf::from(format!("/proc/self/fd/{}",directory.as_raw_fd()));
+                    let mut file=tempfile::NamedTempFile::new_in(&held).map_err(|e|api::bad(e.to_string()))?;
+                    file.write_all(raw.as_bytes()).map_err(|e|api::bad(e.to_string()))?;
+                    file.persist(held.join("auth.json")).map_err(|e|api::bad(e.to_string()))?;
                 }
                 let a=json!({"id":id,"label":row["label"].as_str().filter(|v|!v.is_empty()).unwrap_or("Imported"),"type":row["type"],"home":dir,"planType":row["planType"],"dailyGuardEnabled":row["dailyGuardEnabled"]!=false,"status":"active","addedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
                 store::save(db,&home,provider,&a,&row["creds"])?;

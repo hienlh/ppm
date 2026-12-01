@@ -124,6 +124,21 @@ for(const client of clients){
   assert.equal(account.data.email,"oauth@example.invalid");
   assert.equal((await exchange("fixture-code"))[0],410);
   assert.equal((await req("oauth/refresh/"+account.data.id,"POST",{}))[0],200);
+  for(const [p,input] of [["test-raw-token",{token:"sk-ant-oat-fixture"}],[account.data.id+"/test-token",{}]]){
+    const [code,ans]=await req(p,"POST",input);assert.equal(code,200);
+    assert.equal((ans.data.accessToken??ans.data).status,"valid");
+  }
+  const [code,claim]=await req(account.data.id+"/limit-reset","POST",{grantId:"demo"});
+  assert.equal(code,200,JSON.stringify(claim));assert.equal(claim.data.result,"reset");assert.equal(claim.data.kind,"session");
+  const [,picked]=await req("pick","POST",{});
+  assert(picked.data && picked.data.id!==account.data.id,"prefer the other account when the five-hour window is full");
+  const ids=[account.data.id];
+  const [testStatus,testExport]=await req("test-export","POST",{ppmPassword:client.password,accountIds:ids});
+  assert.equal(testStatus,200);assert.equal(testExport.data[0].postExportTokenFull,"sk-ant-oat-fixture");
+  const [backupStatus,backup]=await req("export","POST",{ppmPassword:client.password,password:"fixture-full-transfer",accountIds:ids,includeRefreshToken:true,refreshBeforeExport:true});
+  assert.equal(backupStatus,200);
+  const [importStatus,imported]=await req("import","POST",{data:JSON.stringify(backup),password:"fixture-full-transfer"});
+  assert.equal(importStatus,200);assert.deepEqual(imported.data,{imported:1,refreshed:1});
 }
 console.log("PASS Claude OAuth PKCE, retry, single use, enrollment and refresh");
 async function codexLifecycle(client) {
@@ -234,6 +249,15 @@ for(const [i,client] of clients.entries()){
     writeFileSync("/scratch/turn-release","");
     assert.equal(await running,labels[1],provider+" in-flight turn completes under its original account");
     assert.equal(await turn(),labels[i===1?0:1],provider+" child after bound account parked");
+    if(provider==="codex"){
+      const [,full]=await client(base+"/api-key","POST",{apiKey:"fixture-full",label:"Full"},true);
+      enrolled.push(full.data.id);
+    }else{
+      const oauth=records.find(r=>r.email==="oauth@example.invalid");
+      assert.equal((await client(base+"/"+oauth.id,"PATCH",{status:"active"},true))[0],200);
+    }
+    session=(await client(route,"POST",{providerId:provider},true))[1].data.id;
+    assert.equal(await turn(),labels[0],provider+" new chat with one eligible and one exhausted account");
     console.log("PASS chat switch",provider,i);
     for(const id of enrolled)await client(base+"/"+id,"DELETE",undefined,true);
   }

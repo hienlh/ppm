@@ -273,6 +273,7 @@ pub(super) async fn reset(
         .filter(|v| valid_id(v))
         .ok_or_else(|| api::bad("Which reset to use is missing."))?;
     let (a, t) = access(s.clone(), id.clone()).await?;
+    let _claim=s.account_oauth.operation("claude-reset",&id).try_lock_owned().map_err(|_|api::Failure(StatusCode::CONFLICT,"A reset for this account is already in progress.".into()))?;
     let label = a["label"].as_str().or(a["email"].as_str()).unwrap_or(&id);
     let token = t["accessToken"].as_str().unwrap_or_default();
     let conflict = |reason: String| api::Failure(StatusCode::CONFLICT, reason);

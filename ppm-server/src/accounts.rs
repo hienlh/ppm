@@ -73,7 +73,7 @@ async fn update_settings(State(s): State<Server>, Json(body): Json<Value>) -> ap
 
 async fn codex_list(State(s): State<Server>) -> api::Reply {
     api::db(s, |db| {
-        let strategy = settings_store::get(db, "codex_strategy")?.unwrap_or(json!("round-robin"));
+        let strategy = stored_codex_strategy(db)?;
         let mut accounts = store::all(db, "codex")?;
         for a in &mut accounts {
             a["signedOut"] = json!(false);
@@ -92,10 +92,16 @@ async fn codex_strategy(State(s): State<Server>, raw: axum::body::Bytes) -> api:
         ));
     }
     api::db(s, move |db| {
-        settings_store::put(db, "codex_strategy", &strategy)?;
+        let mut ai=settings_store::get(db,"ai")?.unwrap_or(json!({}));
+        if ai.pointer("/providers/codex").is_none(){ai["providers"]["codex"]=json!({"type":"cli","cli_command":"codex"});}
+        ai["providers"]["codex"]["account_strategy"]=strategy.clone();
+        settings_store::put(db,"ai",&ai)?;
         Ok(api::ok(json!({"strategy":strategy})))
     })
     .await
+}
+fn stored_codex_strategy(db:&rusqlite::Connection)->Result<Value,api::Failure>{
+    Ok(settings_store::get(db,"ai")?.and_then(|ai|ai.pointer("/providers/codex/account_strategy").filter(|v|valid_strategy(v)).cloned()).unwrap_or(json!("round-robin")))
 }
 
 async fn unmatched(
@@ -212,7 +218,7 @@ pub(crate) async fn session_login(
 ) -> Result<Option<String>, api::Failure> {
     use rusqlite::OptionalExtension;
     let key = session.clone();
-    let (bound,managed)=api::db(s.clone(),move|db|{
+    let (mut bound,managed)=api::db(s.clone(),move|db|{
         let id:Option<String>=db.query_row("SELECT account FROM managed_session_accounts WHERE provider=? AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?2),?2)",rusqlite::params![provider,key],|r|r.get(0)).optional()?;
         let rows=store::all(db,provider)?;
         let mut bound=id.filter(|id|rows.iter().any(|a|a["id"]==id.as_str() && a["status"]=="active" && a["reauthRequired"]!=true));
@@ -226,6 +232,15 @@ pub(crate) async fn session_login(
     }).await?;
     if !managed {
         return Ok(None);
+    }
+    if provider=="codex"{
+        if let Some(key)=bound.clone(){
+            let record=api::db(s.clone(),move|db|store::account(db,"codex",&key)).await?;
+            if let Some(record)=record{
+                let q=codex_accounts::quota(&record).await.unwrap_or_default();
+                if ["fiveHour","sevenDay"].iter().any(|k|q[*k].as_f64().unwrap_or(0.)>=1.){bound=None;}
+            }
+        }
     }
     let id = match bound {
         Some(id) => id,

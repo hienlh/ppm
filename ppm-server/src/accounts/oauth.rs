@@ -20,7 +20,19 @@ const CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const PLATFORM: &str = "https://platform.claude.com/oauth/code/callback";
 const EXPIRED:&str="This sign-in link has expired — links last 10 minutes and end when PPM restarts. Click Login with Claude to get a new one.";
 #[derive(Clone, Default)]
-pub(crate) struct Pending(Arc<Mutex<HashMap<String, (Instant, String)>>>);
+pub(crate) struct Pending(Arc<Mutex<HashMap<String, (Instant, String)>>>,Arc<Mutex<HashMap<String,std::sync::Weak<tokio::sync::Mutex<()>>>>>);
+
+impl Pending{
+    pub(super) fn operation(&self,operation:&str,id:&str)->Arc<tokio::sync::Mutex<()>>{
+        let mut locks=self.1.lock().unwrap();
+        locks.retain(|_,lock|lock.strong_count()>0);
+        let slot=locks.entry(format!("{operation}/{id}")).or_default();
+        if let Some(lock)=slot.upgrade(){return lock}
+        let lock=Arc::new(tokio::sync::Mutex::new(()));
+        *slot=Arc::downgrade(&lock);
+        lock
+    }
+}
 fn base(h: &HeaderMap) -> String {
     let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
     if let Some(host) = header("x-forwarded-host") {
@@ -243,6 +255,7 @@ pub(super) async fn callback(
     redirect(format!("{host}/#/settings/accounts?{query}"))
 }
 pub(super) async fn refresh(s: Server, id: String, force: bool) -> Result<(), api::Failure> {
+    let _guard=s.account_oauth.operation("refresh",&id).lock_owned().await;
     let home = s.home.clone();
     let lookup = id.clone();
     let (mut a, mut t) = api::db(s.clone(), move |db| {

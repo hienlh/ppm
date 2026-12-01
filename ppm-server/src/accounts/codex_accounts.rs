@@ -26,6 +26,7 @@ pub(crate) struct StateStore {
     cursor: Arc<AtomicUsize>,
 }
 struct Flow {
+    finalizing: bool,
     browser: bool,
     status: Value,
     callback: Option<(Url, String)>,
@@ -238,6 +239,7 @@ pub(super) async fn start(
         flows.insert(
             id.clone(),
             Flow {
+                finalizing: false,
                 browser: web,
                 status: json!({"state":"pending"}),
                 callback: None,
@@ -294,6 +296,11 @@ pub(super) async fn start(
                             .as_str()
                             .unwrap_or("login not completed")
                     }));
+                }
+                {
+                    let mut flows=s.account_codex.flows.lock().unwrap();
+                    let flow=flows.get_mut(&id).ok_or_else(||bad("Login cancelled"))?;
+                    flow.finalizing=true;
                 }
                 let mut read = client
                     .request("account/read", json!({}))
@@ -377,7 +384,7 @@ pub(super) async fn cancel(
     let mut flows = s.account_codex.flows.lock().unwrap();
     if flows
         .get(&id)
-        .is_some_and(|f| (!web || f.browser) && f.status["state"] != "done")
+        .is_some_and(|f| (!web || f.browser) && !f.finalizing && f.status["state"] != "done")
     {
         if let Some(f) = flows.remove(&id) {
             let _ = f.cancel.send(true);
@@ -516,7 +523,7 @@ pub(super) async fn callback(
     }
     Ok(response(json!({"submitted":true}), true))
 }
-async fn quota(a: &Value) -> Result<Value, api::Failure> {
+pub(super) async fn quota(a: &Value) -> Result<Value, api::Failure> {
     let mut client = rpc(FsPath::new(
         a["home"]
             .as_str()
@@ -547,7 +554,7 @@ pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
     let (accounts, strategy) = api::db(s.clone(), |db| {
         Ok((
             store::all(db, "codex")?,
-            crate::basic::settings_store::get(db, "codex_strategy")?,
+            Some(super::stored_codex_strategy(db)?),
         ))
     })
     .await?;
@@ -556,10 +563,7 @@ pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
         let q = quota(&a).await.unwrap_or_default();
         candidates.push((
             a,
-            q["fiveHour"]
-                .as_f64()
-                .or_else(|| q["sevenDay"].as_f64())
-                .unwrap_or(f64::INFINITY),
+            [q["fiveHour"].as_f64(),q["sevenDay"].as_f64()].into_iter().flatten().reduce(f64::max).unwrap_or(f64::INFINITY),
         ));
     }
     if candidates.iter().any(|(_, q)| !q.is_finite() || *q < 0.95) {
@@ -591,6 +595,7 @@ pub(super) async fn reset(
     Path(id): Path<String>,
     raw: Bytes,
 ) -> api::Reply {
+    let _claim=s.account_oauth.operation("codex-reset",&id).try_lock_owned().map_err(|_|error(StatusCode::CONFLICT,"A reset for this account is already in progress."))?;
     let a = api::db(s, move |db| store::account(db, "codex", &id))
         .await?
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "Account not found"))?;
