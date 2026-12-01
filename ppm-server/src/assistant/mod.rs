@@ -10,6 +10,8 @@ pub(crate) mod requesting_device;
 pub(crate) mod open_tab_target;
 #[allow(dead_code)]
 pub(crate) mod tab_target;
+pub(crate) mod ui_env;
+pub(crate) mod ui_tools;
 pub(crate) mod full_mode;
 pub(crate) mod save_listeners;
 mod settings_read;

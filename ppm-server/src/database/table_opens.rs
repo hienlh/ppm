@@ -13,8 +13,7 @@ struct Pending {
 }
 
 impl TableOpens {
-    // Called by the Assistant when its device-backed open_tab accepts a database target.
-    #[allow(dead_code)]
+    // Called by the Assistant when its device-backed open_tab accepts a database target (`assistant::ui_env`).
     pub(crate) fn note(&self, connection: i64, database: Option<String>, schema: Option<String>, table: String) {
         let mut marks = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -51,5 +50,22 @@ mod tests {
         assert!(!marks.take(17, None, Some("public"), "books"));
         marks.note(17, None, None, "authors".into());
         assert!(marks.take(17, Some("sales"), Some("public"), "authors"));
+    }
+
+    #[test]
+    fn two_opens_of_one_table_are_two_audits_and_the_hundredth_open_keeps_the_oldest_out() {
+        let marks = TableOpens::default();
+        marks.note(1, None, None, "t".into());
+        marks.note(1, None, None, "t".into());
+        assert!(marks.take(1, None, None, "t"));
+        assert!(marks.take(1, None, None, "t"));
+        assert!(!marks.take(1, None, None, "t"));
+        // At most 100 are kept: the 101st open pushes the oldest out.
+        for n in 0..101 {
+            marks.note(2, None, None, format!("t{n}"));
+        }
+        assert!(!marks.take(2, None, None, "t0"));
+        assert!(marks.take(2, None, None, "t1"));
+        assert!(marks.take(2, None, None, "t100"));
     }
 }
