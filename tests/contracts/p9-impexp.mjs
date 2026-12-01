@@ -124,7 +124,33 @@ for (const [port,home,file,lookup] of [
     assert.equal(rows.length,count);
     steps.push(rows);
   }
+  for(const format of ["csv","json","jsonl","sql","xml"]){
+    const name="people."+format;
+    const [status,result]=await request("/connections/file/impexp/export?path="+library,"POST",{
+      format,source:{type:"database",tables:[{name:"people",target:name,columns:[{src:"name",dst:"person"}]}]}
+    });
+    assert.equal(status,200,JSON.stringify(result));
+    const route="/impexp/jobs/"+result.data.jobId;
+    let state;
+    for(let poll=0;poll<200;poll++){
+      state=(await request(route))[1].data;
+      if(state.state!=="running")break;
+      await Bun.sleep(25);
+    }
+    assert.equal(state.state,"done",JSON.stringify(state));
+    assert.equal(state.items[0].rowsWritten,2);
+    steps.push({...state,id:"job",startedAt:"time",endedAt:"time",messages:state.messages.map(m=>({...m,time:"time"}))});
+    const [issued,ticket]=await request(route+"/download","POST",{name});
+    assert.equal(issued,200);
+    assert.equal(ticket.data.fileName,name);
+    const link=address+"/grid-export/"+ticket.data.ticket;
+    const file=await fetch(link);
+    assert.equal(file.status,200);
+    steps.push([file.headers.get("content-type"),file.headers.get("content-disposition"),await file.text()]);
+    assert.equal((await fetch(link)).status,401);
+    assert.equal((await fetch(link,{headers})).status,404);
+  }
   transcripts.push(steps);
 }
 assert.deepEqual(...transcripts);
-console.log("PASS upload, removal, CSV/JSON/JSON Lines previews, mapping and refusals");
+console.log("PASS uploads, previews, CSV imports, table exports, progress and one-use downloads");

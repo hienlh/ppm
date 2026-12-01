@@ -312,9 +312,9 @@ pub(super) async fn download(Param(ticket): Param<String>, method: Method) -> Re
 // ---------------------------------------------------------------------------------------------- the readers
 
 /// Waits for the first batch (or the end, or a failure) of a read that goes on in a task of its own.
-struct Reading {
-    rx: mpsc::Receiver<Result<Batch, String>>,
-    task: tokio::task::AbortHandle,
+pub(super) struct Reading {
+    pub(super) rx: mpsc::Receiver<Result<Batch, String>>,
+    pub(super) task: tokio::task::AbortHandle,
 }
 
 struct Sender {
@@ -456,7 +456,7 @@ fn run_sqlite(t: &super::sqlite_target::Target, built: &grid::Built, out: &mut S
     Ok(())
 }
 
-async fn start_reading(r: &Ready, built: grid::Built) -> Result<Reading, DbErr> {
+pub(super) async fn start_reading(r: &Ready, built: grid::Built) -> Result<Reading, DbErr> {
     let (tx, rx) = mpsc::channel(2);
     let (ready_tx, ready_rx) = oneshot::channel();
     let (cfg, readonly, postgres) = (r.cfg.clone(), r.readonly, r.postgres);

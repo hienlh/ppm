@@ -62,6 +62,7 @@ pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/db/impexp/uploads/{id}/preview", axum::routing::post(impexp::preview))
         .route("/api/db/connections/{id}/impexp/import", axum::routing::post(impexp::import::start))
+        .route("/api/db/connections/{id}/impexp/export", axum::routing::post(impexp::export::start))
         .route("/api/db/impexp/jobs/{id}", axum::routing::get(impexp::jobs::status))
         .route("/api/db/impexp/jobs/{id}/stop", axum::routing::post(impexp::jobs::stop))
         .route("/api/db/impexp/jobs/{id}/download", axum::routing::post(impexp::jobs::download))

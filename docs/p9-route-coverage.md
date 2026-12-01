@@ -27,8 +27,8 @@ The fixture enumerates the Hono routes mounted by the TypeScript reference at `b
 | `/api/db/connections/:id/grid/export` | POST | 404 | 404 | p9-route-coverage |
 | `/api/db/connections/:id/grid/values` | POST | 404 | 404 | p9-route-coverage |
 | `/api/db/connections/:id/history` | GET | 404 | 404 | p9-route-coverage |
-| `/api/db/connections/:id/impexp/export` | POST | 501 | 404 | p9-route-coverage |
-| `/api/db/connections/:id/impexp/import` | POST | 501 | 404 | p9-route-coverage |
+| `/api/db/connections/:id/impexp/export` | POST | 404 | 404 | p9-impexp |
+| `/api/db/connections/:id/impexp/import` | POST | 404 | 404 | p9-impexp |
 | `/api/db/connections/:id/login` | POST | 404 | 404 | p9-route-coverage |
 | `/api/db/connections/:id/object-sql` | GET | 404 | 404 | p9-route-coverage |
 | `/api/db/connections/:id/objects` | GET | 404 | 404 | p9-route-coverage |
@@ -51,9 +51,9 @@ The fixture enumerates the Hono routes mounted by the TypeScript reference at `b
 | `/api/db/drivers/:id` | DELETE | 404 | 404 | p9-route-coverage |
 | `/api/db/drivers/:id/install` | POST | 404 | 404 | p9-route-coverage |
 | `/api/db/grid-export/:ticket` | GET | 404 | 404 | p9-route-coverage |
-| `/api/db/impexp/jobs/:id` | GET | 501 | 404 | p9-route-coverage |
-| `/api/db/impexp/jobs/:id/download` | POST | 501 | 404 | p9-route-coverage |
-| `/api/db/impexp/jobs/:id/stop` | POST | 501 | 404 | p9-route-coverage |
+| `/api/db/impexp/jobs/:id` | GET | 404 | 404 | p9-impexp |
+| `/api/db/impexp/jobs/:id/download` | POST | 404 | 404 | p9-impexp |
+| `/api/db/impexp/jobs/:id/stop` | POST | 404 | 404 | p9-impexp |
 | `/api/db/impexp/uploads` | PUT | 400 | 400 | p9-impexp, p9-route-coverage |
 | `/api/db/impexp/uploads/:id` | DELETE | 200 | 200 | p9-impexp, p9-route-coverage |
 | `/api/db/impexp/uploads/:id/preview` | POST | 400 | 400 | p9-impexp, p9-route-coverage |
