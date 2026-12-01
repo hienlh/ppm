@@ -102,25 +102,32 @@ async fn update(State(s): State<Server>, Path(name): Path<String>, body: Bytes) 
 async fn remove(State(s): State<Server>, Path(name): Path<String>) -> Result<axum::Json<Value>, Failure> {
     let events = s.clone();
     let home = s.home.clone();
-    let reply = db(s, move |c| {
+    let (reply, stopped_watchers) = db(s, move |c| {
         let abs = resolve(&name).to_string_lossy().into_owned();
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let rows = {
-            let mut st = tx.prepare("SELECT name,path,image FROM projects")?;
+            let mut st = tx.prepare("SELECT rowid,name,path,image FROM projects")?;
             let all = st
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             all
         };
-        let Some((found, _, image)) = rows.into_iter().find(|(n, p, _)| *n == name || resolve(p).to_string_lossy() == abs) else {
+        let Some((pid, found, _, image)) = rows.into_iter().find(|(_, n, p, _)| *n == name || resolve(p).to_string_lossy() == abs) else {
             return Err(not_found(format!("Project not found: {name}")));
         };
+        let watcher_ids: Vec<i64> = {
+            let mut st = tx.prepare("SELECT w.id FROM jira_watchers w JOIN jira_config jc ON jc.id = w.jira_config_id WHERE jc.project_id = ?1")?;
+            let out = st.query_map([pid], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            out
+        };
+        tx.execute("DELETE FROM jira_config WHERE project_id=?1", [pid])?;
         tx.execute("DELETE FROM projects WHERE name=?1", [&found])?;
         tx.commit()?;
         drop_avatar(c, &home, image.as_deref());
-        Ok(ok(json!({"removed":name})))
+        Ok((ok(json!({"removed":name})), watcher_ids))
     })
     .await?;
+    events.jira.watchers.stop_many(&stopped_watchers);
     changed(&events);
     Ok(reply)
 }

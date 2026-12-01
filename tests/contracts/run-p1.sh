@@ -14,7 +14,7 @@ for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p10-vault|p10-proxy|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
+case "$suite" in p10-vault|p10-proxy|p10-jira|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
 test -x "$binary"
@@ -62,6 +62,12 @@ if [ "$suite" = p10-proxy ]; then
     set -- "$@" --ro-bind "$scratch/proxy-bin/claude" /tools/claude --ro-bind "$scratch/proxy-bin/claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
     set -- "$@" --ro-bind "$scratch/proxy-bin/codex" /tools/codex --ro-bind "$scratch/proxy-bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
     set -- "$@" --ro-bind "$repo/tests/contracts/account-fixture-hosts" /etc/hosts
+fi
+if [ "$suite" = p10-jira ]; then
+    mkdir -p "$scratch/jira-bin"
+    install -m 700 "$repo/tests/contracts/jira-fixture-claude.py" "$scratch/jira-bin/claude"
+    set -- "$@" --ro-bind "$scratch/jira-bin/claude" /tools/claude --ro-bind "$scratch/jira-bin/claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+    set -- "$@" --ro-bind "$repo/tests/contracts/jira-fixture-hosts" /etc/hosts
 fi
 if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- --setenv TZ "$PPM_CONTRACT_TZ"; fi
 if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- --ro-bind "$(command -v node)" /tools/node; fi
@@ -140,6 +146,19 @@ fi
         sleep .05
       done
       if [ "$peer_ok" -ne 1 ]; then echo "proxy-fixture-peer failed to become ready" >&2; exit 1; fi
+    fi
+    if [ "$PPM_CONTRACT" = p10-jira ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=jira.example.invalid -addext "subjectAltName=DNS:jira.example.invalid,DNS:jira-alt.example.invalid" -keyout /scratch/jira.key -out /scratch/jira.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/jira.pem NODE_EXTRA_CA_CERTS=/scratch/jira.pem
+      export HTTPS_PROXY=http://127.0.0.1:18448 https_proxy=http://127.0.0.1:18448 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+      bun /contracts/jira-fixture-peer.mjs &
+      fake=$!
+      peer_ok=0
+      for i in $(seq 1 300); do
+        if curl -fs https://jira.example.invalid/health >/dev/null 2>&1; then peer_ok=1; break; fi
+        sleep .05
+      done
+      if [ "$peer_ok" -ne 1 ]; then echo "jira-fixture-peer failed to become ready" >&2; exit 1; fi
     fi
     if [ "$PPM_CONTRACT" = p7-http ]; then
       mkdir -p /scratch/bin

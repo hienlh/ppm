@@ -1,0 +1,344 @@
+// Paired contract fixture for /api/jira/* (all 32 routes).
+// Uses synthetic loopback Jira REST v3 server and synthetic tokens only.
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { join } from "node:path";
+import { call, check, compare, finish, globalEvents, HOMES, PORTS, tokens } from "./basic-lib.mjs";
+
+const TOK_1 = "SYNTH-JIRA-API-TOKEN-01";
+const TOK_2 = "SYNTH-JIRA-API-TOKEN-02";
+const TOK_3 = "SYNTH-JIRA-API-TOKEN-03";
+const SITE_1 = "https://jira.example.invalid";
+const SITE_ALT = "https://jira-alt.example.invalid";
+const EMAIL_1 = "dev@example.invalid";
+const EMAIL_ALT = "alt@example.invalid";
+
+async function waitReady(label, url, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = "not ready";
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) return;
+      lastErr = `HTTP ${r.status}`;
+    } catch (e) {
+      lastErr = String(e?.message ?? e);
+    }
+    await Bun.sleep(50);
+  }
+  throw new Error(`${label} failed to become ready: ${lastErr}`);
+}
+await Promise.all([
+  waitReady("ts server", `http://127.0.0.1:${PORTS.ts}/api/health`),
+  waitReady("rs server", `http://127.0.0.1:${PORTS.rs}/api/health`),
+]);
+
+const events = await globalEvents();
+
+function normTs(obj) {
+  if (Array.isArray(obj)) return obj.map(normTs);
+  if (!obj || typeof obj !== "object") return obj;
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if ((k === "createdAt" || k === "lastPolledAt" || k === "readAt") && typeof v === "string" && v.length > 0) {
+      out[k] = "TS";
+    } else if (k === "sessionId" && typeof v === "string" && v.length > 0) {
+      out[k] = "UUID";
+    } else {
+      out[k] = normTs(v);
+    }
+  }
+  return out;
+}
+const normBody = (r) => ({ ...r, body: normTs(r.body) });
+
+// Setup a project on both servers (same order -> identical integer projectId = 1)
+for (const side of ["ts", "rs"]) {
+  const dir = `/scratch/jira-proj-${side}`;
+  mkdirSync(dir, { recursive: true });
+  const r = await call(side, "/api/projects", "POST", { name: "jirademo", path: dir });
+  assert.equal(r.status, 201);
+}
+
+// 1. GET /api/jira/config/projects (route 1)
+const [projTs, projRs] = await compare(
+  "list projects with integer ids",
+  "/api/jira/config/projects",
+  "GET",
+  undefined,
+  {
+    expectStatus: 200,
+    normalize: (r) => ({
+      ...r,
+      body: r.body?.ok ? { ...r.body, data: r.body.data.map((p) => ({ ...p, path: p.path.replace(/-(ts|rs)$/, "-SIDE") })) } : r.body,
+    }),
+  },
+);
+const pid = projTs.body.data[0].id;
+assert.equal(pid, projRs.body.data[0].id);
+
+// 2. Config CRUD + validation + endpoint-change token clearing + test (routes 2-6)
+await compare("list configs starts empty", "/api/jira/config", "GET", undefined, { expectStatus: 200 });
+await compare("get config invalid id", "/api/jira/config/notanumber", "GET", undefined, { expectStatus: 400 });
+await compare("get config missing", `/api/jira/config/${pid}`, "GET", undefined, { expectStatus: 404 });
+await compare("delete config invalid id", "/api/jira/config/abc", "DELETE", undefined, { expectStatus: 400 });
+await compare("delete config missing", `/api/jira/config/${pid}`, "DELETE", undefined, { expectStatus: 404 });
+await compare("test config invalid id", "/api/jira/config/abc/test", "POST", {}, { expectStatus: 400 });
+await compare("test config missing", `/api/jira/config/${pid}/test`, "POST", {}, { expectStatus: 404 });
+
+await compare("put config missing fields", `/api/jira/config/${pid}`, "PUT", { baseUrl: SITE_1 }, { expectStatus: 400 });
+await compare("put config non-https", `/api/jira/config/${pid}`, "PUT", { baseUrl: "http://jira.example.invalid", email: EMAIL_1, token: TOK_1 }, { expectStatus: 400 });
+await compare("put config invalid url", `/api/jira/config/${pid}`, "PUT", { baseUrl: "https://not a valid url", email: EMAIL_1, token: TOK_1 }, { expectStatus: 400 });
+await compare("put config new without token", `/api/jira/config/${pid}`, "PUT", { baseUrl: SITE_1, email: EMAIL_1 }, { expectStatus: 400 });
+
+events.clear();
+const [cfgCreateTs, cfgCreateRs] = await compare(
+  "put config create",
+  `/api/jira/config/${pid}`,
+  "PUT",
+  { baseUrl: SITE_1, email: EMAIL_1, token: TOK_1 },
+  { expectStatus: 200, normalize: normBody },
+);
+const cid = cfgCreateTs.body.data.id;
+assert.equal(cid, cfgCreateRs.body.data.id);
+check(
+  "put config broadcasts jira:config_changed on both",
+  await events.seen("jira:config_changed"),
+  events.out,
+);
+
+await compare("get config created", `/api/jira/config/${pid}`, "GET", undefined, { expectStatus: 200, normalize: normBody });
+await compare("list configs includes created", "/api/jira/config", "GET", undefined, { expectStatus: 200, normalize: normBody });
+await compare("test connection succeeds", `/api/jira/config/${pid}/test`, "POST", {}, { expectStatus: 200 });
+
+// Update same host/email without token -> keeps token
+await compare(
+  "put config same endpoint keeps token",
+  `/api/jira/config/${pid}`,
+  "PUT",
+  { baseUrl: `${SITE_1}/`, email: EMAIL_1.toUpperCase() },
+  { expectStatus: 200, normalize: normBody },
+);
+await compare("test connection still works after keep", `/api/jira/config/${pid}/test`, "POST", {}, { expectStatus: 200 });
+
+// Change host without new token -> clears token and returns tokenCleared: true!
+await compare(
+  "put config changed host clears token",
+  `/api/jira/config/${pid}`,
+  "PUT",
+  { baseUrl: SITE_ALT, email: EMAIL_1 },
+  { expectStatus: 200, normalize: normBody },
+);
+await compare("test connection refused when token cleared", `/api/jira/config/${pid}/test`, "POST", {}, { expectStatus: 400 });
+await compare("metadata refused when token cleared", `/api/jira/metadata/${cid}/projects`, "GET", undefined, { expectStatus: 404 });
+
+// Restore valid endpoint + new token
+await compare(
+  "put config restore with new token",
+  `/api/jira/config/${pid}`,
+  "PUT",
+  { baseUrl: SITE_1, email: EMAIL_1, token: TOK_2 },
+  { expectStatus: 200, normalize: normBody },
+);
+await compare("test connection succeeds with new token", `/api/jira/config/${pid}/test`, "POST", {}, { expectStatus: 200 });
+
+// 3. Watchers CRUD + test-jql + pull + pull-all (routes 7-14)
+await compare("list watchers missing configId", "/api/jira/watchers", "GET", undefined, { expectStatus: 400 });
+await compare("list watchers empty", `/api/jira/watchers?configId=${cid}`, "GET", undefined, { expectStatus: 200 });
+await compare("get watcher missing", "/api/jira/watchers/9999", "GET", undefined, { expectStatus: 404 });
+await compare("create watcher missing fields", "/api/jira/watchers", "POST", { configId: cid, name: "X" }, { expectStatus: 400 });
+await compare("create watcher bad mode", "/api/jira/watchers", "POST", { configId: cid, name: "X", jql: "project = PROJ", mode: "bogus" }, { expectStatus: 400 });
+
+events.clear();
+const [w1Ts, w1Rs] = await compare(
+  "create watcher (clamps interval below 30s)",
+  "/api/jira/watchers",
+  "POST",
+  { configId: cid, name: "Bug Watcher", jql: "project = PROJ", intervalMs: 5000, mode: "debug", promptTemplate: "Fix {issue_key}: {summary}" },
+  { expectStatus: 201, normalize: normBody },
+);
+const wid = w1Ts.body.data.id;
+assert.equal(wid, w1Rs.body.data.id);
+assert.equal(w1Rs.body.data.intervalMs, 30_000);
+check(
+  "create watcher broadcasts jira:watchers_changed on both",
+  await events.seen("jira:watchers_changed"),
+  events.out,
+);
+
+await compare("list watchers returns created", `/api/jira/watchers?configId=${cid}`, "GET", undefined, { expectStatus: 200, normalize: normBody });
+await compare("get watcher by id", `/api/jira/watchers/${wid}`, "GET", undefined, { expectStatus: 200, normalize: normBody });
+await compare("update watcher bad mode", `/api/jira/watchers/${wid}`, "PUT", { mode: "nope" }, { expectStatus: 400 });
+await compare("update watcher missing", "/api/jira/watchers/9999", "PUT", { name: "x" }, { expectStatus: 404 });
+await compare(
+  "update watcher fields & clamp high interval",
+  `/api/jira/watchers/${wid}`,
+  "PUT",
+  { name: "Bug Watcher 2", intervalMs: 9_999_999, mode: "notify", enabled: true },
+  { expectStatus: 200, normalize: normBody },
+);
+
+// test-jql
+await compare("test-jql missing fields", "/api/jira/watchers/test-jql", "POST", { configId: cid }, { expectStatus: 400 });
+await compare("test-jql missing config", "/api/jira/watchers/test-jql", "POST", { configId: 9999, jql: "project = PROJ" }, { expectStatus: 404 });
+await compare("test-jql valid", "/api/jira/watchers/test-jql", "POST", { configId: cid, jql: "project = PROJ" }, { expectStatus: 200 });
+await compare("test-jql upstream 400 -> 502", "/api/jira/watchers/test-jql", "POST", { configId: cid, jql: "FORCE_ERR" }, { expectStatus: 502 });
+
+// pull & pull-all
+await compare("pull watcher inserts 2 issues", `/api/jira/watchers/${wid}/pull`, "POST", {}, { expectStatus: 200 });
+await compare("pull watcher again deduplicates (0 new)", `/api/jira/watchers/${wid}/pull`, "POST", {}, { expectStatus: 200 });
+await compare("pull-all polls enabled watchers", "/api/jira/watchers/pull-all", "POST", {}, { expectStatus: 200 });
+
+// 4. Results CRUD, stats, unread-count, soft-delete resurrection, manual tracking (routes 15-21)
+const [resListTs, resListRs] = await compare("list results", `/api/jira/results?watcherId=${wid}&limit=10&offset=0`, "GET", undefined, { expectStatus: 200, normalize: normBody });
+assert.equal(resListTs.body.data.length, 2);
+const rid1 = resListTs.body.data.find((r) => r.issueKey === "PROJ-101").id;
+const rid2 = resListTs.body.data.find((r) => r.issueKey === "PROJ-102").id;
+assert.equal(rid1, resListRs.body.data.find((r) => r.issueKey === "PROJ-101").id);
+
+await compare("get result by id", `/api/jira/results/${rid1}`, "GET", undefined, { expectStatus: 200, normalize: normBody });
+await compare("get result missing", "/api/jira/results/99999", "GET", undefined, { expectStatus: 404 });
+await compare("results stats", "/api/jira/results/stats", "GET", undefined, { expectStatus: 200 });
+await compare("results unread-count (pending not unread)", "/api/jira/results/unread-count", "GET", undefined, { expectStatus: 200 });
+
+// Soft delete & resurrection on next pull!
+await compare("soft delete result", `/api/jira/results/${rid2}`, "DELETE", undefined, { expectStatus: 200 });
+await compare("soft delete missing", "/api/jira/results/99999", "DELETE", undefined, { expectStatus: 404 });
+await compare("list results hides soft-deleted", `/api/jira/results?watcherId=${wid}`, "GET", undefined, { expectStatus: 200, normalize: normBody });
+await compare("pull resurrects soft-deleted result", `/api/jira/watchers/${wid}/pull`, "POST", {}, { expectStatus: 200 });
+
+// Manual tracking
+await compare("manual result missing fields", "/api/jira/results/manual", "POST", { configId: cid }, { expectStatus: 400 });
+await compare("manual result invalid issueKey", "/api/jira/results/manual", "POST", { configId: cid, issueKey: "badkey" }, { expectStatus: 400 });
+await compare("manual result missing config", "/api/jira/results/manual", "POST", { configId: 9999, issueKey: "PROJ-200" }, { expectStatus: 404 });
+await compare("manual result upstream 404 -> 502", "/api/jira/results/manual", "POST", { configId: cid, issueKey: "PROJ-404" }, { expectStatus: 502 });
+await compare("manual result creates row", "/api/jira/results/manual", "POST", { configId: cid, issueKey: "PROJ-200" }, { expectStatus: 201 });
+
+// 5. Debug, cancel, resume, mark read (routes 22-24 + read + unread-count)
+await compare("debug missing result", "/api/jira/results/99999/debug", "POST", {}, { expectStatus: 404 });
+await compare("resume missing result", "/api/jira/results/99999/resume", "POST", {}, { expectStatus: 404 });
+await compare("resume pending result refused", `/api/jira/results/${rid1}/resume`, "POST", {}, { expectStatus: 400 });
+await compare("cancel non-active result refused", `/api/jira/results/${rid1}/cancel`, "POST", {}, { expectStatus: 404 });
+
+// Run debug on rid1 -> wait until status == "done" on both servers!
+events.clear();
+await compare("debug starts session on rid1", `/api/jira/results/${rid1}/debug`, "POST", { prompt: "Inspect PROJ-101" }, { expectStatus: 200 });
+async function waitStatus(side, id, target) {
+  let last = null;
+  for (let i = 0; i < 80; i++) {
+    const r = await call(side, `/api/jira/results/${id}`, "GET");
+    last = r.body?.data;
+    if (last?.status === target) return last;
+    await Bun.sleep(100);
+  }
+  const logTail = readFileSync(side === "ts" ? "/scratch/reference.log" : "/scratch/rust.log", "utf8").slice(-2000);
+  throw new Error(`${side}: result ${id} did not reach ${target} (last=${JSON.stringify(last)})\n---LOG---\n${logTail}`);
+}
+const [doneTs, doneRs] = await Promise.all([waitStatus("ts", rid1, "done"), waitStatus("rs", rid1, "done")]);
+check(
+  "debug session completes with done status, sessionId, and aiSummary TS==Rust",
+  doneTs.status === "done" && doneRs.status === "done" && !!doneTs.sessionId && !!doneRs.sessionId && doneTs.aiSummary === doneRs.aiSummary,
+  { ts: normTs(doneTs), rs: normTs(doneRs) },
+);
+await compare("debug already done refused", `/api/jira/results/${rid1}/debug`, "POST", {}, { expectStatus: 400 });
+await compare("unread-count is now 1", "/api/jira/results/unread-count", "GET", undefined, { expectStatus: 200 });
+await compare("mark result read", `/api/jira/results/${rid1}/read`, "PATCH", {}, { expectStatus: 200 });
+await compare("mark result read again -> 404", `/api/jira/results/${rid1}/read`, "PATCH", {}, { expectStatus: 404 });
+await compare("unread-count back to 0", "/api/jira/results/unread-count", "GET", undefined, { expectStatus: 200 });
+
+// Cancel a running debug session on rid2 (using slow-cancel prompt so it stays active!) -> becomes failed with sessionId -> resume it!
+await compare("debug slow session on rid2", `/api/jira/results/${rid2}/debug`, "POST", { prompt: "slow-cancel test" }, { expectStatus: 200 });
+// Wait briefly until running with sessionId before cancelling
+for (const side of ["ts", "rs"]) {
+  for (let i = 0; i < 40; i++) {
+    const r = await call(side, `/api/jira/results/${rid2}`, "GET");
+    if (r.body?.data?.status === "running" && r.body?.data?.sessionId) break;
+    await Bun.sleep(25);
+  }
+}
+await compare("cancel active debug session", `/api/jira/results/${rid2}/cancel`, "POST", {}, { expectStatus: 200 });
+const [failTs, failRs] = await Promise.all([waitStatus("ts", rid2, "failed"), waitStatus("rs", rid2, "failed")]);
+// Wait deterministically until cleanup() has removed rid2 from active/enqueued on both servers (cancel -> 404).
+for (const side of ["ts", "rs"]) {
+  for (let i = 0; i < 60; i++) {
+    const r = await call(side, `/api/jira/results/${rid2}/cancel`, "POST", {});
+    if (r.status === 404) break;
+    await Bun.sleep(50);
+  }
+}
+check(
+  "cancelled debug session marked failed with Cancelled by user",
+  failTs.aiSummary === "Cancelled by user" && failRs.aiSummary === "Cancelled by user" && !!failTs.sessionId && !!failRs.sessionId,
+  { ts: failTs.aiSummary, rs: failRs.aiSummary },
+);
+await compare("resume failed debug session", `/api/jira/results/${rid2}/resume`, "POST", { prompt: "Finish PROJ-102" }, { expectStatus: 200 });
+const [resumedTs, resumedRs] = await Promise.all([waitStatus("ts", rid2, "done"), waitStatus("rs", rid2, "done")]);
+check(
+  "resumed debug session finishes done",
+  resumedTs.status === "done" && resumedRs.status === "done",
+  { ts: resumedTs.status, rs: resumedRs.status },
+);
+
+// 6. Search, Ticket proxy & Metadata (routes 25-32)
+await compare("search missing q", `/api/jira/search/${cid}`, "GET", undefined, { expectStatus: 400 });
+await compare("search missing config", "/api/jira/search/9999?q=login", "GET", undefined, { expectStatus: 404 });
+await compare("search text", `/api/jira/search/${cid}?q=login`, "GET", undefined, { expectStatus: 200 });
+
+await compare("get ticket invalid key", `/api/jira/ticket/${cid}/bad`, "GET", undefined, { expectStatus: 400 });
+await compare("get ticket missing config", "/api/jira/ticket/9999/PROJ-101", "GET", undefined, { expectStatus: 404 });
+await compare("get ticket upstream 404 -> 502", `/api/jira/ticket/${cid}/PROJ-404`, "GET", undefined, { expectStatus: 502 });
+await compare("get ticket ok", `/api/jira/ticket/${cid}/PROJ-101`, "GET", undefined, { expectStatus: 200 });
+
+await compare("put ticket invalid key", `/api/jira/ticket/${cid}/bad`, "PUT", { fields: { summary: "x" } }, { expectStatus: 400 });
+await compare("put ticket ok", `/api/jira/ticket/${cid}/PROJ-101`, "PUT", { fields: { summary: "Updated" } }, { expectStatus: 200 });
+
+await compare("get transitions invalid key", `/api/jira/ticket/${cid}/bad/transitions`, "GET", undefined, { expectStatus: 400 });
+await compare("get transitions ok", `/api/jira/ticket/${cid}/PROJ-101/transitions`, "GET", undefined, { expectStatus: 200 });
+
+await compare("post transition invalid key", `/api/jira/ticket/${cid}/bad/transition`, "POST", { transitionId: "21" }, { expectStatus: 400 });
+await compare("post transition missing id", `/api/jira/ticket/${cid}/PROJ-101/transition`, "POST", {}, { expectStatus: 400 });
+await compare("post transition upstream 400 -> 502", `/api/jira/ticket/${cid}/PROJ-101/transition`, "POST", { transitionId: "999" }, { expectStatus: 502 });
+await compare("post transition ok", `/api/jira/ticket/${cid}/PROJ-101/transition`, "POST", { transitionId: "21" }, { expectStatus: 200 });
+
+await compare("metadata projects missing config", "/api/jira/metadata/9999/projects", "GET", undefined, { expectStatus: 404 });
+await compare("metadata projects ok", `/api/jira/metadata/${cid}/projects`, "GET", undefined, { expectStatus: 200 });
+await compare("metadata assignees ok (filters atlassian only)", `/api/jira/metadata/${cid}/assignees`, "GET", undefined, { expectStatus: 200 });
+await compare("metadata issuetype ok", `/api/jira/metadata/${cid}/issuetype`, "GET", undefined, { expectStatus: 200 });
+await compare("metadata priority ok", `/api/jira/metadata/${cid}/priority`, "GET", undefined, { expectStatus: 200 });
+await compare("metadata status ok", `/api/jira/metadata/${cid}/status`, "GET", undefined, { expectStatus: 200 });
+await compare("metadata invalid field -> 400", `/api/jira/metadata/${cid}/invalid`, "GET", undefined, { expectStatus: 400 });
+
+// 7. Token encryption & redaction checks
+for (const [side, file] of [["ts", "ppm.db"], ["rs", "ppm-rs.db"]]) {
+  const db = new Database(join(HOMES[side], file), { readonly: true });
+  const rows = db.query("SELECT api_token_encrypted FROM jira_config").all();
+  db.close();
+  check(
+    `${side} jira_config stores encrypted token (no plaintext)`,
+    rows.length === 1 && rows[0].api_token_encrypted.length > 0 && ![TOK_1, TOK_2, TOK_3].some((t) => rows[0].api_token_encrypted.includes(t)),
+    side,
+  );
+  const logText = readFileSync(side === "ts" ? "/scratch/reference.log" : "/scratch/rust.log", "utf8");
+  check(`${side} log contains no Jira API token`, ![TOK_1, TOK_2, TOK_3].some((t) => logText.includes(t)), side);
+}
+
+// 8. Delete watcher & delete config + cascade
+await compare("delete watcher", `/api/jira/watchers/${wid}`, "DELETE", undefined, { expectStatus: 200 });
+await compare("delete watcher again -> 404", `/api/jira/watchers/${wid}`, "DELETE", undefined, { expectStatus: 404 });
+await compare("delete config", `/api/jira/config/${pid}`, "DELETE", undefined, { expectStatus: 200 });
+await compare("delete config again -> 404", `/api/jira/config/${pid}`, "DELETE", undefined, { expectStatus: 404 });
+
+// 9. Re-create config + watcher, then delete project -> cascades Jira config & watchers!
+await compare(
+  "recreate config for project-delete cascade check",
+  `/api/jira/config/${pid}`,
+  "PUT",
+  { baseUrl: SITE_1, email: EMAIL_ALT, token: TOK_3 },
+  { expectStatus: 200, normalize: normBody },
+);
+await compare("delete project cascades jira config", "/api/projects/jirademo", "DELETE", undefined, { expectStatus: 200 });
+await compare("jira configs empty after project delete", "/api/jira/config", "GET", undefined, { expectStatus: 200 });
+
+events.close();
+finish("p10-jira");
