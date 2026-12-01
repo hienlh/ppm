@@ -4,7 +4,7 @@
 # Starts two disposable containers of its own (one that can serve TLS with swappable throwaway certificates, one that never
 # offers it; tls-containers.sh) and removes them by their recorded ids on every exit. The servers run in a private network
 # namespace and reach the containers through unix-socket relays on the host; those relays record whether each connection was
-# really encrypted. Private keys stay on the host (a 700 directory outside the sandbox); the sandbox sees only public certificates.
+# really encrypted. Server and CA keys stay outside the sandbox. The clients see only public certificates and their disposable encrypted client key.
 set -eu
 if [ "${1:-}" != --inside-scope ]; then
     exec systemd-run --user --scope --slice=app.slice -p CPUQuota=800% -p MemoryMax=8G -p MemorySwapMax=0 -q -- "$0" --inside-scope "$@"

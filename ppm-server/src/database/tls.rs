@@ -4,7 +4,7 @@
 //! checked. A CA given in the SSL tab replaces the built-in roots, as Node's `ca` option does.
 //!
 //! A server certificate that is byte-for-byte one of the certificates in that CA file is trusted as OpenSSL trusts it
-//! (a self-signed certificate handed over as its own CA), and only that: its validity dates, its purpose, the host name
+//! (a self-signed certificate handed over as its own CA), and only that: its validity dates, the host name
 //! (`verify-full`) and the handshake signature are still checked. Verification failures carry the text and code Node
 //! gives them (`NodeTlsError`), which `driver.rs` shows the way the pinned server's Details do.
 use rustls::{
@@ -38,6 +38,7 @@ pub(crate) struct Files {
     pub ca: Option<String>,
     pub cert: Option<String>,
     pub key: Option<String>,
+    pub key_password: Option<String>,
 }
 
 #[derive(Debug)]
@@ -258,6 +259,7 @@ impl ServerCertVerifier for PpmVerifier {
     }
 }
 
+pub(crate) const BAD_DECRYPT: &str = "BoringSSL error:1e000065:Cipher functions:OPENSSL_internal:BAD_DECRYPT";
 pub(crate) const NO_PEM_BLOCK: &str = "BoringSSL error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE";
 
 fn read_host_file(path: &str, what: &str) -> Result<Vec<u8>, String> {
@@ -312,9 +314,23 @@ pub(crate) fn client_config(verify: Verify, files: &Files) -> Result<ClientConfi
                 .collect::<Result<_, _>>()
                 .map_err(|e| format!("The certificate {cert} is not PEM: {e}"))?;
             let key_pem = read_host_file(key, "key file")?;
-            let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_pem.as_slice())
-                .map_err(|e| format!("The key file {key} is not PEM: {e}"))?
-                .ok_or_else(|| format!("The key file {key} holds no private key (a key protected by a password is not supported here)"))?;
+            let encrypted = key_pem.split(|b| *b == b'\n').any(|line| line.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----") || line.starts_with(b"Proc-Type: 4,ENCRYPTED"));
+            let key: PrivateKeyDer<'static> = if encrypted {
+                let passphrase = files.key_password.as_deref().unwrap_or_default();
+                let private = openssl::pkey::PKey::private_key_from_pem_passphrase(&key_pem, passphrase.as_bytes())
+                    .map_err(|err| {
+                        if err.errors().iter().any(|e| e.reason() == Some("bad decrypt")) {
+                            BAD_DECRYPT.to_owned()
+                        } else {
+                            "Unable to read the encrypted certificate key file".to_owned()
+                        }
+                    })?;
+                PrivateKeyDer::Pkcs8(private.private_key_to_pkcs8().map_err(|e| e.to_string())?.into())
+            } else {
+                rustls_pemfile::private_key(&mut key_pem.as_slice())
+                    .map_err(|e| format!("The key file {key} is not PEM: {e}"))?
+                    .ok_or_else(|| format!("The key file {key} holds no private key"))?
+            };
             builder.with_client_auth_cert(chain, key).map_err(|e| e.to_string())
         }
         _ => Ok(builder.with_no_client_auth()),

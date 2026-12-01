@@ -152,7 +152,7 @@ pub(crate) fn my_error(e: &mysql_async::Error, target: &str) -> DriverError {
 
 /// A failure to read the SSL tab's files, worded and coded the way the pinned server's is.
 fn tls_config_error(engine: &Engine, message: String) -> DriverError {
-    let code = (message == tls::NO_PEM_BLOCK).then(|| if *engine == Engine::Postgres { "Code: ERR_BORINGSSL" } else { "Code: HANDSHAKE_SSL_ERROR" });
+    let code = matches!(message.as_str(), tls::NO_PEM_BLOCK | tls::BAD_DECRYPT).then(|| if *engine == Engine::Postgres { "Code: ERR_BORINGSSL" } else { "Code: HANDSHAKE_SSL_ERROR" });
     DriverError { message, code_line: code.map(String::from), hint: None, sqlstate: None }
 }
 
@@ -191,7 +191,7 @@ impl Target {
         let files = match cfg.get("ssl") {
             Some(J::Obj(o)) if tls_on => {
                 let pick = |k: &str| o.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
-                Files { ca: pick("ca"), cert: pick("cert"), key: pick("key") }
+                Files { ca: pick("ca"), cert: pick("cert"), key: pick("key"), key_password: pick("keyPassword") }
             }
             _ => Files::default(),
         };

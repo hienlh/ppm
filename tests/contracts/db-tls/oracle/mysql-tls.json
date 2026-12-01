@@ -7652,6 +7652,96 @@
       }
     },
     {
+      "label": "encrypted client key | correct",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "MySQL 8.4.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "varchar"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-133"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "encrypted client key | incorrect",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "ssl-mode": "VERIFY_IDENTITY"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: HANDSHAKE_SSL_ERROR\nServer: <host> (MySQL)\nUser: root\nSSL: ssl-mode=VERIFY_IDENTITY\nSSL files: CA certificate <certs>/ca.pem, certificate <certs>/clientauth.crt, key file <certs>/client.enc\nChecked from the PPM host (<hostname>).",
+              "error": "BoringSSL error:1e000065:Cipher functions:OPENSSL_internal:BAD_DECRYPT",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
       "label": "ca file missing | ssl-mode=(absent)",
       "request": {
         "scenario": "good",
@@ -7699,7 +7789,7 @@
               ],
               "rows": [
                 [
-                  "tlsmark-133"
+                  "tlsmark-135"
                 ]
               ],
               "rowsAffected": 0
@@ -7713,7 +7803,7 @@
             "channel": "plain",
             "hello": false,
             "plainMarkers": [
-              "tlsmark-133"
+              "tlsmark-135"
             ],
             "sslRequest": false
           }

@@ -170,6 +170,9 @@ function urlFor(side, { scenario, host, param, value }) {
 /** One cell on one server: the test, then (when it connected) a marker query, each with what the wire saw. */
 async function cellOn(side, cell, n) {
   const connectionConfig = { connectionString: urlFor(side, cell), ...(cell.trust && TRUST[cell.trust] ? { ssl: { ca: TRUST[cell.trust] } } : {}) };
+  if (cell.clientKey) {
+    Object.assign(connectionConfig.ssl, { cert: PUB + "/clientauth.crt", key: PUB + "/client.enc", keyPassword: cell.clientKey });
+  }
   const out = {};
   let mark = events().length;
   const test = await http(side, "POST", "/api/db/test", { type: engine, connectionConfig });
@@ -224,6 +227,7 @@ function outcome(r) {
 async function cell(label, spec, assert_ = true) {
   const n = ++counter;
   const [ts, rs] = [await cellOn(sides[0], spec, n), await cellOn(sides[1], spec, n)];
+  if (spec.clientKey) assert.equal(outcome(ts), spec.clientKey === "fixture-key" ? "tls" : "fail", label);
   const all = allDifferences(ts, rs);
   const diff = all[0] ?? null;
   steps.push({ label, request: { scenario: spec.scenario, host: spec.host, trust: spec.trust ?? "none", [PARAM]: spec.value ?? "(absent)" }, ts, rs, same: diff === null, ...(diff ? { diff, all } : {}) });
@@ -291,6 +295,9 @@ async function badFiles() {
     for (const [name, value] of levels.filter(([, , l]) => l >= 1)) {
       await cell(`ca file ${trust} | ${PARAM}=${name}`, { scenario: "good", host: "127.0.0.1", trust, param: PARAM, value }, false);
     }
+  }
+  for (const [label, clientKey] of [["correct", "fixture-key"], ["incorrect", "wrong-fixture-key"]]) {
+    await cell("encrypted client key | " + label, { scenario: "good", host: "127.0.0.1", trust: "ca", param: PARAM, value: pg ? "verify-full" : "VERIFY_IDENTITY", clientKey }, false);
   }
   // Files without the mode that reads them: the URL asks for no TLS, so the tab's files are not even opened.
   await cell(`ca file missing | ${PARAM}=(absent)`, { scenario: "good", host: "127.0.0.1", trust: "missing", param: PARAM, value: null }, false);

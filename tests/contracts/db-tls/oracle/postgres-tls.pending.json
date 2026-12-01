@@ -2,6 +2,26 @@
   "engine": "postgres",
   "suite": "tls",
   "image": "postgres:17-alpine",
-  "steps": 123,
-  "pending": []
+  "steps": 125,
+  "pending": [
+    {
+      "label": "encrypted client key | incorrect",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "diff": {
+        "path": "$.test.body.data.details",
+        "ts": "Code: ERR_BORINGSSL\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca.pem, certificate <certs>/clientauth.crt, key file <certs>/client.enc\nChecked from the PPM host (<hostname>).",
+        "rs": "Server: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca.pem, certificate <certs>/clientauth.crt, key file <certs>/client.enc\nChecked from the PPM host (<hostname>)."
+      },
+      "paths": [
+        "$.test.body.data.details",
+        "$.test.body.data.error"
+      ],
+      "rust": "{\"test\":{\"status\":200,\"body\":{\"data\":{\"details\":\"Server: <host> (PostgreSQL)\\nUser: postgres\\nSSL: sslmode=verify-full\\nSSL files: CA certificate <certs>/ca.pem, certificate <certs>/clientauth.crt, key file <certs>/client.enc\\nChecked from the PPM host (<hostname>).\",\"error\":\"Unable to decrypt the certificate key file\",\"ok\":false},\"ok\":true}},\"testWire\":[]}"
+    }
+  ]
 }

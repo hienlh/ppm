@@ -69,8 +69,11 @@ selfvariant selfsigned-expired "IP:127.0.0.1,DNS:localhost" serverAuth
 selfvariant selfsigned-clientauth "IP:127.0.0.1,DNS:localhost" clientAuth
 
 # Public side: only certificates, readable by the servers under test.
-for f in ca.pem ca2.pem selfsigned.crt selfsigned-leaf.crt selfsigned-wronghost.crt selfsigned-expired.crt selfsigned-clientauth.crt; do cp "$f" "$pub/$f"; done
+for f in clientauth.crt ca.pem ca2.pem selfsigned.crt selfsigned-leaf.crt selfsigned-wronghost.crt selfsigned-expired.crt selfsigned-clientauth.crt; do cp "$f" "$pub/$f"; done
 chmod 755 "$pub"; chmod 644 "$pub"/*
+# The servers under test both read this disposable client identity, never the CA key.
+quiet openssl pkcs8 -topk8 -in clientauth.key -out "$pub/client.enc" -v2 aes-256-cbc -passout pass:fixture-key
+chmod 600 "$pub/client.enc"
 # A file that is not PEM, for the "CA file is garbage" case.
 printf 'this is not a certificate\n' > "$pub/not-pem.pem"; chmod 644 "$pub/not-pem.pem"
 # The server certificates the containers are given must also be readable by the container users.

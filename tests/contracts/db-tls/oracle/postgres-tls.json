@@ -7272,6 +7272,99 @@
       }
     },
     {
+      "label": "encrypted client key | correct",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-123"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "encrypted client key | incorrect",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: ERR_BORINGSSL\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca.pem, certificate <certs>/clientauth.crt, key file <certs>/client.enc\nChecked from the PPM host (<hostname>).",
+              "error": "BoringSSL error:1e000065:Cipher functions:OPENSSL_internal:BAD_DECRYPT",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
       "label": "ca file missing | sslmode=(absent)",
       "request": {
         "scenario": "good",
@@ -7321,7 +7414,7 @@
               ],
               "rows": [
                 [
-                  "tlsmark-123"
+                  "tlsmark-125"
                 ]
               ],
               "rowsAffected": 0
@@ -7335,7 +7428,7 @@
             "channel": "plain",
             "hello": false,
             "plainMarkers": [
-              "tlsmark-123"
+              "tlsmark-125"
             ],
             "serverAnswer": null,
             "sslRequest": false
