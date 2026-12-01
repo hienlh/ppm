@@ -872,7 +872,7 @@ impl Turn {
         if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
         if limit!="0"{args.extend(["--max-turns",&limit]);}
-        let account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
+        let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
         let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
         let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
         let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &login, &args)?;
@@ -901,7 +901,10 @@ impl Turn {
         let initial_frame=json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}});
         conn.send(&initial_frame).await?;
         let mut retries=0usize;
-        let mut refreshed=false;
+        let mut auth_retries=0usize;
+        // Accounts refused this turn, so a switch moves to one that has not said no yet.
+        let mut usage_limited=Vec::<String>::new();
+        let mut rate_limited=Vec::<String>::new();
         let mut retry_at=None::<tokio::time::Instant>;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
@@ -988,37 +991,55 @@ impl Turn {
                     },_=>{}
                 }},
                 frame=conn.receive(),if retry_at.is_none()=>{let f=frame?;
-                    if let Some((id,_))=&account{
+                    if let Some((id,_))=account.clone(){
                         if answer.is_empty() && tools.is_empty() && pending.is_empty() && live_tasks.is_empty() && steered.is_empty() && turn==initial_frame["uuid"]{
                             use crate::accounts::retry::{self,Failure};
+                            // Another account takes the turn at once: the same message is sent again on it.
+                            macro_rules! switch_to {($exclude:expr,$reason:expr)=>{
+                                if let Some((next,token,event))=retry::switch(self.server.clone(),self.id.clone(),$exclude,id.clone(),$reason).await.map_err(|e|io::Error::other(e.1))?{
+                                    login.token=Some(token.clone());account=Some((next,token));
+                                    self.emit(event);retry_at=Some(tokio::time::Instant::now());true
+                                }else{false}
+                            }}
                             if let Some(failure)=retry::classify(&f){ 'rejection: {
                                 let message=match failure{
                                     Failure::Auth=>{
-                                        if !refreshed{
-                                            refreshed=true;
+                                        // First the account's own token is renewed; then the turn moves to another account.
+                                        if auth_retries==0{
                                             if let Ok((token,event))=retry::renew(self.server.clone(),id.clone(),login.token.as_deref().unwrap_or("")).await{
-                                                login.token=Some(token);self.emit(event);retry_at=Some(tokio::time::Instant::now());continue 'frames;
+                                                auth_retries=1;login.token=Some(token.clone());account=Some((id.clone(),token));
+                                                self.emit(event);retry_at=Some(tokio::time::Instant::now());continue 'frames;
                                             }
                                         }
-                                        retry::auth_failed(self.server.clone(),id.clone()).await.map_err(|e|io::Error::other(e.1))?;
+                                        if auth_retries<2{
+                                            retry::auth_failed(self.server.clone(),id.clone()).await.map_err(|e|io::Error::other(e.1))?;
+                                            if switch_to!(Vec::new(),"Switching account"){auth_retries+=1;continue 'frames;}
+                                        }
                                         if f["type"]=="result" {break 'rejection;}
                                         "API authentication failed. Check your account credentials in Settings → Accounts.".to_owned()
                                     }
                                     Failure::Limit(ref text,at)=>{
                                         retry::park(self.server.clone(),id.clone(),at).await.map_err(|e|io::Error::other(e.1))?;
+                                        usage_limited.push(id.clone());
+                                        if switch_to!(usage_limited.clone(),"Usage limit reached — switching account"){continue 'frames;}
                                         format!("All accounts have hit their usage limit. Resets {text}. Add another account in Settings → Accounts or wait for the reset.")
                                     }
                                     Failure::Transient|Failure::Overloaded=>{
+                                        // A server error is Anthropic's, not the account's: it waits on the same account.
                                         if matches!(failure,Failure::Transient) {
                                             retry::rate_limited(self.server.clone(),id.clone(),retries).await.map_err(|e|io::Error::other(e.1))?;
+                                            rate_limited.push(id.clone());
+                                            if switch_to!(rate_limited.clone(),"Rate limited — switching account"){continue 'frames;}
                                         }
-                                        if let Some(delay)=[15,30,60].get(retries){
-                                            retries+=1;self.emit(json!({"type":"status_update","phase":"retrying","message":format!("Đang thử lại ({retries}/3)...")}));
-                                            retry_at=Some(tokio::time::Instant::now()+std::time::Duration::from_secs(*delay));continue 'frames;
+                                        // Waiting only helps a lone account: with several, every one has now said no.
+                                        if matches!(failure,Failure::Overloaded) || rate_limited.len()<=1 {
+                                            if let Some(delay)=[15,30,60].get(retries){
+                                                retries+=1;self.emit(json!({"type":"status_update","phase":"retrying","message":format!("Đang thử lại ({retries}/3)...")}));
+                                                retry_at=Some(tokio::time::Instant::now()+std::time::Duration::from_secs(*delay));continue 'frames;
+                                            }
                                         }
                                         if matches!(failure,Failure::Overloaded){"Anthropic API server error. Retried 3 times without success."}
-                                        else if f["type"]=="result"{"All accounts are rate limited right now. Add another account in Settings → Accounts, or wait for the limit to reset."}
-                                        else{"Rate limited by the API. Retried 3 times without success."}.to_owned()
+                                        else{"All accounts are rate limited right now. Add another account in Settings → Accounts, or wait for the limit to reset."}.to_owned()
                                     }
                                 };
                                 self.last_error=Some(message.clone());self.emit(json!({"type":"error","message":message}));
@@ -1277,7 +1298,7 @@ impl Turn {
         if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
         let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
-        let account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await.map_err(|e|io::Error::other(e.1))?;
+        let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await.map_err(|e|io::Error::other(e.1))?;
         let home=account.as_ref().map(|(_,home)|home.clone());
         if let (Some(dir),Some(id))=(&home,&thread){
             let (server,dir,cwd,id)=(self.server.clone(),std::path::PathBuf::from(dir),self.cwd.clone(),id.clone());
@@ -1287,7 +1308,7 @@ impl Turn {
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
-        let response=rpc.request(method,params).await?;
+        let response=rpc.request(method,params.clone()).await?;
         self.preview.lock().unwrap().model=msg["model"].as_str().or(response["model"].as_str()).map(str::to_owned);
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
@@ -1313,7 +1334,7 @@ impl Turn {
             json!(items)
         };
         let start=rpc.request("turn/start",json!({"threadId":canonical,"input":input(&msg)})).await?;
-        let turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?;
+        let mut turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut pending=HashMap::new();
@@ -1372,8 +1393,27 @@ impl Turn {
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             self.emit(done);break;}
                         "error"=>{
-                            if let Some((id,_))=&account {
-                                if let Some(message)=crate::accounts::retry::codex_rejection(&self.server,id,p).await.map_err(|e|io::Error::other(e.1))? {
+                            if let Some((id,_))=account.clone() {
+                                let refused=crate::accounts::retry::codex_rejection(&self.server,&id,p).await.map_err(|e|io::Error::other(e.1))?;
+                                // The refused account is replaced: a new app-server on another account resumes
+                                // the thread and is sent the same turn. The old one's remaining events are dropped.
+                                if let Some(reason)=crate::accounts::retry::codex_refusal(p) {
+                                    if let Some((next,dir,event))=crate::accounts::retry::codex_switch(self.server.clone(),canonical.clone(),id.clone(),reason).await.map_err(|e|io::Error::other(e.1))? {
+                                        self.emit(event);
+                                        let (server,path,cwd,thread)=(self.server.clone(),std::path::PathBuf::from(&dir),self.cwd.clone(),canonical.clone());
+                                        tokio::task::spawn_blocking(move||super::rollout::localize(&server,&path,&cwd,&thread)).await.map_err(io::Error::other)??;
+                                        rpc.close().await;
+                                        rpc=crate::codex::Client::open_scoped(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
+                                        params["threadId"]=json!(canonical);
+                                        rpc.request("thread/resume",params.clone()).await?;
+                                        let start=rpc.request("turn/start",json!({"threadId":canonical,"input":input(&msg)})).await?;
+                                        turn=start["turn"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no turn id"))?.to_owned();
+                                        self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
+                                        account=Some((next,dir));
+                                        continue;
+                                    }
+                                }
+                                if let Some(message)=refused {
                                     self.last_error=Some(message.clone());
                                     self.emit(json!({"type":"error","message":message}));
                                     self.record_provider_stop(&message,Some("error_during_execution")).await?;
