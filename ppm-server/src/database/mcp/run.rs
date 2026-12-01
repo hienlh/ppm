@@ -34,7 +34,7 @@ fn field(v: ValueRef<'_>) -> String {
         )
     }
 }
-fn fence(s: &str) -> String {
+pub(super) fn fence(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

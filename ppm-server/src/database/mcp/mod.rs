@@ -232,6 +232,7 @@ fn describe(db: &Connection) -> Result<String, Failure> {
     Ok(lines.join("\n"))
 }
 
+mod server_query;
 mod approval;
 mod run;
 mod sql;
@@ -291,7 +292,6 @@ async fn call(
     if tool == "open_query" {
         return approval::open_tab(&s, &project, &session, &conn, database.as_deref(), sql).await;
     }
-    if conn["type"] != "sqlite" { return Err(bad("Feature unavailable in this build")); }
     let write = tool == "db_execute";
     let limit = if write {
         100
@@ -303,6 +303,11 @@ async fn call(
         && (!args["max_rows"].is_u64() || !(1..=1000).contains(&limit))
     {
         return Err(bad("`max_rows` must be a whole number from 1 to 1000."));
+    }
+    if conn["type"] != "sqlite" {
+        if write { return Err(bad("Feature unavailable in this build")); }
+        let hint = hint(ai["ppm_tools"]["db_execute"] != false, ai["ppm_tools"]["open_query"] != false);
+        return server_query::read(&s,&conn,database.as_deref(),sql,limit as usize,hint).await;
     }
     let expected = args["expected_rows"].as_u64();
     let mut audit_params = None;

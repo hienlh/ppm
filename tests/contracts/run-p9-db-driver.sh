@@ -57,6 +57,10 @@ for suite in $want; do
         cp "$scratch/mysql-driver.js" "$d/driver-$(echo "$sha" | cut -c1-12).js"
         printf '{"id":"mysql","package":"mysql2","version":"3.24.4","file":"driver-%s.js","sha256":"%s","bytes":%s,"installedAt":"2026-01-01T00:00:00.000Z"}\n' "$(echo "$sha" | cut -c1-12)" "$sha" "$bytes" > "$d/driver.json"
     fi
+    set --
+    if [ "$suite" = mcp ]; then
+        set -- --ro-bind "$repo/tests/e2e" /fixtures --ro-bind "$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude" /tools/claude --setenv PPM_CONTRACT p9-db-mcp
+    fi
     bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
         --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
         --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp \
@@ -69,15 +73,23 @@ for suite in $want; do
         --setenv SHELL /bin/bash --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
         --setenv PPM_RS_PORT "$rust_port" --setenv PPM_TS_PORT "$ts_port" --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
         --setenv DB_RELAY_PORT 15432 \
-        /bin/sh -ec '
+        "$@" /bin/sh -ec '
         python3 /contracts/db-driver/relay.py tcp2unix $DB_RELAY_PORT /scratch/sock/db.sock &
         relay=$!
+        if [ "${PPM_CONTRACT:-}" = p9-db-mcp ]; then
+            bun /fixtures/start-chat-fixture.ts &
+            fake=$!
+            trap "kill $fake $relay 2>/dev/null || true" EXIT
+            for i in $(seq 1 100); do [ -s /scratch/fixture-url ] && break; sleep .05; done
+            ANTHROPIC_BASE_URL=$(cat /scratch/fixture-url)
+            export ANTHROPIC_BASE_URL ANTHROPIC_API_KEY=fixture-only-key CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+        fi
         bun src/server/index.ts __serve__ $PPM_TS_PORT 127.0.0.1 >/scratch/reference.log 2>&1 &
         old=$!
         cd /app
         /tools/ppm-server >/scratch/rust.log 2>&1 &
         new=$!
-        trap "kill $old $new $relay 2>/dev/null || true" EXIT
+        trap "kill $old $new $relay ${fake:-} 2>/dev/null || true" EXIT
         for i in $(seq 1 150); do
           if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
           sleep 0.2
