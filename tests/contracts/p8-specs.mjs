@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import {mkdirSync,existsSync,readFileSync} from "node:fs";
+import {Database} from "bun:sqlite";
+const reference=[];
+for(const [port,home,file,sql] of [
+    [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+    [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"]
+]){
+    assert.ok(home.startsWith("/scratch/"));
+    const db=new Database(home+"/"+file,{readonly:true});
+    const {token}=db.query(sql).get(); db.close();
+    const project="/scratch/specs-"+port;
+    mkdirSync(project);
+    async function post(path,body){
+        const r=await fetch("http://127.0.0.1:"+port+"/api/"+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
+        return [r.status,await r.json()];
+    }
+    assert.equal((await post("projects",{name:"demo",path:project}))[0],201);
+    const create=b=>post("project/demo/specs",b);
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
+    await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
+    const events=[];
+    ws.onmessage=({data})=>{const e=JSON.parse(data);if(e.type==="spec:changed")events.push(e);};
+    const options=[{},{kind:"quick"},{workflow:"design-first"},{kind:"bugfix"}];
+    for(const [i,opts] of options.entries()){
+        const [status,r]=await create({title:"Fixture",...opts});
+        assert.equal(status,201,JSON.stringify(r));
+        const {updatedAt,...view}=r.data;
+        assert.match(updatedAt,/^\d{4}-.*\.\d{3}Z$/);
+        assert.equal(view.slug,i===0?"fixture":"fixture-"+(i+1));
+        if(port===8305)reference.push(view);else assert.deepEqual(view,reference[i]);
+        for(let n=0;n<100&&!events.length;n++) await Bun.sleep(10);
+        assert.deepEqual(events.shift(),{type:"spec:changed",projectName:"demo",slug:view.slug});
+    }
+    ws.close();
+    console.log("PASS sequential spec names, complete create responses and events",port);
+    if(port===8303){
+        const base="a".repeat(63);
+        const stateRoot=home+"/specs/"+new Bun.CryptoHasher("sha256").update(project).digest("hex").slice(0,16);
+        async function checked(body){
+            const [status,r]=await create(body);assert.equal(status,201,JSON.stringify(r));
+            const slug=r.data.slug;
+            assert.ok(existsSync(project+"/specs/"+slug+"/requirements.md"));
+            assert.equal(JSON.parse(readFileSync(stateRoot+"/"+slug+".json")).title,body.title);
+            return slug;
+        }
+        assert.equal(await checked({title:"First",slug:base}),base);
+        assert.equal(await checked({title:"Second",slug:base}),"a".repeat(61)+"-2");
+        const both=await Promise.all([checked({title:"Same title"}),checked({title:"Same title"})]);
+        assert.deepEqual(both.sort(),["same-title","same-title-2"]);
+        console.log("PASS full-length explicit slug and concurrent directory reservation",port);
+    }
+}

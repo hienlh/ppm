@@ -1,0 +1,254 @@
+use crate::{
+    api::{self, Failure},
+    files::project::Project,
+    Server,
+};
+use axum::{
+    body::Bytes,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::post,
+    Json, Router,
+};
+use rustix::fs::{mkdirat, openat, Mode, OFlags};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::PathBuf,
+};
+
+pub fn routes() -> Router<Server> {
+    Router::new().route("/api/project/{name}/specs", post(create))
+}
+fn internal(e: impl std::fmt::Display) -> Failure {
+    Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+fn valid(s: &str) -> bool {
+    s.len() <= 63
+        && s.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+fn slug(title: &str) -> String {
+    let folded = icu_normalizer::DecomposingNormalizer::new_nfkd().normalize(title);
+    let mut out = String::new();
+    let mut space = false;
+    for c in folded
+        .chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+    {
+        let c = if matches!(c, 'đ' | 'Đ') {
+            'd'
+        } else {
+            c.to_ascii_lowercase()
+        };
+        if c.is_ascii_alphanumeric() {
+            if space && !out.is_empty() {
+                out.push('-');
+            }
+            out.push(c);
+            space = false;
+        } else {
+            space = true;
+        }
+    }
+    out.truncate(out.len().min(63));
+    let v = out.trim_end_matches('-');
+    if v.is_empty() {
+        "spec".into()
+    } else {
+        v.into()
+    }
+}
+fn directory(parent: &File, name: &str) -> Result<File, Failure> {
+    openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(internal)
+}
+fn reserve(parent: &File, base: &str) -> Result<(String, File), Failure> {
+    for n in 1..=1000 {
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let candidate = format!("{}{}", &base[..base.len().min(63 - suffix.len())], suffix);
+        match mkdirat(parent, candidate.as_str(), Mode::from_raw_mode(0o755)) {
+            Ok(()) => {
+                let dir = directory(parent, &candidate)?;
+                return Ok((candidate, dir));
+            }
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(e) => return Err(internal(e)),
+        }
+    }
+    Err(Failure(
+        StatusCode::CONFLICT,
+        "No available spec name".into(),
+    ))
+}
+fn field<'a>(b: &'a Value, k: &str) -> &'a str {
+    b[k].as_str().unwrap_or("").trim()
+}
+async fn create(
+    State(s): State<Server>,
+    Path(name): Path<String>,
+    raw: Bytes,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let b: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let title: String = field(&b, "title").chars().take(120).collect();
+    if title.is_empty() {
+        return Err(api::bad("A spec needs a title"));
+    }
+    let view = api::db(s.clone(), move |db| {
+        let path = api::project_path(db, &name)?;
+        create_in_project(&s, &name, &path, &b, &title)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, api::ok(view)))
+}
+
+fn create_in_project(
+    s: &Server,
+    name: &str,
+    path: &str,
+    b: &Value,
+    title: &str,
+) -> Result<Value, Failure> {
+    let project = Project::open(PathBuf::from(&path), &s.home, &name, s.protected.clone())?;
+    let project_fd = project.directory(".")?;
+    match mkdirat(&project_fd, "specs", Mode::from_raw_mode(0o755)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(internal(e)),
+    }
+    let parent = directory(&project_fd, "specs").map_err(|_| {
+        Failure(
+            StatusCode::FORBIDDEN,
+            "specs/ must be a real directory".into(),
+        )
+    })?;
+    let base: String = field(&b, "slug").chars().take(63).collect();
+    let base = if valid(&base) { base } else { slug(&title) };
+    let kind = match field(&b, "kind") {
+        "bugfix" => "bugfix",
+        "quick" => "quick",
+        _ => "feature",
+    };
+    let design_first = kind != "bugfix" && field(&b, "workflow") == "design-first";
+    let (first, workflow, order) = if design_first {
+        (
+            "design",
+            "design-first",
+            ["design", "requirements", "tasks"],
+        )
+    } else {
+        (
+            "requirements",
+            "requirements-first",
+            ["requirements", "design", "tasks"],
+        )
+    };
+    let checks = if field(&b, "checks") == "thorough" {
+        "thorough"
+    } else {
+        "standard"
+    };
+    let session: String = field(&b, "sessionId").chars().take(200).collect();
+    let state_dir = s
+        .home
+        .join("specs")
+        .join(&format!("{:x}", Sha256::digest(path.as_bytes()))[..16]);
+    fs::create_dir_all(&state_dir).map_err(internal)?;
+    let (slug, dir) = reserve(&parent, &base)?;
+    let mut reservation = Reservation {
+        parent: &parent,
+        dir: &dir,
+        slug: &slug,
+        created: Vec::new(),
+        committed: false,
+    };
+    let folder = format!("specs/{slug}");
+    let now = format!("{:.3}", jiff::Timestamp::now());
+    let mut state = json!({"version":1,"slug":slug,"title":title,"kind":kind,"workflow":workflow,"checks":checks,"createdAt":now,"updatedAt":now,"approvals":{},"tasks":{}});
+    if !session.is_empty() {
+        state["sessionId"] = json!(session);
+    }
+    let mut phases = json!({});
+    for phase in ["requirements", "design", "tasks"] {
+        let file = if phase == "requirements" && kind == "bugfix" {
+            "bugfix"
+        } else {
+            phase
+        };
+        let present = phase == first || (kind == "quick" && phase != "requirements");
+        let text = if present {
+            let template = match file {
+                "bugfix" => include_str!("bugfix.md"),
+                "requirements" => include_str!("requirements.md"),
+                "design" => include_str!("design.md"),
+                _ => include_str!("tasks.md"),
+            };
+            let body = template.replace("${title}", &title);
+            let fd = openat(
+                &dir,
+                format!("{file}.md"),
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o644),
+            )
+            .map_err(internal)?;
+            reservation.created.push(format!("{file}.md"));
+            File::from(fd)
+                .write_all(body.as_bytes())
+                .map_err(internal)?;
+            Some(body)
+        } else {
+            None
+        };
+        phases[phase] = json!({"status":if present{"draft"}else{"missing"},"file":format!("{folder}/{file}.md"),"text":text,"issues":[],"submitted":false,"approveBlocked":if phase==first{None}else{Some(format!("Approve {first} first (it is draft)."))}});
+    }
+    let quick = kind == "quick";
+    let tasks = if quick {
+        json!([{"id":"1","title":"<first task>","line":11,"optional":false,"status":"todo","done":false,"next":"blocked","blockedReason":format!("Tasks start once every phase is approved; {first} is not."),"wave":0,"requirements":["1.1"],"deps":[],"files":["<files>"],"tests":["<test file>"],"noTest":null,"screen":null,"children":[],"run":null,"testing":null}])
+    } else {
+        json!([])
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(&state_dir).map_err(internal)?;
+    serde_json::to_writer(&mut temp, &state).map_err(internal)?;
+    temp.persist(state_dir.join(format!("{slug}.json")))
+        .map_err(internal)?;
+    reservation.committed = true;
+    let _ = s
+        .events
+        .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
+    Ok(
+        json!({"slug":slug,"title":title,"kind":kind,"workflow":workflow,"checks":checks,"folder":folder,"current":first,"order":order,"phases":phases,"needsDrawing":false,"drawing":"not-needed","designSlug":null,"testCommand":if design_first||quick{json!({"task":"bun test {files}","suite":"bun test"})}else{Value::Null},"waves":{"waves":if quick{json!([["1"]])}else{json!([])},"moved":[],"optional":[],"issues":[]},"tasks":tasks,"approvals":{},"baseline":null,"baselineRunning":false,"suite":null,"suiteRunning":false,"run":null,"runLive":false,"sessionId":state["sessionId"],"changeRequests":[],"updatedAt":now}),
+    )
+}
+
+struct Reservation<'a> {
+    parent: &'a File,
+    dir: &'a File,
+    slug: &'a str,
+    created: Vec<String>,
+    committed: bool,
+}
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for file in &self.created {
+            let _ = rustix::fs::unlinkat(self.dir, file.as_str(), rustix::fs::AtFlags::empty());
+        }
+        let _ = rustix::fs::unlinkat(self.parent, self.slug, rustix::fs::AtFlags::REMOVEDIR);
+    }
+}
