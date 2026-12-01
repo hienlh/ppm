@@ -68,7 +68,7 @@ viewer                                                 service
    `pathByte` = `0x01` direct, `0x02` relay, `0x03` tunnel. `hello.path` names the door the page was served on: `direct`
    for the service's own page over Tailscale, `tunnel` for the service's own page on the owner's Cloudflare hostname,
    `relay` through PPM. A `hello.path` other than the door it arrived on is refused (`bye{protocol}`) before any key is made.
-   The tunnel door has its own passkeys (enrolled under its hostname), codes, tickets and lockout, like the other two. By
+   The tunnel door has its own passkeys (enrolled under its hostname), codes, tickets and limits (section 2.4). By
    default a tunnel session acts with the signed-in user's rights, like the relay: input on sign-in, lock, UAC, the secure
    desktop and admin windows, Ctrl+Alt+Del and privacy mode get `blocked{needs-direct}`. An administrator can give the door
    full rights (`set-tunnel --full`, admin pipe); then it acts like the direct path.
@@ -145,7 +145,10 @@ path, and a fresh ticket follows. After 60 s, scan again.
 
 Any failure → `bye{reason:"auth-failed"}` (sealed if keys exist) and close; the reason is in the service's
 log, never on the wire. Failures are counted **per path**: after 5, the path is closed 15 minutes, doubling
-each time; 20 in a day turns that path off until an admin turns it back on. The other path is not affected.
+each time; 20 in a day turns that path off until an admin turns it back on. The other paths are not affected.
+The **tunnel door** is the exception: anyone on the Internet can fail there, so a failure before sign-in counts only
+against the sender's address (20 connections a minute, at most 2 open at once, a 15-minute hold after 5 failed sign-ins,
+IPv6 counted per /64) and never closes the door; 20 such failures from anywhere withdraw its open enrollment codes.
 Whole handshake budget: 120 s. At most 4 handshakes in flight per path; more → plain `bye{reason:"busy"}`.
 A wrong `version` counts toward the short block only, never toward turning the path off for the day. Before
 sign-in, frames over 16 KiB are refused (on the relay pipe, from the record header, before the body is read).
@@ -201,14 +204,14 @@ that surface is open. Releases always pass. The direct path never asks.
 | Message | Meaning / limits |
 |---|---|
 | `input{e}` | `e.k`: `pointer{x,y,button?,down?}` (x, y fractions 0..1 of the shown display; `button` ∈ left/right/middle, with `down`), `wheel{dy,dx?}` (\|v\| ≤ 12000), `key{code,down}` (`KeyboardEvent.code`, ASCII alnum ≤ 32), `text{text}` (1-256 chars, no control chars except `\n` `\t`), `release-all`. ≤ 120 events/s |
-| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, on either path |
+| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, with full rights only (the direct path, or the tunnel door when an administrator gave it full rights); a capped session gets `blocked{needs-direct}` |
 | `control{enabled}` | Turn input on or off |
 | `quality{tier}` or `quality{percent, fps?}` | `tier` ∈ best/balanced/low; `percent` 10-2000 (RustDesk custom quality), `fps` 5-120. Exactly one of `tier`/`percent` |
 | `display{id}` | Choose a display by `displays[].id` |
 | `audio{on}` | Speaker loopback on/off: what the machine's speakers play, never a microphone. Off at the start of every session, a resume included; answered `audio{on}`, or `blocked{unsupported}` when `caps.audio` is false. No control needed. Nothing is sent while sign-in, lock, UAC or the secure desktop shows, for any session (Narrator reads a typed PIN aloud): sound stops the moment the surface changes, and what was captured meanwhile is skipped, never sent late. Audio frames (`0x12`) follow from that moment: Opus, stereo, 48 kHz, 20 ms, about 64 kbit/s, nothing while nothing plays |
-| `clipboard{text}` | Paste into the host, ≤ 1 MB. Needs control on (else `blocked{view-only}`), the normal desktop only (sign-in, lock, UAC: `blocked{not-desktop}`; an admin window in front on the relay: `blocked{needs-direct}`). One paste or pull per 250 ms (`blocked{rate-limited}`). Not answered |
-| `clipboard-pull` | Ask for the host clipboard, same rules as `clipboard`. Answered by `clipboard{text}`, or `blocked{unsupported}` when it holds no text, is over 1 MB or does not answer within 3 s |
-| `privacy{on}` | Black screen and blocked mouse and keyboard at the machine; the pictures still show the desktop. Direct path only (relay: `blocked{needs-direct}`), control on, from the normal desktop (`blocked{not-desktop}`); `on: false` always passes. Answered `privacy{on}` with what actually happened (`on: false` if the machine could not do it, e.g. Windows older than 10 2004). Off at the start of every session, a resume included, and turned off when the session ends. Sign-in, lock and UAC are not covered: they show on their own desktop. Privacy mode ends (answered `privacy{on:false}`) when the console leaves the normal desktop: Ctrl+Alt+Del at the machine, locking, or a UAC prompt; Ctrl+Alt+Del also lifts the input block |
+| `clipboard{text}` | Paste into the host, ≤ 1 MB. Needs control on (else `blocked{view-only}`), the normal desktop only (sign-in, lock, UAC: `blocked{not-desktop}`; an admin window in front on a capped session, the relay or the tunnel door by default: `blocked{needs-direct}`). One paste or pull per 250 ms (`blocked{rate-limited}`). Not answered |
+| `clipboard-pull` | Ask for the host clipboard, same rules as `clipboard`. Answered by `clipboard{text}`, or `blocked{unsupported}` when it holds no text, is over 1 MB, or the clipboard or the console does not answer in time |
+| `privacy{on}` | Black screen and blocked mouse and keyboard at the machine; the pictures still show the desktop. Full rights only (the relay, and the tunnel door by default: `blocked{needs-direct}`), control on, from the normal desktop (`blocked{not-desktop}`); `on: false` always passes. Answered `privacy{on}` with what actually happened (`on: false` if the machine could not do it, e.g. Windows older than 10 2004). Off at the start of every session, a resume included; turned off when the session that turned it on ends, when that session is no longer the open one, and by the machine itself after 10 s with nobody watching. Sign-in, lock and UAC are not covered: they show on their own desktop. Privacy mode ends (answered `privacy{on:false}`) when the console leaves the normal desktop: Ctrl+Alt+Del at the machine, locking, or a UAC prompt; Ctrl+Alt+Del also lifts the input block |
 | `ack{seq}` | Last video `seq` drawn; drives congestion control (see How the service sends video). A viewer that never acks is never treated as congested |
 | `keyframe` | Ask for a keyframe (decoder reset) |
 | `ping{n}` | Answered by `pong{n}` |
@@ -223,7 +226,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `session{sessionId, path, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `expiresAt` = Unix ms of the 8-hour cap |
 | `displays{displays, display}` | The display list changed |
 | `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
-| `blocked{reason, surface}` | `reason` ∈ needs-direct (relay on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
+| `blocked{reason, surface}` | `reason` ∈ needs-direct (a capped session, the relay or the tunnel door by default, on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
 | `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}`, `cursor{on}` | State actually in force |
 | `clipboard{text}` | Answer to `clipboard-pull` |
 | `stats{fps, kbps, encoder, width, height, queueMs, dropped}` | About once a second |
