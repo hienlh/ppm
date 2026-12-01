@@ -9,14 +9,14 @@ use std::{path::Path, time::Duration};
 
 /// `BoundedBuffer`: the first and last 16 KiB of what a run said, the middle dropped.
 #[derive(Default)]
-struct Buffer {
+pub struct Buffer {
     head: String,
     tail: String,
     dropped: usize,
 }
 const CAP: usize = 16 * 1024;
 impl Buffer {
-    fn append(&mut self, chunk: &str) {
+    pub fn append(&mut self, chunk: &str) {
         let mut chunk = chunk.to_owned();
         if self.head.chars().count() < CAP {
             let room = CAP - self.head.chars().count();
@@ -34,7 +34,7 @@ impl Buffer {
             self.tail = self.tail.chars().skip(n - CAP).collect();
         }
     }
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         if self.tail.is_empty() {
             return self.head.clone();
         }
@@ -75,7 +75,6 @@ fn context_window(model_usage: &Value, model: Option<&str>) -> f64 {
 pub async fn execute(s: &Server, schedule: &Value, run_id: i64) {
     let started = std::time::Instant::now();
     let id = schedule["id"].as_i64().unwrap_or(0);
-    let name = schedule["name"].as_str().unwrap_or("").to_owned();
     let outcome = match session_for(s, schedule, run_id).await {
         Ok((session, resume)) => drive(s, schedule, &session, resume).await,
         Err(e) => Err(e),
@@ -85,7 +84,7 @@ pub async fn execute(s: &Server, schedule: &Value, run_id: i64) {
         Err(e) => ("error", String::new(), None, Some(e), None),
     };
     eprintln!("Schedule {id} run {run_id} {status} in {}ms{}", started.elapsed().as_millis(), error.as_deref().map(|e| format!(": {}", e.chars().take(300).collect::<String>())).unwrap_or_default());
-    super::notify::run_finished(&name, id, status, &output, error.as_deref(), cost);
+    super::notify::run_finished(s, schedule, status, &output, error.as_deref(), cost);
     let fields = (status.to_owned(), output, cost, error);
     let schedule = schedule.clone();
     let saved = api::db(s.clone(), move |db| {

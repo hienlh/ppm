@@ -58,3 +58,48 @@ CREATE TABLE IF NOT EXISTS session_titles (
   title      TEXT NOT NULL,
   updated_at TEXT DEFAULT (datetime('now'))
 );
+
+-- The chat a script's ctx.ai.chat(key) talks to; title is the one the script last set.
+CREATE TABLE IF NOT EXISTS schedule_chats (
+  schedule_id  INTEGER NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+  key          TEXT NOT NULL,
+  session_id   TEXT NOT NULL,
+  title        TEXT,
+  created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  last_used_at TEXT,
+  PRIMARY KEY (schedule_id, key)
+);
+-- Chat turns a script started without waiting; ctx.ai.finished() hands each out once.
+CREATE TABLE IF NOT EXISTS schedule_ai_turns (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  schedule_id INTEGER NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+  key         TEXT NOT NULL,
+  session_id  TEXT NOT NULL,
+  status      TEXT NOT NULL CHECK (status IN ('running', 'done', 'error')),
+  text        TEXT,
+  cost_usd    REAL,
+  error       TEXT,
+  timed_out   INTEGER NOT NULL DEFAULT 0,
+  started_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT,
+  collected   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_ai_turns_sched ON schedule_ai_turns(schedule_id, collected, status);
+-- The child process a script schedule runs in, so a restarted server can find one it left behind.
+CREATE TABLE IF NOT EXISTS schedule_runtime (
+  schedule_id  INTEGER PRIMARY KEY REFERENCES schedules(id) ON DELETE CASCADE,
+  pid          INTEGER,
+  token        TEXT,
+  started_at   TEXT,
+  restarts     INTEGER NOT NULL DEFAULT 0,
+  last_exit_at TEXT,
+  last_error   TEXT
+);
+
+-- A session schedule lives and dies with its chat: the chat's rows going (it was deleted, or its
+-- project) takes the schedules aimed at it, under its own id or its Codex thread id.
+CREATE TRIGGER IF NOT EXISTS schedules_follow_chat_delete AFTER DELETE ON chat_sessions
+BEGIN
+  DELETE FROM schedules WHERE kind = 'session'
+    AND (target_session_id = OLD.id OR target_session_id IN (SELECT thread_id FROM codex_sessions WHERE id = OLD.id));
+END;

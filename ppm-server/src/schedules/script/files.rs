@@ -1,0 +1,58 @@
+//! Where a script schedule's files live: `<home>/schedule-runs/<db name>/<schedule id>/`
+//! (`script-files.ts`). The script is written as a module file the child imports, named by its
+//! content so a run never picks up an edit made while it starts.
+use sha2::{Digest, Sha256};
+use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}};
+
+pub fn run_dir(home: &Path, id: i64) -> PathBuf {
+    home.join("schedule-runs").join("ppm-rs").join(id.to_string())
+}
+
+fn is_script_file(name: &str) -> bool {
+    name.strip_prefix("script-").and_then(|n| n.strip_suffix(".mjs")).is_some_and(|h| h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Older versions are removed; only one child runs per schedule, and it has imported its file
+/// before an edit can restart it.
+pub fn write_script(home: &Path, id: i64, source: &str) -> std::io::Result<PathBuf> {
+    let dir = run_dir(home, id);
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    }
+    let digest = Sha256::digest(source.as_bytes());
+    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let name = format!("script-{hex}.mjs");
+    let file = dir.join(&name);
+    if !file.exists() {
+        fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&file)?.write_all(source.as_bytes())?;
+    }
+    for entry in fs::read_dir(&dir)?.flatten() {
+        let old = entry.file_name().to_string_lossy().into_owned();
+        if old != name && is_script_file(&old) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(file)
+}
+
+pub fn remove_run_dir(home: &Path, id: i64) {
+    let _ = fs::remove_dir_all(run_dir(home, id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_script_is_named_by_content_and_old_ones_go() {
+        let home = tempfile::tempdir().unwrap();
+        let a = write_script(home.path(), 7, "export default 1").unwrap();
+        let b = write_script(home.path(), 7, "export default 2").unwrap();
+        assert_ne!(a, b);
+        assert!(!a.exists() && b.exists());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "export default 2");
+        remove_run_dir(home.path(), 7);
+        assert!(!b.exists());
+    }
+}

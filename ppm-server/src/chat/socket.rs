@@ -152,6 +152,49 @@ pub(super) async fn open(s:Server,project:String,session:String,requested_codex:
     open_session(s,project,session,requested_codex,false).await
 }
 
+/// A chat as scheduled delivery sees it: what it shows now, what it says, and a door for one message.
+#[derive(Clone)]
+pub(crate) struct DeliveryChat(Handle);
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LiveChat {
+    pub running: bool,
+    pub card: bool,
+}
+impl DeliveryChat {
+    pub(crate) fn live(&self) -> LiveChat {
+        live_of(&self.0)
+    }
+    pub(crate) fn events(&self) -> broadcast::Receiver<Value> {
+        self.0.events.subscribe()
+    }
+    /// The chat's state as its socket greets a client: phase, pending approval.
+    pub(crate) fn state(&self) -> Value {
+        self.0.state.lock().unwrap().clone()
+    }
+    /// True when the message waits behind a turn or another message, false when it starts at once.
+    pub(crate) fn submit(&self, msg: Value) -> crate::storage::Result<bool> {
+        self.0.submit(msg)
+    }
+}
+fn live_of(h: &Handle) -> LiveChat {
+    let state = h.state.lock().unwrap();
+    LiveChat { running: state["phase"].as_str().unwrap_or("idle") != "idle", card: !state["pendingApproval"].is_null() }
+}
+impl Chats {
+    /// The chat's live state without opening it: a chat nobody has opened runs nothing.
+    pub(crate) fn live(&self, project: &str, id: &str) -> Option<LiveChat> {
+        self.0.lock().unwrap().get(&format!("{project}/{id}")).map(live_of)
+    }
+}
+/// Whether a Claude chat's conversation is on disk (a chat never started has none).
+pub(crate) fn transcript_exists(path: &str, id: &str) -> bool {
+    super::history::transcript_path(path, id).ok().is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+}
+/// Opens (or finds) an existing ordinary chat for scheduled delivery.
+pub(crate) async fn open_for_delivery(s: Server, project: String, session: String) -> Result<DeliveryChat, api::Failure> {
+    open_session(s, project, session, false, true).await.map(DeliveryChat)
+}
+
 pub(crate) async fn send_project_turn(s:Server,project:String,session:String,text:String)->Result<bool,api::Failure>{
     let handle=open_session(s,project,session,false,true).await?;
     handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text,"_systemTurn":true})).map_err(|e|api::bad(e.to_string()))

@@ -62,3 +62,14 @@ pub fn last_run(db: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
 pub fn iso_now() -> String {
     super::cron::to_iso(chrono::Utc::now())
 }
+
+/// `insertFinishedRun`: a run recorded once it is over — a script tick, which keeps a row only when it
+/// has something to show. `started_at` in SQLite's own format, as the column's default writes it.
+pub fn insert_finished_run(db: &Connection, schedule: i64, status: &str, started_ms: i64, output: &str, error: Option<&str>, cost: Option<f64>) -> rusqlite::Result<i64> {
+    let started = chrono::DateTime::from_timestamp_millis(started_ms).unwrap_or_default().format("%Y-%m-%d %H:%M:%S").to_string();
+    db.execute(
+        "INSERT INTO schedule_runs(schedule_id,status,output_truncated,error,cost_usd,started_at,ended_at) VALUES(?,?,?,?,?,?,?)",
+        rusqlite::params![schedule, status, (!output.is_empty()).then_some(output), error, cost, started, iso_now()],
+    )?;
+    Ok(db.last_insert_rowid())
+}

@@ -1,0 +1,849 @@
+//! Sends a session schedule's pending fire into its chat as a turn of its own, once that chat is
+//! idle: no turn running, no card on screen (`session-schedule-dispatcher.ts`). A busy chat is waited
+//! out on the chat's own events, never polled. One schedule turn per chat at a time; several
+//! schedules pending for one chat go one after another.
+//!
+//! A fire counts as run only from the turn its own message opened. A Stop in the chat holds its
+//! pending schedules until a later turn ends or a fire comes due. A failure that may pass is tried
+//! again after 1, 5 and 15 minutes, and then the chat's schedules pause together. The hold, the
+//! backoff and the waiting list live in memory; the database (`pending_since`) is the truth, and a
+//! restart hands every pending fire over again. No chat is ever created.
+use super::{run_block, session, store};
+use crate::{api, chat::socket::{open_for_delivery, DeliveryChat}, notifications, Server};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::task::AbortHandle;
+
+const FLIGHT_CHECK: Duration = Duration::from_secs(60);
+const QUEUED_CHECK: Duration = Duration::from_secs(3);
+const BACKOFF: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(900)];
+/// Idle looks a message still said to be queued survives before it is taken as lost.
+const QUEUED_IDLE_CHECKS: u32 = 3;
+const OUTPUT_KEEP: usize = 2000;
+
+#[derive(Clone)]
+struct Chat {
+    session_id: String,
+    project: String,
+    provider: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Sending,
+    Queued,
+    Started,
+}
+
+#[derive(Clone, Default)]
+struct End {
+    cancelled: bool,
+    /// `done`, `stopped` (a stop notice came with it) or `failed` (an error and nothing else).
+    outcome: String,
+    error: Option<String>,
+    stop_subtype: Option<String>,
+    stop_title: Option<String>,
+    final_text: String,
+}
+
+struct Flight {
+    schedule: Value,
+    chat: Chat,
+    client: String,
+    phase: Phase,
+    run_id: Option<i64>,
+    opened: bool,
+    worked: bool,
+    early_end: Option<End>,
+    check: Option<AbortHandle>,
+    idle_checks: u32,
+}
+
+#[derive(Default)]
+struct Backoff {
+    failures: usize,
+    until_ms: Option<i64>,
+    timer: Option<AbortHandle>,
+}
+
+#[derive(Default)]
+struct D {
+    started: bool,
+    waiting: HashMap<String, BTreeSet<i64>>,
+    flights: HashMap<String, Flight>,
+    held: HashSet<String>,
+    backoff: HashMap<String, Backoff>,
+    /// `<schedule id>@<pending since>`: the pending periods the user was already told were held up.
+    told: HashSet<String>,
+    watchers: HashSet<String>,
+    /// Chats to look at again: a loop started with the dispatcher pumps each, so that delivery never
+    /// awaits itself (a retry timer, a turn's end).
+    wake: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+}
+
+#[derive(Clone, Default)]
+pub struct Dispatcher(Arc<Mutex<D>>);
+
+impl Dispatcher {
+    /// Starts delivery; the receiver yields the chats to pump, for a loop the caller runs.
+    pub fn start(&self) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut d = self.0.lock().unwrap();
+        d.started = true;
+        d.wake = Some(tx);
+        rx
+    }
+    fn send(&self, session: &str) {
+        if let Some(tx) = &self.0.lock().unwrap().wake {
+            let _ = tx.send(session.to_owned());
+        }
+    }
+    pub fn held_sessions(&self) -> HashSet<String> {
+        self.0.lock().unwrap().held.clone()
+    }
+    /// When the chat is tried again after a failed send or turn (epoch ms).
+    pub fn retry_at(&self, session: &str) -> Option<i64> {
+        self.0.lock().unwrap().backoff.get(session).filter(|b| b.timer.is_some()).and_then(|b| b.until_ms)
+    }
+    /// The provider renamed the chat: everything kept under the old id follows it.
+    pub fn rename(&self, old: &str, new: &str) {
+        let mut d = self.0.lock().unwrap();
+        if let Some(ids) = d.waiting.remove(old) {
+            d.waiting.entry(new.to_owned()).or_default().extend(ids);
+        }
+        if let Some(b) = d.backoff.remove(old) {
+            d.backoff.insert(new.to_owned(), b);
+        }
+        if d.held.remove(old) {
+            d.held.insert(new.to_owned());
+        }
+        if let Some(f) = d.flights.remove(old) {
+            d.flights.insert(new.to_owned(), f);
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+async fn q<T: Send + 'static>(s: &Server, f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static) -> Option<T> {
+    match api::db(s.clone(), move |db| Ok(f(db)?)).await {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("schedule delivery: database error: {}", e.1);
+            None
+        }
+    }
+}
+
+/// A session schedule that is on, not paused, and has a fire waiting.
+fn deliverable(row: &Value) -> bool {
+    row["kind"] == "session" && row["enabled"].as_i64() == Some(1) && row["paused_reason"].is_null() && !row["pending_since"].is_null() && !row["target_session_id"].is_null()
+}
+
+fn announce(s: &Server) {
+    let _ = s.events.send(json!({"type":"schedules:changed"}).to_string());
+}
+
+fn canonical(db: &Connection, id: &str) -> String {
+    use rusqlite::OptionalExtension;
+    db.query_row("SELECT id FROM codex_sessions WHERE thread_id=?", [id], |r| r.get(0)).optional().ok().flatten().unwrap_or_else(|| id.to_owned())
+}
+
+/// The target as delivery may use it. A Claude chat whose conversation is gone from disk is refused:
+/// resumed, the provider would start it fresh under the same id, and a schedule never creates a chat.
+fn delivery_target(db: &Connection, id: &str) -> Result<session::Target, String> {
+    let target = session::resolve_target(db, id)?;
+    if target.provider == "claude" && !crate::chat::socket::transcript_exists(&target.project_path, &target.session_id) {
+        return Err("The chat's conversation is no longer on this machine.".into());
+    }
+    Ok(target)
+}
+
+// ---- the scheduler's side ---------------------------------------------------------------------------
+
+/// The scheduler says this schedule has a fire waiting to be delivered.
+pub async fn due(s: &Server, schedule_id: i64) {
+    let Some(schedule) = q(s, move |db| store::get(db, schedule_id)).await.flatten() else { return };
+    if !s.schedules.dispatch().0.lock().unwrap().started || !deliverable(&schedule) {
+        return;
+    }
+    let raw = schedule["target_session_id"].as_str().unwrap_or("").to_owned();
+    let session = q(s, {
+        let raw = raw.clone();
+        move |db| Ok(canonical(db, &raw))
+    })
+    .await
+    .unwrap_or(raw.clone());
+    // A chat renamed while PPM was not listening: the schedules follow it now.
+    if session != raw && q(s, { let (a, b) = (raw.clone(), session.clone()); move |db| session::retarget(db, &a, &b) }).await.unwrap_or(0) > 0 {
+        announce(s);
+    }
+    {
+        let mut d = s.schedules.dispatch().0.lock().unwrap();
+        d.waiting.entry(session.clone()).or_default().insert(schedule_id);
+        // A fire coming due (or Run now) is the user's timer speaking again: it ends a Stop's hold.
+        if d.held.remove(&session) {
+            drop(d);
+            announce(s);
+        }
+    }
+    pump(s, session).await;
+}
+
+// ---- delivery -----------------------------------------------------------------------------------------
+
+/// Sends the oldest pending schedule of this chat, if the chat is idle and nothing is in flight.
+pub async fn pump(s: &Server, asked: String) {
+    let d = s.schedules.dispatch().clone();
+    let session = q(s, { let a = asked.clone(); move |db| Ok(canonical(db, &a)) }).await.unwrap_or(asked);
+    let ids: Vec<i64> = {
+        let g = d.0.lock().unwrap();
+        // Stopped by the user, backing off after a failure, or one already on its way.
+        if !g.started || g.flights.contains_key(&session) || g.held.contains(&session) || g.backoff.get(&session).is_some_and(|b| b.timer.is_some()) {
+            return;
+        }
+        g.waiting.get(&session).map(|w| w.iter().copied().collect()).unwrap_or_default()
+    };
+    if ids.is_empty() {
+        return;
+    }
+    let rows = q(s, move |db| {
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(r) = store::get(db, id)? {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .unwrap_or_default();
+    let mut ready: Vec<Value> = rows.iter().filter(|r| deliverable(r)).cloned().collect();
+    {
+        let mut g = d.0.lock().unwrap();
+        let keep: HashSet<i64> = ready.iter().filter_map(|r| r["id"].as_i64()).collect();
+        if let Some(w) = g.waiting.get_mut(&session) {
+            w.retain(|id| keep.contains(id));
+            if w.is_empty() {
+                g.waiting.remove(&session);
+            }
+        }
+    }
+    ready.sort_by(|a, b| a["pending_since"].as_str().cmp(&b["pending_since"].as_str()).then(a["id"].as_i64().cmp(&b["id"].as_i64())));
+    let Some(schedule) = ready.into_iter().next() else { return };
+    let target = q(s, { let session = session.clone(); move |db| Ok(delivery_target(db, &session)) }).await;
+    let target = match target {
+        Some(Ok(t)) => t,
+        Some(Err(reason)) => return pause_all(s, &session, &reason).await,
+        None => return,
+    };
+    let chat = Chat { session_id: target.session_id.clone(), project: target.project_name.clone(), provider: target.provider.clone() };
+    let delivery = match open_for_delivery(s.clone(), chat.project.clone(), session.clone()).await {
+        Ok(c) => c,
+        Err(e) => return failed(s, &session, schedule, chat, format!("PPM could not send it into its chat: {}.", e.1), false).await,
+    };
+    ensure_watcher(s, &session, &delivery);
+    let live = delivery.live();
+    if live.card {
+        return held_up(s, &schedule, &chat).await;
+    }
+    if live.running {
+        // Its turn's end brings this back.
+        return;
+    }
+    let client = format!("schedule-{}", uuid::Uuid::new_v4());
+    {
+        let mut g = d.0.lock().unwrap();
+        if g.flights.contains_key(&session) {
+            return;
+        }
+        g.flights.insert(session.clone(), Flight { schedule: schedule.clone(), chat: chat.clone(), client: client.clone(), phase: Phase::Sending, run_id: None, opened: false, worked: false, early_end: None, check: None, idle_checks: 0 });
+    }
+    let reference = run_block::reference(&schedule, now_ms());
+    let text = run_block::neutralize_ppm_tags(schedule["prompt"].as_str().unwrap_or(""));
+    let content = match run_block::encode(&text, &reference, &chat.provider) {
+        Ok(c) => c,
+        Err(e) => {
+            d.0.lock().unwrap().flights.remove(&session);
+            return failed(s, &session, schedule, chat, format!("PPM could not send it into its chat: {e}."), false).await;
+        }
+    };
+    let submitted = delivery.submit(json!({"type":"message","clientMessageId":client,"content":content,"origin":"schedule"}));
+    let key = d.0.lock().unwrap().flights.iter().find(|(_, f)| f.client == client).map(|(k, _)| k.clone());
+    let Some(current) = key else { return }; // stopped meanwhile
+    let queued = match submitted {
+        Ok(q) => q,
+        Err(e) => {
+            d.0.lock().unwrap().flights.remove(&current);
+            let reachable = q(s, { let c = current.clone(); move |db| Ok(delivery_target(db, &c)) }).await;
+            if let Some(Err(reason)) = reachable {
+                return pause_all(s, &current, &reason).await;
+            }
+            return failed(s, &current, schedule, chat, format!("PPM could not send it into its chat: {e}."), false).await;
+        }
+    };
+    let (early, opened) = {
+        let mut g = d.0.lock().unwrap();
+        let Some(f) = g.flights.get_mut(&current) else { return };
+        (f.early_end.take(), f.opened)
+    };
+    if !queued {
+        begin(s, &current).await;
+        if let Some(end) = early {
+            end_flight(s, &current, end, false).await;
+        }
+        return;
+    }
+    // Queued behind a turn that began after the quiet check: only the turn naming this message as
+    // its own is its run.
+    if opened {
+        return begin(s, &current).await;
+    }
+    {
+        let mut g = d.0.lock().unwrap();
+        if let Some(f) = g.flights.get_mut(&current) {
+            f.phase = Phase::Queued;
+        }
+    }
+    watch(s, &current, if early.is_some() { QUEUED_CHECK } else { FLIGHT_CHECK });
+}
+
+/// Listens to the chat while it has anything waiting or in flight.
+fn ensure_watcher(s: &Server, session: &str, chat: &DeliveryChat) {
+    let d = s.schedules.dispatch().clone();
+    if !d.0.lock().unwrap().watchers.insert(session.to_owned()) {
+        return;
+    }
+    let (s, session, mut events) = (s.clone(), session.to_owned(), chat.events());
+    tokio::spawn(async move {
+        let mut turn = End::default();
+        let mut saw_done = false;
+        loop {
+            let event = match events.recv().await {
+                Ok(e) => e,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            };
+            match event["type"].as_str() {
+                Some("turn_started") => on_turn_started(&s, &session, event["clientMessageId"].as_str()).await,
+                Some("text") | Some("tool_use") => {
+                    let shows = event["type"] == "tool_use" || event["content"].as_str().is_some_and(|c| !c.trim().is_empty());
+                    if shows {
+                        let mut g = s.schedules.dispatch().0.lock().unwrap();
+                        if let Some(f) = g.flights.get_mut(&session) {
+                            if f.phase != Phase::Queued || f.opened {
+                                f.worked = true;
+                                if event["type"] == "text" {
+                                    turn.final_text.push_str(event["content"].as_str().unwrap_or(""));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("error") => turn.error = event["message"].as_str().map(str::to_owned),
+                Some("turn_stop") => {
+                    turn.stop_subtype = event["stop"]["subtype"].as_str().map(str::to_owned);
+                    turn.stop_title = event["stop"]["message"].as_str().map(|m| m.lines().next().unwrap_or("").to_owned());
+                }
+                Some("done") => {
+                    saw_done = true;
+                    let mut end = std::mem::take(&mut turn);
+                    end.outcome = if end.stop_subtype.is_some() { "stopped" } else if end.error.is_some() { "failed" } else { "done" }.into();
+                    turn_ended(&s, &session, end).await;
+                }
+                Some("phase_changed") if event["phase"] == "idle" => {
+                    // A turn that ended without `done` was stopped on request.
+                    if !std::mem::take(&mut saw_done) {
+                        let end = End { cancelled: true, outcome: "stopped".into(), ..std::mem::take(&mut turn) };
+                        turn_ended(&s, &session, end).await;
+                    }
+                    turn = End::default();
+                }
+                Some("approval_resolved") => wake(&s, &session),
+                _ => {}
+            }
+            // Nothing waiting and nothing in flight: no reason to listen.
+            let mut g = s.schedules.dispatch().0.lock().unwrap();
+            if !g.waiting.contains_key(&session) && !g.flights.contains_key(&session) && !g.held.contains(&session) && !g.backoff.contains_key(&session) {
+                g.watchers.remove(&session);
+                return;
+            }
+        }
+        s.schedules.dispatch().0.lock().unwrap().watchers.remove(&session);
+    });
+}
+
+async fn on_turn_started(s: &Server, session: &str, client: Option<&str>) {
+    let begin_now = {
+        let mut g = s.schedules.dispatch().0.lock().unwrap();
+        match (g.flights.get_mut(session), client) {
+            (Some(f), Some(c)) if f.client == c => {
+                f.opened = true;
+                f.phase == Phase::Queued
+            }
+            _ => false,
+        }
+    };
+    if begin_now {
+        begin(s, session).await;
+    }
+}
+
+async fn turn_ended(s: &Server, session: &str, end: End) {
+    let d = s.schedules.dispatch().clone();
+    let mut announce_hold = false;
+    let action = {
+        let mut g = d.0.lock().unwrap();
+        // A turn stopped on request holds what is pending for this chat; any other end releases it.
+        if end.cancelled {
+            if g.waiting.contains_key(session) && g.held.insert(session.to_owned()) {
+                announce_hold = true;
+            }
+        } else if g.held.remove(session) {
+            announce_hold = true;
+        }
+        match g.flights.get_mut(session) {
+            None => 0,
+            Some(f) if f.phase == Phase::Sending => {
+                f.early_end = Some(end.clone());
+                1
+            }
+            Some(f) if f.phase == Phase::Queued => 2,
+            Some(_) => 3,
+        }
+    };
+    if announce_hold {
+        announce(s);
+    }
+    match action {
+        0 => wake(s, session),
+        2 => watch(s, session, QUEUED_CHECK),
+        3 => end_flight(s, session, end, false).await,
+        _ => {}
+    }
+}
+
+/// A chat event that may have freed the chat: look again once the event has played out.
+fn wake(s: &Server, session: &str) {
+    let has = s.schedules.dispatch().0.lock().unwrap().waiting.contains_key(session);
+    if has {
+        wake_soon(s, session);
+    }
+}
+fn wake_soon(s: &Server, session: &str) {
+    s.schedules.dispatch().send(session);
+}
+
+/// The loop that pumps every chat the dispatcher asks to look at again.
+pub async fn run(s: Server, mut wakes: tokio::sync::mpsc::UnboundedReceiver<String>) {
+    while let Some(session) = wakes.recv().await {
+        pump(&s, session).await;
+    }
+}
+
+/// Look at the flight's chat again after `after`, replacing any look already planned.
+fn watch(s: &Server, session: &str, after: Duration) {
+    let (server, key) = (s.clone(), session.to_owned());
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        look(&server, &key).await;
+    });
+    let mut g = s.schedules.dispatch().0.lock().unwrap();
+    match g.flights.get_mut(session) {
+        Some(f) => {
+            if let Some(old) = f.check.replace(handle.abort_handle()) {
+                old.abort();
+            }
+        }
+        None => handle.abort(),
+    }
+}
+
+/// A flight checked against the chat's live state, so nothing PPM failed to hear holds the chat forever.
+async fn look(s: &Server, session: &str) {
+    let (phase, project) = {
+        let mut g = s.schedules.dispatch().0.lock().unwrap();
+        let Some(f) = g.flights.get_mut(session) else { return };
+        f.check = None;
+        (f.phase, f.chat.project.clone())
+    };
+    let idle = s.chats.live(&project, session).is_none_or(|l| !l.running && !l.card);
+    match phase {
+        Phase::Started => {
+            if idle {
+                eprintln!("session={session}: a schedule's turn ended unheard; the run is closed");
+                end_flight(s, session, End { outcome: "stopped".into(), error: Some("PPM did not hear how this turn ended.".into()), ..Default::default() }, true).await;
+            } else {
+                watch(s, session, FLIGHT_CHECK);
+            }
+        }
+        Phase::Queued => {
+            if !idle {
+                if let Some(f) = s.schedules.dispatch().0.lock().unwrap().flights.get_mut(session) {
+                    f.idle_checks = 0;
+                }
+                return watch(s, session, FLIGHT_CHECK);
+            }
+            let lost = {
+                let mut g = s.schedules.dispatch().0.lock().unwrap();
+                match g.flights.get_mut(session) {
+                    Some(f) => {
+                        f.idle_checks += 1;
+                        f.idle_checks >= QUEUED_IDLE_CHECKS
+                    }
+                    None => return,
+                }
+            };
+            if !lost {
+                return watch(s, session, FLIGHT_CHECK);
+            }
+            s.schedules.dispatch().0.lock().unwrap().flights.remove(session);
+            eprintln!("session={session}: a schedule's queued message was dropped before its turn opened; it stays pending");
+            wake_soon(s, session);
+        }
+        Phase::Sending => {}
+    }
+}
+
+async fn begin(s: &Server, session: &str) {
+    let (schedule, recurring) = {
+        let mut g = s.schedules.dispatch().0.lock().unwrap();
+        let Some(f) = g.flights.get_mut(session) else { return };
+        f.phase = Phase::Started;
+        let id = f.schedule["id"].as_i64().unwrap_or(0);
+        let schedule = f.schedule.clone();
+        if let Some(w) = g.waiting.get_mut(session) {
+            w.remove(&id);
+            if w.is_empty() {
+                g.waiting.remove(session);
+            }
+        }
+        g.told.retain(|k| !k.starts_with(&format!("{id}@")));
+        (schedule, id)
+    };
+    watch(s, session, FLIGHT_CHECK);
+    let _ = recurring;
+    let (id, sid) = (schedule["id"].as_i64().unwrap_or(0), session.to_owned());
+    // Read again: the schedule may have been edited or deleted while its message went in.
+    let run_id = q(s, move |db| {
+        let Some(current) = store::get(db, id)? else { return Ok(None) };
+        if current["recurring"].as_i64() == Some(1) {
+            db.execute("UPDATE schedules SET pending_since=NULL, updated_at=datetime('now') WHERE id=?", [id])?;
+        }
+        db.execute("UPDATE schedules SET last_run_at=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![store::iso_now(), id])?;
+        Ok(Some(store::insert_run(db, id, Some(&sid), "running")?))
+    })
+    .await
+    .flatten();
+    if let Some(f) = s.schedules.dispatch().0.lock().unwrap().flights.get_mut(session) {
+        f.run_id = run_id;
+    }
+    announce(s);
+}
+
+/// `turnFailed`: the provider threw, or an error (not the user, not the turn limit) cut it off.
+fn turn_failed(end: &End) -> bool {
+    if end.cancelled {
+        return false;
+    }
+    end.outcome == "failed" || (end.outcome == "stopped" && end.stop_subtype.as_deref() != Some("error_max_turns"))
+}
+
+/// The schedule's turn is over. A one-shot goes only when that turn did not fail. A failed turn that
+/// did nothing visible is tried again; one that failed after it started working is not, since its
+/// tools may already have acted. `unheard`: PPM closed the turn itself.
+async fn end_flight(s: &Server, session: &str, end: End, unheard: bool) {
+    let flight = {
+        let mut g = s.schedules.dispatch().0.lock().unwrap();
+        let Some(f) = g.flights.remove(session) else { return };
+        if let Some(c) = &f.check {
+            c.abort();
+        }
+        f
+    };
+    if let Some(run_id) = flight.run_id {
+        let ok = end.outcome == "done" && end.stop_subtype.is_none();
+        let why = if end.cancelled { Some("stopped by user".to_owned()) } else { end.error.clone().or(end.stop_title.clone()).or_else(|| (!ok).then(|| format!("the turn {}", end.outcome))) };
+        let output: String = end.final_text.chars().take(OUTPUT_KEEP).collect();
+        let error = if ok { None } else { Some(why.unwrap_or_else(|| "the turn did not finish".into()).chars().take(OUTPUT_KEEP).collect::<String>()) };
+        q(s, move |db| {
+            db.execute(
+                "UPDATE schedule_runs SET status=?, ended_at=?, output_truncated=?, error=? WHERE id=?",
+                rusqlite::params![if ok { "done" } else { "error" }, store::iso_now(), (!output.is_empty()).then_some(output), error, run_id],
+            )?;
+            Ok(())
+        })
+        .await;
+    }
+    let id = flight.schedule["id"].as_i64().unwrap_or(0);
+    let schedule = q(s, move |db| store::get(db, id)).await.flatten();
+    match schedule {
+        Some(schedule) if !unheard && turn_failed(&end) => {
+            let why = end.error.clone().or(end.stop_title.clone()).unwrap_or_else(|| format!("the turn {}", end.outcome));
+            let why = why.trim_end_matches('.').to_owned();
+            if flight.worked || !end.final_text.trim().is_empty() {
+                failed_partway(s, session, &schedule, &flight.chat, &why).await;
+            } else {
+                if schedule["recurring"].as_i64() == Some(1) {
+                    let since = flight.schedule["pending_since"].as_str().map(str::to_owned).unwrap_or_else(store::iso_now);
+                    q(s, move |db| {
+                        db.execute("UPDATE schedules SET pending_since=COALESCE(pending_since,?), updated_at=datetime('now') WHERE id=?", rusqlite::params![since, id])?;
+                        Ok(())
+                    })
+                    .await;
+                }
+                let current = q(s, move |db| store::get(db, id)).await.flatten().unwrap_or(schedule);
+                failed(s, session, current, flight.chat.clone(), format!("Its turn failed: {why}."), true).await;
+            }
+        }
+        other => {
+            if let Some(schedule) = other.filter(|r| r["recurring"].as_i64() != Some(1)) {
+                let _ = schedule;
+                q(s, move |db| {
+                    db.execute("DELETE FROM schedules WHERE id=?", [id])?;
+                    Ok(())
+                })
+                .await;
+            }
+            // Counted only once the turn is over: a turn that fails before doing anything is retried.
+            succeeded(s, session);
+            announce(s);
+        }
+    }
+    wake_after(s, session);
+}
+
+fn wake_after(s: &Server, session: &str) {
+    wake(s, session);
+}
+
+// ---- what happens to a schedule that cannot go out now --------------------------------------------
+
+fn succeeded(s: &Server, session: &str) {
+    if let Some(b) = s.schedules.dispatch().0.lock().unwrap().backoff.remove(session) {
+        if let Some(t) = b.timer {
+            t.abort();
+        }
+    }
+}
+
+async fn notify(s: &Server, chat: &Chat, schedules: &[Value], key: String, title: String, body: String, relevant: Option<Box<dyn Fn() -> bool + Send + Sync>>) {
+    let payload = notifications::Payload {
+        title,
+        body,
+        project: chat.project.clone(),
+        session_id: chat.session_id.clone(),
+        schedule_id: (schedules.len() == 1).then(|| schedules[0]["id"].as_i64().unwrap_or(0).to_string()),
+        provider_id: (!chat.provider.is_empty()).then(|| chat.provider.clone()),
+        ..Default::default()
+    };
+    let options = notifications::Options { own_key: Some(format!("session-schedule-{key}")), still_unseen: relevant, ..Default::default() };
+    let server = s.clone();
+    tokio::spawn(async move { notifications::broadcast(&server, "schedule", payload, options).await });
+}
+
+fn names(schedules: &[Value]) -> String {
+    schedules.iter().map(|s| format!("\"{}\"", s["name"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", ")
+}
+
+/// Once per pending period: the schedule waits behind a card the user has to answer first.
+async fn held_up(s: &Server, schedule: &Value, chat: &Chat) {
+    let key = format!("{}@{}", schedule["id"], schedule["pending_since"].as_str().unwrap_or(""));
+    if !s.schedules.dispatch().0.lock().unwrap().told.insert(key) {
+        return;
+    }
+    let (project, session) = (chat.project.clone(), chat.session_id.clone());
+    let server = s.clone();
+    let title = q(s, { let session = session.clone(); move |db| {
+        use rusqlite::OptionalExtension;
+        Ok(db.query_row("SELECT title FROM session_titles WHERE session_id=?", [&session], |r| r.get::<_, String>(0)).optional()?)
+    } }).await.flatten().unwrap_or_else(|| format!("Session {}", &chat.session_id[..8.min(chat.session_id.len())]));
+    let relevant: Box<dyn Fn() -> bool + Send + Sync> = Box::new(move || server.chats.live(&project, &session).is_some_and(|l| l.card));
+    notify(
+        s,
+        chat,
+        std::slice::from_ref(schedule),
+        format!("waiting:{}", schedule["id"]),
+        "Schedule is waiting".into(),
+        format!("Schedule {} is waiting: an approval is pending in {title}", schedule["name"].as_str().unwrap_or("")),
+        Some(relevant),
+    )
+    .await;
+}
+
+fn describe_wait(d: Duration) -> String {
+    let minutes = (d.as_secs_f64() / 60.0).round().max(1.0) as u64;
+    if minutes == 1 { "1 minute".into() } else { format!("{minutes} minutes") }
+}
+
+/// A failure that may pass: the fire stays pending and the chat is tried again after a wait that grows
+/// with each failure in a row; once the waits are spent the chat's pending schedules pause together.
+async fn failed(s: &Server, session: &str, schedule: Value, chat: Chat, reason: String, tell_first: bool) {
+    let d = s.schedules.dispatch().clone();
+    let (failures, delay) = {
+        let mut g = d.0.lock().unwrap();
+        // Still waiting: it goes again first when the chat's wait is over, or pauses with the others.
+        g.waiting.entry(session.to_owned()).or_default().insert(schedule["id"].as_i64().unwrap_or(0));
+        let b = g.backoff.entry(session.to_owned()).or_default();
+        if let Some(t) = b.timer.take() {
+            t.abort();
+        }
+        b.until_ms = None;
+        b.failures += 1;
+        match BACKOFF.get(b.failures - 1) {
+            Some(delay) => {
+                b.until_ms = Some(now_ms() + delay.as_millis() as i64);
+                (b.failures, Some(*delay))
+            }
+            None => {
+                let n = b.failures;
+                g.backoff.remove(session);
+                (n, None)
+            }
+        }
+    };
+    match delay {
+        None => {
+            let why = format!("{reason} Schedules in this chat failed {failures} times in a row.");
+            let paused = take_all(s, session).await;
+            for p in &paused {
+                pause(s, p, &why).await;
+            }
+            if !paused.is_empty() {
+                notify_paused(s, &paused, &chat, &why).await;
+            }
+        }
+        Some(delay) => {
+            eprintln!("session={session} schedule {} ({}) failure {failures} in a row: {reason} Trying the chat again in {}", schedule["id"], schedule["name"].as_str().unwrap_or(""), describe_wait(delay));
+            let (server, key) = (s.clone(), session.to_owned());
+            let timer = tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                if let Some(b) = server.schedules.dispatch().0.lock().unwrap().backoff.get_mut(&key) {
+                    b.timer = None;
+                    b.until_ms = None;
+                }
+                server.schedules.dispatch().send(&key);
+            });
+            if let Some(b) = d.0.lock().unwrap().backoff.get_mut(session) {
+                b.timer = Some(timer.abort_handle());
+            }
+            if tell_first && failures == 1 {
+                notify(
+                    s,
+                    &chat,
+                    std::slice::from_ref(&schedule),
+                    format!("retrying:{}", schedule["id"]),
+                    format!("Schedule did not run: {}", schedule["name"].as_str().unwrap_or("")),
+                    format!("{reason} PPM will send it again in {}.", describe_wait(delay)),
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+    announce(s);
+}
+
+/// Its turn failed after it had already done something visible: not sent again.
+async fn failed_partway(s: &Server, session: &str, schedule: &Value, chat: &Chat, why: &str) {
+    succeeded(s, session);
+    let recurring = schedule["recurring"].as_i64() == Some(1);
+    if !recurring {
+        pause(s, schedule, &format!("The scheduled turn failed partway ({why}); resume it to try again.")).await;
+    } else {
+        eprintln!("Schedule {} ({}) failed partway: {why}. Not sent again; it waits for its next fire", schedule["id"], schedule["name"].as_str().unwrap_or(""));
+    }
+    let after = if recurring { "It runs again at its next time." } else { "It is paused; turn it back on to run it again." };
+    notify(
+        s,
+        chat,
+        std::slice::from_ref(schedule),
+        format!("failed:{}", schedule["id"]),
+        format!("Schedule failed partway: {}", schedule["name"].as_str().unwrap_or("")),
+        format!("Its turn failed after it had started working: {why}. PPM did not send it again, so nothing it did runs twice. {after}"),
+        None,
+    )
+    .await;
+    announce(s);
+}
+
+/// The chat cannot be reached any more: every schedule waiting for it pauses, with one notice.
+async fn pause_all(s: &Server, session: &str, reason: &str) {
+    let paused = take_all(s, session).await;
+    succeeded(s, session);
+    for p in &paused {
+        pause(s, p, reason).await;
+    }
+    if paused.is_empty() {
+        return;
+    }
+    notify_paused(s, &paused, &Chat { session_id: session.to_owned(), project: String::new(), provider: String::new() }, reason).await;
+    announce(s);
+}
+
+async fn notify_paused(s: &Server, paused: &[Value], chat: &Chat, reason: &str) {
+    let one = paused.len() == 1;
+    notify(
+        s,
+        chat,
+        paused,
+        if one { format!("paused:{}", paused[0]["id"]) } else { format!("paused-chat:{}", chat.session_id) },
+        if one { format!("Schedule paused: {}", paused[0]["name"].as_str().unwrap_or("")) } else { format!("{} schedules paused", paused.len()) },
+        if one {
+            format!("{reason} Turn it back on once the chat can take it again.")
+        } else {
+            format!("{reason} Paused: {}. Turn them back on once the chat can take them again.", names(paused))
+        },
+        None,
+    )
+    .await;
+}
+
+/// Every schedule still waiting for the chat, removed from the list.
+async fn take_all(s: &Server, session: &str) -> Vec<Value> {
+    let ids: Vec<i64> = s.schedules.dispatch().0.lock().unwrap().waiting.remove(session).map(|w| w.into_iter().collect()).unwrap_or_default();
+    q(s, move |db| {
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(r) = store::get(db, id)?.filter(deliverable) {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Stop the schedule firing until someone turns it back on; its pending fire is given up.
+async fn pause(s: &Server, schedule: &Value, reason: &str) {
+    let (id, reason) = (schedule["id"].as_i64().unwrap_or(0), reason.to_owned());
+    eprintln!("Schedule {id} ({}) paused: {reason}", schedule["name"].as_str().unwrap_or(""));
+    q(s, move |db| {
+        db.execute("UPDATE schedules SET paused_reason=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![reason, id])?;
+        db.execute("UPDATE schedules SET pending_since=NULL, updated_at=datetime('now') WHERE id=?", [id])?;
+        Ok(())
+    })
+    .await;
+}
+
+/// The fire stays held until a later turn ends or one of its schedules comes due; whether this
+/// schedule's pending fire is held is read from the chat's hold.
+pub fn is_held(s: &Server, session: &str) -> bool {
+    s.schedules.dispatch().0.lock().unwrap().held.contains(session)
+}
+
+/// Hands every fire still pending to the dispatcher: a pending fire outlives a restart.
+pub async fn hand_over_pending(s: &Server) {
+    let pending = q(s, |db| store::query(db, "SELECT * FROM schedules WHERE kind='session' AND enabled=1 AND paused_reason IS NULL AND pending_since IS NOT NULL ORDER BY pending_since, id", [])).await.unwrap_or_default();
+    for p in pending {
+        due(s, p["id"].as_i64().unwrap_or(0)).await;
+    }
+}
