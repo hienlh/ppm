@@ -33,3 +33,52 @@ CREATE TABLE IF NOT EXISTS assistant_main(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     session_id TEXT NOT NULL REFERENCES assistant_sessions(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS clawbot_paired_chats (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  telegram_chat_id TEXT NOT NULL UNIQUE,
+  telegram_user_id TEXT,
+  display_name TEXT,
+  pairing_code TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  approved_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_clawbot_paired_status ON clawbot_paired_chats(status);
+
+CREATE TABLE IF NOT EXISTS clawbot_memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL,
+  content TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'fact',
+  importance REAL NOT NULL DEFAULT 1.0,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  session_id TEXT,
+  superseded_by INTEGER REFERENCES clawbot_memories(id)
+);
+CREATE INDEX IF NOT EXISTS idx_clawbot_memories_project ON clawbot_memories(project, superseded_by);
+
+CREATE TABLE IF NOT EXISTS assistant_telegram_bindings (
+  telegram_chat_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  provider_id TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS assistant_watches (
+  id TEXT PRIMARY KEY,
+  assistant_session_id TEXT NOT NULL,
+  target_session_id TEXT NOT NULL,
+  target_project TEXT NOT NULL,
+  target_provider TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  armed_running INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'fired', 'cancelled', 'expired')),
+  last_event TEXT,
+  fired_at INTEGER,
+  delivered_at INTEGER,
+  event_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_watches_status ON assistant_watches(status);
+CREATE INDEX IF NOT EXISTS idx_assistant_watches_target ON assistant_watches(target_session_id);
