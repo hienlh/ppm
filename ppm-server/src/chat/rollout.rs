@@ -88,6 +88,25 @@ fn text(v: &Value) -> String {
     })
 }
 pub fn read(server: &Server, project: &str, id: &str) -> Result<Vec<Value>, api::Failure> {
+    if let Ok(pool) = server.home.join("codex-accounts").canonicalize() {
+        if let Ok(entries) = fs::read_dir(&pool) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path().join("sessions"))
+                .collect();
+            dirs.sort();
+            for root in dirs {
+                if root.canonicalize().ok().as_ref() != Some(&root) {
+                    continue;
+                }
+                let msgs = parse(server, &root, project, id, None, 0)?;
+                if !msgs.is_empty() {
+                    return Ok(msgs);
+                }
+            }
+        }
+    }
     let Some(root) = sessions_root() else {
         return Ok(vec![]);
     };

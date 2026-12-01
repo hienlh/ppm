@@ -79,10 +79,16 @@ Bun.serve({
       if (jql.includes("FORCE_429")) {
         return Response.json({ errorMessages: ["Rate limit"] }, { status: 429, headers: { "retry-after": "1" } });
       }
-      const issues = [
-        makeIssue("PROJ-101", "Fix login crash"),
-        makeIssue("PROJ-102", "Slow dashboard query"),
-      ];
+      const issues = jql.includes("EXTRA_RESULTS")
+        ? [
+            makeIssue("PROJ-201", "Auth token expiry edge case"),
+            makeIssue("PROJ-202", "Codex provider routing check"),
+            makeIssue("PROJ-203", "Codex resume provider check"),
+          ]
+        : [
+            makeIssue("PROJ-101", "Fix login crash"),
+            makeIssue("PROJ-102", "Slow dashboard query"),
+          ];
       return Response.json({ issues, total: issues.length, maxResults: body.maxResults ?? 50 }, { status: 200, headers: RL_HEADERS });
     }
 

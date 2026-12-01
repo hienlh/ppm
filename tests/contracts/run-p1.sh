@@ -64,9 +64,11 @@ if [ "$suite" = p10-proxy ]; then
     set -- "$@" --ro-bind "$repo/tests/contracts/account-fixture-hosts" /etc/hosts
 fi
 if [ "$suite" = p10-jira ]; then
-    mkdir -p "$scratch/jira-bin"
+    mkdir -p "$scratch/jira-bin" "$scratch/codex"
     install -m 700 "$repo/tests/contracts/jira-fixture-claude.py" "$scratch/jira-bin/claude"
+    install -m 700 "$repo/tests/contracts/jira-fixture-codex.py" "$scratch/jira-bin/codex"
     set -- "$@" --ro-bind "$scratch/jira-bin/claude" /tools/claude --ro-bind "$scratch/jira-bin/claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+    set -- "$@" --ro-bind "$scratch/jira-bin/codex" /tools/codex --ro-bind "$scratch/jira-bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
     set -- "$@" --ro-bind "$repo/tests/contracts/jira-fixture-hosts" /etc/hosts
 fi
 if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- --setenv TZ "$PPM_CONTRACT_TZ"; fi

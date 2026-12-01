@@ -1228,20 +1228,21 @@ async fn run(
             turn.server.collab_waits.turn_ended(&turn.id,&delivery);
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
             turn.server.full_mode.turn_ended(&turn.id);
-            if let Err(e) = result {
-                turn.last_error=Some(e.to_string());
-                // The init event can precede the first transcript write. A killed first turn
-                // then has nothing for --resume to load on the next send.
-                if !codex && turn.started {
-                    let missing = super::history::transcript_path(&turn.cwd.to_string_lossy(),&turn.id)
-                        .ok().is_some_and(|p|p.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound));
-                    if missing {
-                        let id=turn.id.clone();
-                        if api::db(turn.server.clone(),move|db|{db.execute("DELETE FROM claude_started_sessions WHERE id=?",[id])?;Ok(())}).await.is_ok(){
-                            turn.started=false;
-                        }
+            let failed = result.is_err();
+            // The init event can precede the first transcript write. A failed or cancelled first
+            // turn then has nothing for --resume to load on the next send.
+            if !codex && turn.started && (failed || turn.cancel_origin.is_some()) {
+                let missing = super::history::transcript_path(&turn.cwd.to_string_lossy(),&turn.id)
+                    .ok().is_some_and(|p|p.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound));
+                if missing {
+                    let id=turn.id.clone();
+                    if api::db(turn.server.clone(),move|db|{db.execute("DELETE FROM claude_started_sessions WHERE id=?",[id])?;Ok(())}).await.is_ok(){
+                        turn.started=false;
                     }
                 }
+            }
+            if let Err(e) = result {
+                turn.last_error=Some(e.to_string());
                 turn.emit(json!({"type":"error","message":e.to_string()}));
                 let done=json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"});
                 if codex {turn.emit(done);} else {turn.claude_done(done);}

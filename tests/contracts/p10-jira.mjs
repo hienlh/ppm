@@ -1,7 +1,7 @@
 // Paired contract fixture for /api/jira/* (all 32 routes).
 // Uses synthetic loopback Jira REST v3 server and synthetic tokens only.
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { call, check, compare, finish, globalEvents, HOMES, PORTS, tokens } from "./basic-lib.mjs";
@@ -221,6 +221,23 @@ await compare("resume missing result", "/api/jira/results/99999/resume", "POST",
 await compare("resume pending result refused", `/api/jira/results/${rid1}/resume`, "POST", {}, { expectStatus: 400 });
 await compare("cancel non-active result refused", `/api/jira/results/${rid1}/cancel`, "POST", {}, { expectStatus: 404 });
 
+// Enroll a synthetic managed Claude account in each disposable home before running debug sessions.
+const claudeAcctIds = {};
+for (const side of ["ts", "rs"]) {
+  const r = await call(side, "/api/accounts", "POST", {
+    apiKey: "fixture-jira-claude",
+    label: "JiraClaude",
+  });
+  assert.equal(r.status, 200, `${side} add managed claude account failed: ${JSON.stringify(r)}`);
+  claudeAcctIds[side] = r.body.data.id;
+}
+// Wait until Codex provider is registered on TS (bootstrap probe runs async at startup).
+for (let i = 0; i < 60; i++) {
+  const r = await call("ts", "/api/settings/ai", "GET");
+  if (r.body?.data?.providers?.codex) break;
+  await Bun.sleep(50);
+}
+
 // Run debug on rid1 -> wait until status == "done" on both servers!
 events.clear();
 await compare("debug starts session on rid1", `/api/jira/results/${rid1}/debug`, "POST", { prompt: "Inspect PROJ-101" }, { expectStatus: 200 });
@@ -235,11 +252,35 @@ async function waitStatus(side, id, target) {
   const logTail = readFileSync(side === "ts" ? "/scratch/reference.log" : "/scratch/rust.log", "utf8").slice(-2000);
   throw new Error(`${side}: result ${id} did not reach ${target} (last=${JSON.stringify(last)})\n---LOG---\n${logTail}`);
 }
+function simplMsgs(r) {
+  return (r.body?.data?.messages ?? []).map((m) => ({
+    role: m.role,
+    content: String(m.content ?? "").trim(),
+  }));
+}
 const [doneTs, doneRs] = await Promise.all([waitStatus("ts", rid1, "done"), waitStatus("rs", rid1, "done")]);
 check(
-  "debug session completes with done status, sessionId, and aiSummary TS==Rust",
-  doneTs.status === "done" && doneRs.status === "done" && !!doneTs.sessionId && !!doneRs.sessionId && doneTs.aiSummary === doneRs.aiSummary,
+  "debug session completes via managed Claude account TS==Rust",
+  doneTs.status === "done"
+    && doneRs.status === "done"
+    && !!doneTs.sessionId
+    && !!doneRs.sessionId
+    && doneTs.aiSummary === "claude-debug:managed-claude"
+    && doneRs.aiSummary === "claude-debug:managed-claude",
   { ts: normTs(doneTs), rs: normTs(doneRs) },
+);
+const [hist1Ts, hist1Rs] = await Promise.all([
+  call("ts", `/api/project/jirademo/chat/sessions/${doneTs.sessionId}/messages`, "GET"),
+  call("rs", `/api/project/jirademo/chat/sessions/${doneRs.sessionId}/messages`, "GET"),
+]);
+check(
+  "opened Claude debug session history matches TS==Rust",
+  hist1Ts.status === 200
+    && hist1Rs.status === 200
+    && JSON.stringify(simplMsgs(hist1Ts)) === JSON.stringify(simplMsgs(hist1Rs))
+    && simplMsgs(hist1Rs).some((m) => m.role === "user" && m.content.includes("Inspect PROJ-101"))
+    && simplMsgs(hist1Rs).some((m) => m.role === "assistant" && m.content === "claude-debug:managed-claude"),
+  { ts: simplMsgs(hist1Ts), rs: simplMsgs(hist1Rs) },
 );
 await compare("debug already done refused", `/api/jira/results/${rid1}/debug`, "POST", {}, { expectStatus: 400 });
 await compare("unread-count is now 1", "/api/jira/results/unread-count", "GET", undefined, { expectStatus: 200 });
@@ -247,9 +288,18 @@ await compare("mark result read", `/api/jira/results/${rid1}/read`, "PATCH", {},
 await compare("mark result read again -> 404", `/api/jira/results/${rid1}/read`, "PATCH", {}, { expectStatus: 404 });
 await compare("unread-count back to 0", "/api/jira/results/unread-count", "GET", undefined, { expectStatus: 200 });
 
-// Cancel a running debug session on rid2 (using slow-cancel prompt so it stays active!) -> becomes failed with sessionId -> resume it!
+// Enroll a synthetic managed Codex account in each disposable home.
+for (const side of ["ts", "rs"]) {
+  const r = await call(side, "/api/codex-accounts/api-key", "POST", {
+    apiKey: "fixture-jira-codex",
+    label: "JiraCodex",
+  });
+  assert.equal(r.status, 201, `${side} add managed codex account failed: ${JSON.stringify(r)}`);
+}
+
+// Cancel a running Claude debug session on rid2 -> switch default_provider to "codex" -> resume!
+// Resume MUST stay on Claude (existing session's provider), NOT switch to the new default "codex".
 await compare("debug slow session on rid2", `/api/jira/results/${rid2}/debug`, "POST", { prompt: "slow-cancel test" }, { expectStatus: 200 });
-// Wait briefly until running with sessionId before cancelling
 for (const side of ["ts", "rs"]) {
   for (let i = 0; i < 40; i++) {
     const r = await call(side, `/api/jira/results/${rid2}`, "GET");
@@ -259,7 +309,6 @@ for (const side of ["ts", "rs"]) {
 }
 await compare("cancel active debug session", `/api/jira/results/${rid2}/cancel`, "POST", {}, { expectStatus: 200 });
 const [failTs, failRs] = await Promise.all([waitStatus("ts", rid2, "failed"), waitStatus("rs", rid2, "failed")]);
-// Wait deterministically until cleanup() has removed rid2 from active/enqueued on both servers (cancel -> 404).
 for (const side of ["ts", "rs"]) {
   for (let i = 0; i < 60; i++) {
     const r = await call(side, `/api/jira/results/${rid2}/cancel`, "POST", {});
@@ -272,13 +321,149 @@ check(
   failTs.aiSummary === "Cancelled by user" && failRs.aiSummary === "Cancelled by user" && !!failTs.sessionId && !!failRs.sessionId,
   { ts: failTs.aiSummary, rs: failRs.aiSummary },
 );
-await compare("resume failed debug session", `/api/jira/results/${rid2}/resume`, "POST", { prompt: "Finish PROJ-102" }, { expectStatus: 200 });
+
+// Switch default_provider to "codex" before resuming the Claude session on rid2.
+for (const side of ["ts", "rs"]) {
+  const r = await call(side, "/api/settings/ai", "PUT", {
+    default_provider: "codex",
+    providers: { codex: { type: "cli", cli_command: "codex" } },
+  });
+  assert.equal(r.status, 200, `${side} set default_provider=codex failed: ${JSON.stringify(r)}`);
+}
+await compare("resume failed Claude debug session while default is codex", `/api/jira/results/${rid2}/resume`, "POST", { prompt: "Finish PROJ-102" }, { expectStatus: 200 });
 const [resumedTs, resumedRs] = await Promise.all([waitStatus("ts", rid2, "done"), waitStatus("rs", rid2, "done")]);
 check(
-  "resumed debug session finishes done",
-  resumedTs.status === "done" && resumedRs.status === "done",
-  { ts: resumedTs.status, rs: resumedRs.status },
+  "resumed Claude debug session stays on Claude with managed account TS==Rust",
+  resumedTs.status === "done"
+    && resumedRs.status === "done"
+    && resumedTs.sessionId === failTs.sessionId
+    && resumedRs.sessionId === failRs.sessionId
+    && resumedTs.aiSummary === resumedRs.aiSummary
+    && /^claude-(debug|resume):managed-claude$/.test(resumedRs.aiSummary),
+  { ts: normTs(resumedTs), rs: normTs(resumedRs) },
 );
+
+// Pull 3 additional results (PROJ-201, PROJ-202, PROJ-203) to test:
+// - all-managed-accounts-unavailable (Claude)
+// - configured provider selection for new chat (Codex + managed Codex account + history)
+// - correct provider on resume for Codex when default_provider switches back to Claude
+const [w2Ts, w2Rs] = await compare(
+  "create extra watcher for provider/account scenarios",
+  "/api/jira/watchers",
+  "POST",
+  { configId: cid, name: "Extra Debug", jql: "project = EXTRA_RESULTS", mode: "notify", intervalMs: 60000 },
+  { expectStatus: 201, normalize: normBody },
+);
+const wid2 = w2Ts.body.data.id;
+assert.equal(wid2, w2Rs.body.data.id);
+await compare("pull extra watcher results", `/api/jira/watchers/${wid2}/pull`, "POST", {}, { expectStatus: 200 });
+const [extraTs, extraRs] = await compare("list extra watcher results", `/api/jira/results?watcherId=${wid2}`, "GET", undefined, { expectStatus: 200, normalize: normBody });
+const byKey = (list, key) => list.find((x) => x.issueKey === key).id;
+const rid3 = byKey(extraTs.body.data, "PROJ-201");
+const rid4 = byKey(extraTs.body.data, "PROJ-202");
+const rid5 = byKey(extraTs.body.data, "PROJ-203");
+assert.equal(rid3, byKey(extraRs.body.data, "PROJ-201"));
+assert.equal(rid4, byKey(extraRs.body.data, "PROJ-202"));
+assert.equal(rid5, byKey(extraRs.body.data, "PROJ-203"));
+
+// 5a. Configured default_provider = "codex" creates a new Codex chat using the managed Codex account!
+await compare("debug rid4 on configured codex provider", `/api/jira/results/${rid4}/debug`, "POST", { prompt: "Inspect PROJ-202 via Codex" }, { expectStatus: 200 });
+const [codexDoneTs, codexDoneRs] = await Promise.all([waitStatus("ts", rid4, "done"), waitStatus("rs", rid4, "done")]);
+check(
+  "new debug session uses configured codex provider + managed Codex account TS==Rust",
+  codexDoneTs.status === "done"
+    && codexDoneRs.status === "done"
+    && !!codexDoneTs.sessionId
+    && !!codexDoneRs.sessionId
+    && codexDoneTs.aiSummary === "codex-debug:managed-codex"
+    && codexDoneRs.aiSummary === "codex-debug:managed-codex",
+  { ts: normTs(codexDoneTs), rs: normTs(codexDoneRs) },
+);
+const [codexHistTs, codexHistRs] = await Promise.all([
+  call("ts", `/api/project/jirademo/chat/sessions/${codexDoneTs.sessionId}/messages?providerId=codex`, "GET"),
+  call("rs", `/api/project/jirademo/chat/sessions/${codexDoneRs.sessionId}/messages?providerId=codex`, "GET"),
+]);
+check(
+  "opened Codex debug session history matches TS==Rust",
+  codexHistTs.status === 200
+    && codexHistRs.status === 200
+    && JSON.stringify(simplMsgs(codexHistTs)) === JSON.stringify(simplMsgs(codexHistRs))
+    && simplMsgs(codexHistRs).some((m) => m.role === "user" && m.content.includes("Inspect PROJ-202 via Codex"))
+    && simplMsgs(codexHistRs).some((m) => m.role === "assistant" && m.content === "codex-debug:managed-codex"),
+  { ts: simplMsgs(codexHistTs), rs: simplMsgs(codexHistRs) },
+);
+
+// 5b. Codex session cancelled before completion, default_provider switched back to "claude", then resumed -> MUST resume on Codex!
+writeFileSync("/scratch/codex-pause-start", "1");
+try {
+  await compare("debug rid5 on codex (paused before thread migration)", `/api/jira/results/${rid5}/debug`, "POST", { prompt: "Pause PROJ-203" }, { expectStatus: 200 });
+  for (const side of ["ts", "rs"]) {
+    for (let i = 0; i < 60; i++) {
+      const r = await call(side, `/api/jira/results/${rid5}`, "GET");
+      if (r.body?.data?.status === "running" && r.body?.data?.sessionId) break;
+      await Bun.sleep(25);
+    }
+  }
+  for (let i = 0; i < 80; i++) {
+    if (existsSync("/scratch/codex-start-paused")) {
+      const lines = readFileSync("/scratch/codex-start-paused", "utf8").trim().split("\n").filter(Boolean);
+      if (lines.length >= 2) break;
+    }
+    await Bun.sleep(25);
+  }
+  await compare("cancel paused codex debug session", `/api/jira/results/${rid5}/cancel`, "POST", {}, { expectStatus: 200 });
+  // Release paused thread/start with an abort error so the cancelled turn settles immediately without migrating draftId.
+  writeFileSync("/scratch/codex-abort-start", "1");
+} finally {
+  if (existsSync("/scratch/codex-pause-start")) rmSync("/scratch/codex-pause-start", { force: true });
+  if (existsSync("/scratch/codex-start-paused")) rmSync("/scratch/codex-start-paused", { force: true });
+}
+await Promise.all([waitStatus("ts", rid5, "failed"), waitStatus("rs", rid5, "failed")]);
+for (const side of ["ts", "rs"]) {
+  for (let i = 0; i < 60; i++) {
+    const r = await call(side, `/api/jira/results/${rid5}/cancel`, "POST", {});
+    if (r.status === 404) break;
+    await Bun.sleep(50);
+  }
+}
+if (existsSync("/scratch/codex-abort-start")) rmSync("/scratch/codex-abort-start", { force: true });
+for (const side of ["ts", "rs"]) {
+  const r = await call(side, "/api/settings/ai", "PUT", { default_provider: "claude" });
+  assert.equal(r.status, 200);
+}
+await compare("resume failed Codex debug session while default is claude", `/api/jira/results/${rid5}/resume`, "POST", { prompt: "Finish PROJ-203 on Codex" }, { expectStatus: 200 });
+const [codexResTs, codexResRs] = await Promise.all([waitStatus("ts", rid5, "done"), waitStatus("rs", rid5, "done")]);
+check(
+  "resumed Codex debug session stays on Codex with managed account TS==Rust",
+  codexResTs.status === "done"
+    && codexResRs.status === "done"
+    && codexResTs.aiSummary === "codex-debug:managed-codex"
+    && codexResRs.aiSummary === "codex-debug:managed-codex",
+  { ts: normTs(codexResTs), rs: normTs(codexResRs) },
+);
+
+// 5c. All managed Claude accounts disabled -> neither side runs ambient Claude; both settle identically with no transcript!
+for (const side of ["ts", "rs"]) {
+  const r = await call(side, `/api/accounts/${claudeAcctIds[side]}`, "PATCH", { status: "disabled" });
+  assert.equal(r.status, 200, `${side} disable claude account failed: ${JSON.stringify(r)}`);
+}
+await compare("debug rid3 when all managed Claude accounts disabled", `/api/jira/results/${rid3}/debug`, "POST", { prompt: "Inspect PROJ-201 unavailable" }, { expectStatus: 200 });
+const [unavailTs, unavailRs] = await Promise.all([waitStatus("ts", rid3, "done"), waitStatus("rs", rid3, "done")]);
+const [unavailHistTs, unavailHistRs] = await Promise.all([
+  call("ts", `/api/project/jirademo/chat/sessions/${unavailTs.sessionId}/messages`, "GET"),
+  call("rs", `/api/project/jirademo/chat/sessions/${unavailRs.sessionId}/messages`, "GET"),
+]);
+check(
+  "all-managed-accounts-unavailable matches TS==Rust without spawning ambient Claude",
+  unavailTs.status === "done"
+    && unavailRs.status === "done"
+    && unavailTs.aiSummary === "Debug session completed (no text output)"
+    && unavailRs.aiSummary === "Debug session completed (no text output)"
+    && simplMsgs(unavailHistTs).length === 0
+    && simplMsgs(unavailHistRs).length === 0,
+  { ts: normTs(unavailTs), rs: normTs(unavailRs), histTs: simplMsgs(unavailHistTs), histRs: simplMsgs(unavailHistRs) },
+);
+await compare("delete extra watcher", `/api/jira/watchers/${wid2}`, "DELETE", undefined, { expectStatus: 200 });
 
 // 6. Search, Ticket proxy & Metadata (routes 25-32)
 await compare("search missing q", `/api/jira/search/${cid}`, "GET", undefined, { expectStatus: 400 });

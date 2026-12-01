@@ -1,18 +1,16 @@
 //! Automated Jira debug session queue, concurrency cap, cancellation, and resume.
 use super::db;
 use crate::{api, Server};
-use serde_json::{json, Value};
+use rusqlite::OptionalExtension;
+use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::watch;
+use std::time::Duration;
+use tokio::sync::{broadcast::error::RecvError, watch};
 
 const MAX_CONCURRENT: usize = 2;
 const MAX_PER_PROJECT: usize = 1;
-const MAX_STDERR_BYTES: usize = 4096;
+const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 struct QueueItem {
@@ -294,10 +292,35 @@ impl JiraDebugManager {
         .await;
         broadcast_status_change(&s, rid, &result.issue_key, "running", None);
 
-        let session_id = if item.resume && result.session_id.is_some() {
-            result.session_id.clone().unwrap()
+        let session_res: Result<String, String> = if item.resume && result.session_id.is_some() {
+            let sid = result.session_id.clone().unwrap();
+            let sid_c = sid.clone();
+            let pn_c = proj_name.clone();
+            // Keep an existing session row untouched so its original provider (Claude or Codex)
+            // is preserved on resume. Only if no row exists at all, register a default Claude
+            // session matching TS `chatService.getSession(id) ?? { providerId: "claude" }`.
+            api::db(s.clone(), move |c| {
+                let known: Option<String> = c
+                    .query_row(
+                        "SELECT s.id FROM chat_sessions s
+                         LEFT JOIN codex_sessions cx ON cx.id = s.id
+                         WHERE s.id = ?1 OR cx.thread_id = ?1",
+                        [&sid_c],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if known.is_none() {
+                    c.execute(
+                        "INSERT INTO chat_sessions (id, project, title, created)
+                         VALUES (?1, ?2, 'Resumed Chat', strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                        rusqlite::params![sid_c, pn_c],
+                    )?;
+                }
+                Ok(sid_c)
+            })
+            .await
+            .map_err(|e| e.1)
         } else {
-            let sid = uuid::Uuid::new_v4().to_string();
             let title = format!(
                 "[Jira Debug] {}: {}",
                 result.issue_key,
@@ -309,17 +332,32 @@ impl JiraDebugManager {
                     .take(50)
                     .collect::<String>()
             );
-            let sid_c = sid.clone();
             let pn_c = proj_name.clone();
-            let _ = api::db(s.clone(), move |c| {
-                c.execute(
-                    "INSERT INTO chat_sessions (id, project, title, created) VALUES (?1, ?2, ?3, datetime('now'))",
-                    rusqlite::params![sid_c, pn_c, title],
-                )?;
-                Ok(())
+            api::db(s.clone(), move |c| {
+                let is_codex = default_ai_provider(c) == "codex";
+                let (sid, _) =
+                    crate::chat::sessions::insert_session(c, &pn_c, &title, is_codex)?;
+                Ok(sid)
             })
-            .await;
-            sid
+            .await
+            .map_err(|e| e.1)
+        };
+
+        let session_id = match session_res {
+            Ok(sid) => sid,
+            Err(err_msg) => {
+                if !*abort_rx.borrow() {
+                    let summary: String = err_msg.chars().take(300).collect();
+                    let _ = api::db(s.clone(), move |c| {
+                        db::update_result_status(c, rid, "failed", None, Some(&summary))
+                    })
+                    .await;
+                    broadcast_status_change(&s, rid, &result.issue_key, "failed", None);
+                }
+                self.cleanup(rid, &proj_path);
+                self.spawn_process_queue(s);
+                return;
+            }
         };
 
         let sid_c = session_id.clone();
@@ -329,10 +367,10 @@ impl JiraDebugManager {
         .await;
         broadcast_status_change(&s, rid, &result.issue_key, "running", Some(&session_id));
 
-        let run_res = run_claude_debug_turn(
-            Path::new(&proj_path),
+        let run_res = run_chat_debug_turn(
+            &s,
+            &proj_name,
             &session_id,
-            item.resume,
             &prompt,
             &mut abort_rx,
         )
@@ -345,19 +383,25 @@ impl JiraDebugManager {
         }
 
         match run_res {
-            Ok(text) => {
+            Ok((final_session_id, text)) => {
                 let summary = if text.trim().is_empty() {
                     "Debug session completed (no text output)".to_string()
                 } else {
                     text.chars().take(500).collect()
                 };
-                let sid_c = session_id.clone();
+                let sid_c = final_session_id.clone();
                 let sum_c = summary.clone();
                 let _ = api::db(s.clone(), move |c| {
                     db::update_result_status(c, rid, "done", Some(&sid_c), Some(&sum_c))
                 })
                 .await;
-                broadcast_status_change(&s, rid, &result.issue_key, "done", Some(&session_id));
+                broadcast_status_change(
+                    &s,
+                    rid,
+                    &result.issue_key,
+                    "done",
+                    Some(&final_session_id),
+                );
             }
             Err(err_msg) => {
                 let summary: String = err_msg.chars().take(300).collect();
@@ -395,133 +439,127 @@ impl JiraDebugManager {
     }
 }
 
-async fn run_claude_debug_turn(
-    cwd: &Path,
+async fn run_chat_debug_turn(
+    s: &Server,
+    proj_name: &str,
     session_id: &str,
-    resume: bool,
     prompt: &str,
     abort_rx: &mut watch::Receiver<bool>,
-) -> Result<String, String> {
-    let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
-    let mut cmd = Command::new(cli);
-    cmd.current_dir(cwd)
-        .args([
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--input-format",
-            "stream-json",
-            "--permission-mode",
-            "bypassPermissions",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if resume {
-        cmd.args(["--resume", session_id]);
-    } else {
-        cmd.args(["--session-id", session_id]);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start claude: {e}"))?;
-    if let Some(mut stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut kept = Vec::with_capacity(MAX_STDERR_BYTES);
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = stderr.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                if kept.len() < MAX_STDERR_BYTES {
-                    let room = MAX_STDERR_BYTES - kept.len();
-                    kept.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
-        });
-    }
-    let mut stdin = child.stdin.take().unwrap();
-    let msg = json!({
-        "type": "user",
-        "session_id": session_id,
-        "message": { "role": "user", "content": prompt },
-    });
-    let _ = stdin.write_all(format!("{msg}\n").as_bytes()).await;
-    drop(stdin);
+) -> Result<(String, String), String> {
+    let chat = crate::chat::socket::open_for_delivery(
+        s.clone(),
+        proj_name.to_string(),
+        session_id.to_string(),
+    )
+    .await
+    .map_err(|e| e.1)?;
 
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
-    let mut last_text = String::new();
+    let mut events = chat.events();
+    let client_id = uuid::Uuid::new_v4().to_string();
+    chat.submit(json!({
+        "type": "message",
+        "content": prompt,
+        "permissionMode": "bypassPermissions",
+        "clientMessageId": client_id,
+    }))
+    .map_err(|e| e.to_string())?;
+
+    let mut active_session_id = session_id.to_string();
+    let mut last_assistant_text = String::new();
+    let mut saw_phase_leave = false;
+
     loop {
-        let mut line = String::new();
+        if *abort_rx.borrow() {
+            cancel_and_settle(&chat, &mut events).await;
+            return Ok((active_session_id, last_assistant_text));
+        }
         tokio::select! {
             biased;
             _ = abort_rx.changed() => {
                 if *abort_rx.borrow() {
-                    let _ = child.kill().await;
-                    return Err("Cancelled by user".into());
+                    cancel_and_settle(&chat, &mut events).await;
+                    return Ok((active_session_id, last_assistant_text));
                 }
             }
-            res = reader.read_line(&mut line) => {
-                match res {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            ev = events.recv() => {
+                match ev {
+                    Ok(event) => {
+                        if !event["parentToolUseId"].is_null() {
                             continue;
-                        };
-                        match v["type"].as_str() {
-                            Some("stream_event") => {
-                                let ev = &v["event"];
-                                if ev["type"] == "content_block_delta" && ev["delta"]["type"] == "text_delta" {
-                                    if let Some(t) = ev["delta"]["text"].as_str() {
-                                        last_text = t.to_string();
-                                    }
+                        }
+                        match event["type"].as_str() {
+                            Some("session_migrated") => {
+                                if let Some(new_id) = event["newSessionId"].as_str().filter(|v| !v.is_empty()) {
+                                    active_session_id = new_id.to_string();
                                 }
                             }
-                            Some("assistant") => {
-                                let mut text = String::new();
-                                for b in v["message"]["content"].as_array().into_iter().flatten() {
-                                    if b["type"] == "text" {
-                                        if let Some(t) = b["text"].as_str() {
-                                            text.push_str(t);
-                                        }
-                                    }
-                                }
-                                if !text.is_empty() {
-                                    last_text = text;
+                            Some("text") => {
+                                if let Some(content) = event["content"].as_str() {
+                                    last_assistant_text = content.to_string();
                                 }
                             }
-                            Some("result") => {
-                                if v["is_error"].as_bool() == Some(true) {
-                                    let err = v["errors"]
-                                        .as_array()
-                                        .and_then(|a| a.first())
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("Debug session failed");
-                                    let _ = child.wait().await;
-                                    return Err(err.to_string());
-                                }
-                                if last_text.is_empty() {
-                                    if let Some(r) = v["result"].as_str() {
-                                        last_text = r.to_string();
+                            Some("done") => {
+                                if let Some(done_sid) = event["sessionId"].as_str().filter(|v| !v.is_empty()) {
+                                    if done_sid != session_id {
+                                        active_session_id = done_sid.to_string();
                                     }
                                 }
-                                break;
+                                return Ok((active_session_id, last_assistant_text));
+                            }
+                            Some("phase_changed") => {
+                                if event["phase"] != "idle" {
+                                    saw_phase_leave = true;
+                                } else if saw_phase_leave {
+                                    return Ok((active_session_id, last_assistant_text));
+                                }
                             }
                             _ => {}
                         }
                     }
-                    Err(e) => {
-                        let _ = child.kill().await;
-                        return Err(e.to_string());
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => {
+                        return Err("Chat session closed unexpectedly".into());
                     }
                 }
             }
         }
     }
-    let _ = child.wait().await;
-    Ok(last_text)
+}
+
+/// Request cancellation on the underlying chat actor and wait briefly for it to return to `idle`
+/// so an immediate `/resume` does not race with a winding-down turn.
+async fn cancel_and_settle(
+    chat: &crate::chat::socket::DeliveryChat,
+    events: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+) {
+    let _ = chat.submit(json!({ "type": "cancel" }));
+    let _ = tokio::time::timeout(CANCEL_SETTLE_TIMEOUT, async {
+        loop {
+            match events.recv().await {
+                Ok(ev) => {
+                    let ty = ev["type"].as_str().unwrap_or("");
+                    if ty == "done" || (ty == "phase_changed" && ev["phase"] == "idle") {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    })
+    .await;
+}
+
+fn default_ai_provider(db: &rusqlite::Connection) -> String {
+    db.query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
+        r.get::<_, String>(0)
+    })
+    .optional()
+    .ok()
+    .flatten()
+    .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
+    .and_then(|v| v["default_provider"].as_str().map(str::to_owned))
+    .unwrap_or_else(|| "claude".into())
 }
 
 fn broadcast_status_change(
