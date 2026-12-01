@@ -36,7 +36,7 @@ Signals go only to the two fixture servers, by the pids `run-p1.sh` saved.
 ## Gaps (all explicit in the code as `None`, a no-op or an error)
 
 1. **`ChatControl::send_wake` is not implemented** (owned elsewhere). Until it is, the queue's turns answer "PPM's chat service is not running": each failed turn counts an attempt on its news and the retry delay applies, so watch and restart news is kept, retried, and in the end dropped by its source. Nothing here has been exercised through a real wake turn.
-2. **No session trace.** The restart-news scans (chats and background tasks a restart cut off) are empty, so the news names the restart and not the chats it cut. A watch whose chat ended while PPM was down reads `interrupted` instead of its real end (`turn_end_since` is `None`).
+2. **Restart-news scans.** The chat and background-task scans still return empty lists. Watch reconciliation reads recorded turn endings from the session trace. The three-boot fixture checks an aliased chat stopped at Max Turns alongside an interrupted chat and an expired watch. Production provider events still need a trace writer.
 3. **`on_turn_bound` is a no-op.** The digest cannot learn that an ask opened a turn; it needs the chat socket to publish a turn-bound event.
 4. **The digest ask is plain text.** The reference adds the from-session block, provenance `morning_digest` and priority `later` (wait for a running manager turn), and the card-withdrawal reminder; the engine's `submit` has none of the three.
 5. **Nothing calls `Digest::answer`.** A manager's `report_to_assistant` with kind `digest` has no Rust tool yet, so an asked digest can only finish at its deadline.

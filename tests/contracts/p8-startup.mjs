@@ -61,6 +61,16 @@ if (stage === "0") {
     // An old one, so boot 2 expires it.
     db.query("INSERT INTO assistant_watches (id, assistant_session_id, target_session_id, target_project, target_provider, created_at, expires_at, armed_running, status) VALUES (?, ?, ?, ?, 'claude', ?, ?, 0, 'active')")
       .run("00000000-0000-4000-8000-0000000000a2", "seed-assistant", "seed-old", "seed-project", at - 7_200_000, at - 3_600_000);
+    await call(side, "/api/trace/sessions/seed-ended");
+    const trace = new Database(HOMES[side] + "/session-trace.db");
+    trace.query("INSERT INTO trace_aliases VALUES(?,?,?)").run("seed-ended","seed-original",at);
+    const event = trace.query("INSERT INTO session_events(trace_id,seq,ts,source,origin,type,payload_json) VALUES('seed-original',?,?,'agent','server',?,?)");
+    for (const [seq, kind, data] of [[1,"error",{message:"Maximum number of turns (15)"}],[2,"done",{resultSubtype:"error_max_turns"}],[3,"text",{parentToolUseId:"child"}],[4,"turn_aborted",{}]]) {
+      event.run(seq,at,kind,JSON.stringify(data));
+    }
+    trace.close();
+    db.query("INSERT INTO assistant_watches (id, assistant_session_id, target_session_id, target_project, target_provider, created_at, expires_at, armed_running, status) VALUES (?, ?, ?, ?, 'claude', ?, ?, 1, 'active')")
+      .run("00000000-0000-4000-8000-0000000000a3", "seed-assistant", "seed-ended", "seed-project", at - 60_000, at + 6 * 3_600_000);
     db.close();
   }
 }
@@ -85,6 +95,13 @@ if (stage === "1") {
   const w = { ts: mask(watches("ts")), rs: mask(watches("rs")) };
   console.log("WATCHES rs=" + JSON.stringify(w.rs) + " ts=" + JSON.stringify(w.ts));
   same("boot 2: the watches a restart left are settled the same way", w);
+  for (const side of ["ts", "rs"]) {
+    const db = open(side);
+    const {event_json} = db.query("SELECT event_json FROM assistant_watches WHERE target_session_id='seed-ended'").get();
+    db.close();
+    const {event} = JSON.parse(event_json);
+    check(side + ": watch recovered the aliased Max Turns outcome", event.kind === "stopped" && event.stopReason?.includes("Stopped after 15 steps"), event);
+  }
   check("boot 2: the armed watch was fired and the old one expired (not left active)", w.rs.every((x) => x.status !== "active"), w);
 
   // The digest due before the restart runs once at start (inside the catch-up window), or is skipped, the same way.

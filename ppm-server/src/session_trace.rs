@@ -308,6 +308,62 @@ fn event(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     }))
 }
 
+/// Recover the top-level turn outcome for a watch whose listener missed the live event.
+pub(crate) fn turn_end_since(home: &FsPath, session: &str, since: i64) -> rusqlite::Result<Option<crate::assistant::watch::TraceTurnEnd>> {
+    let db = open(home)?;
+    let mut stmt = db.prepare("SELECT type,ts,json_extract(payload_json,'$.message'),json_extract(payload_json,'$.resultSubtype')
+        FROM session_events WHERE trace_id=coalesce((SELECT trace_id FROM trace_aliases WHERE alias_id=?1),?1)
+        AND type IN ('user_message','done','run_failed','turn_aborted','error','text','thinking','tool_use')
+        AND json_extract(payload_json,'$.parentToolUseId') IS NULL ORDER BY seq DESC LIMIT 64")?;
+    let mut rows = stmt.query([session])?;
+    let mut end = None;
+    let mut error = None;
+    let mut subtype: Option<String> = None;
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        if end.is_none() {
+            if kind == "turn_aborted" { continue; }
+            let ts: i64 = row.get(1)?;
+            if ts < since || !matches!(kind.as_str(), "done" | "run_failed" | "error") { return Ok(None); }
+            end = Some(ts);
+            if kind == "done" {
+                subtype = row.get(3)?;
+                continue;
+            }
+        } else {
+            if kind == "turn_aborted" { error = None; break; }
+            if matches!(kind.as_str(), "user_message" | "done") { break; }
+            if error.is_some() { continue; }
+            if kind != "error" { break; }
+        }
+        let message: Option<String> = row.get(2)?;
+        error = Some(message.filter(|m| !m.is_empty()).unwrap_or_else(|| "The turn ended with an error.".into()));
+    }
+    Ok(end.map(|at| crate::assistant::watch::TraceTurnEnd {
+        kind: if error.is_some() { "stopped" } else { "done" },
+        at,
+        stop_reason: error.map(|message| describe_stop(&message, subtype.as_deref())),
+    }))
+}
+
+fn describe_stop(message: &str, subtype: Option<&str>) -> String {
+    if subtype == Some("error_max_turns") {
+        let limit = regex::Regex::new(r"(?i)maximum number of turns \(([0-9]+)\)").unwrap();
+        let title = limit.captures(message).map(|c| format!("Stopped after {} steps (Max Turns)", &c[1]))
+            .unwrap_or_else(|| "Stopped at the Max Turns limit".into());
+        return format!("{title} — That is the step limit for one message, set in Settings → AI Provider.");
+    }
+    let mut lines = message.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next();
+    let title = match (subtype, first) {
+        (Some("error_session_missing"), _) => "Claude Code no longer has this chat's history".to_owned(),
+        (_, Some(line)) => format!("Stopped: {}", line.strip_suffix('.').unwrap_or(line)),
+        _ => "Stopped by an error".to_owned(),
+    };
+    let detail = lines.collect::<Vec<_>>().join(" ");
+    if detail.is_empty() { title } else { format!("{title} — {detail}") }
+}
+
 /// The session's own trace plus every browser row filed against it, under any id the session has had, oldest first.
 fn read_timeline(home: &FsPath, session: &str, limit: i64) -> rusqlite::Result<Vec<Value>> {
     let db = open(home)?;

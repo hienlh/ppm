@@ -130,6 +130,7 @@ pub fn wake_deps(s: &Server, control: Arc<dyn ChatControl>) -> WakeDeps {
 }
 
 fn watch_deps(s: &Server, control: Arc<dyn ChatControl>) -> watch::Deps {
+    let trace_home = s.home.clone();
     let (d, c, t, p, b, n) = (s.clone(), s.clone(), s.clone(), s.clone(), s.clone(), s.clone());
     watch::Deps {
         db: Arc::new(move || open(&d)),
@@ -148,9 +149,7 @@ fn watch_deps(s: &Server, control: Arc<dyn ChatControl>) -> watch::Deps {
                 });
             }
         }),
-        // Needs the session trace, which the Rust server does not keep yet: a chat that ended while PPM was down is
-        // judged by its live state only.
-        turn_end_since: Arc::new(|_, _| None),
+        turn_end_since: Arc::new(move |id, since| crate::session_trace::turn_end_since(&trace_home, id, since).ok().flatten()),
         // `watch_decision` / `watch_reported` reach nobody until the Telegram relay listens for them.
         emit: Arc::new(|_, _| {}),
     }
