@@ -249,6 +249,13 @@ async function drive(port, home, file, query) {
   note("dismiss healthy", (await call("POST", "/schedules/" + id + "/dismiss", {key: "failed:1"}))[0]);
 
   // Owners.
+  // Cron spellings croner reads its own way: `?` is the moment the pattern is read, a weekday then `L` is the weekday.
+  for (const [what, cron, zone] of [["question day", "0 0 ? * *"], ["question weekday", "0 0 * * ?", "Asia/Tokyo"], ["weekday L", "0 0 1 * 5L"], ["weekday range L", "0 0 * * 1-5L"],
+    ["nth L", "0 0 * * 5#L"], ["bare L weekday", "0 0 * * L"], ["W day", "0 0 15W * *"], ["tab between fields", "0\t0 * * *"]]) {
+    const r = await call("POST", "/schedules", {...valid, name: "Cron " + what, cron_expr: cron, timezone: zone, enabled: false});
+    note("cron " + what, [r[0], r[1].data?.cron_expr, r[1].data?.next_fire_at, r[1].error]);
+    if (r[1].data) await call("DELETE", "/schedules/" + r[1].data.id);
+  }
   const chat = (await call("POST", "/project/sched/chat/sessions", {title: "Owner chat"}))[1].data.id;
   const stranger = (await call("POST", "/project/sched-other/chat/sessions", {title: "Other project chat"}))[1].data.id;
   const owner = (body, raw) => call("PATCH", "/schedules/" + id + "/owner", body, raw);

@@ -3,9 +3,9 @@
 use chrono::{DateTime, Datelike, SecondsFormat, Timelike, Utc};
 use croner::{parser::{CronParser, Seconds}, Cron};
 
-/// Patterns croner-rust takes and the reference refuses or reads differently. A pattern the two
-/// would not read alike is refused here: the reference stores `?` as the day it was saved on, reads
-/// `5L` as a plain Friday and refuses `W`, `+` and spaces around the pattern. Listed as gaps in docs/p8-schedules.md.
+/// Patterns the reference refuses and croner-rust would take, or the reverse: a pattern the two
+/// would not read alike is refused here. The reference refuses `W`, `+` and spaces around the
+/// pattern; `?` and a weekday followed by `L` it accepts (see `normalize`).
 fn unsupported(expr: &str) -> Option<&'static str> {
     if expr.is_empty() || expr != expr.trim() {
         return Some("a pattern has no spaces around it");
@@ -22,24 +22,60 @@ fn unsupported(expr: &str) -> Option<&'static str> {
     if fields[dom].contains('W') {
         return Some("'W' is not supported");
     }
-    if fields[dom].contains('?') || fields[dow].contains('?') {
-        return Some("'?' is not supported");
-    }
+    // `L` follows a weekday number (read as the weekday) or `#`; on its own it is not a number.
     let b = fields[dow].as_bytes();
-    if b.windows(2).any(|w| w[0].is_ascii_digit() && w[1] == b'L') {
-        return Some("a weekday followed by 'L' is not supported; use #L");
+    if b.iter().enumerate().any(|(i, c)| *c == b'L' && !(i > 0 && (b[i - 1].is_ascii_digit() || b[i - 1] == b'#'))) {
+        return Some("dayOfWeek is not a number");
     }
     None
 }
 
-pub fn parse(expr: &str) -> Result<Cron, String> {
+/// croner 9's reading of what it does before matching: a weekday number followed by `L` is the
+/// plain weekday (`parseInt("5L")`), and a `?` stands for the matching field of the moment the
+/// pattern is read, in the schedule's zone (the first `?` of each field; the day and weekday only
+/// when that field is not `*`).
+fn normalize(expr: &str, now: &jiff::civil::DateTime) -> String {
+    let mut fields: Vec<String> = expr.split_whitespace().map(str::to_owned).collect();
+    let offset = match fields.len() {
+        5 => 0,
+        6 => 1,
+        _ => return expr.to_owned(),
+    };
+    let (dom, dow) = (2 + offset, 4 + offset);
+    let dow_text: String = {
+        let chars: Vec<char> = fields[dow].chars().collect();
+        chars.iter().enumerate().filter(|(i, c)| !(**c == 'L' && *i > 0 && chars[i - 1].is_ascii_digit())).map(|(_, c)| *c).collect()
+    };
+    fields[dow] = dow_text;
+    if expr.contains('?') {
+        let weekday = now.weekday().to_sunday_zero_offset().to_string();
+        let star_dom = fields[dom] == "*";
+        let star_dow = fields[dow] == "*";
+        let replace = |field: &str, value: String| field.replacen('?', &value, 1);
+        if offset == 1 {
+            fields[0] = replace(&fields[0], now.second().to_string());
+        }
+        fields[offset] = replace(&fields[offset], now.minute().to_string());
+        fields[1 + offset] = replace(&fields[1 + offset], now.hour().to_string());
+        if !star_dom {
+            fields[dom] = replace(&fields[dom], now.day().to_string());
+        }
+        fields[3 + offset] = replace(&fields[3 + offset], now.month().to_string());
+        if !star_dow {
+            fields[dow] = replace(&fields[dow], weekday);
+        }
+    }
+    fields.join(" ")
+}
+
+pub fn parse(expr: &str, now: &jiff::civil::DateTime) -> Result<Cron, String> {
     if let Some(why) = unsupported(expr) {
         return Err(why.into());
     }
     CronParser::builder()
         .seconds(Seconds::Optional)
         .build()
-        .parse(&expr.split_whitespace().collect::<Vec<_>>().join(" "))
+        .parse(&normalize(expr, now))
         .map_err(|e| e.to_string())
 }
 
@@ -105,11 +141,12 @@ fn from_tz(tz: &jiff::tz::TimeZone, wall: i64) -> i64 {
 
 /// Next fires after `from`, up to `count`; `zone` is an IANA name, or the machine's own when absent.
 pub fn next_fires(expr: &str, zone: Option<&str>, from: DateTime<Utc>, count: usize) -> Result<Vec<DateTime<Utc>>, String> {
-    let cron = parse(expr)?;
     let tz = match zone {
         Some(z) => Some(jiff::tz::TimeZone::get(z).map_err(|_| format!("Unknown time zone {z}"))?),
         None => None,
     };
+    let now = jiff::Timestamp::now().to_zoned(tz.clone().unwrap_or_else(jiff::tz::TimeZone::system)).datetime();
+    let cron = parse(expr, &now)?;
     let mut out = Vec::new();
     // croner reads from whole seconds; the carried milliseconds would stay on every fire.
     let mut at = DateTime::from_timestamp(from.timestamp(), 0).unwrap_or(from);
@@ -171,8 +208,9 @@ mod tests {
             let (expr, zone) = (c["expr"].as_str().unwrap(), c["zone"].as_str());
             let from = DateTime::parse_from_rfc3339(c["start"].as_str().unwrap()).unwrap().with_timezone(&Utc);
             let got = next_fires(expr, zone, from, 8);
-            if ["0 0 ? * *", "0 0 * * 5L"].contains(&expr) {
-                assert!(got.is_err(), "{expr:?} is a documented gap and must be refused");
+            // `?` is the day it was read on: the recording's own day, not today's (own test below).
+            if expr == "0 0 ? * *" {
+                assert!(got.is_ok(), "{expr:?} must be read");
                 continue;
             }
             let want: Option<Vec<String>> = c["fires"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap().to_owned()).collect());
@@ -196,5 +234,20 @@ mod tests {
         let mut kinds = std::collections::BTreeMap::<String, usize>::new();
         for b in &bad { *kinds.entry(b.split(" want").next().unwrap().to_owned()).or_default() += 1; }
         assert!(bad.is_empty(), "{} of {} differ; by case {:#?}\nfirst: {:#?}", bad.len(), cases.len(), kinds, &bad[..bad.len().min(4)]);
+    }
+
+    #[test]
+    fn a_question_mark_is_the_moment_it_is_read_and_a_weekday_l_is_the_weekday() {
+        let from = DateTime::parse_from_rfc3339("2020-01-01T00:00:01Z").unwrap().with_timezone(&Utc);
+        let today = Utc::now();
+        for fire in next_fires("0 0 ? * *", Some("UTC"), from, 3).unwrap() {
+            assert_eq!(fire.day(), today.day());
+        }
+        let weekday = today.weekday().num_days_from_sunday();
+        for fire in next_fires("0 0 * * ?", Some("UTC"), from, 3).unwrap() {
+            assert_eq!(fire.weekday().num_days_from_sunday(), weekday);
+        }
+        assert_eq!(next_fires("0 0 1 * 5L", Some("UTC"), from, 5).unwrap(), next_fires("0 0 1 * 5", Some("UTC"), from, 5).unwrap());
+        assert!(next_fires("0 0 * * L", Some("UTC"), from, 1).is_err());
     }
 }
