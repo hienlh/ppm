@@ -231,36 +231,48 @@ async fn write_http_chunk<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) ->
 }
 
 /// Feeds decoded HTML bytes through streaming `HtmlRewriter` on a blocking worker and writes chunked HTTP/1.1 output.
-async fn stream_html_instrumented<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin>(
+/// Only emits the terminal `0\r\n\r\n` chunk if the upstream pump, optional decoder child, feeder, and rewriter all finish cleanly.
+/// Aborts upstream immediately if the downstream client disconnects.
+async fn stream_html_instrumented<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
-    client: &mut W,
+    client: &mut TcpStream,
     public_origin: &str,
     encoding: Option<&str>,
+    pump: tokio::task::JoinHandle<std::io::Result<()>>,
+    mut extra_child: Option<tokio::process::Child>,
 ) -> std::io::Result<()> {
     let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
     let origin = public_origin.to_owned();
     let enc = encoding.map(str::to_owned);
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
 
     let feeder = tokio::spawn(async move {
         let mut buf = [0u8; 32768];
         loop {
             match reader.read(&mut buf).await {
-                Ok(0) => break,
+                Ok(0) => return Ok::<(), std::io::Error>(()),
                 Ok(n) => {
                     if in_tx.send(buf[..n].to_vec()).await.is_err() {
-                        break;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "html worker closed",
+                        ));
                     }
                 }
-                Err(_) => break,
+                Err(e) => return Err(e),
             }
         }
     });
 
     let worker = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let cb_cancelled = worker_cancelled.clone();
         let mut rewriter = make_preview_rewriter(&origin, move |chunk: &[u8]| {
-            if !chunk.is_empty() {
-                let _ = out_tx.blocking_send(chunk.to_vec());
+            if !chunk.is_empty() && !cb_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                if out_tx.blocking_send(chunk.to_vec()).is_err() {
+                    cb_cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         });
 
@@ -277,6 +289,12 @@ async fn stream_html_instrumented<R: AsyncRead + Unpin + Send + 'static, W: Asyn
         };
 
         while let Some(raw) = in_rx.blocking_recv() {
+            if worker_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "downstream disconnected",
+                ));
+            }
             let decoded: Vec<u8> = match &mut decoder {
                 Decoder::Plain => raw,
                 Decoder::Gzip(d) => {
@@ -295,6 +313,13 @@ async fn stream_html_instrumented<R: AsyncRead + Unpin + Send + 'static, W: Asyn
             }
         }
 
+        if worker_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "downstream disconnected",
+            ));
+        }
+
         let tail: Vec<u8> = match decoder {
             Decoder::Plain => Vec::new(),
             Decoder::Gzip(d) => d.finish()?,
@@ -311,16 +336,83 @@ async fn stream_html_instrumented<R: AsyncRead + Unpin + Send + 'static, W: Asyn
         Ok(())
     });
 
-    while let Some(chunk) = out_rx.recv().await {
-        write_http_chunk(client, &chunk).await?;
+    let (mut client_read, mut client_write) = client.split();
+    let mut probe_buf = [0u8; 64];
+    let mut client_gone = false;
+
+    loop {
+        tokio::select! {
+            maybe_chunk = out_rx.recv() => {
+                match maybe_chunk {
+                    Some(chunk) => {
+                        if write_http_chunk(&mut client_write, &chunk).await.is_err() {
+                            client_gone = true;
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            rd = client_read.read(&mut probe_buf) => {
+                if matches!(rd, Ok(0) | Err(_)) {
+                    client_gone = true;
+                    break;
+                }
+            }
+        }
     }
-    let _ = feeder.await;
-    let _ = worker.await;
-    client.write_all(b"0\r\n\r\n").await?;
-    client.flush().await
+
+    if client_gone {
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(out_rx);
+        pump.abort();
+        feeder.abort();
+        if let Some(mut child) = extra_child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "downstream disconnected",
+        ));
+    }
+
+    let feeder_res = feeder
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let worker_res = worker
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let pump_res = pump
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let child_ok = if let Some(mut child) = extra_child.take() {
+        child
+            .wait()
+            .await
+            .map(|st| st.success())
+            .unwrap_or(false)
+    } else {
+        true
+    };
+
+    // Propagate any upstream/framing/decode error BEFORE emitting the terminal chunk so downstream never sees clean completion.
+    feeder_res?;
+    worker_res?;
+    pump_res?;
+    if !child_ok {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "brotli decode failed",
+        ));
+    }
+
+    client_write.write_all(b"0\r\n\r\n").await?;
+    client_write.flush().await
 }
 
 /// Copies a decoded HTTP body (chunked, content-length, or close-delimited) into `writer`.
+/// Returns an error on truncated chunked or content-length framing.
 async fn pump_upstream_body<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     upstream: &mut R,
     writer: &mut W,
@@ -331,7 +423,10 @@ async fn pump_upstream_body<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWrite + 
         loop {
             let mut line = String::new();
             if upstream.read_line(&mut line).await? == 0 {
-                break;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated chunked stream",
+                ));
             }
             let hex = line.trim().split(';').next().unwrap_or("").trim();
             let size = usize::from_str_radix(hex, 16).map_err(|_| {
@@ -340,7 +435,14 @@ async fn pump_upstream_body<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWrite + 
             if size == 0 {
                 loop {
                     line.clear();
-                    if upstream.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
+                    let n = upstream.read_line(&mut line).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "missing chunked terminator",
+                        ));
+                    }
+                    if line == "\r\n" || line == "\n" {
                         break;
                     }
                 }
@@ -361,7 +463,7 @@ async fn pump_upstream_body<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWrite + 
                 remaining -= n;
             }
             let mut crlf = [0u8; 2];
-            let _ = upstream.read_exact(&mut crlf).await;
+            upstream.read_exact(&mut crlf).await?;
         }
     } else if let Some(mut remaining) = content_length {
         let mut buf = [0u8; 32768];
@@ -369,7 +471,10 @@ async fn pump_upstream_body<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWrite + 
             let want = (remaining as usize).min(buf.len());
             let n = upstream.read(&mut buf[..want]).await?;
             if n == 0 {
-                break;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated content-length body",
+                ));
             }
             writer.write_all(&buf[..n]).await?;
             remaining -= n as u64;
@@ -569,7 +674,10 @@ async fn stream_chunked_response_to_client<R: tokio::io::AsyncBufRead + Unpin, W
     loop {
         let mut line = String::new();
         if upstream.read_line(&mut line).await? == 0 {
-            break;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated chunked response",
+            ));
         }
         let hex = line.trim().split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex, 16)
@@ -1028,7 +1136,7 @@ async fn handle_connection(
                 let mut child_in = child.stdin.take().unwrap();
                 let child_out = child.stdout.take().unwrap();
                 let pump = tokio::spawn(async move {
-                    let _ = pump_upstream_body(
+                    let res = pump_upstream_body(
                         &mut up_reader,
                         &mut child_in,
                         up_chunked,
@@ -1036,11 +1144,17 @@ async fn handle_connection(
                     )
                     .await;
                     let _ = child_in.shutdown().await;
+                    res
                 });
-                let _ = stream_html_instrumented(child_out, &mut client, &public_origin, None)
-                    .await;
-                let _ = pump.await;
-                let _ = child.wait().await;
+                let _ = stream_html_instrumented(
+                    child_out,
+                    &mut client,
+                    &public_origin,
+                    None,
+                    pump,
+                    Some(child),
+                )
+                .await;
             }
             return;
         }
@@ -1048,7 +1162,7 @@ async fn handle_connection(
         // Stream plain / gzip / deflate HTML directly without buffering the whole document.
         let (mut pipe_w, pipe_r) = tokio::io::duplex(65536);
         let pump = tokio::spawn(async move {
-            let _ = pump_upstream_body(
+            let res = pump_upstream_body(
                 &mut up_reader,
                 &mut pipe_w,
                 up_chunked,
@@ -1056,19 +1170,22 @@ async fn handle_connection(
             )
             .await;
             let _ = pipe_w.shutdown().await;
+            res
         });
         let _ = stream_html_instrumented(
             pipe_r,
             &mut client,
             &public_origin,
             content_encoding.as_deref(),
+            pump,
+            None,
         )
         .await;
-        let _ = pump.await;
         return;
     }
 
-    // Stream non-document responses immediately without buffering until EOF (supports SSE/streaming).
+    // Stream non-document responses immediately without buffering until EOF (supports SSE/streaming)
+    // and close upstream promptly if the downstream client disconnects.
     let mut head = format!("HTTP/1.1 {status_code} {status_reason}\r\n");
     for (name, value) in &headers {
         if let Ok(v) = value.to_str() {
@@ -1087,23 +1204,40 @@ async fn handle_connection(
         return;
     }
 
-    if up_chunked {
-        let _ = stream_chunked_response_to_client(&mut up_reader, &mut client).await;
-    } else if let Some(len) = up_content_length {
-        let _ = copy_exact_stream(&mut up_reader, &mut client, len, true).await;
-    } else {
-        let mut buf = [0u8; 16384];
-        loop {
-            match up_reader.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if client.write_all(&buf[..n]).await.is_err() || client.flush().await.is_err() {
-                        break;
+    let (mut client_read, mut client_write) = client.split();
+    let mut probe_buf = [0u8; 64];
+    let forward_fut = async {
+        if up_chunked {
+            let _ = stream_chunked_response_to_client(&mut up_reader, &mut client_write).await;
+        } else if let Some(len) = up_content_length {
+            let _ = copy_exact_stream(&mut up_reader, &mut client_write, len, true).await;
+        } else {
+            let mut buf = [0u8; 16384];
+            loop {
+                match up_reader.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if client_write.write_all(&buf[..n]).await.is_err()
+                            || client_write.flush().await.is_err()
+                        {
+                            break;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
+    };
+    tokio::select! {
+        _ = forward_fut => {}
+        _ = async {
+            loop {
+                match client_read.read(&mut probe_buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        } => {}
     }
 }
 

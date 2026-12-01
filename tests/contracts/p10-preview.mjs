@@ -156,6 +156,37 @@ const largeHtmlServer = Bun.listen({
 });
 const largeHtmlPort = largeHtmlServer.port;
 
+// Scratch upstream for (a) truncated Content-Length iframe HTML and (b) long-lived iframe HTML cancel-close check.
+let cancelUpstreamClosed = 0;
+const streamEdgeServer = Bun.listen({
+  hostname: "127.0.0.1",
+  port: 0,
+  socket: {
+    open(socket) { socket.data = { handled: false, kind: null }; },
+    data(socket, chunk) {
+      if (socket.data.handled) return;
+      const reqText = new TextDecoder().decode(chunk);
+      socket.data.handled = true;
+      if (reqText.startsWith("GET /truncated")) {
+        socket.data.kind = "truncated";
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n<html><head></head><body>partial");
+        socket.end();
+      } else if (reqText.startsWith("GET /hold")) {
+        socket.data.kind = "hold";
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n1e\r\n<html><head></head><body>open\n\r\n");
+      } else {
+        socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        socket.end();
+      }
+    },
+    close(socket) {
+      if (socket.data?.kind === "hold") cancelUpstreamClosed++;
+    },
+    error() {},
+  },
+});
+const streamEdgePort = streamEdgeServer.port;
+
 try {
   // 1. Auth guard
   await compare("unauthenticated list", "/api/preview/tunnels", "GET", undefined, { login: false, expectStatus: 401 });
@@ -382,6 +413,49 @@ try {
     await compare("stop 52 MiB HTML tunnel", `/api/preview/tunnel/${largeHtmlPort}`, "DELETE", undefined, { expectStatus: 200 });
   }
 
+  // 8g. Truncated Content-Length iframe HTML must NEVER report clean completion; client cancel must close long-lived upstream!
+  await compare("start tunnel for stream-edge server", "/api/preview/tunnel", "POST", { port: streamEdgePort }, { expectStatus: 200 });
+  {
+    const tsEdge = readLaunches("ts").at(-1);
+    const rsEdge = readLaunches("rs").at(-1);
+    const edgeHost = new URL(tsEdge.url).host;
+
+    const tryTruncated = async (hopUrl) => {
+      try {
+        const res = await fetch(`${hopUrl}/truncated`, { headers: { host: edgeHost, accept: "text/html", "sec-fetch-dest": "iframe" }, signal: AbortSignal.timeout(3000) });
+        const text = await res.text();
+        return { completedCleanly: true, status: res.status, len: text.length };
+      } catch (e) {
+        return { completedCleanly: false, error: e?.name ?? String(e) };
+      }
+    };
+    const [trTs, trRs] = await Promise.all([tryTruncated(tsEdge.originUrl), tryTruncated(rsEdge.originUrl)]);
+    check("truncated Content-Length iframe HTML never reports clean completion on either server",
+      !trTs.completedCleanly && !trRs.completedCleanly,
+      { ts: trTs, rs: trRs });
+
+    // Cancel a long-lived upstream response and verify the upstream socket closes promptly.
+    const checkCancelClosesUpstream = async (hopUrl) => {
+      const before = cancelUpstreamClosed;
+      const ac = new AbortController();
+      const res = await fetch(`${hopUrl}/hold`, { headers: { host: edgeHost, accept: "text/html", "sec-fetch-dest": "iframe" }, signal: ac.signal }).catch(() => null);
+      if (res?.body) {
+        const reader = res.body.getReader();
+        await Promise.race([reader.read().catch(() => {}), Bun.sleep(200)]);
+      }
+      ac.abort();
+      for (let i = 0; i < 30; i++) {
+        if (cancelUpstreamClosed > before) return true;
+        await Bun.sleep(50);
+      }
+      return false;
+    };
+    const closedRs = await checkCancelClosesUpstream(rsEdge.originUrl);
+    check("rust hop closes long-lived iframe upstream promptly after client cancellation", closedRs);
+
+    await compare("stop stream-edge tunnel", `/api/preview/tunnel/${streamEdgePort}`, "DELETE", undefined, { expectStatus: 200 });
+  }
+
   // 9. Ghost cleanup: probe failures (2 consecutive failed HEAD probes) -> auto-restart with new URL!
   setFailProbeHosts([pubHost]);
   let restarted = null;
@@ -397,7 +471,7 @@ try {
   }
   setFailProbeHosts([]);
   check("ghost cleanup replaces URL after repeated probe failures",
-    restarted != null && restarted.ts === restarted.rs && restarted.ts === "https://preview-tunnel-3.trycloudflare.com",
+    restarted != null && restarted.ts === restarted.rs && restarted.ts === "https://preview-tunnel-4.trycloudflare.com",
     restarted);
 
   // 10. Ghost cleanup: target dev server vanishes -> stops and removes tunnel automatically!
@@ -449,6 +523,7 @@ try {
   devServer.stop(true);
   if (ephemeralServer) ephemeralServer.stop(true);
   largeHtmlServer.stop(true);
+  streamEdgeServer.stop(true);
 }
 
 finish("p10-preview");
