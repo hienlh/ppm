@@ -50,6 +50,7 @@ mod database;
 mod vault;
 mod proxy;
 mod web_browser;
+mod jira;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -118,6 +119,7 @@ pub struct Server {
     vault: vault::VaultState,
     proxy: proxy::ProxyState,
     pub(crate) web_browser: web_browser::WebBrowserState,
+    jira: jira::JiraState,
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
@@ -165,6 +167,7 @@ async fn run() -> storage::Result<()> {
     extensions::catalog::seed(&db)?;
     let _ = vault::service::sweep_files(&db, &home);
     let _ = proxy::cleanup_old_requests(&db, 30);
+    let _ = jira::db::reset_zombie_results(&db);
     drop(db);
     let user_home=std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?);
     let protected=std::sync::Arc::new(protected::Protected::new(&home,&user_home)?);
@@ -238,6 +241,7 @@ async fn run() -> storage::Result<()> {
         vault: Default::default(),
         proxy: Default::default(),
         web_browser: Default::default(),
+        jira: Default::default(),
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
@@ -303,6 +307,7 @@ async fn run() -> storage::Result<()> {
         .merge(metrics::routes())
         .merge(voice_settings::routes())
         .merge(vault::routes())
+        .merge(jira::routes())
         .route("/api/project/{name}/shell/run",axum::routing::post(terminal::run::run))
         .route("/api/auth/check", get(|| async { api::ok(json!(true)) }))
         .route("/api/projects", get(api::list).post(api::add))
@@ -398,6 +403,12 @@ async fn run() -> storage::Result<()> {
     tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
+    {
+        let root_jira = (*root).clone();
+        tokio::spawn(async move {
+            root_jira.jira.watchers.start_all(root_jira.clone()).await;
+        });
+    }
     tokio::spawn(network::tunnel_spawn::run_ghost_cleanup(
         root.network.active_tunnels.clone(),
         (*root.home).clone(),
