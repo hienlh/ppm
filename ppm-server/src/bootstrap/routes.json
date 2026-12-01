@@ -11,15 +11,6 @@
     "deferred": true
   },
   {
-    "route": "/api/upgrade",
-    "phase": 10,
-    "data": {
-      "currentVersion": "0.26.48",
-      "availableVersion": null,
-      "installMethod": "bun"
-    }
-  },
-  {
     "route": "/api/android/capabilities",
     "phase": 10,
     "data": {

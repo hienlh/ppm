@@ -37,7 +37,8 @@ await compare('/api/project/contract/workspace','PUT',{layout:{panels:{},grid:[]
 await compare('/api/project/contract/workspace','GET',undefined,true,([status,v])=>[status,v.data?.layout]);
 await compare('/api/settings/ui-prefs','PUT',{sidebarWidth:310});
 await compare('/api/settings/ui-prefs');
-for(const p of ['/api/settings/theme','/api/settings/themes','/api/settings/keybindings','/api/tasks/projects','/api/project/contract/chat/sessions','/api/project/contract/tags','/api/project/contract/git/repos','/api/project/contract/specs','/api/project/contract/designs','/api/chat/sessions/running','/api/assistant/main-session','/api/assistant/waiting','/api/schedules','/api/org','/api/logs/issues/summary','/api/feature-intros','/api/upgrade','/api/android/capabilities','/api/remote-desktop/capabilities','/api/web-browser/capabilities','/api/tunnel/named/status']) await compare(p);
+for(const p of ['/api/settings/theme','/api/settings/themes','/api/settings/keybindings','/api/tasks/projects','/api/project/contract/chat/sessions','/api/project/contract/tags','/api/project/contract/git/repos','/api/project/contract/specs','/api/project/contract/designs','/api/chat/sessions/running','/api/assistant/main-session','/api/assistant/waiting','/api/schedules','/api/org','/api/logs/issues/summary','/api/feature-intros','/api/android/capabilities','/api/remote-desktop/capabilities','/api/web-browser/capabilities','/api/tunnel/named/status']) await compare(p);
+await compare('/api/upgrade','GET',undefined,true,([s,v])=>[s,{...v,data:v.data&&{...v.data,installMethod:['bun','binary'].includes(v.data.installMethod)?'runtime':v.data.installMethod}}]);
 await compare('/api/trace','GET',undefined,false);
 await compare('/api/settings/ai');
 for(const patch of [
