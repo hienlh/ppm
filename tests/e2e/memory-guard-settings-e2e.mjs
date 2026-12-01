@@ -4,7 +4,7 @@ import { createHtmlPreviewHarness } from "./fixtures/html-preview-harness.mjs";
 
 // Settings → AI Provider: the memory guard's three thresholds, in a real Chrome at a desktop and a
 // phone viewport, against the disposable chat fixture server (isolated PPM_HOME and home folder,
-// random ports, auth off). Each field shows its default (15 GB, 10 GB, 60 min), a value typed and
+// random ports, auth off). Each field shows its default (15 GB, 10 GB, 10 min), a value typed and
 // blurred is saved and read back from the server, an out-of-range one is brought into range, and
 // the route refuses an invalid value outright. Screenshots land in the harness's artifacts folder.
 // Run with Node + Bun and Playwright (PPM_PLAYWRIGHT_MODULE, PPM_PLAYWRIGHT_CHANNEL=chrome).
@@ -44,7 +44,7 @@ try {
 
   for (const { width, height, mobile } of VIEWPORTS) {
     // Back to the defaults before each viewport.
-    const reset = await putAi({ memory_warn_free_gb: 15, memory_block_free_gb: 10, idle_cli_release_minutes: 60 });
+    const reset = await putAi({ memory_warn_free_gb: 15, memory_block_free_gb: 10, idle_cli_release_minutes: 10 });
     assert.equal(reset.status, 200);
     const context = await harness.browser.newContext({ viewport: { width, height }, isMobile: mobile, hasTouch: mobile });
     // The dev client dials sockets on :8081; point them at this stack, never at a developer's own server.
@@ -80,8 +80,8 @@ try {
       const idle = page.locator(`#${FIELDS.idle}:visible`);
       assert.equal(await warn.inputValue(), "15");
       assert.equal(await block.inputValue(), "10");
-      assert.equal(await idle.inputValue(), "60");
-      pass("shows the defaults: warn 15 GB, hold heavy commands 10 GB, release after 60 min");
+      assert.equal(await idle.inputValue(), "10");
+      pass("shows the defaults: warn 15 GB, hold heavy commands 10 GB, release after 10 min");
 
       // The three fields together: the first scrolled to the top of the pane, then the page.
       await warn.evaluate((el) => el.closest("div")?.scrollIntoView({ block: "start" }));

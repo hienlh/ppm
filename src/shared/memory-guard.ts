@@ -15,7 +15,11 @@
 
 export const DEFAULT_MEMORY_WARN_FREE_GB = 15;
 export const DEFAULT_MEMORY_BLOCK_FREE_GB = 10;
-export const DEFAULT_IDLE_CLI_RELEASE_MINUTES = 60;
+/**
+ * Ten minutes: long enough to keep the process for a quick follow-up, short enough that chats left
+ * idle do not each hold ~1.2 GB (CLI plus MCP servers) for an hour. A new process takes a few seconds.
+ */
+export const DEFAULT_IDLE_CLI_RELEASE_MINUTES = 10;
 export const MAX_MEMORY_FREE_GB = 512;
 export const MAX_IDLE_CLI_RELEASE_MINUTES = 7 * 24 * 60;
 

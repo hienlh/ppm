@@ -47,7 +47,7 @@ configService.set("ai", {
   default_provider: "claude", new_chat_provider_mode: "default", share_provider_context: false,
   providers: { claude: { type: "agent-sdk", permission_mode: "bypassPermissions" } },
   // The shipped defaults, spelled out: the readings the e2e sends are chosen against them.
-  memory_warn_free_gb: 15, memory_block_free_gb: 10, idle_cli_release_minutes: 60,
+  memory_warn_free_gb: 15, memory_block_free_gb: 10, idle_cli_release_minutes: 10,
 } as never);
 // "Turn on" for every introduced feature: the session tools are what attach `ppm-sessions`, and
 // with it `memory_wait`, to an ordinary chat.

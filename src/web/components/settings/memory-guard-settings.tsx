@@ -60,17 +60,17 @@ export function MemoryGuardSettingsFields({
     <>
       {field(
         "ai-memory-warn", "Warn when free memory falls under (GB, 0 = off)", current.warnFreeGB, MAX_MEMORY_FREE_GB, 0.5,
-        "Free commit is what Windows can still hand out (on Linux, available memory plus free swap). Under this, you get a Low memory notification naming the chat whose processes are growing fastest.",
+        "Free commit is what Windows can still hand out (on Linux, available memory plus free swap). Under this, you get a Low memory notification naming the chat whose processes are growing fastest, and the subprocesses of chats quiet for 5 minutes are released, up to 3 at a time.",
         (n) => onSave({ memory_warn_free_gb: n }),
       )}
       {field(
         "ai-memory-block", "Hold heavy commands under (GB, 0 = off)", current.blockFreeGB, MAX_MEMORY_FREE_GB, 0.5,
-        "Under this, test runs, type checks, builds and e2e runs a chat starts are refused with a note to wait, quiet chats' subprocesses are released, and PPM waits for memory before restarting itself.",
+        "Under this, test runs, type checks, builds and e2e runs a chat starts are refused with a note to wait for memory, chats quiet for 2 minutes are released, and PPM waits for memory before restarting itself.",
         (n) => onSave({ memory_block_free_gb: n }),
       )}
       {field(
         "ai-idle-cli-release", "Release a quiet chat's subprocess after (minutes, 0 = never)", current.idleCliReleaseMinutes, MAX_IDLE_CLI_RELEASE_MINUTES, 1,
-        "Even with its tab open. The subprocess and its MCP servers take about 1 GB; the chat's next message starts a new one, which takes a few seconds.",
+        "Even with its tab open. The subprocess and its MCP servers take about 1.2 GB; the chat's next message starts a new one, which takes a few seconds.",
         (n) => onSave({ idle_cli_release_minutes: n }),
       )}
     </>
