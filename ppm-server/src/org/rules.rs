@@ -1,3 +1,4 @@
+pub(crate) mod guard;
 pub(super) mod write;
 mod managed_file;
 pub(super) mod merged;

@@ -60,6 +60,7 @@ fn title_of(c: &Connection, id: &str) -> Option<String> {
 async fn rename(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
     let events = s.clone();
     let project = name.clone();
+    let renamed_id = id.clone();
     let (reply, renamed) = db(s, move |c| {
         let path = project_path(c, &name)?;
         let body = json_body(&body).map_err(server_error)?;
@@ -83,6 +84,7 @@ async fn rename(State(s): State<Server>, Path((name, id)): Path<(String, String)
     })
     .await?;
     announce_list(&events, &project, Some(renamed));
+    crate::assistant::announce_if_manager(&events, &renamed_id).await;
     Ok(reply)
 }
 
@@ -357,7 +359,7 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
         }
     }
     let tabs = s.tab_tokens.clone();
-    let (reply, deleted_ids) = db(s, move |c| {
+    let (reply, deleted_ids, manager_projects, org_projects) = db(s, move |c| {
         let path = project_path(c, &name).map_err(|e| Failure(StatusCode::NOT_FOUND, e.1))?;
         if let Some((_, _, owner)) = row_id(c, &id)? {
             if owner != name {
@@ -375,7 +377,9 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
             }
         }
         let ids = delete_session(c, &tabs, &name, &path, &id)?;
-        Ok((ok(json!({"deleted":id})), ids))
+        let manager_projects = crate::assistant::forget_manager_session_in_db(c, &ids)?;
+        let org_projects = crate::org::forget_session_in_db(c, &ids)?;
+        Ok((ok(json!({"deleted":id})), ids, manager_projects, org_projects))
     })
     .await?;
     for sid in &deleted_ids {
@@ -383,6 +387,12 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
             .vault
             .broker
             .revoke_session(&events.vault.grants, sid, "The chat was deleted.");
+    }
+    if !manager_projects.is_empty() {
+        crate::assistant::announce_managers_for(&events, &manager_projects).await;
+    }
+    if !org_projects.is_empty() {
+        crate::org::announce_org_changed(&events, &org_projects);
     }
     announce_list(&events, &project, None);
     Ok(reply)

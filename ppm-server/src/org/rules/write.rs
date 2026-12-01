@@ -1,7 +1,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-fn limits(db: &Connection, kind: &str, id: &str, text: &str, base: &str) -> Result<(), Failure> {
+pub(super) fn check_limits(db: &Connection, kind: &str, id: &str, text: &str, base: &str) -> Result<(), Failure> {
     let kb = |n: usize| format!("{:.1} KB", n as f64 / 1024.0);
     if text.len() > 4096 && text.len() > base.len() {
         return Err(api::bad(format!(
@@ -54,14 +54,23 @@ pub(crate) async fn apply_manager(s:Server, project:String,input:Value,decision:
 }
 
 fn clean(text:&str,limit:usize)->String{
-    let text=crate::schedules::neutralize_ppm_tags(text);
-    let text=crate::assistant::telegram::card_format::escape_hidden_characters(text.trim());
-    let units:Vec<u16>=text.encode_utf16().collect();
-    if units.len()<=limit{text}else{format!("{}…",String::from_utf16_lossy(&units[..limit-1]))}
+    guard::clean_card_body(text, limit)
 }
 
 async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,site:Option<String>) -> Reply {
-    let (response,cards)=api::db(s.clone(),move|db|{
+    let lock_key = if let Some(name) = &project {
+        let n = name.clone();
+        api::db(s.clone(), move |db| crate::assistant::manager_project_key(db, &n)).await.ok()
+    } else if input["kind"].as_str() == Some("project") {
+        input["id"].as_str().filter(|v| !v.is_empty()).map(str::to_owned)
+    } else {
+        None
+    };
+    let _guard = match &lock_key {
+        Some(key) => Some(s.rules_guard.lock(key).await),
+        None => None,
+    };
+    let (response,cards,managed_project)=api::db(s.clone(),move|db|{
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (kind,id,before)=if let Some(name)=&project {
             let key=crate::assistant::manager_project_key(&tx,name)?;
@@ -77,14 +86,23 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
         };
         let base=before["accepted"].as_str().unwrap_or_default();
         let managed=kind=="project" && tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[&id],|r|r.get::<_,bool>(0))?;
-        let stored_manager=if managed && !decision{Some(manager_rules_view(&tx,&id)?)}else{None};
+        let stored_manager=if managed{guard::read_project_rules(&tx,&id)?}else{None};
+        let raw_base = if let Some(ref cur) = stored_manager {
+            cur.accepted.as_deref().or(cur.approved.as_deref()).unwrap_or_default().to_owned()
+        } else {
+            tx.query_row(
+                "SELECT coalesce(accepted,approved,'') FROM org_rules WHERE scope_kind=? AND scope_id=?",
+                params![kind, id],
+                |r| r.get::<_, String>(0),
+            ).optional()?.unwrap_or_default()
+        };
         let (change,text)=if decision{
             let action=input["action"].as_str().filter(|s|matches!(*s,"approve"|"revert")).ok_or_else(||api::bad("action must be approve or revert"))?;
             let hash=input["hash"].as_str().filter(|s|!s.is_empty()).ok_or_else(||api::bad("hash is required"))?;
             let held=&before["held"];
             let text=held["proposed"].as_str().filter(|_|held["hash"]==hash).ok_or_else(||if managed{api::bad("That rules change is no longer waiting")}else{conflict("That rules change is no longer waiting")})?;
             if action=="approve" && hash.starts_with("b:"){
-                let digest=Sha256::digest(format!("{kind}/{id}\0{base}\0{text}").as_bytes());
+                let digest=Sha256::digest(format!("{kind}/{id}\0{raw_base}\0{text}").as_bytes());
                 if hash!=format!("b:{digest:x}"){
                     let message="The rules changed after this was proposed, so approving it would undo that change. Keep the rules as they are and have it proposed again.";
                     return Err(if managed{api::bad(message)}else{conflict(message)});
@@ -93,22 +111,43 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
             (if action=="approve"{"approved"}else{"declined"},text)
         }else{("user_edit",input["text"].as_str().ok_or_else(||api::bad("text is required"))?)};
         if managed && change=="approved" && text.len()>16384{return Err(api::bad("That change is larger than 16 KB; shorten it in Settings instead"));}
-        if change!="declined" && (project.is_none() || enabled(&tx)?){limits(&tx,kind,&id,text,base)?;}
+        if change!="declined" && (project.is_none() || enabled(&tx)?){check_limits(&tx,kind,&id,text,base)?;}
         let now=jiff::Timestamp::now().as_millisecond();
         if managed {
-            managed_file::update(&id,if change=="declined"{base}else{text},change)?;
-        }
-        if change=="declined" {
-            tx.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,approved_at,updated_at) SELECT 'project',project_key,rules_approved,rules_accepted,rules_approved_at,?2 FROM manager_chats WHERE project_key=?1 AND ?3='project' ON CONFLICT DO NOTHING",params![id,now,kind])?;
-            tx.execute("UPDATE org_rules SET pending_hash=NULL,proposed=NULL,updated_at=?3 WHERE scope_kind=?1 AND scope_id=?2",params![kind,id,now])?;
-        }else{
-            tx.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,approved_at,updated_at) VALUES(?1,?2,?3,?3,?4,?4) ON CONFLICT(scope_kind,scope_id) DO UPDATE SET approved=excluded.approved,accepted=excluded.accepted,approved_at=excluded.approved_at,updated_at=excluded.updated_at,pending_hash=NULL,proposed=NULL",params![kind,id,text,now])?;
+            let disk_text = if change == "declined" {
+                stored_manager.as_ref().and_then(|r| r.accepted.as_deref())
+            } else {
+                Some(text)
+            };
+            if let Some(disk_text) = disk_text {
+                managed_file::update(&id, disk_text, change)?;
+            }
         }
         if managed {
-            tx.execute("UPDATE manager_chats SET (rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)=(SELECT approved,accepted,proposed,pending_hash,approved_at FROM org_rules WHERE scope_kind='project' AND scope_id=?1) WHERE project_key=?1",[&id])?;
+            let next = if change == "declined" {
+                let mut cur = stored_manager.clone().unwrap_or_default();
+                cur.proposed = None;
+                cur.pending_hash = None;
+                cur
+            } else {
+                guard::StoredRules {
+                    approved: Some(text.to_owned()),
+                    accepted: Some(text.to_owned()),
+                    proposed: None,
+                    pending_hash: None,
+                    approved_at: Some(now),
+                }
+            };
+            guard::write_project_rules_tx(&tx, &id, &next, change, "user", text, now)?;
+        } else {
+            if change=="declined" {
+                tx.execute("UPDATE org_rules SET pending_hash=NULL,proposed=NULL,updated_at=?3 WHERE scope_kind=?1 AND scope_id=?2",params![kind,id,now])?;
+            }else{
+                tx.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,approved_at,updated_at) VALUES(?1,?2,?3,?3,?4,?4) ON CONFLICT(scope_kind,scope_id) DO UPDATE SET approved=excluded.approved,accepted=excluded.accepted,approved_at=excluded.approved_at,updated_at=excluded.updated_at,pending_hash=NULL,proposed=NULL",params![kind,id,text,now])?;
+            }
+            tx.execute("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES(?,?,?,?,'user',?)",params![kind,id,text,change,now])?;
+            tx.execute("DELETE FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 AND id NOT IN (SELECT id FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 ORDER BY at DESC,id DESC LIMIT 200)",params![kind,id])?;
         }
-        tx.execute("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES(?,?,?,?,'user',?)",params![kind,id,text,change,now])?;
-        tx.execute("DELETE FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 AND id NOT IN (SELECT id FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 ORDER BY at DESC,id DESC LIMIT 200)",params![kind,id])?;
         let response=if project.is_some(){json!({"rules":manager_rules_view(&tx,&id)?})}else{json!({"layer":layer::view(&tx,kind,&id)?})};
         let mut cards=Vec::new();
         if let Some(hash)=before["held"]["hash"].as_str() {
@@ -125,15 +164,16 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
                 if let Some(card)=moved.card.filter(|_|moved.ok){cards.push((card,moved.waiting_moved,"changed"));}
             }
         }
+        let managed_name = if managed { Some(project_name(&tx, &id)?) } else { None };
         let foreign=project.is_none() && site.as_deref()!=Some("same-origin");
         if managed && !decision || foreign {
-            let previous=stored_manager.as_ref().map(|rules|rules["accepted"].as_str().unwrap_or_default()).unwrap_or(base);
+            let previous=stored_manager.as_ref().and_then(|rules|rules.accepted.as_deref()).unwrap_or(if managed { "" } else { base });
             let (added,removed)=if decision{(vec![],vec![])}else{diff::changes(previous,text)};
-            let lines=|v:Vec<String>|v.iter().take(40).map(|l|clean(l,500)).collect::<Vec<_>>();
+            let lines=|v:Vec<String>|guard::clean_lines(&v);
             let mut payload=json!({"added":lines(added),"removed":lines(removed)});
             let (key,session,title,body)=if managed && !decision{
                 let session:String=tx.query_row("SELECT session_id FROM manager_chats WHERE project_key=?", [&id],|r|r.get(0))?;
-                payload["projectName"]=json!(tx.query_row("SELECT name FROM projects WHERE path=?", [&id],|r|r.get::<_,String>(0))?);
+                payload["projectName"]=json!(managed_name.as_deref().unwrap_or(""));
                 let body=site.as_deref().filter(|s|!s.is_empty() && *s!="same-origin").map(|s|format!("Sent from a {} page.",clean(s,40))).unwrap_or_default();
                 (Some(id.as_str()),Some(session),"The rules were edited in Settings".to_owned(),body)
             }else{
@@ -148,10 +188,13 @@ async fn apply(s: Server, input: Value, decision: bool, project:Option<String>,s
             if let Some(card)=crate::assistant::card_store::read(&tx,&card_id)?{cards.push((card,false,"created"));}
         }
         tx.commit()?;
-        Ok((response,cards))
+        Ok((response,cards,managed_name))
     }).await?;
     for (card,waiting,change) in cards {
         crate::assistant::card_store::announce(&s,&card,waiting,change).await;
+    }
+    if let Some(name) = managed_project {
+        crate::assistant::announce_managers_for(&s, &[name]).await;
     }
     Ok(api::ok(response))
 }
