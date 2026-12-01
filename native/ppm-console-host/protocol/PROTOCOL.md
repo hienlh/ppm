@@ -82,7 +82,8 @@ All labels are ASCII. `vectors/handshake.json` has both paths with fixed private
 four fields of the assertion. The service checks, in this order (`vectors/passkeys.json`):
 - the credential exists and was enrolled for **this path** (a direct passkey never opens the relay, nor the reverse);
 - `clientDataJSON.type == "webauthn.get"`, `challenge` matches, `origin` equals the enrolled origin
-  (`crossOrigin` is allowed: the direct viewer runs in a frame inside PPM);
+  (`crossOrigin: true` is allowed on the direct path only, where the viewer runs framed inside PPM; on the relay it is
+  refused);
 - `authenticatorData`: rpIdHash = SHA-256(enrolled rpId), flags UP **and** UV;
 - signature counter goes up when either side is non-zero (otherwise refused);
 - signature over `authenticatorData || SHA-256(clientDataJSON)`: ES256 (DER, either `s` form) or EdDSA.
@@ -92,7 +93,8 @@ four fields of the assertion. The service checks, in this order (`vectors/passke
 A one-time code, 12 characters of Crockford base32 (`0-9 A-Z` without `I L O U`), shown `XXXX-XXXX-XXXX`,
 valid 10 minutes. The viewer normalizes what was typed: upper-case, drop `-` and spaces, `O`→`0`,
 `I`/`L`→`1`; anything else is invalid (`vectors/codes.json`). Codes come from the installer, the admin
-command `enroll-code`, or a **direct** session (`enroll-code-request`, gives a relay code). PPM never issues one.
+command `enroll-code` (both through the admin pipe, section 5: elevated administrators only), or a **direct**
+session (`enroll-code-request`, gives a relay code). PPM never issues one. Codes live only in the service's memory.
 
 - `codeKey = HKDF-SHA-256(ikm = normalized code (ASCII), salt = th, info = "ppm-console-host/1 enroll-code")`, 32 bytes;
 - `codeProof = HMAC-SHA-256(codeKey, "ppm-console-host/1 enroll-client" || 0x00 || th)`;
@@ -162,7 +164,9 @@ that surface is open. Releases always pass. The direct path never asks.
 4. Viewer → `confirm{n, credId, authenticatorData, clientDataJSON, signature}`.
 5. Service checks it like `auth` (section 2.1) against that challenge, then answers
    `confirmed{n, surface, untilMs}`: input on `surface` is accepted until `untilMs` (10 s) **or until the
-   surface changes**, whichever comes first. A wrong confirmation is `bye{reason:"auth-failed"}` and counts
+   surface changes**, whichever comes first. It covers **one appearance** of the surface: one UAC prompt, one lock or
+   sign-in screen, one admin process. A second prompt or another admin window needs a new confirmation, and a
+   resume drops any open one. A wrong confirmation is `bye{reason:"auth-failed"}` and counts
    as a failed sign-in on the relay.
 
 ### Viewer → service (sealed control)
@@ -242,6 +246,12 @@ Any signed-in user may connect; only these five commands exist.
 
 Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now; `stage-*` will be added
 without changing them.
+
+**Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,
+`{"cmd":"enroll-code","path":"direct|relay"}`, answered `{"ok":true,"path","code","expiresAt"}` only when the
+caller is an elevated administrator (the DACL admits SYSTEM and Administrators; the service also impersonates the
+caller and checks). Used by the installer and `ppm-console-host-spike.exe enroll-code <direct|relay>`. PPM has no
+reason to open it.
 
 ## 7. Developer mode (for the viewer's and PPM's end-to-end tests)
 
