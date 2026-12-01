@@ -698,7 +698,9 @@ impl Turn {
 
                         let id=self.id.clone();
                         api::db(self.server.clone(),move|db|{
-                            db.execute("INSERT OR IGNORE INTO claude_started_sessions(id) VALUES (?)",[id])?;
+                            db.execute("INSERT OR IGNORE INTO claude_started_sessions(id) VALUES (?)",[&id])?;
+                            // The reference keeps the opening title of a chat's first message beside the conversation (a rename wins).
+                            db.execute("INSERT OR IGNORE INTO session_titles(session_id,title) SELECT id,title FROM chat_sessions WHERE id=? AND title<>'New Chat'",[&id])?;
                             Ok(())
                         }).await.map_err(|e|io::Error::other(e.1))?;
                         self.started=true;
