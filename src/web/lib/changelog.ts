@@ -1,4 +1,13 @@
-/** Fetch + parse release notes (CHANGELOG.md) between the installed and latest version. */
+/**
+ * Fetch + parse release notes (CHANGELOG.md) between the installed and latest version.
+ *
+ * A beta has a section of its own, `## [0.27.0-beta.1] - <date>`, holding one line: betas are
+ * announced in one line, and only to machines on the beta channel (`notesForChannel`).
+ */
+import { compareSemver, isPrerelease } from "../../shared/semver";
+import type { UpdateChannel } from "../../shared/update-channel";
+
+export { compareSemver };
 
 const CHANGELOG_URL = "https://raw.githubusercontent.com/hienlh/ppm/main/CHANGELOG.md";
 
@@ -9,18 +18,8 @@ export interface ChangelogSection {
   body: string;
 }
 
-/** Compare two `x.y.z` versions: >0 if a>b, <0 if a<b, 0 if equal. */
-export function compareSemver(a: string, b: string): number {
-  const pa = a.split(".").map((n) => parseInt(n, 10) || 0);
-  const pb = b.split(".").map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (d !== 0) return d;
-  }
-  return 0;
-}
-
-const HEADING_RE = /^##\s*\[(\d+\.\d+\.\d+)\]\s*(?:-\s*(.+))?\s*$/;
+/** `## [0.26.51] - date` and `## [0.27.0-beta.1] - date`. */
+const HEADING_RE = /^##\s*\[(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]\s*(?:-\s*(.+))?\s*$/;
 
 /** Parse CHANGELOG markdown into all version sections (newest first, as authored). */
 export function parseChangelog(md: string): ChangelogSection[] {
@@ -62,6 +61,29 @@ export function newestSectionVersion(sections: ChangelogSection[]): string | nul
     (best, s) => (best && compareSemver(s.version, best) <= 0 ? best : s.version),
     null,
   );
+}
+
+/** The sections a machine on `channel` is shown: a stable machine never sees a beta's. */
+export function notesForChannel(sections: ChangelogSection[], channel: UpdateChannel): ChangelogSection[] {
+  return channel === "beta" ? sections : sections.filter((s) => !isPrerelease(s.version));
+}
+
+/** True for a beta's section, which is shown as one line. */
+export function isBetaSection(section: ChangelogSection): boolean {
+  return isPrerelease(section.version);
+}
+
+/**
+ * The one line a beta is announced with: the first line of its section, without a bullet or
+ * a category heading. Falls back to naming the build when the section says nothing.
+ */
+export function betaNoticeLine(section: ChangelogSection): string {
+  for (const raw of section.body.split("\n")) {
+    const t = raw.trim();
+    if (!t || t.startsWith("#")) continue;
+    return t.replace(/^[-*]\s+/, "");
+  }
+  return `Beta ${section.version} is out.`;
 }
 
 /** Parse CHANGELOG markdown into version sections strictly newer than `since`. */

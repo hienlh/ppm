@@ -26,26 +26,33 @@ function renderInline(text: string): ReactNode[] {
   return parts;
 }
 
-export function ReleaseNotesEntry({ version, date, body, size = "compact", installed = false }: {
+export function ReleaseNotesEntry({ version, date, body, size = "compact", installed = false, betaLine }: {
   version: string;
   date?: string;
   body: string;
   size?: "compact" | "comfortable";
   /** This is the version running now. */
   installed?: boolean;
+  /** A beta: announced in this one line instead of its body (`betaNoticeLine`). */
+  betaLine?: string;
 }) {
   const comfy = size === "comfortable";
+  const badge = (label: string, tone: string) => (
+    <span className={cn("rounded-full font-medium", tone, comfy ? "px-2 py-0.5 text-[11px]" : "px-1.5 text-[10px]")}>
+      {label}
+    </span>
+  );
   return (
-    <section>
+    <section data-beta={betaLine !== undefined ? "" : undefined}>
       <div className={cn("flex items-baseline gap-2", comfy ? "mb-2" : "mb-1")}>
         <span className={cn("font-mono font-semibold text-text", comfy ? "text-base" : "text-[11px]")}>v{version}</span>
         {comfy && date && <span className="text-xs text-text-3">{date}</span>}
-        {installed && (
-          <span className={cn("rounded-full bg-primary/15 font-medium text-primary", comfy ? "px-2 py-0.5 text-[11px]" : "px-1.5 text-[10px]")}>
-            installed
-          </span>
-        )}
+        {betaLine !== undefined && badge("beta", "bg-warning/15 text-warning-ink")}
+        {installed && badge("installed", "bg-primary/15 text-primary")}
       </div>
+      {betaLine !== undefined ? (
+        <div className="break-words text-text-2">{renderInline(betaLine)}</div>
+      ) : (
       <div className={comfy ? "space-y-2" : "space-y-1"}>
         {body.split("\n").map((line, i) => {
           const t = line.trim();
@@ -68,6 +75,7 @@ export function ReleaseNotesEntry({ version, date, body, size = "compact", insta
           return <div key={i} className="break-words text-text-2">{renderInline(t)}</div>;
         })}
       </div>
+      )}
     </section>
   );
 }

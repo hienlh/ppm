@@ -91,7 +91,7 @@ export const SETTINGS_GROUPS: SettingsGroupDef[] = [
 ];
 
 export const SETTINGS_CATEGORIES: SettingsCategoryDef[] = [
-  { id: "general", group: "core", label: "General", subtitle: "Device name, password, version", icon: Settings2 },
+  { id: "general", group: "core", label: "General", subtitle: "Device name, password, updates", icon: Settings2 },
   { id: "appearance", group: "core", label: "Appearance", subtitle: "Theme, tabs, explorer skin", icon: Palette },
   { id: "language-servers", group: "core", label: "Language Servers", subtitle: "Completions and go to definition, per language", icon: Zap },
   { id: "remote-desktop", group: "core", label: "Remote Desktop", subtitle: "WebRTC relay for streaming this host's screen", icon: Monitor },

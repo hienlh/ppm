@@ -58,8 +58,9 @@ describe("compareSemver", () => {
     expect(compareSemver("1.0.0", "0.99.99")).toBe(1);
   });
 
-  it("strips pre-release tags and compares base version", () => {
-    expect(compareSemver("1.0.0-beta.1", "1.0.0")).toBe(0);
+  it("orders a prerelease below its release (beta machines must be offered the stable)", () => {
+    expect(compareSemver("1.0.0-beta.1", "1.0.0")).toBe(-1);
+    expect(compareSemver("0.27.0-beta.2", "0.27.0-beta.10")).toBe(-1);
     expect(compareSemver("1.0.0-alpha", "1.0.1")).toBe(-1);
     expect(compareSemver("2.0.0-rc.1", "1.9.9")).toBe(1);
   });
@@ -98,6 +99,48 @@ describe("checkForUpdate", () => {
       expect(result.latest).toMatch(/^\d+\.\d+\.\d+/);
     }
     expect(typeof result.available).toBe("boolean");
+    expect(result.channel).toBe("stable");
+  });
+});
+
+// ─── checkForUpdate per channel (registry answer injected) ──────────────
+
+describe("checkForUpdate channels", () => {
+  const registry = (tags: Record<string, string>) =>
+    (async () => new Response(JSON.stringify(tags), { status: 200 })) as unknown as typeof fetch;
+  // Far ahead of any real version, so `available` is decided by the channel alone.
+  const BETA = "999.0.0-beta.1";
+  const STABLE = "998.0.0";
+
+  it("never offers a stable machine the beta on next", async () => {
+    const r = await checkForUpdate({ channel: "stable", fetchFn: registry({ latest: STABLE, next: BETA }) });
+    expect(r).toMatchObject({ latest: STABLE, available: true, channel: "stable" });
+  });
+
+  it("offers a beta machine next while it is ahead of latest", async () => {
+    const r = await checkForUpdate({ channel: "beta", fetchFn: registry({ latest: STABLE, next: BETA }) });
+    expect(r).toMatchObject({ latest: BETA, available: true, channel: "beta" });
+  });
+
+  it("offers a beta machine latest once the stable has passed next", async () => {
+    const r = await checkForUpdate({ channel: "beta", fetchFn: registry({ latest: "999.0.0", next: BETA }) });
+    expect(r.latest).toBe("999.0.0");
+  });
+
+  it("reports no update when the registry answers without a latest tag", async () => {
+    const r = await checkForUpdate({ channel: "beta", fetchFn: registry({ next: BETA }) });
+    expect(r).toMatchObject({ latest: null, available: false });
+  });
+
+  it("reads the channel from the database when none is passed", async () => {
+    const { setConfigValue } = await import("../../src/services/db.service.ts");
+    setConfigValue("update_channel", JSON.stringify("beta"));
+    try {
+      const r = await checkForUpdate({ fetchFn: registry({ latest: STABLE, next: BETA }) });
+      expect(r).toMatchObject({ channel: "beta", latest: BETA });
+    } finally {
+      setConfigValue("update_channel", JSON.stringify("stable"));
+    }
   });
 });
 
@@ -225,6 +268,26 @@ describe("createLatestVersionCheck", () => {
     await check();
     await check();
     expect(calls).toBe(1);
+  });
+
+  it("never answers one channel from the other's cache", async () => {
+    const asked: (string | undefined)[] = [];
+    const check = createLatestVersionCheck(async (o) => {
+      asked.push(o?.channel);
+      return result(o?.channel === "beta" ? "2.0.0-beta.1" : "1.9.0");
+    }, 60_000);
+    expect(await check({ channel: "stable" })).toBe("1.9.0");
+    expect(await check({ channel: "beta" })).toBe("2.0.0-beta.1");
+    expect(await check({ channel: "stable" })).toBe("1.9.0");
+    expect(asked).toEqual(["stable", "beta", "stable"]);
+  });
+
+  it("does not keep a beta answer as the stable channel's last good one", async () => {
+    let online = true;
+    const check = createLatestVersionCheck(async (o) => result(online ? (o?.channel === "beta" ? "2.0.0-beta.1" : "1.9.0") : null), 0);
+    expect(await check({ channel: "beta" })).toBe("2.0.0-beta.1");
+    online = false;
+    expect(await check({ channel: "stable" })).toBeNull();
   });
 });
 

@@ -16,6 +16,7 @@ import { Switch } from "@/components/ui/switch";
 import { useSettingsStore } from "@/stores/settings-store";
 import { wakeLockSupport } from "@/hooks/use-wake-lock";
 import { ChangePasswordSection } from "./change-password-section";
+import { UpdateChannelSetting } from "./update-channel-setting";
 import { OnboardingEntry } from "@/components/onboarding/onboarding-entry";
 
 export function GeneralSettingsSection() {
@@ -111,6 +112,10 @@ export function GeneralSettingsSection() {
       <Separator />
 
       <ChangePasswordSection />
+
+      <Separator />
+
+      <UpdateChannelSetting />
 
       <Separator />
 

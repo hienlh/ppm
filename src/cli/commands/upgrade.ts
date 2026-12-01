@@ -9,18 +9,21 @@ import {
 
 export async function upgradeCmd(options: { check?: boolean }) {
   const update = await checkForUpdate();
+  // Older mocks and callers may not carry the channel; stable is the default.
+  const channel = update.channel ?? "stable";
+  const upToDate = `  Already on the newest ${channel} version (v${VERSION})`;
 
   if (options.check) {
     if (update.available) {
-      console.log(`  Update available: v${update.current} → v${update.latest}`);
+      console.log(`  Update available on the ${channel} channel: v${update.current} → v${update.latest}`);
     } else {
-      console.log(`  Already on latest version (v${VERSION})`);
+      console.log(upToDate);
     }
     process.exit(0);
   }
 
   if (!update.available) {
-    console.log(`  Already on latest version (v${VERSION})`);
+    console.log(upToDate);
     process.exit(0);
   }
 

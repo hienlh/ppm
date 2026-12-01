@@ -1,6 +1,7 @@
 import { CLAUDE_MODEL_IDS } from "./claude-models.ts";
 import { DEFAULT_NOTIFICATION_SETTINGS, type NotificationSettings } from "../shared/notification-settings.ts";
 import { DEFAULT_LOG_LEVEL, type LogLevel } from "../shared/log-levels.ts";
+import type { UpdateChannel } from "../shared/update-channel.ts";
 import { DEFAULT_ASSISTANT_SETTINGS, type AssistantSettings } from "../shared/assistant-settings.ts";
 import type { PpmToolSwitches } from "../shared/ppm-tools.ts";
 import type { FeatureIntroStates } from "../shared/feature-intros.ts";
@@ -101,6 +102,12 @@ export interface PpmConfig {
   assistant?: AssistantSettings;
   /** Lowest level written to ppm.log. `PPM_LOG_LEVEL` overrides it; see `services/logger.ts`. */
   log_level?: LogLevel;
+  /**
+   * This machine's update channel; missing means `stable`. Like `log_level`, it is not in
+   * `CONFIG_TABLE_KEYS`: Settings and `ppm config set` write the row from whichever process,
+   * and the upgrade check reads it straight from the database (`readUpdateChannel`).
+   */
+  update_channel?: UpdateChannel;
   /**
    * Which new features the tour has asked about, install-wide. Read through
    * `readFeatureIntroStates` (`services/feature-intros.service.ts`), which drops malformed entries.

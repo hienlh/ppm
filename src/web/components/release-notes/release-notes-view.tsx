@@ -5,10 +5,11 @@
  * Fetched on mount rather than handed over by the status-bar popover, so the window still has
  * its notes after a reload restores it with no popover in sight.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Loader2 } from "@/lib/icons";
-import { fetchRecentChangelog, type ChangelogSection } from "@/lib/changelog";
+import { betaNoticeLine, fetchRecentChangelog, isBetaSection, notesForChannel, type ChangelogSection } from "@/lib/changelog";
 import { useSettingsStore } from "@/stores/settings-store";
+import { useUpdateChannelStore } from "@/stores/update-channel-store";
 import { ReleaseNotesEntry } from "./release-notes-entry";
 
 export const RELEASES_URL = "https://github.com/hienlh/ppm/releases";
@@ -18,16 +19,26 @@ const SECTIONS_SHOWN = 30;
 
 export function ReleaseNotesView() {
   const installed = useSettingsStore((s) => s.version);
-  const [notes, setNotes] = useState<ChangelogSection[] | null>(null);
+  const channel = useUpdateChannelStore((s) => s.channel);
+  const ensureChannel = useUpdateChannelStore((s) => s.ensureLoaded);
+  const [allNotes, setAllNotes] = useState<ChangelogSection[] | null>(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let alive = true;
-    fetchRecentChangelog(SECTIONS_SHOWN)
-      .then((s) => { if (alive) setNotes(s); })
+    void ensureChannel();
+    // Fetched wider than shown: a beta machine's list also holds one-line beta sections.
+    fetchRecentChangelog(SECTIONS_SHOWN * 2)
+      .then((s) => { if (alive) setAllNotes(s); })
       .catch(() => { if (alive) setFailed(true); });
     return () => { alive = false; };
-  }, []);
+  }, [ensureChannel]);
+
+  // Until the channel is known it is treated as stable, so a beta's notes never flash on a stable machine.
+  const notes = useMemo(
+    () => allNotes && notesForChannel(allNotes, channel ?? "stable").slice(0, SECTIONS_SHOWN),
+    [allNotes, channel],
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background font-sans" data-testid="release-notes-view">
@@ -62,6 +73,7 @@ export function ReleaseNotesView() {
                 body={s.body}
                 size="comfortable"
                 installed={s.version === installed}
+                betaLine={isBetaSection(s) ? betaNoticeLine(s) : undefined}
               />
             ))}
           </div>

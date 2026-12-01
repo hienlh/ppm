@@ -8,8 +8,11 @@ import {
   applyUpgrade,
   signalSupervisorUpgrade,
   getLatestPublishedVersion,
+  readUpdateChannel,
   type LatestVersionCheck,
 } from "../../services/upgrade.service.ts";
+import { channelAllows, isUpdateChannel, UPDATE_CHANNELS, type UpdateChannel } from "../../shared/update-channel.ts";
+import { configService } from "../../services/config.service.ts";
 import { ok, err } from "../../types/api.ts";
 import { getPpmDir } from "../../services/ppm-dir.ts";
 import { createLogger } from "../../services/logger.ts";
@@ -51,24 +54,41 @@ function newerOf(a: string | null, b: string | null): string | null {
  */
 export async function resolveAvailableVersion(
   getLatest: LatestVersionCheck = getLatestPublishedVersion,
-  opts?: { force?: boolean },
+  opts?: { force?: boolean; channel?: UpdateChannel; recorded?: string | null },
 ): Promise<string | null> {
-  const candidate = newerOf(await getLatest(opts), readRecordedVersion());
-  // Only report if actually newer than current version
-  return candidate && compareSemver(VERSION, candidate) < 0 ? candidate : null;
+  const channel = opts?.channel ?? readUpdateChannel();
+  // The supervisor's record was taken for whichever channel was set at the time, so a machine
+  // just moved back to stable may still hold a beta there: never let that through.
+  const recordedRaw = opts?.recorded !== undefined ? opts.recorded : readRecordedVersion();
+  const recorded = recordedRaw && channelAllows(channel, recordedRaw) ? recordedRaw : null;
+  const candidate = newerOf(await getLatest({ force: opts?.force, channel }), recorded);
+  // Only report if actually newer than current version, and only what this channel may take.
+  return candidate && channelAllows(channel, candidate) && compareSemver(VERSION, candidate) < 0 ? candidate : null;
 }
 
-/** GET / — upgrade status (current version, available version, install method).
+/** GET / — upgrade status (current version, available version, install method, channel).
  *  `?refresh=1` forces a live registry check, bypassing the status cache. */
 upgradeRoutes.get("/", async (c) => {
   const force = c.req.query("refresh") === "1";
-  const availableVersion = await resolveAvailableVersion(getLatestPublishedVersion, { force });
+  const channel = readUpdateChannel();
+  const availableVersion = await resolveAvailableVersion(getLatestPublishedVersion, { force, channel });
 
   return c.json(ok({
     currentVersion: VERSION,
     availableVersion,
     installMethod: getInstallMethod(),
+    channel,
   }));
+});
+
+/** PUT /channel `{ channel }` — this machine's update channel (Settings → General → Updates). */
+upgradeRoutes.put("/channel", async (c) => {
+  const body = await c.req.json<{ channel?: unknown }>().catch(() => ({} as { channel?: unknown }));
+  if (!isUpdateChannel(body.channel)) return c.json(err(`channel must be one of: ${UPDATE_CHANNELS.join(", ")}`), 400);
+  configService.set("update_channel", body.channel);
+  log.info(`Update channel set to ${body.channel}`);
+  const availableVersion = await resolveAvailableVersion(getLatestPublishedVersion, { force: true, channel: body.channel });
+  return c.json(ok({ channel: body.channel, availableVersion }));
 });
 
 /** POST /apply — install latest version + signal supervisor to self-replace */
