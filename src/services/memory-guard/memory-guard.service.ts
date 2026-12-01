@@ -82,8 +82,12 @@ export function pressureOf(freeMB: number | null, s: Pick<MemoryGuardSettings, "
   return belowFreeGB(freeMB, s.warnFreeGB) ? "warn" : "none";
 }
 
-/** Wire the guard to the live server: the watchdog's readings, the chat registry, notifications. */
-export async function startMemoryGuard(): Promise<void> {
+/**
+ * Wire the guard to the live server: the watchdog's readings, the chat registry, notifications.
+ * `subscribe` replaces the watchdog as the source of readings; only an e2e fixture passes one, to
+ * feed the guard commit readings the machine it runs on cannot be made to give.
+ */
+export async function startMemoryGuard(opts: { subscribe?: (onPulse: (sample: PulseSample) => void) => void } = {}): Promise<void> {
   const { onServerPulse } = await import("../memory-watchdog.ts");
   const { configService } = await import("../config.service.ts");
   const { releaseQuietSubprocesses } = await import("../../server/ws/chat.ts");
@@ -119,5 +123,5 @@ export async function startMemoryGuard(): Promise<void> {
       void notificationService.broadcast("memory", { title, body, sessionId, project }, { ownKey: "memory-low" });
     },
   });
-  onServerPulse((sample) => guard.onPulse(sample));
+  (opts.subscribe ?? onServerPulse)((sample) => guard.onPulse(sample));
 }
