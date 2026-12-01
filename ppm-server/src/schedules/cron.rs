@@ -161,10 +161,18 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
-    /// Every recorded croner 9 answer: same fires, same refusals. Run with `TZ=UTC` (the
-    /// machine's own zone the oracle was recorded in).
+    /// The oracle recorded schedules without an explicit zone on a UTC host.
     #[test]
     fn matches_croner_oracle() {
+        if std::env::var("TZ").as_deref() != Ok("UTC") {
+            // Isolate the reference timezone without changing other tests' environment.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "schedules::cron::tests::matches_croner_oracle"])
+                .env("TZ", "UTC")
+                .status().unwrap();
+            assert!(status.success(), "cron oracle subprocess failed");
+            return;
+        }
         let cases: Vec<Value> = serde_json::from_str(include_str!("../../../tests/fixtures/cron-oracle.json")).unwrap();
         let mut bad = Vec::new();
         for c in &cases {
