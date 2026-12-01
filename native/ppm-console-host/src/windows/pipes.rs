@@ -176,6 +176,15 @@ pub fn serve_control(first: File, name: &str, sddl: &str, signal: StopSignal, an
         }
         let (signal, log, readers, answer) = (signal.clone(), log.clone(), readers.clone(), answer.clone());
         std::thread::spawn(move || {
+            // The slot goes back however this thread ends, a panic included; leaked slots would
+            // in time leave `off` unanswered.
+            struct Slot(Arc<AtomicUsize>);
+            impl Drop for Slot {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _slot = Slot(readers);
             let mut pipe = pipe;
             let request = read_request(&mut pipe, std::time::Duration::from_secs(2));
             // No flush: the pipe's buffer takes the short answer at once, and a client that never
@@ -190,27 +199,65 @@ pub fn serve_control(first: File, name: &str, sddl: &str, signal: StopSignal, an
                     signal.request(StopReason::OffCommand);
                 }
             }
-            readers.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
 
-/// Client side: send one request, return the answer line. Used by `ppm-console-host.exe off` and
-/// `status`.
-pub fn control_request(name: &str, request: &str) -> std::io::Result<String> {
-    let mut pipe = open_client(name, Direction::Duplex)?;
-    pipe.write_all(format!("{request}\n").as_bytes())?;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 1024];
-    while !out.contains(&b'\n') && out.len() < 64 * 1024 {
-        match pipe.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(e) if out.is_empty() => return Err(e),
-            Err(_) => break,
+/// How long a client waits for an answer in all: a service that accepts and never answers must not
+/// hang `status` (and with it the installer's health check) or `off`.
+pub const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Opens the client end, retrying for a moment while every instance is busy or between instances
+/// (the service makes the next one right after a client connects).
+fn open_control_client(name: &str, until: std::time::Instant) -> std::io::Result<File> {
+    loop {
+        match open_client(name, Direction::Duplex) {
+            Ok(f) => return Ok(f),
+            // 231 = ERROR_PIPE_BUSY, 2 = no instance at this moment.
+            Err(e) if matches!(e.raw_os_error(), Some(231) | Some(2)) && std::time::Instant::now() + std::time::Duration::from_millis(50) < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
         }
     }
-    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// Client side: send one request, return the answer line, within [`CONTROL_REQUEST_TIMEOUT`].
+/// No answer (or an empty one) is an error. Used by `ppm-console-host.exe off` and `status`.
+pub fn control_request(name: &str, request: &str) -> std::io::Result<String> {
+    let until = std::time::Instant::now() + CONTROL_REQUEST_TIMEOUT;
+    // An absent service answers "not found" for good; only retry briefly for that.
+    let mut pipe = open_control_client(name, (std::time::Instant::now() + std::time::Duration::from_secs(1)).min(until))?;
+    pipe.write_all(format!("{request}\n").as_bytes())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // The read blocks in ReadFile; it runs on its own thread so the deadline holds. A thread left
+    // waiting on a silent service ends with this short-lived process.
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1024];
+        let result = loop {
+            if out.contains(&b'\n') || out.len() >= 64 * 1024 {
+                break Ok(out);
+            }
+            match pipe.read(&mut buf) {
+                Ok(0) => break Ok(out),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if out.is_empty() => break Err(e),
+                Err(_) => break Ok(out),
+            }
+        };
+        let _ = tx.send(result);
+    });
+    let left = until.saturating_duration_since(std::time::Instant::now());
+    let out = match rx.recv_timeout(left) {
+        Ok(r) => r?,
+        Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the service did not answer within 5 s")),
+    };
+    let text = String::from_utf8_lossy(&out).trim().to_string();
+    if text.is_empty() {
+        return Err(std::io::Error::other("the service closed the connection without answering"));
+    }
+    Ok(text)
 }
 
 /// Poll until the pipe has bytes to read, up to `limit`. Never blocks in `ReadFile`, so a client
@@ -272,6 +319,30 @@ mod tests {
                 locked_relay: false,
             })
         })
+    }
+
+    #[test]
+    fn a_service_that_never_answers_fails_the_request_within_the_deadline() {
+        let name = unique("silent-server");
+        let server = create_server(&name, SDDL_TEST, Direction::Duplex, true, 1).unwrap();
+        let held = std::thread::spawn(move || {
+            let _ = wait_for_client(&server);
+            std::thread::sleep(Duration::from_secs(8));
+            drop(server);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        let r = control_request(&name, r#"{"cmd":"status"}"#);
+        assert_eq!(r.err().map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut));
+        assert!(started.elapsed() < CONTROL_REQUEST_TIMEOUT + Duration::from_secs(1));
+        drop(held);
+    }
+
+    #[test]
+    fn no_service_fails_fast() {
+        let started = std::time::Instant::now();
+        assert!(control_request(&unique("absent"), r#"{"cmd":"hello"}"#).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     /// A normal user can read an answer through the real DACL (the service, as SYSTEM, makes the

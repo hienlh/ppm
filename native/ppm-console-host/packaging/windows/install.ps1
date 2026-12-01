@@ -33,7 +33,7 @@ param(
   # script-root variable empty while it evaluates parameter defaults.
   [string]$Source,
   [switch]$Real,
-  [ValidateRange(0.1, 4)][double]$ExpiryHours = 2,
+  [ValidateRange(0.1, 4.0)][double]$ExpiryHours = 2,
   [ValidateSet('on', 'off')][string]$Relay = 'on',
   [switch]$Sas,
   [switch]$NoStart,
@@ -100,9 +100,8 @@ $state = [ordered]@{
 }
 function Save-Record { $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Record -Encoding UTF8 }
 
-# 1. Data folder, locked to SYSTEM and Administrators before anything is written into it.
-New-Item -ItemType Directory -Path $DataDir | Out-Null
-Set-AdminOnlyAcl $DataDir
+# 1. Data folder, SYSTEM and Administrators only from its first moment, before anything is written.
+New-AdminOnlyDirectory $DataDir
 Save-Record
 
 $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -158,14 +157,15 @@ if ($Sas) {
 
 # Start, then show the enrollment codes on a screen of their own.
 $health = $null
+$requirePort = [bool](Get-TailscaleIPv4)
 if (-not $NoStart) {
-  Start-Service -Name $ServiceName
-  $health = Wait-Healthy -Seconds 60
+  try { Start-Service -Name $ServiceName } catch { Write-Host "Start failed: $($_.Exception.Message)" }
+  $health = Wait-Healthy -Seconds 120 -RequirePort $requirePort
 }
 
-if ($health -and $health.control) {
-  $codes = @('direct') + $(if ($Relay -eq 'on') { @('relay') } else { @() })
-  Show-EnrollCodes -Paths $codes
+if ($health -and $health.healthy) {
+  $enrollPaths = @('direct') + $(if ($Relay -eq 'on') { @('relay') } else { @() })
+  Show-EnrollCodes -Paths $enrollPaths
 }
 
 Write-Host ''
@@ -174,8 +174,14 @@ if (-not $Real) { Write-Host ("Expires: {0} (local time)" -f ([DateTimeOffset]::
 Write-Host ("exe SHA-256: {0}" -f $exeHash)
 Write-Host ("Service: {0}, start type {1}{2}" -f (Get-Service -Name $ServiceName).Status, $startMode, $(if ($Real) { ' + Recovery' } else { '' }))
 if ($health) {
-  Write-Host ("Control pipe answers: {0}   Port {1} on Tailscale answers: {2}" -f $health.control, $Port, $health.port)
+  Write-Host ("Health: {0} (control pipe answers: {1}, port {2} on Tailscale answers: {3})" -f (Format-Health $health $requirePort), $health.control, $Port, $health.port)
 }
 Write-Host ("SoftwareSASGeneration: {0}" -f (Format-SasPolicy (Get-SasPolicy)))
 Write-Host ''
 Show-Commands
+if ($health -and -not $health.healthy) {
+  Write-Host ''
+  Write-Host ('NOT HEALTHY: ' + (Format-Health $health $requirePort) + '. Log: ' + (Join-Path $DataDir 'logs\service.log'))
+  exit 1
+}
+exit 0

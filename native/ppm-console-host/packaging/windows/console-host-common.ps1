@@ -13,6 +13,8 @@ $ExePath = Join-Path $ProgramDir $ExeName
 $PrevExePath = "$ExePath.prev"
 $Record = Join-Path $DataDir 'install-record.json'
 $PolicyKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$SidSystem = 'S-1-5-18'
+$SidAdministrators = 'S-1-5-32-544'
 
 function Assert-64Bit {
   if (-not [Environment]::Is64BitProcess) { throw 'Run this from 64-bit PowerShell (32-bit PowerShell sees a different Program Files).' }
@@ -25,16 +27,71 @@ function Assert-Elevated {
 
 # SYSTEM and Administrators full, nothing inherited, nobody else.
 function Set-AdminOnlyAcl([string]$Path) {
-  & icacls.exe $Path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+  & icacls.exe $Path /inheritance:r /grant:r "*${SidSystem}:(OI)(CI)F" "*${SidAdministrators}:(OI)(CI)F" | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Path" }
+}
+
+# Creates a folder that is SYSTEM and Administrators only from its first moment, owned by
+# Administrators: users may create folders in C:\ProgramData, so there must be no moment in which
+# the folder carries the inherited ACL. Refuses if anything was already there.
+function New-AdminOnlyDirectory([string]$Path) {
+  if (Test-Path -LiteralPath $Path) { throw "$Path already exists." }
+  $sec = New-Object System.Security.AccessControl.DirectorySecurity
+  $sec.SetAccessRuleProtection($true, $false)
+  foreach ($sid in @($SidSystem, $SidAdministrators)) {
+    $id = New-Object System.Security.Principal.SecurityIdentifier($sid)
+    $sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($id, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+  }
+  $sec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier($SidAdministrators)))
+  [void][IO.Directory]::CreateDirectory($Path, $sec)
+  if (-not (Test-TrustedFolder $Path)) { throw "$Path was created by someone else in the meantime; run uninstall.ps1." }
+}
+
+# A folder an elevated script may trust: a real folder (not a junction or link), owned by SYSTEM or
+# Administrators, and nobody else allowed to write into it. A normal user can create a folder of the
+# same name in C:\ProgramData with a record of their own in it; nothing in such a folder is read.
+function Test-TrustedFolder([string]$Path) {
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if (-not $item -or -not $item.PSIsContainer) { return $false }
+  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+  # A folder whose ACL cannot even be read is not one to trust (and must not stop the script).
+  try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch { return $false }
+  $sidType = [System.Security.Principal.SecurityIdentifier]
+  $owner = $acl.GetOwner($sidType).Value
+  if (@($SidSystem, $SidAdministrators) -notcontains $owner) { return $false }
+  # WriteData, AppendData, WriteExtendedAttributes, DeleteSubdirectoriesAndFiles, WriteAttributes,
+  # Delete, ChangePermissions, TakeOwnership.
+  $writeMask = 2 + 4 + 16 + 64 + 256 + 65536 + 262144 + 524288
+  foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+    $sid = $rule.IdentityReference.Value
+    if ($rule.AccessControlType -eq 'Allow' -and @($SidSystem, $SidAdministrators) -notcontains $sid -and (([int]$rule.FileSystemRights) -band $writeMask)) { return $false }
+  }
+  $true
 }
 
 # Users may open the program folder itself (not list what else is in it) and run the exe, so
 # `ppm-console-host.exe off` and `status` work from a normal shell.
 function Grant-UsersRunExe {
   & icacls.exe $ProgramDir /grant '*S-1-5-32-545:(RX)' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls failed on $ProgramDir" }
   & icacls.exe $ExePath /grant '*S-1-5-32-545:(RX)' | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "icacls failed on $ExePath" }
+}
+
+# Runs the installed exe and never throws: in Windows PowerShell 5.1 a native program's stderr,
+# redirected, becomes an error record, and under ErrorActionPreference Stop the first line of it
+# would end the calling script (measured 01/12).
+function Invoke-ConsoleHostExe([string[]]$Arguments) {
+  $ErrorActionPreference = 'Continue'
+  $lines = @()
+  $code = -1
+  if (Test-Path -LiteralPath $ExePath) {
+    try {
+      $lines = @(& $ExePath @Arguments 2>$null)
+      $code = $LASTEXITCODE
+    } catch { $lines = @(); $code = -1 }
+  }
+  [pscustomobject]@{ code = $code; lines = $lines }
 }
 
 function Get-SasPolicy {
@@ -56,13 +113,20 @@ function Set-ServiceRecovery {
   if ($LASTEXITCODE -ne 0) { throw 'sc.exe failureflag did not apply.' }
 }
 
+# Whether Windows would restart the service after a failure, as Windows itself reports it.
+function Test-ServiceRecovery {
+  $ErrorActionPreference = 'Continue'
+  $q = (& sc.exe qfailure $ServiceName 2>$null) | Out-String
+  $q -match 'RESTART'
+}
+
 # No restart actions, for the length of an update: Windows must not start a build that is being
 # swapped out (a failed new build would otherwise be restarted mid-swap). `--%` passes the empty
 # action list literally (Windows PowerShell drops an empty argument otherwise), so the service name
-# is written out: it must stay equal to $ServiceName.
+# is written out: it must stay equal to $ServiceName. Checked afterwards.
 function Suspend-ServiceRecovery {
   & sc.exe --% failure PPMConsoleHost reset= 0 actions= ""
-  if ($LASTEXITCODE -ne 0) { throw 'sc.exe failure could not clear the recovery actions.' }
+  if ($LASTEXITCODE -ne 0 -or (Test-ServiceRecovery)) { throw 'Could not clear the recovery actions; nothing was replaced.' }
 }
 
 function Get-TailscaleIPv4 {
@@ -81,21 +145,23 @@ function Test-Port([string]$Address, [int]$PortNumber, [int]$TimeoutMs = 1500) {
   } catch { return $false } finally { $client.Close() }
 }
 
-# The service's `hello` through the control pipe, or $null when it does not answer.
+# The service's `hello` through the control pipe, or $null when it does not answer (the exe gives
+# up after 5 s).
 function Get-ServiceHello {
-  if (-not (Test-Path -LiteralPath $ExePath)) { return $null }
-  $out = & $ExePath status 2>$null
-  if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
-  try { $hello = ($out | Select-Object -First 1) | ConvertFrom-Json } catch { return $null }
+  $r = Invoke-ConsoleHostExe @('status')
+  if ($r.code -ne 0 -or $r.lines.Count -eq 0) { return $null }
+  try { $hello = $r.lines[0] | ConvertFrom-Json } catch { return $null }
   if ($hello.ok -eq $true) { $hello } else { $null }
 }
 
-# Waits until the service runs, answers on its control pipe and on port 8444 of the Tailscale
-# address, or the time is up. Returns what was seen.
-function Wait-Healthy([int]$Seconds = 60) {
+# Waits until the service runs, answers on its control pipe and (when -RequirePort) on port 8444 of
+# the Tailscale address, and stays that way for -StableSeconds; or the time is up. Every pass looks
+# afresh, so a service that answered once and then died does not count.
+function Wait-Healthy([int]$Seconds = 120, [bool]$RequirePort = $true, [int]$StableSeconds = 10) {
   $until = (Get-Date).AddSeconds($Seconds)
-  $seen = [pscustomobject]@{ running = $false; control = $false; port = $false; version = $null }
+  $healthySince = $null
   do {
+    $seen = [pscustomobject]@{ running = $false; control = $false; port = $false; version = $null; healthy = $false }
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     $seen.running = [bool]($svc -and $svc.Status -eq 'Running')
     if ($seen.running) {
@@ -104,18 +170,36 @@ function Wait-Healthy([int]$Seconds = 60) {
       if ($hello) { $seen.version = $hello.coreVersion }
       $seen.port = Test-Port (Get-TailscaleIPv4) $Port
     }
-    if ($seen.running -and $seen.control -and $seen.port) { return $seen }
+    if ($seen.running -and $seen.control -and ($seen.port -or -not $RequirePort)) {
+      if (-not $healthySince) { $healthySince = Get-Date }
+      if (((Get-Date) - $healthySince).TotalSeconds -ge $StableSeconds) {
+        $seen.healthy = $true
+        return $seen
+      }
+    } else {
+      $healthySince = $null
+    }
     Start-Sleep -Milliseconds 1000
   } while ((Get-Date) -lt $until)
   $seen
 }
 
+function Format-Health($h, [bool]$RequirePort) {
+  if (-not $h) { return 'not checked' }
+  if (-not $h.running) { return 'the service is not running' }
+  if (-not $h.control) { return 'the control pipe does not answer' }
+  if ($RequirePort -and -not $h.port) { return "port $Port on Tailscale does not answer" }
+  if (-not $h.healthy) { return 'it did not stay up' }
+  'healthy'
+}
+
 # Stops the service and ends any process still running this install's exe (by exact path, never
 # by image name: another copy elsewhere is not ours to end). Returns $true when nothing is left.
 function Stop-ConsoleHost {
+  $ErrorActionPreference = 'Continue'
   $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
   if ($svc -and $svc.Status -ne 'Stopped') {
-    & sc.exe stop $ServiceName | Out-Null
+    & sc.exe stop $ServiceName 2>$null | Out-Null
     for ($i = 0; $i -lt 60; $i++) {
       Start-Sleep -Milliseconds 500
       $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
@@ -132,6 +216,13 @@ function Stop-ConsoleHost {
   -not (Get-CimInstance Win32_Process -Filter "Name = '$ExeName'" | Where-Object { $_.ExecutablePath -ieq $ExePath })
 }
 
+# Clears the window; in Windows Terminal also its scrollback, which Clear-Host leaves behind there,
+# so a code cannot be found again by scrolling up.
+function Clear-Screen {
+  Clear-Host
+  if ($env:WT_SESSION) { [Console]::Write("$([char]27)[3J") }
+}
+
 # One code per path, each on a cleared screen, never stored and never in the summary: the
 # screenshot people take of the result must not contain a code.
 function Show-EnrollCodes([string[]]$Paths) {
@@ -140,10 +231,12 @@ function Show-EnrollCodes([string[]]$Paths) {
   Write-Host 'Do NOT take a screenshot while one is shown. Press Enter to continue.'
   [void](Read-Host)
   foreach ($p in $Paths) {
-    Clear-Host
-    $reply = & $ExePath enroll-code $p 2>&1
+    Clear-Screen
+    $r = Invoke-ConsoleHostExe @('enroll-code', $p)
     $code = $null
-    try { $code = (($reply | Select-Object -First 1) | ConvertFrom-Json).code } catch { $code = $null }
+    if ($r.code -eq 0 -and $r.lines.Count -gt 0) {
+      try { $code = ($r.lines[0] | ConvertFrom-Json).code } catch { $code = $null }
+    }
     if ($code) {
       Write-Host ("Enrollment code for the {0} path (shown once). Do NOT take a screenshot now." -f $p)
       Write-Host ''
@@ -155,9 +248,9 @@ function Show-EnrollCodes([string[]]$Paths) {
       Write-Host 'Press Enter to continue.'
     }
     [void](Read-Host)
-    Clear-Host
+    Clear-Screen
     $code = $null
-    $reply = $null
+    $r = $null
   }
 }
 
