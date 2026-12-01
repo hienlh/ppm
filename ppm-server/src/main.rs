@@ -321,6 +321,7 @@ async fn run() -> storage::Result<()> {
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
+    tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
     axum::serve(listener, app).await?;

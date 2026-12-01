@@ -211,6 +211,22 @@ pub(crate) async fn pick_account(s: Server, provider: &str) -> Result<Value, api
     Ok(reply.0["data"].clone())
 }
 
+pub(crate) async fn poll_managed_usage(s:Server){
+    use tokio::time::{sleep,Duration};
+    loop{
+        if let Ok(rows)=api::db(s.clone(),|db|store::all(db,"claude")).await{
+            for row in rows{
+                let Some(id)=row["id"].as_str()else{continue};
+                if row["reauthRequired"]==true{continue}
+                if row["expiresAt"].as_i64().is_some_and(|t|t<=chrono::Utc::now().timestamp()+60) && oauth::refresh(s.clone(),id.into(),false).await.is_err(){continue}
+                let _=claude_usage::sample(s.clone(),id.to_owned()).await;
+                sleep(Duration::from_secs(1)).await;
+            }
+        }
+        sleep(Duration::from_secs(300)).await;
+    }
+}
+
 pub(crate) async fn session_login(
     s: Server,
     session: String,
