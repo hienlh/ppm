@@ -1,12 +1,10 @@
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 #[derive(Default)]
 struct Pending {
     writes: HashMap<String, (String, oneshot::Sender<bool>)>,
-    failures: u8,
-    lock_until: Option<Instant>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Broker(Arc<Mutex<Pending>>);
@@ -107,39 +105,15 @@ pub(crate) async fn answer(
         .as_bool()
         .ok_or_else(|| bad("approved must be true or false"))?;
     if approved && !s.token.is_empty() {
-        let now = Instant::now();
-        let locked = |until: Instant| {
-            Failure(
-                StatusCode::TOO_MANY_REQUESTS,
-                format!(
-                    "Too many wrong PPM passwords. Try again in {} min.",
-                    until.duration_since(now).as_secs().div_ceil(60).max(1)
-                ),
-            )
-        };
-        if let Some(until) = store.lock_until.filter(|x| *x > now) {
-            return Err(locked(until));
-        }
-        use sha2::{Digest, Sha256};
-        let correct = body["password"]
-            .as_str()
-            .filter(|p| !p.is_empty() && p.len() <= 1000)
-            .is_some_and(|p| {
-                let a = Sha256::digest(p);
-                let b = Sha256::digest(s.token.as_bytes());
-                a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+        if let Some((status, message)) =
+            super::super::ppm_password::refusal(body.get("password"), &s.token)
+        {
+            return Err(if status == 403 {
+                Failure(StatusCode::FORBIDDEN, "Wrong password".into())
+            } else {
+                Failure(StatusCode::TOO_MANY_REQUESTS, message)
             });
-        if !correct {
-            store.failures += 1;
-            if store.failures >= 5 {
-                let until = now + Duration::from_secs(300);
-                store.lock_until = Some(until);
-                store.failures = 0;
-                return Err(locked(until));
-            }
-            return Err(Failure(StatusCode::FORBIDDEN, "Wrong password".into()));
         }
-        store.failures = 0;
     }
     let (_, reply) = store.writes.remove(&id).ok_or_else(gone)?;
     reply.send(approved).map_err(|_| gone())?;
