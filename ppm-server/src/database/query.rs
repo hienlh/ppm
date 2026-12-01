@@ -34,8 +34,10 @@ fn cell(value: ValueRef<'_>) -> Value {
 pub(super) async fn execute(
     State(s): State<Server>,
     Query(q): Query<Params>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response, Failure> {
+    let home = s.home.clone();
     with_connection(s,q,OpenFlags::SQLITE_OPEN_READ_WRITE,move|db,q|{
         let sql=body["sql"].as_str().filter(|s|!s.is_empty()).ok_or_else(||bad("sql is required"))?;
         db.execute_batch("PRAGMA foreign_keys=ON")?;
@@ -44,12 +46,8 @@ pub(super) async fn execute(
             _=>Authorization::Allow,
         }))?;
         let started=Instant::now();
-        let mut stmt=match db.prepare(sql) {
-            Err(rusqlite::Error::SqliteFailure(e,_)) if e.code==rusqlite::ErrorCode::AuthorizationForStatementDenied => {
-                return Ok((StatusCode::BAD_REQUEST,Json(json!({"ok":false,"error":"ATTACH and DETACH are not allowed","code":"EINVAL"}))).into_response());
-            }
-            other=>other?,
-        };
+        let run=||->Result<Value,Failure>{
+        let mut stmt=db.prepare(sql)?;
         let mut columns:Vec<_>=stmt.columns().map(|col|json!({"name":col.name(),"type":col.decl_type().unwrap_or("")})).collect();
         let mut rows=Vec::new();
         let select=!columns.is_empty();
@@ -73,6 +71,21 @@ pub(super) async fn execute(
         } else {stmt.execute([])?};
         let mut data=json!({"columns":columns,"rows":rows,"rowsAffected":changed,"changeType":if select {"select"} else {"modify"},"executionTimeMs":started.elapsed().as_millis()});
         if truncated {data["truncated"]=json!(true);}
-        Ok(api::ok(data).into_response())
+        Ok(data)
+        };
+        let outcome=run();
+        let error=outcome.as_ref().err().map(|e|e.1.as_str());
+        let data=outcome.as_ref().ok();
+        let mut response=match &outcome{
+            Ok(v)=>api::ok(v.clone()).into_response(),
+            Err(e) if e.1=="not authorized"=>(StatusCode::BAD_REQUEST,Json(json!({"ok":false,"error":"ATTACH and DETACH are not allowed","code":"EINVAL"}))).into_response(),
+            Err(e)=>Failure(e.0,e.1.clone()).into_response(),
+        };
+        audit::record(&home,db.path().unwrap_or(""),&headers,audit::Entry{
+            sql,source:if body["source"]=="filter"{"filter"}else{"editor"},operation:audit::operation(sql),params:None,
+            status:if error.is_some(){"error"}else{"ok"},error,count:data.and_then(|v|if v["changeType"]=="select"{Some(v["rows"].as_array()?.len() as u64)}else{v["rowsAffected"].as_u64()}),
+            duration:started.elapsed().as_millis(),result:data
+        },&mut response);
+        Ok(response)
     }).await
 }

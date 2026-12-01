@@ -1,3 +1,4 @@
+mod audit;
 mod changeset;
 mod export;
 mod query;
@@ -22,6 +23,7 @@ type Params = HashMap<String, String>;
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/db/connections/file/history", get(audit::history))
         .route(
             "/api/db/connections/file/changeset/preview",
             axum::routing::post(changeset::preview),

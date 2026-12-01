@@ -4,7 +4,7 @@ Each item stays open until the paired fixtures pass after rebasing on main. HEAD
 
 - [x] Database cascade discovery and application
 - [x] Changeset preview
-- [ ] Query and edit auditing
+- [x] SQLite file query and edit auditing (saved-connection auditing travels with each driver)
 - [ ] Database MCP tools and approval flow
 - [ ] External database drivers (PostgreSQL, MySQL)
 - [ ] Canvas preview and refresh

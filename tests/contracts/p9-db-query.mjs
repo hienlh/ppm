@@ -72,3 +72,26 @@ for(const endpoint of ["changeset/preview","changeset/apply"]){
   } else assert.equal(rs[1].data.cascaded,2);
   console.log("PASS multi-level cascade",endpoint);
 }
+const logs=listeners.map(([port,home])=>{
+  const db=new Database(home+"/query-audit.db",{readonly:true});
+  const entries=db.query("SELECT source,actor,operation,status,error,row_count,sql,connection_name FROM query_log ORDER BY id").all();
+  db.close();
+  for(const row of entries) assert.equal(row.connection_name,"/tmp/query-"+port+".db");
+  return entries.map(({connection_name,...entry})=>entry);
+});
+assert.deepEqual(logs[1],logs[0]);
+assert(logs[1].some(r=>r.source==="grid"&&r.status==="error"));
+console.log("PASS query and edit audit trail");
+for(const [port,home,file,lookup] of listeners){
+  const db=new Database(home+"/"+file,{readonly:true});
+  const {token}=db.query(lookup).get();
+  db.close();
+  const url=new URL("http://127.0.0.1:"+port+"/api/db/connections/file/history");
+  url.search=new URLSearchParams({path:"/tmp/query-"+port+".db",search:"SELECT label",offset:"0"});
+  const response=await fetch(url,{headers:{Authorization:"Bearer "+token}});
+  assert.equal(response.status,200);
+  const {data}=await response.json();
+  assert.deepEqual([data.retentionDays,data.maxSizeMb],[30,500]);
+  assert.deepEqual(data.items.map(item=>[item.sql,item.status,item.rowCount,item.byAgent]),[["SELECT label FROM items WHERE id=1","ok",1,true]]);
+}
+console.log("PASS file-scoped query history");

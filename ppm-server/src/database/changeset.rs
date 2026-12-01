@@ -213,8 +213,10 @@ fn build(db: &Connection, body: &Value) -> Result<Vec<Change>, Failure> {
 pub(super) async fn apply(
     State(s): State<Server>,
     Query(q): Query<Params>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response, Failure> {
+    let home = s.home.clone();
     with_connection(s,q,OpenFlags::SQLITE_OPEN_READ_WRITE,move|db,_|{
         db.execute_batch("PRAGMA foreign_keys=ON")?;
         let started=Instant::now();
@@ -222,6 +224,16 @@ pub(super) async fn apply(
         let (changes,_)=cascade::prepare(&tx,&body,build(&tx,&body)?)?;
         let total=changes.len();
         let mut result=json!({"inserted":0,"updated":0,"deleted":0,"cascaded":0,"executionTimeMs":0});
+        let path=tx.path().unwrap_or("").to_owned();
+        let script=changes.iter().map(|c|display(&tx,c).map(|s|format!("{s};"))).collect::<Result<Vec<_>,_>>()?.join("\n");
+        let mut audit_params=json!({"table":body["table"],"schema":body.get("schema"),"inserts":list(&body,"inserts")?.len(),"updates":list(&body,"updates")?.len(),"deletes":list(&body,"deletes")?.len()});
+        if list(&body,"cascade")?.len()>0 {audit_params["cascade"]=body["cascade"].clone();}
+        let ops:Vec<_>=["insert","update","delete"].into_iter().filter(|op|audit_params[format!("{op}s")].as_u64().unwrap_or(0)>0).collect();
+        let op=if ops.len()==1{ops[0]}else{"script"};
+        let log=|error:Option<&str>,count:Option<u64>,mut response:Response|{
+            if total>0 { audit::record(&home,&path,&headers,audit::Entry{sql:&script,source:"grid",operation:op,params:Some(audit_params.clone()),status:if error.is_some(){"error"}else{"ok"},error,count,duration:started.elapsed().as_millis(),result:None},&mut response); }
+            response
+        };
         for(index,change) in changes.into_iter().enumerate(){
             let mut stmt=tx.prepare(&change.sql)?;
             for(i,v) in change.params.iter().enumerate(){stmt.raw_bind_parameter(i+1,v)?;}
@@ -236,11 +248,12 @@ pub(super) async fn apply(
             if let Some(n)=failure.1 {data["affected"]=json!(n);}
             let hint=if failure.1==Some(0){" Reload to see its current values."}else{""};
             let message=format!("Statement {} of {total} failed: {}. Nothing was saved.{hint}\n{display}",index+1,failure.0);
-            return Ok((if failure.1.is_some(){StatusCode::CONFLICT}else{StatusCode::BAD_REQUEST},Json(json!({"ok":false,"error":message,"data":data}))).into_response());
+            return Ok(log(Some(&message),None,(if failure.1.is_some(){StatusCode::CONFLICT}else{StatusCode::BAD_REQUEST},Json(json!({"ok":false,"error":message,"data":data}))).into_response()));
         }
-        if let Err(e)=tx.commit(){return Ok((StatusCode::BAD_REQUEST,Json(json!({"ok":false,"error":format!("The commit failed: {e}. Nothing was saved."),"data":{"statementCount":total}}))).into_response());}
+        if let Err(e)=tx.commit(){let message=format!("The commit failed: {e}. Nothing was saved.");return Ok(log(Some(&message),None,(StatusCode::BAD_REQUEST,Json(json!({"ok":false,"error":message,"data":{"statementCount":total}}))).into_response()));}
         result["executionTimeMs"]=json!(started.elapsed().as_millis());
-        Ok(api::ok(result).into_response())
+        let count=["inserted","updated","deleted","cascaded"].iter().filter_map(|k|result[k].as_u64()).sum();
+        Ok(log(None,Some(count),api::ok(result).into_response()))
     }).await
 }
 
