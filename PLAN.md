@@ -204,14 +204,14 @@ Of the 135 audited 501s, **31 belong to P10 multi-account** and **104 are due no
 - `/api/system/services/:scope/:unit` GET
 - `/api/system/services/:scope/:unit/:action` POST
 - `/api/settings/clawbot/paired/:chatId` DELETE
-- `/api/settings/query-audit/logs` DELETE
+- `/api/settings/query-audit/logs` DELETE (P9 query audit)
 
 ### Other P1–P7 gaps
 
 - Chat WebSocket `/ws/project/:project/chat/:id` is refused on Rust for session id `9371` with `providerId=claude`, `codex` and none, where TypeScript upgrades. The cause is not checked; the probe uses a made-up session id, so it may be that Rust opens only a known session.
 ### Mounted methods returning 405
 
-These 15 additional pairs bring the immediate audit backlog to 119. The basic-routes helper owns 112 pairs (98 plus 14). The P8 Telegram helper owns seven pairs (six plus one). Each needs a paired fixture through the mounted method.
+These 15 additional pairs bring the immediate audit backlog to 119. The basic-routes helper owns 110 pairs. P9 mounts the two query-audit methods. Both still need paired verification on main after integration. The P8 Telegram helper owns seven pairs (six plus one). Each needs a paired fixture through the mounted method.
 
 | Method | Route | Pinned TS probe status | Owner |
 |---|---|---:|---|
@@ -225,7 +225,7 @@ These 15 additional pairs bring the immediate audit backlog to 119. The basic-ro
 | PUT | `/api/settings/device-name` | 400 | Basic routes |
 | PUT | `/api/settings/keybindings` | 200 | Basic routes |
 | PUT | `/api/settings/proxy` | 200 | Basic routes |
-| PUT | `/api/settings/query-audit` | 200 | Basic routes |
+| PUT | `/api/settings/query-audit` | 200 | P9 query audit |
 | PUT | `/api/settings/session-trace` | 200 | Basic routes |
 | PUT | `/api/settings/theme` | 400 | Basic routes |
 | POST | `/api/settings/themes` | 400 | Basic routes |
