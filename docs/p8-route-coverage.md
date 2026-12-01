@@ -1,8 +1,8 @@
 # P8 route coverage
 
-**Gate open.** Of 193 HTTP method and route pairs, 40 returned 501. Three mounted methods returned 405: PUT on `/api/assistant/settings`, PUT on `/api/settings/clawbot` and POST on `/api/tasks/notify-manager`. The group socket upgraded successfully. GET on `/api/settings/clawbot` returned 404 through the generic settings handler; the bridge settings contract remains open.
+**Gate open.** Of 193 HTTP method and route pairs, 34 returned 501. Three mounted methods returned 405: PUT on `/api/assistant/settings`, PUT on `/api/settings/clawbot` and POST on `/api/tasks/notify-manager`. The group socket upgraded successfully. GET on `/api/settings/clawbot` returned 404 through the generic settings handler; the bridge settings contract remains open.
 
-The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `5428ef26bc8a16ace69bdf1cd2f854f1f18a7d28ead86083ec97e24e450634c4`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
+The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `12d67bd3843f8806375192b32d5324d6494168f0f03bbe9917e1ccc8601cd6ea`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
 
 Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-coverage`. It exits nonzero on a 501, unexpected method rejection or HTML fallback, or a failed WebSocket upgrade.
 
@@ -40,8 +40,8 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/assistant/managers/:project/rules` | GET | 501 | p8-route-coverage |
 | `/api/assistant/managers/:project/rules` | PUT | 501 | p8-route-coverage |
 | `/api/assistant/managers/:project/rules/decision` | POST | 501 | p8-route-coverage |
-| `/api/assistant/managers/:project/spec-actions` | GET | 501 | p8-route-coverage |
-| `/api/assistant/managers/:project/spec-actions/:id/undo` | POST | 501 | p8-route-coverage |
+| `/api/assistant/managers/:project/spec-actions` | GET | 404 | p8-route-coverage |
+| `/api/assistant/managers/:project/spec-actions/:id/undo` | POST | 404 | p8-route-coverage |
 | `/api/assistant/notes` | GET | 200 | p8-route-coverage |
 | `/api/assistant/notes` | POST | 400 | p8-route-coverage |
 | `/api/assistant/notes/:id` | DELETE | 404 | p8-route-coverage |
@@ -116,10 +116,10 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/org/members/:sessionId/archive` | POST | 409 | p8-route-coverage |
 | `/api/org/members/:sessionId/restore` | POST | 409 | p8-route-coverage |
 | `/api/org/rules/history` | GET | 409 | p8-route-coverage |
-| `/api/org/rules/layer` | GET | 501 | p8-route-coverage |
-| `/api/org/rules/layer` | PUT | 501 | p8-route-coverage |
-| `/api/org/rules/layer/decision` | POST | 501 | p8-route-coverage |
-| `/api/org/rules/merged` | GET | 501 | p8-route-coverage |
+| `/api/org/rules/layer` | GET | 409 | p8-route-coverage |
+| `/api/org/rules/layer` | PUT | 409 | p8-route-coverage |
+| `/api/org/rules/layer/decision` | POST | 409 | p8-route-coverage |
+| `/api/org/rules/merged` | GET | 409 | p8-route-coverage |
 | `/api/org/settings` | PUT | 400 | p8-route-coverage |
 | `/api/project/:projectName/specs` | GET | 404 | p8-route-coverage |
 | `/api/project/:projectName/specs` | POST | 400 | p8-route-coverage |

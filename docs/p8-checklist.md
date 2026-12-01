@@ -1,7 +1,7 @@
 # P8 project work and collaboration
 
 - [ ] **Specs REST**. Through `e0d6671`, paired `p8-specs` passed on 8303/8305. Cases include review, task handoff, Thorough red/green checks, suite baselines, Run all, stopping a run, and parent/child links. Undoing a manager approval still returns 501.
-- [ ] **Org**. At `e532e63`, paired `p8-org` passed 28 steps on each server, including department and member lifecycle, reporting lines, and spawned chats. The mounted Org rules routes still return 501.
+- [ ] **Org**. At `e532e63`, paired `p8-org` passed 28 steps on each server, including department and member lifecycle, reporting lines, and spawned chats. Org rules reads and writes landed at `08738bd`, `8b55c8a` and `56e8256`. Paired `p8-org` passed 50 steps on each server, including a managed project file, held approvals and reversions, inherited layers and receivers. Rules-event delivery to Assistant cards remains open.
 - [x] **Notifications dispatcher and delivery**. Merged at `a780671`. At helper commit `2b12c47`, 46 unit tests passed and the 258-step paired delivery fixture matched on 8343/8345.
 - [x] **Specs MCP (nine tools)**. Nine tool schemas matched the pinned reference at `c944dab`. Paired `p8-spec-mcp` at `3756065` checked Claude create, status, duplicate binding and missing task. At `cd2d642`, the paired fixture also confirmed that a task chat cannot submit the spec, start another task or launch the spec-wide run. The design tool is tracked below.
 - [ ] `spec_open_design`: wire to P9 design store after p9 merge, paired fixture.
