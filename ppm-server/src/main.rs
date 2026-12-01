@@ -286,6 +286,8 @@ async fn run() -> storage::Result<()> {
         .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
         .route("/api/design-mcp",axum::routing::any(design_mcp::handle))
         .route("/api/db-tools-mcp",axum::routing::any(database::mcp::handle))
+        .route("/api/tab-tools-mcp",axum::routing::any(basic::tab_tools::handle))
+        .route("/api/mcp-auth/callback",get(basic::mcp_auth::callback))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .merge(design_share::routes())
         .route("/api/design-preview/content/{token}/{*asset}",get(design_preview::content))
@@ -301,6 +303,9 @@ async fn run() -> storage::Result<()> {
         .route("/ws/extensions",get(extensions::upgrade))
         .route("/ws/global",get(api::socket))
         .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).layer(axum::middleware::from_fn(design_share::protect_shell)).with_state(state);
+    // Outside the router, so a preflight is answered even where a route exists but not for that method (axum adds `Allow` to those).
+    // The design share pages (`/s`) are mounted ahead of the reference's CORS layer, so this layer leaves them alone.
+    let app=axum::Router::new().fallback_service(app).layer(axum::middleware::from_fn(basic::cors::headers));
     let listener = tokio::net::TcpListener::bind(address).await?;
     assistant::chat_control::install((*root).clone());
     let devices=root.devices.clone();

@@ -13,7 +13,9 @@ pub mod chat_reads;
 pub mod chat_search;
 pub mod chat_send;
 pub mod chat_status;
+pub mod cors;
 pub mod json_error;
+pub mod mcp_auth;
 pub mod jsonl_parse;
 pub mod projects;
 pub mod schema;
@@ -25,6 +27,7 @@ pub mod settings_mcp;
 pub mod settings_store;
 pub mod system_info;
 pub mod system_procs;
+pub mod tab_tools;
 pub mod tags;
 pub mod turns;
 pub mod turn_usage;
@@ -47,6 +50,7 @@ pub fn routes() -> axum::Router<crate::Server> {
         .merge(settings_ai::routes())
         .merge(settings_mcp::routes())
         .merge(settings_config::routes())
+        .merge(mcp_auth::routes())
         .merge(system_info::routes())
         .merge(system_procs::routes())
         .merge(turns::routes())
