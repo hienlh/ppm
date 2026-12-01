@@ -38,5 +38,7 @@ for (const [port,home,file,query] of [
   } finally { ws.close(); }
   assert.ok(outputs.some(t=>t.includes("started in specs/planner/")),JSON.stringify(outputs));
   assert.ok(outputs.some(t=>t.includes("Phase: requirements.") && t.includes("requirements.md: draft")),JSON.stringify(outputs));
-  console.log("PASS session-scoped spec_create and spec_status via provider",port);
+  assert.ok(outputs.some(t=>t.includes("finish it, or ask the user to start a new chat")),JSON.stringify(outputs));
+  assert.ok(outputs.some(t=>t.includes("Name the task")),JSON.stringify(outputs));
+  console.log("PASS Claude Specs MCP creation, status, duplicate binding and missing task",port);
 }

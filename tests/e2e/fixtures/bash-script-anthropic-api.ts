@@ -76,7 +76,12 @@ const textOf = (content: unknown): string =>
 
 /** The tool calls one scripted line stands for; RUN lines are exactly what they always were. */
 function callsOf(kind: string, rest: string): ToolCall[] {
-  if (kind === "SPEC") return [{name:"mcp__ppm-specs__spec_create",input:{title:rest}},{name:"mcp__ppm-specs__spec_status",input:{}}];
+  if (kind === "SPEC") return [
+    {name:"mcp__ppm-specs__spec_create",input:{title:rest}},
+    {name:"mcp__ppm-specs__spec_status",input:{}},
+    {name:"mcp__ppm-specs__spec_create",input:{title:"Second spec"}},
+    {name:"mcp__ppm-specs__task_start",input:{}},
+  ];
   if (kind === "EXT") return [{name:"mcp__ppm-ext__sample_echo",input:{marker:rest}}];
   if (kind === "MCP") return [{ name: "mcp__fixture__echo", input: { marker: rest } }];
   if (kind === "RUN") return [{ name: "Bash", input: { command: rest, description: "scripted" } }];
