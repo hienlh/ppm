@@ -232,6 +232,39 @@ impl Chats {
     }
 }
 
+/// Extracts `msg.status ?? msg.patch?.status` matching `claude-agent-sdk.ts:2218`.
+fn task_status(frame: &Value) -> Option<&str> {
+    frame["status"]
+        .as_str()
+        .or_else(|| frame["patch"]["status"].as_str())
+}
+
+/// Terminal background task statuses matching `TERMINAL_TASK_STATUSES` in `chat-background-tasks.ts`.
+fn is_terminal_task_status(status: Option<&str>) -> bool {
+    matches!(status, Some("completed" | "failed" | "stopped" | "killed"))
+}
+
+/// Folds one `task_started` / `task_updated` / `task_notification` event into a tracked task set,
+/// matching `noteTaskEvent` in `chat-background-tasks.ts`: terminal statuses remove the id; non-terminal
+/// statuses add only on `task_started` and preserve tracked tasks on `task_updated` / `task_notification`.
+fn note_task_event(
+    running: &mut std::collections::HashSet<String>,
+    subtype: &str,
+    task_id: Option<&str>,
+    status: Option<&str>,
+) -> bool {
+    let Some(id) = task_id.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if is_terminal_task_status(status) {
+        return running.remove(id);
+    }
+    if subtype != "task_started" {
+        return false;
+    }
+    running.insert(id.to_owned())
+}
+
 fn consume_idle_restart(
     state: &Value,
     preview: &mut Preview,
@@ -417,6 +450,24 @@ fn assistant_permissions_restart_fires_immediately_when_idle_and_defers_while_bu
         // Calling again once idle does not fire a second restart.
         assert_eq!(consume_idle_restart(&idle, &mut bg, "claude", label), None);
     }
+
+    // note_task_event + task_status parity with TS:
+    // - `patch.status` terminal update removes tracked id without any later notification.
+    // - non-terminal `task_notification` preserves tracked id.
+    let mut tracked = std::collections::HashSet::new();
+    let started = json!({"subtype":"task_started","task_id":"t-patch"});
+    assert!(note_task_event(&mut tracked, "task_started", started["task_id"].as_str(), task_status(&started)));
+    assert!(tracked.contains("t-patch"));
+    let nonterm = json!({"subtype":"task_notification","task_id":"t-patch","status":"running"});
+    assert!(!note_task_event(&mut tracked, "task_notification", nonterm["task_id"].as_str(), task_status(&nonterm)));
+    assert!(tracked.contains("t-patch"), "non-terminal notification must preserve tracked task");
+    let nonterm_missing = json!({"subtype":"task_notification","task_id":"t-patch"});
+    assert!(!note_task_event(&mut tracked, "task_notification", nonterm_missing["task_id"].as_str(), task_status(&nonterm_missing)));
+    assert!(tracked.contains("t-patch"));
+    let patched_done = json!({"subtype":"task_updated","task_id":"t-patch","patch":{"status":"completed"}});
+    assert_eq!(task_status(&patched_done), Some("completed"));
+    assert!(note_task_event(&mut tracked, "task_updated", patched_done["task_id"].as_str(), task_status(&patched_done)));
+    assert!(tracked.is_empty(), "patched terminal task_updated must clear tracked task");
 }
 
 impl Preview {
@@ -1480,25 +1531,22 @@ impl Turn {
                         }
                     }
                     Some("system") if matches!(f["subtype"].as_str(),Some("task_started"|"task_updated"|"task_notification"))=>{
-                        if let Some(id)=f["task_id"].as_str() {
-                            let terminal = matches!(f["status"].as_str(), Some("completed"|"failed"|"stopped"|"killed"));
-                            if f["subtype"]=="task_started" && !terminal {
-                                live_tasks.insert(id.to_owned());
-                                self.preview.lock().unwrap().running_tasks.insert(id.to_owned());
-                            } else if f["subtype"]=="task_notification" || terminal {
-                                live_tasks.remove(id);
-                                let mut p = self.preview.lock().unwrap();
-                                p.running_tasks.remove(id);
-                                if f["subtype"]=="task_notification" && ended {
-                                    p.background_followup_active = true;
-                                }
-                                drop(p);
-                                if f["subtype"]=="task_notification" {
-                                    if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
-                                    if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":f["status"]}));}
-                                    if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
-                                }
+                        let subtype = f["subtype"].as_str().unwrap_or("");
+                        let task_id = f["task_id"].as_str();
+                        let status = task_status(&f);
+                        let terminal = is_terminal_task_status(status);
+                        note_task_event(&mut live_tasks, subtype, task_id, status);
+                        {
+                            let mut p = self.preview.lock().unwrap();
+                            note_task_event(&mut p.running_tasks, subtype, task_id, status);
+                            if subtype == "task_notification" && terminal && ended {
+                                p.background_followup_active = true;
                             }
+                        }
+                        if subtype == "task_notification" && terminal {
+                            if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
+                            if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":status}));}
+                            if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
                         }
                     }
                     Some("system") if f["subtype"]=="init"=>{
