@@ -8,7 +8,7 @@ pub(crate) mod json;
 mod jsdate;
 pub(crate) mod manifest;
 mod starter;
-mod store;
+pub(crate) mod store;
 mod system_writes;
 mod systems;
 #[cfg(test)]

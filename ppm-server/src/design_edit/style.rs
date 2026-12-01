@@ -21,7 +21,7 @@ pub(super) struct Input {
     props: Vec<(String, String)>,
 }
 
-fn gen_ok(g: &str) -> bool {
+pub(super) fn gen_ok(g: &str) -> bool {
     g.len() == 16 && g.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 fn element_tag(t: &str) -> bool {

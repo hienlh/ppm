@@ -26,6 +26,9 @@ pub(super) fn compute_gen(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))[..16].to_owned()
 }
 
+pub(super) fn io_refusal(e: &std::io::Error, call: &str, path: &Path) -> Refusal {
+    io_error(e, call, path)
+}
 fn io_error(e: &std::io::Error, call: &str, path: &Path) -> Refusal {
     let shown = path.display();
     match e.kind() {
@@ -61,32 +64,37 @@ pub(super) fn scoped_file(dir: &Path, rel: &str) -> Result<PathBuf, Refusal> {
     if !candidate.starts_with(dir) || candidate == dir {
         return Err(denied());
     }
-    let inside = candidate.strip_prefix(dir).unwrap();
-    if inside.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
-        return Err(denied());
-    }
-    let ext = candidate.extension().map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase())).unwrap_or_default();
-    if !PREVIEW_EXTENSIONS.contains(&ext.as_str()) {
-        return Err(denied());
-    }
-    let real = fs::canonicalize(&candidate).map_err(|e| {
+    contained_file(dir, &candidate)
+}
+
+/// `candidate` as its real path, refused unless both spellings stay inside `root` and pass the
+/// asset guard (TS `containedFile`): no hidden segment, a web-asset extension.
+pub(super) fn contained_file(root: &Path, candidate: &Path) -> Result<PathBuf, Refusal> {
+    let guard = |path: &Path| -> Result<(), Refusal> {
+        let inside = path.strip_prefix(root).map_err(|_| denied())?;
+        if inside.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+            return Err(denied());
+        }
+        let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase())).unwrap_or_default();
+        if !PREVIEW_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(denied());
+        }
+        Ok(())
+    };
+    guard(candidate)?;
+    let inside = candidate.strip_prefix(root).map_err(|_| denied())?;
+    let real = fs::canonicalize(candidate).map_err(|e| {
         // Bun's realpath walks the path with lstat and names the component that failed.
-        let mut at = dir.to_path_buf();
+        let mut at = root.to_path_buf();
         for part in inside.components() {
             at.push(part);
             if let Err(walk) = fs::symlink_metadata(&at) {
-                return io_error(&walk, "lstat", &candidate);
+                return io_error(&walk, "lstat", candidate);
             }
         }
-        io_error(&e, "realpath", &candidate)
+        io_error(&e, "realpath", candidate)
     })?;
-    if !real.starts_with(dir) {
-        return Err(denied());
-    }
-    let inside = real.strip_prefix(dir).unwrap();
-    if inside.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
-        return Err(denied());
-    }
+    guard(&real)?;
     Ok(real)
 }
 

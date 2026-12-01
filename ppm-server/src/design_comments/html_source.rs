@@ -29,6 +29,8 @@ pub struct Loc {
     pub start_unit: usize,
     pub tag_end: usize,
     pub end: Option<usize>,
+    /// Where the explicit end tag that closed the element begins (TS `endTag.startOffset`).
+    pub end_tag_start: Option<usize>,
 }
 
 pub struct HtmlSource {
@@ -46,6 +48,10 @@ pub fn addr(h: &Handle) -> usize {
 }
 
 impl HtmlSource {
+    /// The located position of a node of `dom`, when it has one.
+    pub fn loc_of(&self, h: &Handle) -> Option<Loc> {
+        self.locs.get(&addr(h)).map(|(l, _)| *l)
+    }
     pub fn element_at(&self, unit: usize) -> Option<(&Handle, Loc)> {
         let h = self.starts.get(&unit)?;
         Some((h, self.locs.get(&addr(h))?.0))
@@ -140,6 +146,7 @@ impl State {
             start_unit: tag.start_unit,
             tag_end: tag.end_byte,
             end: None,
+            end_tag_start: None,
         };
         self.locs.insert(addr(node), (loc, node.clone()));
         self.order.push(node.clone());
@@ -149,13 +156,14 @@ impl State {
         let (at, ends) = match &self.tag {
             Some(t) => (
                 t.start_byte,
-                (t.kind == TagKind::EndTag && t.name == name).then_some(t.end_byte),
+                (t.kind == TagKind::EndTag && t.name == name).then_some((t.end_byte, t.start_byte)),
             ),
             None => (self.token_start, None),
         };
         if let Some((loc, _)) = self.locs.get_mut(&addr(node)) {
             if loc.end.is_none() {
-                loc.end = Some(ends.unwrap_or(at));
+                loc.end = Some(ends.map_or(at, |e| e.0));
+                loc.end_tag_start = ends.map(|e| e.1);
             }
         }
     }
@@ -165,12 +173,13 @@ impl State {
         if t.kind != TagKind::EndTag || t.name != name {
             return;
         }
-        let end = t.end_byte;
+        let (end, start) = (t.end_byte, t.start_byte);
         for h in &self.order {
             if local(h).as_deref() == Some(name) {
                 if let Some((loc, _)) = self.locs.get_mut(&addr(h)) {
                     if loc.end.is_none() {
                         loc.end = Some(end);
+                        loc.end_tag_start = Some(start);
                     }
                     return;
                 }

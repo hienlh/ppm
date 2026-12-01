@@ -1,10 +1,15 @@
 //! What the design canvas writes back and what leaves a design: a move or resize (`style`), its
 //! `undo`, the `tweaks` panel, and the HTML and ZIP exports. TS `design-style.ts`,
 //! `design-undo.ts`, `design-tweaks.ts`, `design-export.ts` and the services under them.
+mod css_root;
 mod inline_style;
 mod journal;
 mod source;
 mod style;
+mod style_sources;
+mod tweak_model;
+mod tweak_plan;
+mod tweaks;
 mod undo;
 
 use crate::{
@@ -22,7 +27,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use serde_json::{json, Value};
@@ -73,7 +78,7 @@ pub(super) fn field<'a>(o: &'a [(String, J)], key: &str) -> Option<&'a J> {
     o.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-async fn project(s: &Server, name: String) -> Result<String, Failure> {
+pub(super) async fn project(s: &Server, name: String) -> Result<String, Failure> {
     api::db(s.clone(), move |c| api::project_path(c, &name)).await
 }
 
@@ -145,6 +150,21 @@ async fn undo_route(State(s): State<Server>, Path((name, slug)): Path<(String, S
     }
 }
 /// A method the route does not take: Hono answers 404, except that a GET falls through to the app shell.
+async fn tweaks_get(State(s): State<Server>, Path((name, slug)): Path<(String, String)>) -> Response {
+    let _ = scope!(s, name);
+    match tweaks::read(&s, &name, &slug).await {
+        Ok(v) => api::ok(v).into_response(),
+        Err(f) => answer(f),
+    }
+}
+async fn tweaks_post(State(s): State<Server>, Path((name, slug)): Path<(String, String)>, body: Bytes) -> Response {
+    let _ = scope!(s, name);
+    let Some(input) = body_object(&body) else { return expected_object() };
+    match tweaks::commit(&s, &name, &slug, input).await {
+        Ok(v) => api::ok(v).into_response(),
+        Err(f) => answer(f),
+    }
+}
 async fn not_found(method: axum::http::Method, uri: axum::http::Uri, headers: axum::http::HeaderMap) -> Response {
     if method == axum::http::Method::GET {
         return crate::app_shell(uri, headers).await;
@@ -157,4 +177,5 @@ pub fn routes() -> Router<Server> {
     Router::new()
         .route(&format!("{BASE}/style"), post(style_route).fallback(not_found))
         .route(&format!("{BASE}/undo"), post(undo_route).fallback(not_found))
+        .route(&format!("{BASE}/tweaks"), get(tweaks_get).post(tweaks_post).fallback(not_found))
 }
