@@ -148,10 +148,18 @@ for(const [port,home,file,sql] of [
     const mgr=await post("/api/assistant/managers/controls/create",{title:"QL controls"});
     const assistant=await post("/api/project/__assistant__/chat/sessions",{providerId:"codex",title:"Assistant collab",assistant:true});
     const peerId=readFileSync(root+"/status-peer","utf8");
+    const nowUtc=new Date();
+    const hhmm=d=>String(d.getUTCHours()).padStart(2,"0")+":"+String(d.getUTCMinutes()).padStart(2,"0");
+    const quietStart=hhmm(new Date(nowUtc.getTime()-3600_000));
+    const quietEnd=hhmm(new Date(nowUtc.getTime()+3600_000));
     writeFileSync(home+"/assistant/ppm/assistant-collab-targets.json",JSON.stringify({
       managerId:mgr.sessionId,
       peerId,
       otherAssistantId:assistantPeer.id,
+      apiBase:"http://127.0.0.1:"+port,
+      apiToken:token,
+      quietStart,
+      quietEnd,
     }));
     const addr="ws://127.0.0.1:"+port+"/ws/project/__assistant__/chat/"+assistant.id+"?providerId=codex&token="+encodeURIComponent(token);
     const ws=new WebSocket(addr);
@@ -215,6 +223,121 @@ for(const [port,home,file,sql] of [
     assert.ok(existsSync(other+"/assistant-created-thread"));
     const mgrs=(await (await fetch("http://127.0.0.1:"+port+"/api/assistant/managers",{headers:{Authorization:"Bearer "+token}})).json()).data.managers;
     assert.deepEqual(mgrs.map(m=>m.projectName).sort(),["controls","other-controls"]);
+
+    // Unattended (background watch-origin) vs attended Assistant->manager send guards:
+    // - quiet hours holds background send without delivery or pause
+    // - secret-looking background send refuses without opening a card or delivering
+    // - non-manager background send & create_session refuse without cards
+    // - budget exhaustion (pair limit = 2) pauses Assistant, persists assistant_budget_state, and opens a budget card
+    // - user message lifts pause, resolves budget card, and attended sends succeed during quiet hours (secret opens card)
+    const authHeaders={Authorization:"Bearer "+token,"Content-Type":"application/json"};
+    const aiCur=(await (await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{headers:authHeaders})).json()).data;
+    const setPairLimit=async n=>{
+      const r=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:authHeaders,body:JSON.stringify({...aiCur,session_collab:{...(aiCur.session_collab??{}),maxAutoMessagesPerPair:n}})});
+      assert.equal(r.status,200);
+    };
+    await setPairLimit(2);
+    // Create & prime a watched Codex chat so we know its canonical thread id before seeding assistant_watches.
+    const watched=await post("/api/project/controls/chat/sessions",{providerId:"codex",title:"Watch trigger"});
+    let watchedThread=null;
+    const runCodexOnce=(proj,sid,content)=>new Promise((resolve,reject)=>{
+      const s=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/"+proj+"/chat/"+sid+"?providerId=codex&token="+encodeURIComponent(token));
+      const t=setTimeout(()=>{s.close();reject(Error(port+" codex turn timeout "+content));},15000);
+      let migrated=null;
+      s.onerror=e=>{clearTimeout(t);reject(e);};
+      s.onmessage=e=>{
+        const f=JSON.parse(e.data);
+        if(f.type==="session_migrated")migrated=f.newSessionId;
+        if(f.type==="session_state")s.send(JSON.stringify({type:"message",content,clientMessageId:crypto.randomUUID()}));
+        if(f.type==="done"){clearTimeout(t);s.close();resolve(migrated);}
+      };
+    });
+    watchedThread=await runCodexOnce("controls",watched.id,"watch prime");
+    assert.ok(watchedThread,"watched Codex session migrated");
+    const probesBefore=await (await fetch("http://127.0.0.1:8295")).json();
+    const wdb=new Database(home+"/"+file);
+    wdb.exec(`CREATE TABLE IF NOT EXISTS assistant_watches (
+      id TEXT PRIMARY KEY, assistant_session_id TEXT NOT NULL, target_session_id TEXT NOT NULL, target_project TEXT NOT NULL,
+      target_provider TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, armed_running INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'fired', 'cancelled', 'expired')),
+      last_event TEXT, fired_at INTEGER, delivered_at INTEGER, event_json TEXT)`);
+    const nowMs=Date.now();
+    wdb.query("INSERT INTO assistant_watches (id,assistant_session_id,target_session_id,target_project,target_provider,created_at,expires_at,armed_running,status) VALUES(?,?,?,?,?,?,?,0,'active')")
+      .run(crypto.randomUUID(),thread,watchedThread,"controls","codex",nowMs,nowMs+6*3600_000);
+    wdb.close();
+    // Attach WS to the Assistant chat to observe the real watch-origin wake turn (must produce 0 approval cards).
+    const bgWs=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/__assistant__/chat/"+thread+"?providerId=codex&token="+encodeURIComponent(token));
+    const bgFrames=[];
+    const bgCards=[];
+    const bgDone=new Promise((resolve,reject)=>{
+      const t=setTimeout(()=>reject(Error(port+" unattended watch turn timeout "+JSON.stringify(bgFrames.map(f=>f.type==="text"?f.content:f.type)))),25000);
+      bgWs.onerror=e=>{clearTimeout(t);reject(e);};
+      bgWs.onmessage=e=>{
+        const f=JSON.parse(e.data);
+        bgFrames.push(f);
+        if(f.type==="approval_request")bgCards.push(f);
+        if(f.type==="done"){clearTimeout(t);resolve();}
+      };
+    });
+    await new Promise((resolve,reject)=>{bgWs.onopen=resolve;bgWs.onerror=reject;});
+    await runCodexOnce("controls",watchedThread,"watch fire");
+    await bgDone;
+    assert.ok(bgFrames.some(f=>f.type==="text" && f.content==="assistant unattended verified"),JSON.stringify(bgFrames.filter(f=>f.type==="text").map(f=>f.content)));
+    assert.equal(bgCards.length,0,"unattended turn must open 0 approval cards: "+JSON.stringify(bgCards));
+    // Budget pause persisted in assistant_budget_state and open budget card exists.
+    const bdb=new Database(home+"/"+file,{readonly:true});
+    const budgetRow=bdb.query("SELECT value FROM "+(file==="ppm.db"?"config":"settings")+" WHERE key='assistant_budget_state'").get();
+    bdb.close();
+    assert.ok(budgetRow,"assistant_budget_state row persisted");
+    const budgetState=JSON.parse(budgetRow.value);
+    assert.ok(budgetState.paused.includes(thread),"assistant paused in persisted state: "+budgetRow.value);
+    assert.equal(budgetState.sends[thread]?.length,2,"2 unattended sends recorded: "+budgetRow.value);
+    const openBudget=(await (await fetch("http://127.0.0.1:"+port+"/api/assistant/cards/open",{headers:authHeaders})).json()).data.cards.filter(c=>c.kind==="budget");
+    assert.equal(openBudget.length,1,"open budget card created on pause");
+    assert.equal(openBudget[0].payload.assistantSessionId,thread);
+    // Now send an attended WS message on the SAME chat while quiet hours are still enabled:
+    // pause lifts, budget card resolves, plain send succeeds during quiet hours, secret opens card and delivers once allowed.
+    const attFrames=[];
+    const attCards=[];
+    await new Promise((resolve,reject)=>{
+      const t=setTimeout(()=>reject(Error(port+" attended quiet turn timeout "+JSON.stringify(attFrames.map(f=>f.type==="text"?f.content:f.type)))),20000);
+      bgWs.onerror=e=>{clearTimeout(t);reject(e);};
+      bgWs.onmessage=async e=>{
+        const f=JSON.parse(e.data);
+        attFrames.push(f);
+        if(f.type==="approval_request" && f.tool==="ppm:session_collab"){
+          attCards.push(f.input);
+          try{
+            assert.equal(f.input.kind,"message");
+            assert.ok(f.input.message.includes("attended-secret-approved"));
+            await post("/api/sessions-collab/approvals/"+f.requestId,{answer:"allow_once"});
+          }catch(err){clearTimeout(t);reject(err);}
+        }
+        if(f.type==="done"){clearTimeout(t);resolve();}
+      };
+      bgWs.send(JSON.stringify({type:"message",content:"assistant attended quiet fixture",clientMessageId:crypto.randomUUID()}));
+    }).finally(()=>bgWs.close());
+    assert.ok(attFrames.some(f=>f.type==="text" && f.content==="assistant attended verified"),JSON.stringify(attFrames.filter(f=>f.type==="text").map(f=>f.content)));
+    assert.equal(attCards.length,1,"expected 1 approval card for attended secret send (0 for attended quiet send)");
+    // Budget card resolves when the user wrote.
+    let remainingBudget=1;
+    for(let i=0;i<40 && remainingBudget>0;i++){
+      remainingBudget=(await (await fetch("http://127.0.0.1:"+port+"/api/assistant/cards/open",{headers:authHeaders})).json()).data.cards.filter(c=>c.kind==="budget").length;
+      if(remainingBudget>0)await Bun.sleep(50);
+    }
+    assert.equal(remainingBudget,0,"budget card resolved after user wrote");
+    // Wait briefly for delivered Claude manager turns to hit the fake API, then verify 0 blocked deliveries and >=1 attended deliveries.
+    let probesAfter=probesBefore;
+    for(let i=0;i<60;i++){
+      probesAfter=await (await fetch("http://127.0.0.1:8295")).json();
+      if(probesAfter.attendedQuietHits>probesBefore.attendedQuietHits && probesAfter.attendedSecretHits>probesBefore.attendedSecretHits)break;
+      await Bun.sleep(100);
+    }
+    assert.equal(probesAfter.bgBlockedHits,0,"refused background sends must never be delivered to manager");
+    assert.ok(probesAfter.attendedQuietHits>probesBefore.attendedQuietHits,"attended send during quiet hours delivered");
+    assert.ok(probesAfter.attendedSecretHits>probesBefore.attendedSecretHits,"attended secret send delivered after approval");
+    await fetch("http://127.0.0.1:"+port+"/api/assistant/settings",{method:"PUT",headers:authHeaders,body:JSON.stringify({timezone:"UTC",quiet_hours:{enabled:false,start:"22:00",end:"07:00"}})});
+    await setPairLimit(20);
     console.log("PASS port",port,"assistant-collab");
   }
 }

@@ -146,9 +146,16 @@ impl Chats {
     }
     /// Who opened the chat's running turn, as the server saw its first message; `None` when no turn runs.
     pub(crate) fn turn_origin(&self,project:&str,id:&str)->Option<crate::assistant::full_mode::TurnOrigin>{
-        let h=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned()?;
-        let origin=h.preview.lock().unwrap().origin;
-        origin
+        if let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned(){
+            return h.preview.lock().unwrap().origin;
+        }
+        let prefix=format!("{project}/");
+        let handles:Vec<Handle>=self.0.lock().unwrap().iter().filter(|(k,_)|k.starts_with(&prefix)).map(|(_,h)|h.clone()).collect();
+        for h in handles{
+            let p=h.preview.lock().unwrap();
+            if p.canonical.as_deref()==Some(id){return p.origin;}
+        }
+        None
     }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
@@ -711,16 +718,27 @@ impl Turn {
     }
     fn publish_user_message(&self,msg:&Value){
         use crate::assistant::{full_mode::TurnOrigin,telegram::ports::{self,Lifecycle}};
+        let origin=TurnOrigin::of_message(msg);
+        let canonical=self.server.chats.canonical_of(&self.id);
         {
             // The device that typed the message is where the Assistant's screen tools and any chat's tab tools open things.
-            let canonical=self.server.chats.canonical_of(&self.id);
             self.server.devices.note_sender(&canonical,msg["_deviceSocket"].as_u64(),false);
+        }
+        if origin.is_user(){
+            let mut preview=self.preview.lock().unwrap();
+            if preview.origin==Some(TurnOrigin::Watch){
+                preview.origin=Some(origin);
+            }
+            drop(preview);
+            if self.project=="__assistant__"{
+                self.server.collab_send_guards.user_wrote(&self.server,&[&self.id,&canonical]);
+            }
         }
         if let Some(ports)=ports::get(){
             let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
             let _=ports.lifecycle.send(Lifecycle::UserMessage{
                 session_id,text:msg["content"].as_str().unwrap_or_default().into(),
-                origin:TurnOrigin::of_message(msg).channel().into(),
+                origin:origin.channel().into(),
                 image_count:msg["images"].as_array().map_or(0,Vec::len),
                 project_name:self.project.clone(),provider_id:self.provider.as_str().into(),
             });

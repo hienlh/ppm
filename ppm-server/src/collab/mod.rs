@@ -1,6 +1,7 @@
+pub(crate) mod assistant_guards;
 pub(crate) mod unread;
+pub(crate) use assistant_guards::AssistantSendGuards;
 pub(crate) use create::SpawnSlots;
-pub(crate) use send::ManagerRecent;
 mod create;
 mod send;
 pub(crate) mod waits;
@@ -133,6 +134,13 @@ impl Drop for Slot {
         if let Some(count)=counts.get_mut(&self.1){*count-=1;if *count==0{counts.remove(&self.1);}}
     }
 }
+pub(crate) fn is_unattended_assistant(s: &Server, orig: &str, canonical: &str) -> bool {
+    use crate::assistant::{full_mode::TurnOrigin, sessions::PROJECT};
+    s.chats
+        .turn_origin(PROJECT, orig)
+        .or_else(|| s.chats.turn_origin(PROJECT, canonical))
+        == Some(TurnOrigin::Watch)
+}
 pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, args:serde_json::Value)->Result<serde_json::Value,Failure>{
     use crate::mcp_http::text_result;
     if !s.collab_calls.take(&caller) {
@@ -140,6 +148,12 @@ pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, arg
             "At most 30 session tool calls a minute; wait a little before the next.",
             true,
         ));
+    }
+    if project == crate::assistant::sessions::PROJECT && tool == "create_session" {
+        let canon = s.chats.assistant_canonical(&caller);
+        if is_unattended_assistant(&s, &caller, &canon) {
+            return Ok(text_result(crate::assistant::full_mode::UNATTENDED_REFUSAL, true));
+        }
     }
     if tool!="session_status" {let Some(_slot)=s.collab_slots.acquire(&caller) else{return Ok(text_result("At most 3 session tool calls may run at once; wait for one to finish.",true))};if tool=="create_session"{create::call(s,project,caller,args).await}else{send::call(s,project,caller,args).await}} else {status(s,project,caller,args,true).await}
 }

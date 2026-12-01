@@ -2,71 +2,7 @@ use super::*;
 use crate::mcp_http::text_result;
 use rusqlite::TransactionBehavior;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
-
-const DUPLICATE_WINDOW: Duration = Duration::from_secs(3600);
-const DUPLICATE_REFUSAL: &str = "Already sent: the same message went to this manager chat within the last hour, so it was not sent again.";
-
-#[derive(Clone, Default)]
-pub(crate) struct ManagerRecent(Arc<Mutex<HashMap<(String, String), Vec<([u8; 32], Instant)>>>>);
-
-struct BodyClaim {
-    recent: ManagerRecent,
-    pair: (String, String),
-    hash: [u8; 32],
-    at: Instant,
-    kept: bool,
-}
-
-impl BodyClaim {
-    fn keep(mut self) {
-        self.kept = true;
-    }
-}
-
-impl Drop for BodyClaim {
-    fn drop(&mut self) {
-        if self.kept {
-            return;
-        }
-        let mut map = self.recent.0.lock().unwrap();
-        if let Some(entries) = map.get_mut(&self.pair) {
-            if let Some(pos) = entries.iter().rposition(|(h, t)| *h == self.hash && *t == self.at) {
-                entries.remove(pos);
-            }
-            if entries.is_empty() {
-                map.remove(&self.pair);
-            }
-        }
-    }
-}
-
-impl ManagerRecent {
-    fn claim(&self, assistant: &str, manager: &str, message: &str) -> Option<BodyClaim> {
-        let now = Instant::now();
-        let hash: [u8; 32] = Sha256::digest(message.trim().as_bytes()).into();
-        let pair = (assistant.to_owned(), manager.to_owned());
-        let mut map = self.0.lock().unwrap();
-        let list = map.entry(pair.clone()).or_default();
-        list.retain(|(_, at)| now.saturating_duration_since(*at) < DUPLICATE_WINDOW);
-        if list.iter().any(|(h, _)| *h == hash) {
-            return None;
-        }
-        list.push((hash, now));
-        Some(BodyClaim {
-            recent: self.clone(),
-            pair,
-            hash,
-            at: now,
-            kept: false,
-        })
-    }
-}
+use std::time::Duration;
 
 async fn assistant_send_check(
     s: &Server,
@@ -323,19 +259,43 @@ pub(crate) async fn call(
     } else {
         [to.original.clone(), from.original.clone()]
     };
-    let mut manager_claim = None;
+    let unattended = is_assistant && is_unattended_assistant(&s, &from.original, &from.id);
+    let mut manager_body_claim = None;
+    let mut manager_budget_claim = None;
     if is_assistant {
         if is_manager {
-            let Some(claim) = s.collab_manager_recent.claim(&from.original, &to.original, message) else {
-                return Ok(text_result(DUPLICATE_REFUSAL, true));
+            let secret = assistant_guards::looks_like_secret(message);
+            if secret && unattended {
+                return Ok(text_result(assistant_guards::SECRET_REFUSAL, true));
+            }
+            let Some(body_claim) = s.collab_send_guards.claim_body(&from.id, &to.id, message) else {
+                return Ok(text_result(assistant_guards::DUPLICATE_REFUSAL, true));
             };
-            let secret = crate::assistant::telegram::redact::redact_secrets(message).1 > 0;
             if secret {
                 if let Some(refused) = assistant_send_check(&s, &project, &from, &to, message).await? {
                     return Ok(refused);
                 }
             }
-            manager_claim = Some(claim);
+            if unattended {
+                match s.collab_send_guards.reserve_unattended(
+                    &s,
+                    &from.id,
+                    &to.id,
+                    &to.project,
+                    limit.max(0) as usize,
+                ) {
+                    Ok(budget_claim) => manager_budget_claim = Some(budget_claim),
+                    Err(err) => {
+                        if let (true, Some(reason)) = (err.paused_now, err.reason) {
+                            assistant_guards::record_budget_card(&s, &from.id, reason).await;
+                        }
+                        return Ok(text_result(&err.message, true));
+                    }
+                }
+            }
+            manager_body_claim = Some(body_claim);
+        } else if unattended {
+            return Ok(text_result(assistant_guards::UNATTENDED_MANAGERS_ONLY, true));
         } else if let Some(refused) = assistant_send_check(&s, &project, &from, &to, message).await? {
             return Ok(refused);
         }
@@ -412,7 +372,10 @@ pub(crate) async fn call(
     .await;
     let (delivered, wait) = match outcome {
         Ok(v) => {
-            if let Some(claim) = manager_claim {
+            if let Some(claim) = manager_body_claim {
+                claim.keep();
+            }
+            if let Some(claim) = manager_budget_claim {
                 claim.keep();
             }
             v

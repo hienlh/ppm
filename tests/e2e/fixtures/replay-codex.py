@@ -184,7 +184,87 @@ for line in sys.stdin:
                 failure=[frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename==__file__][-1]
                 notice("item/agentMessage/delta",{"delta":f"assistant collab failed at {failure.lineno}: {type(error).__name__}: {error}","itemId":"ac","turnId":turn})
                 done()
-        elif scenario.endswith("recovered fixture"):
+        elif "[PPM] News about a chat you asked me to watch" in scenario:
+            import urllib.request
+            try:
+                sessions=config["mcp_servers.ppm_sessions"]
+                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
+                def call_tool(name,arguments):
+                    wire=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).encode()
+                    req=urllib.request.Request(sessions["url"],data=wire,headers=session_headers)
+                    with urllib.request.urlopen(req,timeout=15) as response:
+                        return json.load(response)["result"]
+                fixture_info=json.loads((Path.cwd()/"assistant-collab-targets.json").read_text())
+                mgr_id=fixture_info["managerId"]
+                peer_id=fixture_info["peerId"]
+                api_base=fixture_info["apiBase"]
+                api_headers={"Content-Type":"application/json","Authorization":"Bearer "+fixture_info["apiToken"]}
+                def put_assistant_settings(body):
+                    req=urllib.request.Request(api_base+"/api/assistant/settings",data=json.dumps(body).encode(),headers=api_headers,method="PUT")
+                    with urllib.request.urlopen(req,timeout=10) as response:
+                        assert response.status==200
+                # 1. Background secret-looking send to manager -> refused without card or delivery.
+                res=call_tool("send_to_session",{"session_id":mgr_id,"message":"bg-blocked-marker secret sk-fixture01234567890123456789"})
+                assert res.get("isError"), res
+                assert res["content"][0]["text"]=="Refused: the message looks like it holds a secret (a key, a token or a password), and nobody is here to approve it. Tell the user instead, without the secret.", res
+                # 2. Background send to ordinary chat -> refused without card or delivery.
+                res=call_tool("send_to_session",{"session_id":peer_id,"message":"bg-blocked-marker ordinary"})
+                assert res.get("isError"), res
+                assert "PPM started this turn on its own to report news" in res["content"][0]["text"] and "only ask a project's manager chat for status." in res["content"][0]["text"], res
+                # 3. Background create_session -> refused without card.
+                res=call_tool("create_session",{"project":"controls","title":"Bg","task":"nope"})
+                assert res.get("isError") and "PPM started this turn on its own to report news" in res["content"][0]["text"], res
+                # 4. Background send to manager during quiet hours -> held without delivery or pause.
+                put_assistant_settings({"timezone":"UTC","quiet_hours":{"enabled":True,"start":fixture_info["quietStart"],"end":fixture_info["quietEnd"]}})
+                res=call_tool("send_to_session",{"session_id":mgr_id,"message":"bg-blocked-marker quiet"})
+                assert res.get("isError"), res
+                assert res["content"][0]["text"]=="Quiet hours: nothing PPM started on its own may reach a manager chat now, so nothing was sent. Report to the user instead; they read it when quiet hours end.", res
+                # 5. Quiet hours off: 2 unattended sends succeed (pairLimit=2), 3rd hits pair budget & pauses, 4th gets paused refusal.
+                put_assistant_settings({"timezone":"UTC","quiet_hours":{"enabled":False,"start":fixture_info["quietStart"],"end":fixture_info["quietEnd"]}})
+                for idx in (1,2):
+                    res=call_tool("send_to_session",{"session_id":mgr_id,"message":f"bg-budget-ok-{idx}"})
+                    assert not res.get("isError"), res
+                res=call_tool("send_to_session",{"session_id":mgr_id,"message":"bg-blocked-marker over-budget"})
+                assert res.get("isError"), res
+                assert res["content"][0]["text"]=="Refused: PPM Assistant has used the limit of messages to one manager chat on its own and is paused until the user replies. Tell the user what you wanted to ask.", res
+                res=call_tool("send_to_session",{"session_id":mgr_id,"message":"bg-blocked-marker while-paused"})
+                assert res.get("isError"), res
+                assert res["content"][0]["text"]=="Refused: PPM Assistant has paused messaging manager chats on its own until the user replies. Tell the user what you wanted to ask.", res
+                # Re-enable quiet hours before the attended follow-up turn.
+                put_assistant_settings({"timezone":"UTC","quiet_hours":{"enabled":True,"start":fixture_info["quietStart"],"end":fixture_info["quietEnd"]}})
+                notice("item/agentMessage/delta",{"delta":"assistant unattended verified","itemId":"au","turnId":turn})
+                done()
+            except Exception as error:
+                import traceback
+                failure=[frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename==__file__][-1]
+                notice("item/agentMessage/delta",{"delta":f"assistant unattended failed at {failure.lineno}: {type(error).__name__}: {error}","itemId":"au","turnId":turn})
+                done()
+        elif scenario.endswith("assistant attended quiet fixture"):
+            import urllib.request
+            try:
+                sessions=config["mcp_servers.ppm_sessions"]
+                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
+                def call_tool(name,arguments):
+                    wire=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).encode()
+                    req=urllib.request.Request(sessions["url"],data=wire,headers=session_headers)
+                    with urllib.request.urlopen(req,timeout=15) as response:
+                        return json.load(response)["result"]
+                fixture_info=json.loads((Path.cwd()/"assistant-collab-targets.json").read_text())
+                mgr_id=fixture_info["managerId"]
+                # Attended plain send during quiet hours succeeds with zero cards.
+                res=call_tool("send_to_session",{"session_id":mgr_id,"message":"attended-quiet-ok"})
+                assert not res.get("isError"), res
+                # Attended secret-looking send opens an approval card (approved by fixture) and delivers.
+                res=call_tool("send_to_session",{"session_id":mgr_id,"message":"attended-secret-approved sk-fixture01234567890123456789"})
+                assert not res.get("isError"), res
+                notice("item/agentMessage/delta",{"delta":"assistant attended verified","itemId":"aa","turnId":turn})
+                done()
+            except Exception as error:
+                import traceback
+                failure=[frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename==__file__][-1]
+                notice("item/agentMessage/delta",{"delta":f"assistant attended failed at {failure.lineno}: {type(error).__name__}: {error}","itemId":"aa","turnId":turn})
+                done()
+        elif scenario.endswith("recovered fixture") or scenario.endswith("watch prime") or scenario.endswith("watch fire"):
             notice("item/agentMessage/delta",{"delta":"recovered","itemId":"b","turnId":turn})
             done()
         elif "paired new child" in scenario and "<ppm-from-session-v1>" in scenario:

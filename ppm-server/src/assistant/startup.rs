@@ -94,6 +94,9 @@ fn provider_of(s: &Server, id: &str) -> Option<String> {
     if codex {
         return Some("codex".into());
     }
+    if let Ok(Some(p)) = db.query_row("SELECT provider FROM assistant_sessions WHERE id=?1", [id], |r| r.get::<_, String>(0)).optional() {
+        return Some(p);
+    }
     let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1)", [id], |r| r.get(0)).ok()?;
     known.then(|| "claude".into())
 }
