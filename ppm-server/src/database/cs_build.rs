@@ -289,6 +289,8 @@ pub(crate) enum StmtKind {
     Update,
     Delete,
     Cascade,
+    /// Save cell to file's read; never part of a changeset.
+    Select,
 }
 
 #[derive(Clone, Debug)]
@@ -602,6 +604,15 @@ fn unique_deletes(deletes: &[OMap]) -> Vec<&OMap> {
 }
 
 /// Build every statement of a changeset. `foreign_keys` is only needed when rows are deleted.
+/// The value `column` holds in the row `key` names, read whole. It asks for two rows, so a key naming more than one row is found out.
+pub(crate) fn select_cell(d: Dialect, table: &CsTable, column: &str, key: &OMap) -> R<Stmt> {
+    let b = Builder { d, table };
+    let mut w = Writer { d, params: vec![] };
+    let head = format!("SELECT {} FROM {} WHERE ", d.quote_ident(&b.column(column)?.name), b.target());
+    let wh = b.key_condition(&mut w, key)?;
+    Ok(Stmt { marked: format!("{head}{} LIMIT 2", wh.exec), params: w.params, display: format!("{head}{} LIMIT 2", wh.display), kind: StmtKind::Select, expect_one: false })
+}
+
 pub(crate) fn build_changeset(d: Dialect, table: &CsTable, cs: &ValidChangeset, foreign_keys: &[Fk]) -> R<Built> {
     let b = Builder { d, table };
     let deletes = unique_deletes(&cs.deletes);

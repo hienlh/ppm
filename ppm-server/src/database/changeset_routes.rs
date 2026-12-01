@@ -165,6 +165,43 @@ async fn my_run(conn: &mut mysql_async::Conn, s: &Stmt) -> Result<u64, mysql_asy
     out
 }
 
+/// The rows (two at most) a read statement answers, as the driver hands them to a writer: Save cell to file's read.
+pub(super) async fn read_rows(conn: &mut Conn, s: &Stmt) -> Result<Vec<Vec<super::export_text::XV>>, DbErr> {
+    use super::export_text::{my_x, pg_x, XV};
+    match conn {
+        Conn::Pg(c) => {
+            let prepared = c.prepare(&s.sql(Dialect { postgres: true })).await.map_err(|e| pg_err(&e))?;
+            let types: Vec<Type> = prepared.params().to_vec();
+            let columns: Vec<Type> = prepared.columns().iter().map(|c| c.type_().clone()).collect();
+            let literal = s.render(|n| pg_literal_for(types.get(n - 1).map_or(25, Type::oid), &s.params[n - 1]));
+            let mut out = Vec::new();
+            for message in c.simple_query(&literal).await.map_err(|e| pg_err(&e))? {
+                if let SimpleQueryMessage::Row(row) = message {
+                    out.push(columns.iter().enumerate().map(|(i, ty)| row.get(i).map(|t| pg_x(ty, t)).unwrap_or(XV::Null)).collect());
+                }
+            }
+            Ok(out)
+        }
+        Conn::My(c) => {
+            let stmt = c.prep(s.sql(Dialect { postgres: false })).await.map_err(|e| my_err(&e))?;
+            let params = if s.params.is_empty() { MyParams::Empty } else { MyParams::Positional(s.params.iter().enumerate().map(|(i, p)| my_value_of(p, stmt.params().get(i))).collect()) };
+            let out = async {
+                let mut result = c.exec_iter(stmt.clone(), params).await?;
+                let columns = result.columns().unwrap_or_else(|| std::sync::Arc::from(Vec::new()));
+                let mut rows = Vec::new();
+                while let Some(row) = result.next().await? {
+                    rows.push(row.unwrap().into_iter().enumerate().map(|(i, v)| my_x(v, &columns[i])).collect::<Vec<_>>());
+                }
+                Ok::<_, mysql_async::Error>(rows)
+            }
+            .await
+            .map_err(|e| my_err(&e));
+            let _ = c.close(stmt).await;
+            out
+        }
+    }
+}
+
 async fn my_apply(conn: &mut mysql_async::Conn, statements: &[Stmt], level: Option<&str>) -> Applied {
     // Without SESSION or GLOBAL it applies to the next transaction only.
     if let Some(l) = level {
@@ -360,6 +397,7 @@ async fn apply_and_audit(s: &Server, r: &Ready, caller: &Caller, built: &Built, 
                     StmtKind::Update => result.updated += n,
                     StmtKind::Delete => result.deleted += n,
                     StmtKind::Cascade => result.cascaded += n,
+                    StmtKind::Select => {}
                 }
             }
             result.millis = started.elapsed().as_millis();

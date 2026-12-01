@@ -81,6 +81,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/{id}/grid/count", axum::routing::post(grid_routes::count_rows))
         .route("/api/db/connections/{id}/grid/values", axum::routing::post(grid_routes::values))
         .route("/api/db/connections/{id}/grid/export", axum::routing::post(export_routes::export))
+        .route("/api/db/connections/{id}/grid/cell", axum::routing::post(export_routes::cell))
         .route("/api/db/connections/{id}/export", get(export_routes::legacy))
         .route("/api/db/grid-export/{ticket}", axum::routing::any(export_routes::download))
         .route("/api/db/connections/{id}/changeset/preview", axum::routing::post(changeset_routes::preview))

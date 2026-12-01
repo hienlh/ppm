@@ -7,10 +7,13 @@
 use super::{
     audit::{self, Caller, Entry, Subject},
     driver,
-    export_text::{export_file_name, my_x, pg_x, writer, ExCol, Format, Out, XV},
+    changeset_routes::read_rows,
+    cs_build::{self, CsTable},
+    export_text::{export_file_name, my_x, pg_x, safe_file_name, writer, ExCol, Format, Out, XV},
     grid::{self, Dialect},
     grid_routes::{close, load_table, my_err, my_param, open, pg_err, Conn, DbErr, Fail, PgTyped},
     introspect_routes::{ready, Ready},
+    ovalue::{OMap, OValue},
     readonly::is_read_only_query,
     server_routes::refuse,
     sqlsplit, *,
@@ -541,6 +544,101 @@ pub(super) async fn export(State(s): State<Server>, Param(id): Param<String>, Qu
     };
     let ticket = issue(Download { file_name: file_name.clone(), content_type: format.content_type(), payload: Payload::Export(Box::new(job)) });
     Ok((StatusCode::OK, Json(json!({"ok": true, "data": {"ticket": ticket, "fileName": file_name}}))).into_response())
+}
+
+// ---------------------------------------------------------------------------------------------- POST /grid/cell
+
+struct CellRequest {
+    table: String,
+    schema: Option<String>,
+    column: String,
+    key: OMap,
+    file_name: String,
+}
+
+/// `parseGridCellRequest`.
+fn parse_cell(body: &OValue, default_schema: Option<&str>) -> Result<CellRequest, String> {
+    let Some(object) = body.object() else {
+        return Err("Request body must be an object".into());
+    };
+    let table = match object.get("table") {
+        Some(OValue::String(t)) if !t.is_empty() => t.clone(),
+        _ => return Err("table is required".into()),
+    };
+    match object.get("schema") {
+        None | Some(OValue::Null) | Some(OValue::String(_)) => {}
+        _ => return Err("schema must be text".into()),
+    }
+    let column = match object.get("column") {
+        Some(OValue::String(c)) if !c.is_empty() => c.clone(),
+        _ => return Err("column is required".into()),
+    };
+    let key = match object.get("key") {
+        Some(OValue::Object(k)) if !k.is_empty() => k.clone(),
+        _ => return Err("key must name the row".into()),
+    };
+    let file_name = match object.get("fileName") {
+        Some(OValue::String(f)) if f.encode_utf16().count() <= 255 => f.clone(),
+        _ => return Err("fileName must be text of at most 255 characters".into()),
+    };
+    let schema = match object.get("schema") {
+        Some(OValue::String(s)) if !s.is_empty() => Some(s.clone()),
+        _ => default_schema.map(str::to_string),
+    };
+    Ok(CellRequest { table, schema, column, key, file_name: safe_file_name(&file_name, "cell.bin") })
+}
+
+/// `POST /connections/:id/grid/cell` — Save cell to file for bytes the grid has only the start of: the row found again by its key, the
+/// value read whole, and the file downloaded by ticket as an export's is, taking one of the same slots while it waits. Not audited.
+pub(super) async fn cell(State(s): State<Server>, Param(id): Param<String>, Query(q): Query<Params>, body: Bytes) -> Result<Response, Failure> {
+    let r = match ready(&s, id, &q, true).await {
+        Ok(r) => r,
+        Err(resp) => return Ok(resp),
+    };
+    let body: OValue = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(_) => return Ok(refuse(StatusCode::BAD_REQUEST, "Request body must be JSON")),
+    };
+    let req = match parse_cell(&body, default_schema(&r)) {
+        Ok(req) => req,
+        Err(message) => return Ok(refuse(StatusCode::BAD_REQUEST, &message)),
+    };
+    let Some(slot) = Slot::reserve() else {
+        return Ok(refuse(StatusCode::TOO_MANY_REQUESTS, &format!("{MAX_OPEN_EXPORTS} exports are already running. Export again once one has finished.")));
+    };
+    let read = async {
+        let mut conn = open(&r).await?;
+        let out = async {
+            let loaded = load_table(&mut conn, &req.table, req.schema.as_deref()).await?;
+            let table = CsTable { schema: req.schema.clone(), name: req.table.clone(), columns: loaded.columns };
+            let statement = cs_build::select_cell(dialect_of(&r), &table, &req.column, &req.key).map_err(|e| Fail::Request(e.0))?;
+            Ok::<_, Fail>(read_rows(&mut conn, &statement).await?)
+        }
+        .await;
+        close(conn).await;
+        out
+    }
+    .await;
+    let rows = match read {
+        Ok(rows) => rows,
+        Err(f) => return Ok(fail_response(&f)),
+    };
+    let bytes = match rows.as_slice() {
+        [] => return Ok(refuse(StatusCode::NOT_FOUND, "The row is no longer there: refresh the table to see it")),
+        [_, _, ..] => return Ok(refuse(StatusCode::CONFLICT, "More than one row has this key, so its cell cannot be told apart")),
+        [row] => match row.first() {
+            Some(XV::Bytes(b)) => b.clone(),
+            Some(XV::Text(t)) => t.clone().into_bytes(),
+            _ => return Ok(refuse(StatusCode::CONFLICT, "The cell no longer holds bytes or text: refresh the table to see what it holds")),
+        },
+    };
+    let ticket = issue(Download { file_name: req.file_name.clone(), content_type: "application/octet-stream", payload: Payload::Cell(bytes, slot) });
+    Ok((StatusCode::OK, Json(json!({"ok": true, "data": {"ticket": ticket, "fileName": req.file_name}}))).into_response())
+}
+
+fn fail_response(f: &Fail) -> Response {
+    let (status, message) = f.answer();
+    refuse(status, &message)
 }
 
 // ---------------------------------------------------------------------------------------------- GET /export (one click)
