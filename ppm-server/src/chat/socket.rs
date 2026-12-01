@@ -445,6 +445,9 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
         }
         let canonical:Option<String>=db.query_row("SELECT id FROM codex_sessions WHERE thread_id=?",[&session],|r|r.get(0)).optional()?;
         let session=canonical.unwrap_or(session);
+        if let Some(provider)=db.query_row("SELECT provider FROM other_chat_providers WHERE id=?",[&session],|r|r.get::<_,String>(0)).optional()? {
+            return Err(api::bad(format!("Chat transport for provider \"{provider}\" is unavailable")));
+        }
         let assistant=db.query_row("SELECT provider,title FROM assistant_sessions WHERE id=?",[&session],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
         let path=if project=="__assistant__"{
             if assistant.is_none(){return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
