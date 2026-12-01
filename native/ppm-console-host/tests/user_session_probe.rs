@@ -107,3 +107,25 @@ fn this_pcs_displays_are_listed_and_each_is_captured_on_its_own() {
     }
     assert!(Duplication::open(Some(r"\\.\DISPLAY99")).is_err(), "an output that does not exist");
 }
+/// The pointer's shape as Windows reports it, decoded and drawn into a GDI picture (which does not
+/// contain the pointer by itself). Prints the shape's kind; nothing leaves the process.
+#[test]
+#[ignore]
+fn the_pointer_shape_is_read_and_drawn() {
+    use ppm_console_host::cursor_overlay::CursorPixels;
+    let mut reader = ppm_console_host::windows::cursor::CursorReader::default();
+    let (x, y, shape) = reader.current().expect("a pointer is shown in the developer's session");
+    let kind = match &shape.pixels {
+        CursorPixels::Alpha(_) => "alpha",
+        CursorPixels::Mask { .. } => "mask",
+    };
+    println!("pointer at ({x}, {y}): {}x{} {kind}, hot spot ({}, {})", shape.width, shape.height, shape.hot_x, shape.hot_y);
+    assert!(shape.width >= 8 && shape.height >= 8, "a real cursor, not an empty bitmap");
+    let shape = shape.clone();
+    let mut frame = capture_gdi(None).expect("GDI capture");
+    let before = frame.bgra.clone();
+    shape.draw(&mut frame.bgra, frame.width, frame.height, x - frame.left, y - frame.top);
+    let changed = frame.bgra.chunks_exact(4).zip(before.chunks_exact(4)).filter(|(a, b)| a != b).count();
+    println!("{changed} pixels changed by the pointer");
+    assert!(changed > 0, "the pointer shows up in the picture");
+}

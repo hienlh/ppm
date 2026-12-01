@@ -66,6 +66,8 @@ pub enum WorkerCommand {
     Display(String),
     /// Bitrate ratio (times the base bitrate of the capture size) and frame rate, from `quality`.
     Quality { ratio: f64, fps: u32 },
+    /// Draw the mouse pointer into the pictures (on until told otherwise).
+    Cursor(bool),
 }
 
 impl<'de> Deserialize<'de> for SurfaceKind {

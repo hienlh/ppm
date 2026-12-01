@@ -1,9 +1,10 @@
 //! Everything that needs Win32. The service half (`service`, `worker_link`, `net`, `viewer`,
 //! `hub`, `sas`, `tailscale_pipe`) runs in session 0; the worker half (`worker`, `desktop`,
-//! `capture`, `input`) runs inside the console session. `session`, `pipes` and `log` serve both.
+//! `capture`, `cursor`, `input`) runs inside the console session. `session`, `pipes` and `log` serve both.
 
 pub mod admin_pipe;
 pub mod capture;
+pub mod cursor;
 pub mod desktop;
 pub mod dev_mode;
 pub mod h264_mft;

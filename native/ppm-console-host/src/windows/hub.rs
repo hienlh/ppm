@@ -44,6 +44,8 @@ struct Inner {
     jpeg_only: bool,
     /// The display the viewer chose, handed again to a worker that replaces the last one.
     wanted_display: Option<String>,
+    /// Whether the pictures carry the pointer, handed again to a worker that replaces the last one.
+    cursor: bool,
     /// Which worker the hub listens to. Reports from a replaced worker carry an older number and
     /// are ignored, so its last surface or frame can never stand in for the new worker's.
     generation: u64,
@@ -71,7 +73,7 @@ impl Hub {
             refused_target: 0,
             refused_image: String::new(),
         };
-        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, wanted_display: None, generation: 0 };
+        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, wanted_display: None, cursor: true, generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
     }
 
@@ -114,6 +116,7 @@ impl Hub {
         if let Some((ratio, fps)) = inner.quality {
             let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Quality { ratio, fps });
         }
+        let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Cursor(inner.cursor));
         let _ = wire::write_json(&mut down, KIND_COMMAND, &WorkerCommand::Stream(inner.streaming));
         inner.down = Some(down);
         inner.generation += 1;
@@ -146,6 +149,9 @@ impl Hub {
         }
         if let WorkerCommand::Display(id) = cmd {
             inner.wanted_display = Some(id.clone());
+        }
+        if let WorkerCommand::Cursor(on) = cmd {
+            inner.cursor = *on;
         }
         if let Some(down) = inner.down.as_mut() {
             if wire::write_json(down, KIND_COMMAND, cmd).is_err() {

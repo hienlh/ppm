@@ -5,6 +5,7 @@
 //! When the service's pipe closes, the worker exits.
 
 use super::capture::{capture_gdi, list_displays, virtual_screen, Duplication, Frame};
+use super::cursor::CursorReader;
 use crate::displays::{pick, DisplayInfo};
 use super::desktop::DesktopFollower;
 use super::input;
@@ -60,6 +61,9 @@ struct State {
     pressed_buttons: (bool, bool),
     reported_once: bool,
     reported_displays: bool,
+    /// Draw the pointer into the pictures: neither capture method includes it by itself.
+    cursor_on: bool,
+    cursor: CursorReader,
 }
 
 pub fn run(up_name: &str, down_name: &str) -> i32 {
@@ -123,6 +127,8 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         pressed_buttons: (false, false),
         reported_once: false,
         reported_displays: false,
+        cursor_on: true,
+        cursor: CursorReader::default(),
     };
     st.log(&format!("worker started in session {session}"));
     let mut next_observe = Instant::now();
@@ -190,6 +196,14 @@ impl State {
             WorkerCommand::Quality { ratio, fps } => self.encoder.set_quality(ratio, fps),
             WorkerCommand::Input(ev) => self.inject(ev),
             WorkerCommand::BoundInput { ev, approval } => self.inject_bound(ev, approval),
+            WorkerCommand::Cursor(on) if on != self.cursor_on => {
+                self.cursor_on = on;
+                // A still screen hands out no new picture by itself (desktop duplication waits for a
+                // change): start the capture over so the viewer sees the pointer come or go at once.
+                self.dup = None;
+                self.last_frame.clear();
+            }
+            WorkerCommand::Cursor(_) => {}
         }
     }
 
@@ -479,7 +493,13 @@ impl State {
             self.send_report(&report);
             self.last_capture_report = Some(report);
         }
-        let Ok(Some(frame)) = frame else { return };
+        let Ok(Some(mut frame)) = frame else { return };
+        // Drawn before the comparison below, so a pointer that moved over a still screen is sent.
+        if self.cursor_on {
+            if let Some((x, y, shape)) = self.cursor.current() {
+                shape.draw(&mut frame.bgra, frame.width, frame.height, x - frame.left, y - frame.top);
+            }
+        }
         // An unchanged screen sends nothing (the viewer keeps its last picture), unless a key frame
         // is owed: a viewer that just joined or reset its decoder needs one even on a still screen.
         if frame.bgra == self.last_frame && !self.encoder.key_pending() {

@@ -5,6 +5,7 @@
 //! Pictures go through the same encoder choice as the real worker (H.264 when the machine's
 //! encoder works, JPEG otherwise), so a viewer is tested against real H.264.
 
+use crate::cursor_overlay::{CursorPixels, CursorShape};
 use crate::input_approval::Approval;
 use crate::picture_encoder::{OpenH264, PictureEncoder};
 use crate::protocol::InputEvent;
@@ -28,6 +29,7 @@ struct State {
     last_frame: Option<Instant>,
     streaming: bool,
     encoder: PictureEncoder,
+    cursor_on: bool,
 }
 
 pub struct DevScreen {
@@ -35,6 +37,7 @@ pub struct DevScreen {
     source: FrameSource,
     report: Report,
     codecs: Vec<&'static str>,
+    pointer: CursorShape,
 }
 
 impl DevScreen {
@@ -42,8 +45,8 @@ impl DevScreen {
     pub fn new(surface: SurfaceKind, source: FrameSource, report: Report, open_h264: Option<OpenH264>) -> Self {
         let codecs = if open_h264.is_some() { vec!["h264", "jpeg"] } else { vec!["jpeg"] };
         let (ratio, fps) = ratio_and_fps(Choice::Tier(DEFAULT_TIER));
-        let state = State { surface, surface_version: 1, feed: VideoFeed::default(), pictures: 0, size: (0, 0), last_frame: None, streaming: false, encoder: PictureEncoder::new(open_h264, ratio, fps) };
-        Self { state: Mutex::new(state), source, report, codecs }
+        let state = State { surface, surface_version: 1, feed: VideoFeed::default(), pictures: 0, size: (0, 0), last_frame: None, streaming: false, encoder: PictureEncoder::new(open_h264, ratio, fps), cursor_on: true };
+        Self { state: Mutex::new(state), source, report, codecs, pointer: test_pointer() }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -84,6 +87,24 @@ pub fn test_pattern(seq: u64, surface: SurfaceKind) -> Option<(Vec<u8>, u32, u32
     Some((bgra, w, h))
 }
 
+/// A plain arrow, white with a black edge, 11x17 with its tip on the pointer: lets a viewer under
+/// test see `cursor{on}` take effect on the test pattern.
+pub fn test_pointer() -> CursorShape {
+    let (w, h) = (11u32, 17u32);
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        // The arrow widens one pixel per row down to row 10; below it, a three-pixel tail.
+        let width = if y <= 10 { y + 1 } else { 3 };
+        for x in 0..width {
+            let edge = x == 0 || x + 1 == width || y == h - 1 || (y == 10 && x >= 2);
+            let o = ((y * w + x) * 4) as usize;
+            let v = if edge { 0 } else { 255 };
+            bgra[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    CursorShape { width: w, height: h, hot_x: 0, hot_y: 0, pixels: CursorPixels::Alpha(bgra) }
+}
+
 impl Screen for DevScreen {
     fn view(&self) -> ScreenView {
         let mut st = self.lock();
@@ -91,7 +112,12 @@ impl Screen for DevScreen {
         let due = st.streaming && st.last_frame.is_none_or(|t| t.elapsed() >= every);
         if due {
             st.last_frame = Some(Instant::now());
-            if let Some((bgra, w, h)) = (self.source)(st.pictures + 1, st.surface) {
+            if let Some((mut bgra, w, h)) = (self.source)(st.pictures + 1, st.surface) {
+                if st.cursor_on {
+                    // The pointer drifts across the pattern so a moving pointer can be seen too.
+                    let x = ((st.pictures * 7) % w.max(1) as u64) as i32;
+                    self.pointer.draw(&mut bgra, w, h, x, (h / 2) as i32);
+                }
                 st.pictures += 1;
                 st.size = (w, h);
                 let (units, note) = st.encoder.encode(&bgra, w, h);
@@ -142,12 +168,13 @@ impl Screen for DevScreen {
         false
     }
 
-    /// The test pattern has no pointer to draw.
     fn draws_cursor(&self) -> bool {
-        false
+        true
     }
 
-    fn cursor(&self, _on: bool) {}
+    fn cursor(&self, on: bool) {
+        self.lock().cursor_on = on;
+    }
 
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {
         let guarded = approval.is_some_and(|a| !a.confirmed);
