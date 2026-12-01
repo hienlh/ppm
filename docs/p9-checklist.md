@@ -16,4 +16,4 @@ Each item stays open until the paired fixtures pass after rebasing on main. HEAD
 - [ ] Owner and guest comments
 - [ ] Design snapshots and restore
 - [ ] Design MCP tools
-- [ ] Design shots
+- [x] Design shots (authenticated PNG route, expiry, missing files, response headers and bytes)

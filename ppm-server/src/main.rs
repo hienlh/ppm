@@ -30,6 +30,7 @@ mod import;
 mod storage;
 mod protected;
 mod design_share;
+mod design_shots;
 mod design_preview;
 mod database;
 use axum::response::IntoResponse;
@@ -181,6 +182,7 @@ async fn run() -> storage::Result<()> {
         .merge(bootstrap::routes())
         .merge(basic::routes())
         .merge(database::routes())
+        .route("/api/design-shots/{name}",get(design_shots::content))
         .route("/api/project/{name}/designs/{slug}/shares",axum::routing::post(design_share::links::create))
         .route("/api/design-preview",axum::routing::post(design_preview::mint))
         .merge(journal::routes())
