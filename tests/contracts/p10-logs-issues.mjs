@@ -354,6 +354,13 @@ for (const side of ["ts", "rs"]) {
 }
 check("account usage counters match across TS and Rust", JSON.stringify(reqCounts.ts) === JSON.stringify(reqCounts.rs), reqCounts);
 
+// ---- wrong methods match TS Hono fallback (404 on non-GET, app shell on GET)
+for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+  await compare(`wrong method ${method} /api/logs/issues/summary`, "/api/logs/issues/summary", method, {});
+}
+await compare("wrong method POST /api/logs returns 404", "/api/logs", "POST", {});
+await compare("wrong method GET /api/logs/issues/analyze falls through to app shell", "/api/logs/issues/analyze", "GET");
+
 events.close();
 
 finish("p10-logs-issues");

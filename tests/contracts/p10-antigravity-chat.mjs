@@ -562,6 +562,61 @@ const withoutTabs = (names) => names.filter((n) => n !== "ppm-tabs");
   assert.ok(!optOutNew.rs.names.includes("ppm-sessions"), `rs should omit ppm-sessions when opted out`);
   console.log(`PASS paired MCP capability opt-out (ppm-specs + ppm-sessions removed)`);
 
+  // 7d. The tab tools (ppm-tabs): offered on session/new and session/load while any of them is on, with the token naming the chat
+  // (a probe of tools/list answers 200 and the on tools only), and gone once every one is off. Only names and tool lists are compared.
+  const TAB_ALL = ["open_file", "open_preview", "open_url", "open_branch_review", "read_terminal", "run_in_terminal", "search_sessions", "list_session_turns", "read_session_turns", "memory_search", "memory_read", "memory_write", "memory_forget", "journal_append", "journal_read", "journal_write_section", "work_stats"];
+  const tabSwitches = (on) => Object.fromEntries(TAB_ALL.map((t) => [t, on.includes(t)]));
+  await compare("only open_file and open_preview on", "/api/settings/ai", "PUT", { ppm_tools: tabSwitches(["open_file", "open_preview"]) }, { expectStatus: 200, normalize: (r) => r.status });
+  const tabsNew = {};
+  const tabsLoad = {};
+  const tabsProbe = {};
+  const tabsLoadProbe = {};
+  for (const side of ["ts", "rs"]) {
+    const created = await call(side, "/api/project/ag-chat/chat/sessions", "POST", { providerId: "antigravity", title: "MCP Tabs" });
+    assert.equal(created.status, 201);
+    const ws = openChatWs(side, created.body.data.id);
+    await waitSessionState(ws, `${side} mcp tabs`);
+    const infoFrames = await runTurn(ws, { content: "MCP_INFO", permissionMode: "default" }, { label: `${side} MCP_INFO tabs new` });
+    const mig = infoFrames.find((f) => f.type === "session_migrated");
+    assert.ok(mig?.newSessionId);
+    tabsNew[side] = JSON.parse(infoFrames.filter((f) => f.type === "text").map((f) => f.content).join(""));
+    const probeFrames = await runTurn(ws, { content: "PROBE_MCP ppm-tabs", permissionMode: "default" }, { label: `${side} PROBE_MCP ppm-tabs` });
+    tabsProbe[side] = probeFrames.filter((f) => f.type === "text").map((f) => f.content).join("");
+    await runTurn(ws, { content: "CRASH", permissionMode: "default" }, { label: `${side} crash for load tabs`, stopOnIdleAfterError: true });
+    ws.close();
+    // After the chat was renamed and the process restarted, session/load carries a token that still names the chat.
+    const ws2 = openChatWs(side, mig.newSessionId);
+    await waitSessionState(ws2, `${side} mcp tabs load`);
+    const loadInfo = await runTurn(ws2, { content: "MCP_INFO", permissionMode: "default" }, { label: `${side} MCP_INFO tabs load` });
+    tabsLoad[side] = JSON.parse(loadInfo.filter((f) => f.type === "text").map((f) => f.content).join(""));
+    const loadProbe = await runTurn(ws2, { content: "PROBE_MCP ppm-tabs", permissionMode: "default" }, { label: `${side} PROBE_MCP load ppm-tabs` });
+    tabsLoadProbe[side] = loadProbe.filter((f) => f.type === "text").map((f) => f.content).join("");
+    ws2.close();
+  }
+  for (const [name, got] of [["new", tabsNew], ["load", tabsLoad]]) {
+    assert.deepEqual(got.rs.names, got.ts.names, `tab tools session/${name} MCP servers: ts=${JSON.stringify(got.ts)} rs=${JSON.stringify(got.rs)}`);
+    assert.ok(got.rs.names.includes("ppm-tabs"), `rs missing ppm-tabs on ${name}`);
+  }
+  assert.equal(tabsLoad.rs.method, "load");
+  assert.equal(tabsProbe.rs, tabsProbe.ts);
+  assert.equal(tabsLoadProbe.rs, tabsLoadProbe.ts);
+  assert.equal(tabsProbe.rs, "MCP_PROBE:ppm-tabs:200:open_file,open_preview");
+  console.log("PASS paired ppm-tabs on session/new + session/load (tools/list through the chat's token)");
+  await compare("every tab tool off", "/api/settings/ai", "PUT", { ppm_tools: tabSwitches([]) }, { expectStatus: 200, normalize: (r) => r.status });
+  const tabsOff = {};
+  for (const side of ["ts", "rs"]) {
+    const created = await call(side, "/api/project/ag-chat/chat/sessions", "POST", { providerId: "antigravity", title: "MCP Tabs Off" });
+    assert.equal(created.status, 201);
+    const ws = openChatWs(side, created.body.data.id);
+    await waitSessionState(ws, `${side} mcp tabs off`);
+    const infoFrames = await runTurn(ws, { content: "MCP_INFO", permissionMode: "default" }, { label: `${side} MCP_INFO tabs off` });
+    tabsOff[side] = JSON.parse(infoFrames.filter((f) => f.type === "text").map((f) => f.content).join(""));
+    ws.close();
+  }
+  assert.deepEqual(tabsOff.rs.names, tabsOff.ts.names);
+  assert.ok(!tabsOff.rs.names.includes("ppm-tabs"), "rs should omit ppm-tabs when every tab tool is off");
+  console.log("PASS paired ppm-tabs opt-out");
+
   // Restore spec tools for any later checks
   const restoreTools = Object.fromEntries(SPEC_TOOLS.map((t) => [t, true]));
   await compare(

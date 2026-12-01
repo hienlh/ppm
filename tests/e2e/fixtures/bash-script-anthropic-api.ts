@@ -98,6 +98,8 @@ function callsOf(kind: string, rest: string): ToolCall[] {
   if (kind === "CANVAS") return [{name:"mcp__ppm-design__design_check",input:{screenshot:rest==="image"}}];
   if (kind === "DBTOOL") { const {name,input}=JSON.parse(rest); return [{name:"mcp__ppm-db__"+name,input}]; }
   if (kind === "VAULTTOOL") { const {name,input}=JSON.parse(rest); return [{name:"mcp__ppm-sessions__"+name,input}]; }
+  // The tab tools (`ppm-tabs`): "TABTOOL: [[name,input],…]" is those calls in order.
+  if (kind === "TABTOOL") return (JSON.parse(rest) as [string,Record<string,unknown>][]).map(([name,input])=>({name:"mcp__ppm-tabs__"+name,input}));
   if (kind === "SPEC" && rest.startsWith("drawing ")) return [{name:"mcp__ppm-specs__spec_open_design",input:JSON.parse(rest.slice(8))}];
   if (kind === "SPEC") return [
     {name:"mcp__ppm-specs__spec_create",input:{title:rest}},
@@ -148,7 +150,7 @@ export function startBashScriptApi(): BashScriptApi {
       let calls: ToolCall[] = [];
       messages.forEach((m, i) => {
         const found = m.role === "user"
-          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|MCP|EXT|SPEC|SPECTASK|ASSISTANT|DBTOOL|VAULTTOOL|CANVAS): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
+          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|MCP|EXT|SPEC|SPECTASK|ASSISTANT|DBTOOL|VAULTTOOL|TABTOOL|CANVAS): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
           : [];
         if (found.length) [scriptAt, calls] = [i, found];
       });

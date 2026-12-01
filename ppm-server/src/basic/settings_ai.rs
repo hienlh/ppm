@@ -152,10 +152,11 @@ async fn probe(Path(id): Path<String>) -> Reply {
     Ok(ok(codex_status(!codex_registered())))
 }
 
-/// Registered here: Claude and the test provider always, Codex/Antigravity once found.
+/// Registered here: Claude and the test provider always, Codex/Cursor/Antigravity once found.
 fn registered(s: &Server, id: &str) -> bool {
     matches!(id, "claude" | "mock")
         || (id == "codex" && codex_registered())
+        || (id == "cursor" && crate::cursor::is_available())
         || (id == "antigravity" && crate::antigravity::connection::is_available(Some(&s.home)))
 }
 
@@ -169,6 +170,9 @@ async fn models(State(s): State<Server>, Path(id): Path<String>) -> Reply {
     }
     if id == "claude" {
         return Ok(ok(serde_json::from_str(include_str!("claude-models.json")).unwrap_or(Value::Null)));
+    }
+    if id == "cursor" {
+        return Ok(ok(json!(crate::cursor::list_models().await)));
     }
     if id == "antigravity" {
         return Ok(ok(json!(crate::antigravity::models::fetch_models_live(&s, None).await)));

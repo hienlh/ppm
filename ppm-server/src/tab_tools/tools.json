@@ -1,0 +1,55 @@
+[
+  {
+    "name": "open_file",
+    "title": "Open a file in PPM",
+    "description": "Open a file in a PPM tab on the device the user is chatting from, the way the user would open it: code in the editor (at `line` when given), HTML, Markdown, images, PDF and CSV in PPM's viewers. A folder opens in PPM's file browser (the File Explorer window, a phone's full-screen file browser). Use it when the user asks to see a file, or to point them at a place in the code. Do not open files the user did not ask about just to read them; use your own read tools for that.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path, or relative to the project folder."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line to show. Opens the file as code."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "open_preview",
+    "title": "Show a page in PPM",
+    "description": "Show a file to the user in a PPM tab on the device they are chatting from, and check how it rendered. Use it for anything you made for the user to look at: a page, chart, report, dashboard or mockup. Call it as soon as the file is written: the user watches the page there while you fix it. An HTML page runs live; scripts, styles and fonts may load from cdn.tailwindcss.com, cdn.jsdelivr.net, unpkg.com, fonts.googleapis.com, fonts.gstatic.com, and fetch/XHR may only reach files next to the page. For HTML the result lists script and loading errors and layout problems, with a screenshot unless screenshot is false; fix them and call again. That check needs no browser of your own; use one only for what it cannot see, such as clicks or hover. Markdown, images, PDF and CSV open in PPM's viewers.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path, or relative to the project folder."
+        },
+        "screenshot": {
+          "type": "boolean",
+          "description": "Include a screenshot of an HTML page (default true)."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  }
+]

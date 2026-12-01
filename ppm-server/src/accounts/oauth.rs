@@ -254,7 +254,7 @@ pub(super) async fn callback(
     };
     redirect(format!("{host}/#/settings/accounts?{query}"))
 }
-pub(super) async fn refresh(s: Server, id: String, force: bool) -> Result<(), api::Failure> {
+pub(crate) async fn refresh(s: Server, id: String, force: bool) -> Result<(), api::Failure> {
     refresh_if_current(s, id, force, None).await
 }
 

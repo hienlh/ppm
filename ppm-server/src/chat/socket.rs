@@ -54,6 +54,20 @@ impl Chats {
         self.0.lock().unwrap().get(&format!("__assistant__/{id}"))
             .and_then(|h|h.preview.lock().unwrap().canonical.clone()).unwrap_or_else(||id.to_owned())
     }
+    /// The id a chat goes by now, whatever project it is in: a provider renames a new chat during its first turn (a Codex thread id, an
+    /// Antigravity session id), after a tool's token was issued under the old one.
+    pub(crate) fn canonical_of(&self,id:&str)->String{
+        // Handles are copied out so the map is not held, and a handle's two locks are taken one after the other, never nested:
+        // `collab_status` holds `state` while it waits for `preview`, so holding `preview` while waiting for `state` could deadlock.
+        let handles:Vec<Handle>=self.0.lock().unwrap().values().cloned().collect();
+        for handle in handles{
+            let session_id=handle.state.lock().unwrap()["sessionId"].clone();
+            let canonical=handle.preview.lock().unwrap().canonical.clone();
+            if session_id==id {return canonical.unwrap_or_else(||id.to_owned());}
+            if canonical.as_deref()==Some(id){return id.to_owned();}
+        }
+        id.to_owned()
+    }
     pub(crate) fn session_live(&self,id:&str)->Option<crate::assistant::telegram::ports::Live>{
         let handles=self.0.lock().unwrap();
         for handle in handles.values(){
@@ -315,12 +329,14 @@ pub(super) enum Provider {
     Claude,
     Codex,
     Antigravity,
+    Cursor,
 }
 impl Provider {
     fn from_param(v: Option<&str>) -> Self {
         match v {
             Some("codex") => Self::Codex,
             Some("antigravity") => Self::Antigravity,
+            Some("cursor") => Self::Cursor,
             _ => Self::Claude,
         }
     }
@@ -329,6 +345,7 @@ impl Provider {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Cursor => "cursor",
         }
     }
 }
@@ -463,16 +480,18 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
         let valid_id = uuid::Uuid::parse_str(&session).is_ok()
-            || (requested == Provider::Antigravity && crate::antigravity::history::is_safe_session_id(&session));
+            || (requested == Provider::Antigravity && crate::antigravity::history::is_safe_session_id(&session))
+            || (requested == Provider::Cursor && !session.is_empty() && !session.contains('/') && !session.contains('\\') && session != "." && session != "..");
         if !valid_id {
             return Err(api::bad("Invalid session id"));
         }
         let canonical_codex:Option<String>=db.query_row("SELECT id FROM codex_sessions WHERE thread_id=?",[&session],|r|r.get(0)).optional()?;
         let canonical_ag:Option<String>=db.query_row("SELECT id FROM antigravity_sessions WHERE acp_id=?",[&session],|r|r.get(0)).optional()?;
-        let session=canonical_codex.or(canonical_ag).unwrap_or(session);
+        let canonical_cur:Option<String>=db.query_row("SELECT id FROM cursor_sessions WHERE cli_id=?",[&session],|r|r.get(0)).optional()?;
+        let session=canonical_codex.or(canonical_ag).or(canonical_cur).unwrap_or(session);
         let other_provider:Option<String>=db.query_row("SELECT provider FROM other_chat_providers WHERE id=?",[&session],|r|r.get::<_,String>(0)).optional()?;
         if let Some(ref provider) = other_provider {
-            if provider != "antigravity" {
+            if provider != "antigravity" && provider != "cursor" {
                 return Err(api::bad(format!("Chat transport for provider \"{provider}\" is unavailable")));
             }
         }
@@ -487,6 +506,8 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
         let registered_codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let registered_ag=other_provider.as_deref() == Some("antigravity")
             || db.query_row("SELECT EXISTS(SELECT 1 FROM antigravity_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
+        let registered_cur=other_provider.as_deref() == Some("cursor")
+            || db.query_row("SELECT EXISTS(SELECT 1 FROM cursor_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let row:Option<(String,String)>=db.query_row(
             "SELECT coalesce(project,'__assistant__'),title FROM chat_sessions WHERE id=?",[&session],
             |r| Ok((r.get(0)?,r.get(1)?))
@@ -503,6 +524,8 @@ async fn open_session(s:Server,project:String,session:String,requested:Provider,
             Provider::Codex
         } else if registered_ag {
             Provider::Antigravity
+        } else if registered_cur {
+            Provider::Cursor
         } else if row.is_none() {
             requested
         } else {
@@ -531,7 +554,7 @@ impl crate::assistant::requesting_device::Socket for DeviceSocket{
 }
 struct DeviceRegistration(Server,String,u64);
 impl Drop for DeviceRegistration{
-    fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.assistant_canonical(&self.1),self.2);}
+    fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.canonical_of(&self.1),self.2);}
 }
 async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool) {
     use crate::assistant::{device_broker,requesting_device::Client};
@@ -539,10 +562,11 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
     let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
     let (device_tx,mut device_rx)=mpsc::channel(16);
     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
-    let _registration=assistant.then(||{
-        server.devices.connect(&server.chats.assistant_canonical(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
+    // Every chat's socket is a device: the Assistant's screen tools and the tab tools of any chat both reach the user through it.
+    let _registration={
+        server.devices.connect(&server.chats.canonical_of(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
         DeviceRegistration(server.clone(),session.clone(),socket_id)
-    });
+    };
     let mut offered=std::collections::HashSet::<String>::new();
     let mut rx = h.events.subscribe();
     let initial = h.state.lock().unwrap().clone();
@@ -555,10 +579,10 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
     }
     loop {
         tokio::select! {
-            Some(frame)=device_rx.recv(),if assistant=>{
+            Some(frame)=device_rx.recv()=>{
                 if let Ok(value)=serde_json::from_str::<Value>(&frame){
                     if let Some(id)=value["requestId"].as_str(){
-                        offered.retain(|id|device_broker::assistant_ui_broker().owns(id));
+                        offered.retain(|id|device_broker::assistant_ui_broker().owns(id)||device_broker::tab_open_broker().owns(id));
                         offered.insert(id.to_owned());
                     }
                 }
@@ -576,8 +600,18 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,cli
                         }
                         continue;
                     }
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_deviceSocket");if assistant && !non_viewer{obj.insert("_deviceSocket".into(),json!(socket_id));}}
-                    if v["type"]=="tab_open_result"{let _=h.tab_results.send(v);continue;}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_deviceSocket");if !non_viewer{obj.insert("_deviceSocket".into(),json!(socket_id));}}
+                    if v["type"]=="tab_open_result"{
+                        // A tab tool's answer settles its call only from the socket the request was offered to.
+                        if !non_viewer{
+                            if let Some(result)=crate::tab_tools::parse_tab_open_result(&v){
+                                if result["requestId"].as_str().is_some_and(|id|offered.remove(id)){
+                                    device_broker::tab_open_broker().settle(&session,&result);
+                                }
+                            }
+                        }
+                        let _=h.tab_results.send(v);continue;
+                    }
                     if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
@@ -677,8 +711,9 @@ impl Turn {
     }
     fn publish_user_message(&self,msg:&Value){
         use crate::assistant::{full_mode::TurnOrigin,telegram::ports::{self,Lifecycle}};
-        if self.project=="__assistant__"{
-            let canonical=self.server.chats.assistant_canonical(&self.id);
+        {
+            // The device that typed the message is where the Assistant's screen tools and any chat's tab tools open things.
+            let canonical=self.server.chats.canonical_of(&self.id);
             self.server.devices.note_sender(&canonical,msg["_deviceSocket"].as_u64(),false);
         }
         if let Some(ports)=ports::get(){
@@ -848,7 +883,7 @@ impl Turn {
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let id=self.id.clone();
         let project=self.project.clone();
-        let (provider,recovery_on,design,binding,sessions_on)=api::db(self.server.clone(),move|db|{
+        let (provider,recovery_on,design,binding,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
@@ -863,7 +898,7 @@ impl Turn {
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
             let ext_bound=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let sessions_on=crate::collab::any_enabled(&ai) || crate::vault::tools::any_enabled(&ai, project == "__assistant__", ext_bound);
-            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,sessions_on))
+            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,sessions_on,crate::tab_tools::any_on(&ai)))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
@@ -934,6 +969,8 @@ impl Turn {
         let design_access=if design && !restricted && binding.is_null(){Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{args.extend(["--mcp-config",access.path(),"--allowedTools","mcp__ppm-design__design_check","--append-system-prompt",&access.instructions]);}
         if let Some(access)=&db_access{args.extend(["--mcp-config",access.path()]);}
+        let tab_access=if tabs_on && !restricted && !design && binding.is_null(){Some(crate::tab_tools::Access::new(&self.server,&self.id)?)}else{None};
+        if let Some(access)=&tab_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
         if let Some(access)=&assistant_access{args.extend(["--strict-mcp-config","--setting-sources","","--mcp-config",access.path()]);}
@@ -1352,6 +1389,7 @@ async fn run(
             let execute=async{match provider {
                 Provider::Codex => turn.execute_codex(msg,accepted,&mut rx).await,
                 Provider::Antigravity => turn.execute_antigravity(msg,accepted,&mut rx).await,
+                Provider::Cursor => turn.execute_cursor(msg,accepted,&mut rx).await,
                 Provider::Claude => turn.execute(msg,accepted,&mut rx).await,
             }};
             let result=if let Some(owner)=owner{
@@ -1528,13 +1566,13 @@ impl Turn {
     async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut CommandInbox)->io::Result<()> {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
-        let (mode,thread,design,extension,sessions_on)=api::db(self.server.clone(),move|db|{
+        let (mode,thread,design,extension,sessions_on,tabs_on)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__'))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,crate::collab::any_enabled(&ai)))
+            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,crate::collab::any_enabled(&ai),crate::tab_tools::any_on(&ai)))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
@@ -1558,13 +1596,15 @@ impl Turn {
         if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
         let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
+        let tab_access=if tabs_on && !design && !extension && self.project!="__assistant__"{Some(crate::tab_tools::Access::remote(&self.server,&self.id))}else{None};
+        if let Some(access)=&tab_access{params["config"]["mcp_servers.ppm_tabs"]=access.thread_config();}
         let mut account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await.map_err(|e|io::Error::other(e.1))?;
         let home=account.as_ref().map(|(_,home)|home.clone());
         if let (Some(dir),Some(id))=(&home,&thread){
             let (server,dir,cwd,id)=(self.server.clone(),std::path::PathBuf::from(dir),self.cwd.clone(),id.clone());
             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&dir,&cwd,&id)).await.map_err(io::Error::other)??;
         }
-        let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
+        let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
@@ -1572,7 +1612,7 @@ impl Turn {
         self.preview.lock().unwrap().model=msg["model"].as_str().or(response["model"].as_str()).map(str::to_owned);
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
-        if self.project=="__assistant__" && self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
+        if self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
         if thread.is_none(){
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
             api::db(self.server.clone(),move|db|{
@@ -1623,7 +1663,7 @@ impl Turn {
                             let (server,path,cwd,thread)=(self.server.clone(),std::path::PathBuf::from(&dir),self.cwd.clone(),canonical.clone());
                             tokio::task::spawn_blocking(move||super::rollout::localize(&server,&path,&cwd,&thread)).await.map_err(io::Error::other)??;
                             rpc.close().await;
-                            rpc=crate::codex::Client::open_scoped(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
+                            rpc=crate::codex::Client::open_scoped(&self.cwd,Some(std::path::Path::new(&dir)),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref(),tab_access.as_ref()).await?;
                             account=Some((next,dir));
                             pending.clear();steer_calls.clear();
                             params["threadId"]=json!(canonical);
@@ -1950,7 +1990,15 @@ impl Turn {
             } else {
                 None
             };
+            let tab_access = if ppm_tools && crate::tab_tools::any_on(&ai) {
+                Some(crate::tab_tools::Access::remote(&self.server, &self.id))
+            } else {
+                None
+            };
             let mut mcp_list: Vec<Value> = Vec::new();
+            if let Some(ref tab_acc) = tab_access {
+                mcp_list.push(tab_acc.acp_descriptor());
+            }
             if let Some(ref db_acc) = db_access {
                 mcp_list.push(db_acc.acp_descriptor());
             }
@@ -2147,6 +2195,10 @@ impl Turn {
                     if let Some(ref da) = db_access {
                         da.rekey_session(&acp_session_id);
                     }
+                    if let Some(ref ta) = tab_access {
+                        ta.rekey_session(&acp_session_id, &self.id);
+                    }
+                    self.server.devices.rekey(&self.id, &acp_session_id);
                     self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
                     self.emit(json!({
                         "type": "session_migrated",
@@ -2162,6 +2214,10 @@ impl Turn {
                     if let Some(ref da) = db_access {
                         da.rekey_session(&acp_session_id);
                     }
+                    if let Some(ref ta) = tab_access {
+                        ta.rekey_session(&acp_session_id, &self.id);
+                    }
+                    self.server.devices.rekey(&self.id, &acp_session_id);
                 }
                 self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
             }
@@ -2191,6 +2247,7 @@ impl Turn {
                 task_watch: None,
                 _spec_access: spec_access,
                 _db_access: db_access,
+                _tab_access: tab_access,
             });
         }
 
@@ -2622,4 +2679,343 @@ impl Turn {
         }
         Ok(())
     }
+
+    async fn execute_cursor(
+        &mut self,
+        msg: Value,
+        accepted: bool,
+        rx: &mut CommandInbox,
+    ) -> io::Result<()> {
+        use crate::cursor::{
+            build_args, extract_session_id, find_store_db, map_cursor_event, resolve_cursor_exe,
+        };
+        use rusqlite::OptionalExtension;
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        if let Some(explicit) = msg.get("permissionMode").filter(|v| !v.is_null()) {
+            if !matches!(
+                explicit.as_str(),
+                Some("default" | "acceptEdits" | "plan" | "bypassPermissions")
+            ) {
+                self.emit(json!({"type": "error", "message": "Invalid permission mode"}));
+                return Ok(());
+            }
+        }
+
+        let client_id = msg["clientMessageId"].as_str().unwrap_or("").to_owned();
+        if !accepted && !self.accept(&msg).await? {
+            return Ok(());
+        }
+        self.emit(json!({"type": "phase_changed", "phase": "initializing"}));
+
+        let id = self.id.clone();
+        let project = self.project.clone();
+        let (ai, cfg, known_cli_id, design, extension) = api::db(self.server.clone(), move |db| {
+            db.execute(
+                "INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
+                rusqlite::params![id, project],
+            )?;
+            let owner: String = db.query_row(
+                "SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if owner != project {
+                return Err(api::Failure(StatusCode::NOT_FOUND, "Session not found".into()));
+            }
+            db.execute(
+                "INSERT OR IGNORE INTO other_chat_providers(id,provider) VALUES(?,'cursor')",
+                [&id],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO cursor_sessions(id) VALUES(?)",
+                [&id],
+            )?;
+            db.execute("DELETE FROM chat_turn_stops WHERE id=?", [&id])?;
+            let ai = super::prepare::config(db)?;
+            let cli_id: Option<String> = db
+                .query_row(
+                    "SELECT cli_id FROM cursor_sessions WHERE id=?",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let design = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            let extension = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            let cfg = ai["providers"]["cursor"].clone();
+            Ok((ai, cfg, cli_id, design, extension))
+        })
+        .await
+        .map_err(|e| io::Error::other(e.1))?;
+
+        self.state.lock().unwrap()["turnStop"] = Value::Null;
+        self.store_mode(&msg).await?;
+
+        let cwd_str = self.cwd.to_string_lossy().into_owned();
+        let is_resume = known_cli_id.is_some() || find_store_db(&self.id, Some(&cwd_str)).is_some();
+        let target_id = known_cli_id.unwrap_or_else(|| self.id.clone());
+
+        let stored_perm = self.state.lock().unwrap()["permissionMode"]
+            .as_str()
+            .map(str::to_owned);
+        let perm = msg["permissionMode"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(stored_perm.as_deref())
+            .or(cfg["permission_mode"].as_str())
+            .or(Some("bypassPermissions"));
+        let model = cfg["model"].as_str().filter(|s| !s.is_empty());
+        let content = msg["content"].as_str().unwrap_or("");
+        let args = build_args(
+            is_resume.then_some(target_id.as_str()),
+            content,
+            model,
+            perm,
+            is_resume,
+        );
+
+        let ppm_tools = !design && !extension && self.project != "__assistant__";
+        let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
+        let mut spec_access = if specs_on {
+            Some(crate::specs::mcp::Access::new_scoped(
+                &self.server,
+                &self.project,
+                &self.id,
+                true,
+                false,
+            )?)
+        } else {
+            None
+        };
+
+        let Some(exe) = resolve_cursor_exe() else {
+            let message = "spawn cursor-agent ENOENT".to_owned();
+            self.last_error = Some(message.clone());
+            self.emit(json!({"type": "error", "message": message}));
+            self.claude_done(json!({
+                "type": "done",
+                "sessionId": target_id,
+                "resultSubtype": "error_during_execution",
+            }));
+            return Ok(());
+        };
+
+        let mut cmd = tokio::process::Command::new(&exe);
+        cmd.args(&args)
+            .current_dir(&self.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env("PPM_AI_CHAT", "1")
+            .env_remove("PPM_SPEC_URL")
+            .env_remove("PPM_SPEC_TOKEN");
+        if let Some(ref sa) = spec_access {
+            sa.configure_cursor_child(&mut cmd);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let message = e.to_string();
+                self.last_error = Some(message.clone());
+                self.emit(json!({"type": "error", "message": message}));
+                self.claude_done(json!({
+                    "type": "done",
+                    "sessionId": target_id,
+                    "resultSubtype": "error_during_execution",
+                }));
+                return Ok(());
+            }
+        };
+
+        if let Some(mut stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("cursor-agent stdout unavailable"))?;
+        let mut lines = BufReader::new(stdout).lines();
+
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
+        self.emit(json!({"type": "phase_changed", "phase": "thinking"}));
+
+        let mut captured_id: Option<String> = is_resume.then(|| target_id.clone());
+        let mut cancelled = false;
+
+        loop {
+            tokio::select! {
+                line_res = lines.next_line() => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(raw) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+                            if captured_id.is_none() {
+                                if let Some(extracted) = extract_session_id(&raw) {
+                                    captured_id = Some(extracted.clone());
+                                    let caller_id = self.id.clone();
+                                    let new_id = extracted.clone();
+                                    let _ = api::db(self.server.clone(), move |db| {
+                                        db.execute(
+                                            "INSERT INTO cursor_sessions(id,cli_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET cli_id=excluded.cli_id",
+                                            rusqlite::params![caller_id, new_id],
+                                        )?;
+                                        Ok(())
+                                    })
+                                    .await;
+                                    if extracted != self.id {
+                                        if let Some(ref mut sa) = spec_access {
+                                            sa.rekey_session(&extracted);
+                                        }
+                                        self.preview.lock().unwrap().canonical = Some(extracted.clone());
+                                        self.emit(json!({
+                                            "type": "session_migrated",
+                                            "oldSessionId": self.id,
+                                            "newSessionId": extracted,
+                                        }));
+                                    }
+                                }
+                            }
+                            for ev in map_cursor_event(&raw) {
+                                if ev["type"] == "text" {
+                                    self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
+                                }
+                                self.emit(ev);
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                cmd = rx.recv(false) => {
+                    let Some(v) = cmd else {
+                        cancelled = true;
+                        break;
+                    };
+                    match v["type"].as_str() {
+                        Some("cancel") => {
+                            cancelled = true;
+                            self.queue_paused = !self.queue.is_empty();
+                            self.cancel_origin = Some("user".into());
+                            if let Some(pid) = child.id() {
+                                if let Some(raw) = rustix::process::Pid::from_raw(pid as i32) {
+                                    let _ = rustix::process::kill_process(raw, rustix::process::Signal::TERM);
+                                }
+                            }
+                            let exited = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                child.wait(),
+                            )
+                            .await;
+                            if exited.is_err() {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                            }
+                            self.publish_end("stopped");
+                            {
+                                let id_c = self.id.clone();
+                                let _ = api::db(self.server.clone(), move |db| {
+                                    db.execute(
+                                        "INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",
+                                        rusqlite::params![id_c, jiff::Timestamp::now().as_millisecond()],
+                                    )?;
+                                    Ok(())
+                                })
+                                .await;
+                            }
+                            {
+                                let mut state = self.state.lock().unwrap();
+                                state["pendingApproval"] = Value::Null;
+                                *self.cards.lock().unwrap() = Cards::default();
+                            }
+                            self.emit(json!({"type": "phase_changed", "phase": "idle"}));
+                            break;
+                        }
+                        Some("message") => {
+                            if self.accept(&v).await? {
+                                self.enqueue(v);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if cancelled {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Ok(());
+        }
+
+        let status = child.wait().await;
+        let exit_ok = status.as_ref().is_ok_and(|s| s.success());
+        let final_sid = captured_id.unwrap_or(target_id);
+        {
+            let caller_id = self.id.clone();
+            let cli_id = final_sid.clone();
+            let _ = api::db(self.server.clone(), move |db| {
+                db.execute(
+                    "INSERT INTO cursor_sessions(id,cli_id) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET cli_id=excluded.cli_id",
+                    rusqlite::params![caller_id, cli_id],
+                )?;
+                Ok(())
+            })
+            .await;
+        }
+        self.claude_done(json!({
+            "type": "done",
+            "sessionId": final_sid,
+            "resultSubtype": if exit_ok { "success" } else { "error_during_execution" },
+        }));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status() {
+    let (commands, _commands_rx) = mpsc::channel(1);
+    let (wakes, _wakes_rx) = mpsc::channel(1);
+    let preview:Arc<Mutex<Preview>>=Default::default();
+    preview.lock().unwrap().canonical=Some("thread".into());
+    let handle=Handle{provider:Provider::Codex,wakes,cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
+        state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"idle","pendingApproval":null})))};
+    let chats=Chats::default();
+    chats.0.lock().unwrap().insert("app/start".into(),handle);
+    let (done,finished)=std::sync::mpsc::channel();
+    // Four threads each ask for the chat's status (state, then preview) and for its canonical id, for a bounded number of rounds.
+    let threads:Vec<_>=(0..4).map(|n|{let chats=chats.clone();let done=done.clone();std::thread::spawn(move||{
+        for _ in 0..2_000{
+            if n%2==0 {let _=chats.collab_status("app","start");} else {assert_eq!(chats.canonical_of("start"),"thread");assert_eq!(chats.canonical_of("thread"),"thread");}
+        }
+        done.send(()).unwrap();
+    })}).collect();
+    for _ in 0..4{finished.recv_timeout(std::time::Duration::from_secs(20)).expect("a status read and canonical_of deadlocked");}
+    for t in threads{t.join().unwrap();}
+    assert_eq!(chats.canonical_of("nobody"),"nobody");
 }

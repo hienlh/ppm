@@ -10,7 +10,7 @@ pub(super) fn all(db: &Connection, provider: &str) -> Result<Vec<Value>, api::Fa
     rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
 }
 
-pub(super) fn account(
+pub(crate) fn account(
     db: &Connection,
     provider: &str,
     id: &str,
@@ -38,7 +38,7 @@ pub(super) fn save(
     Ok(())
 }
 
-pub(super) fn update(db: &Connection, provider: &str, record: &Value) -> Result<(), api::Failure> {
+pub(crate) fn update(db: &Connection, provider: &str, record: &Value) -> Result<(), api::Failure> {
     db.execute(
         "UPDATE managed_accounts SET metadata=? WHERE provider=? AND id=?",
         params![record.to_string(), provider, record["id"].as_str()],
@@ -46,7 +46,7 @@ pub(super) fn update(db: &Connection, provider: &str, record: &Value) -> Result<
     Ok(())
 }
 
-pub(super) fn tokens(
+pub(crate) fn tokens(
     db: &Connection,
     home: &Path,
     provider: &str,

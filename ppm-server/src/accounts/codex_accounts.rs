@@ -86,7 +86,7 @@ fn create_home(s: &Server, id: &str) -> Result<PathBuf, api::Failure> {
     Ok(path)
 }
 pub(crate) async fn rpc(home: &FsPath) -> Result<Client, api::Failure> {
-    Client::open_scoped(home, Some(home), None, None, None, None)
+    Client::open_scoped(home, Some(home), None, None, None, None, None)
         .await
         .map_err(bad)
 }

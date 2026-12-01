@@ -233,6 +233,26 @@ for line in sys.stdin:
                     assert expected in result["content"][0]["text"]
             notice("item/agentMessage/delta",{"delta":"spec tools verified","itemId":"a","turnId":turn})
             done()
+        elif scenario.endswith("tab tools fixture"):
+            # The tab-tools server as the thread was given it: its registration, the token in the environment, tools/list and two
+            # calls. The token is kept in the scratch folder (never printed) so the test can show it stops working with the chat.
+            import urllib.request
+            server=config["mcp_servers.ppm_tabs"]
+            port=server["url"].rsplit(":",1)[1].split("/")[0]
+            token=os.environ[server["bearer_token_env_var"]]
+            Path("/scratch/tab-token-"+port).write_text(token)
+            headers={"Content-Type":"application/json","Authorization":"Bearer "+token}
+            def rpc(body):
+                req=urllib.request.Request(server["url"],data=json.dumps(body).encode(),headers=headers)
+                with urllib.request.urlopen(req,timeout=30) as response: return json.load(response)["result"]
+            out={"registration":{k:v for k,v in server.items() if k!="url"}}
+            out["listed"]=[t["name"] for t in rpc({"jsonrpc":"2.0","id":1,"method":"tools/list"})["tools"]]
+            out["calls"]=[]
+            for args in ({"path":"src/a.txt"},{"path":"src/a.txt","line":2},{"path":"nope.txt"}):
+                result=rpc({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_file","arguments":args}})
+                out["calls"].append([args,result.get("isError",False),result["content"][0]["text"]])
+            notice("item/agentMessage/delta",{"delta":json.dumps(out),"itemId":"a","turnId":turn})
+            done()
         elif scenario.endswith("routing fixture"):
             emit({"method":"item/agentMessage/delta","params":{"threadId":str(uuid.uuid4()),"itemId":"foreign","turnId":turn,"delta":"foreign-thread"}})
             notice("error",{"willRetry":True,"error":{"message":"Retry fixture"}})
