@@ -75,8 +75,12 @@ try {
     const pane = page.locator('[data-testid="update-channel-setting"]:visible').first();
     await pane.waitFor({ timeout: 30000 });
     const radio = (name) => pane.getByRole("radio", { name });
+    // The pane scrolls inside the Settings window; centre the whole section before each shot.
+    const showPane = () => pane.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    // A click on the popover's full-page backdrop closes it, the way a person dismisses it.
+    const closePopover = () => page.locator("div.fixed.inset-0.z-40").first().click({ position: { x: 10, y: 10 } });
     await until("the channel to load", async () => (await radio("Stable").getAttribute("aria-checked")) === "true", { timeout: 15000 });
-    await pane.scrollIntoViewIfNeeded();
+    await showPane();
     check(`${device.name}: Stable is selected on a fresh install`, (await radio("Stable").getAttribute("aria-checked")) === "true");
     await page.screenshot({ path: join(SHOTS, `${device.name}-stable.png`) });
 
@@ -88,6 +92,7 @@ try {
     check(`${device.name}: update_channel stored as "beta" in the database`, stored === JSON.stringify("beta"), String(stored));
     const api1 = await upgradeStatus();
     check(`${device.name}: API offers the beta on the beta channel`, api1.channel === "beta" && api1.availableVersion === beta, JSON.stringify(api1));
+    await showPane();
     await page.screenshot({ path: join(SHOTS, `${device.name}-beta.png`) });
 
     if (!device.phone) {
@@ -95,16 +100,14 @@ try {
       const chip = page.locator('button[title^="Update available"]').first();
       await chip.waitFor({ timeout: 15000 });
       check("desktop: the chip offers the beta right after the switch", (await chip.getAttribute("title")) === `Update available: v${beta}`);
-      // Close Settings so the popover is not under the window, then open the popover.
-      await page.keyboard.press("Escape");
       await chip.click();
-      const popover = page.locator("text=Beta available").first();
-      await popover.waitFor({ timeout: 15000 });
-      const body = await page.locator("text=betas reach machines on the beta channel first").first().isVisible();
-      check("desktop: the popover names a beta and shows its one line", body);
+      await page.locator("text=Beta available").first().waitFor({ timeout: 15000 });
+      // The notes load after the popover opens: wait for the beta's line rather than sampling it.
+      const line = await page.locator("text=betas reach machines on the beta channel first").first()
+        .waitFor({ timeout: 15000 }).then(() => true, () => false);
+      check("desktop: the popover names a beta and shows its one line", line);
       await page.screenshot({ path: join(SHOTS, "desktop-beta-popover.png") });
-      await chip.click(); // close
-      await page.keyboard.press("Escape");
+      await closePopover();
     }
 
     // Back to stable: the offer is withdrawn.
@@ -121,7 +124,6 @@ try {
       await until("the chip to drop the beta", async () => (await page.locator('button[title^="Update available"]').count()) === 0, { timeout: 15000 });
       check("desktop: the chip no longer offers the beta", true);
       // A stable machine's popover shows the stable notes and never the beta's line.
-      await page.keyboard.press("Escape");
       await page.locator('button[title^="PPM v"]').first().click();
       await page.locator("text=Release notes").first().waitFor({ timeout: 15000 });
       await until("the notes to load", async () => (await page.locator("text=No approval card for a chat replying").count()) > 0, { timeout: 15000 });
