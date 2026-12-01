@@ -28,8 +28,9 @@ for (const [route,status] of [
   ["data?path="+file+"&table=empty",200],
   ["tables?path="+file+"&database=other",400],
 ]) {
-  const [reference,rust]=await Promise.all(clients.map(read=>read(route)));
-  assert.equal(reference[0],status,route);
+  const reference=await clients[0](route);
+  const rust=await clients[1](route);
+  assert.equal(reference[0],status,route+" "+JSON.stringify(reference[1]));
   assert.deepEqual(rust,reference,route);
   console.log("PASS",route);
 }
