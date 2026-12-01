@@ -119,7 +119,7 @@ pub async fn add(
         let p=std::path::absolute(p).map_err(|e|bad(e.to_string()))?;
         if !p.exists(){return Err(bad(format!("Path does not exist: {}",p.display())));}
         let name=v["name"].as_str().or_else(||p.file_name().and_then(|v|v.to_str())).ok_or_else(||bad("Missing project name"))?;
-        if name=="__assistant__" || name=="reorder"{return Err(bad(format!("Reserved project name: {name}")));}
+        crate::basic::projects::reserved(name)?;
         let path=p.to_string_lossy();
         let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (sql,k,msg) in [("SELECT 1 FROM projects WHERE name=?1",name,format!("Project \"{name}\" already exists")),("SELECT 1 FROM projects WHERE path=?1",path.as_ref(),format!("Path \"{path}\" already registered"))]{

@@ -1,0 +1,29 @@
+{
+  "name": "project_add",
+  "title": "Add a PPM project",
+  "description": "Register a folder on this machine as a PPM project, so chats, a manager chat and every other tool can work there. Always asks the user first, showing the folder. Refused, before asking, for a drive, the home folder or anything holding it, and PPM's own data folder: the user adds those themselves. Call projects_list first; a folder already registered is refused.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "minLength": 1,
+        "description": "The folder's full path, e.g. D:\\Projects\\app or /home/me/app."
+      },
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "description": "The project's name in PPM (default: the folder's name)."
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "additionalProperties": false
+  },
+  "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+  }
+}

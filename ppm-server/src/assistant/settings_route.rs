@@ -14,7 +14,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use tower::ServiceExt;
 
 pub const ROUTE_NOT_ALLOWED: &str = "route_not_allowed";
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// The writes the Settings panes make: method and exact path.
 pub const SETTINGS_ROUTES: &[(&str, &str)] = &[
@@ -46,7 +46,7 @@ pub struct RouteResult {
 }
 
 impl RouteResult {
-    fn refused(error: impl Into<String>) -> Self {
+    pub(crate) fn refused(error: impl Into<String>) -> Self {
         Self { status: 403, ok: false, data: None, error: Some(error.into()), code: Some(ROUTE_NOT_ALLOWED.into()) }
     }
     /// What the caller says when a write failed.
@@ -93,6 +93,8 @@ fn app(s: &Server) -> Router {
         .merge(crate::chat::prepare::routes())
         .merge(crate::files::routes())
         .merge(crate::assistant::routes())
+        // The project list (the rest of that path is the project routes `basic` serves); a family reaches it only by its own rule.
+        .route("/api/projects", axum::routing::get(crate::api::list))
         .fallback(unavailable)
         .with_state(s.clone())
 }
@@ -122,6 +124,25 @@ async fn answer(res: axum::response::Response) -> RouteResult {
     }
 }
 
+/// Runs one already-checked call against the real routers of this server, in-process.
+pub(crate) async fn dispatch(s: &Server, method: &'static str, path: &str, json: Option<String>) -> RouteResult {
+    let mut request = Request::builder().method(method).uri(path);
+    let body = match json {
+        Some(text) => {
+            request = request.header("content-type", "application/json");
+            Body::from(text)
+        }
+        None => Body::empty(),
+    };
+    let Ok(request) = request.body(body) else {
+        return RouteResult::refused("The path is malformed");
+    };
+    match app(s).oneshot(request).await {
+        Ok(res) => answer(res).await,
+        Err(never) => match never {},
+    }
+}
+
 /// The caller for production: the real routers of this server, in-process.
 pub fn in_process(s: Server) -> CallRoute {
     Arc::new(move |method, path, body| {
@@ -131,21 +152,7 @@ pub fn in_process(s: Server) -> CallRoute {
                 Ok(json) => json,
                 Err(refused) => return refused,
             };
-            let mut request = Request::builder().method(method).uri(&path);
-            let body = match json {
-                Some(text) => {
-                    request = request.header("content-type", "application/json");
-                    Body::from(text)
-                }
-                None => Body::empty(),
-            };
-            let Ok(request) = request.body(body) else {
-                return RouteResult::refused("The path is malformed");
-            };
-            match app(&s).oneshot(request).await {
-                Ok(res) => answer(res).await,
-                Err(never) => match never {},
-            }
+            dispatch(&s, method, &path, json).await
         })
     })
 }

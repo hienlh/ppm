@@ -51,7 +51,7 @@ fn changed(s: &Server) {
     let _ = s.events.send(json!({"type":"projects:changed"}).to_string());
 }
 
-fn reserved(name: &str) -> Result<(), Failure> {
+pub(crate) fn reserved(name: &str) -> Result<(), Failure> {
     match name {
         "__assistant__" => Err(bad("\"__assistant__\" is reserved for the PPM Assistant")),
         "reorder" => Err(bad("\"reorder\" is reserved by PPM's project routes; choose another name")),
