@@ -74,6 +74,28 @@ for line in sys.stdin:
                 assert sent["delivered"]=="inserted"
             notice("item/agentMessage/delta",{"delta":"child receipt","itemId":"c","turnId":turn})
             done()
+        elif "paired third party" in scenario and "<ppm-from-session-v1>" in scenario:
+            import time, urllib.request
+            for _ in range(200):
+                if (Path.cwd()/"child-holding").exists(): break
+                time.sleep(0.025)
+            assert (Path.cwd()/"child-holding").exists()
+            parent=json.loads(scenario.split("<ppm-from-session-v1>")[-1].split("</ppm-from-session-v1>")[0].strip().splitlines()[-1])["sessionId"]
+            sessions=config["mcp_servers.ppm_sessions"]
+            message={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_to_session","arguments":{"session_id":parent,"message":"third party update"}}}
+            req=urllib.request.Request(sessions["url"],data=json.dumps(message).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]})
+            with urllib.request.urlopen(req,timeout=5) as response:
+                result=json.load(response)["result"]
+                assert not result.get("isError"),result
+            done()
+        elif "paired hold the child" in scenario and "<ppm-from-session-v1>" in scenario:
+            import time
+            (Path.cwd()/"child-holding").touch()
+            for _ in range(300):
+                if (Path.cwd()/"parent-interrupted").exists(): break
+                time.sleep(0.025)
+            assert (Path.cwd()/"parent-interrupted").exists()
+            done()
         elif "paired collab delivery" in scenario and "<ppm-from-session-v1>" in scenario:
             metadata=scenario.split("<ppm-from-session-v1>")[-1].split("</ppm-from-session-v1>")[0].strip().splitlines()
             ref=json.loads(metadata[-1])
@@ -160,6 +182,26 @@ for line in sys.stdin:
                     assert child["status"]["spawnedBy"]==thread and child["status"]["depth"]==1
                     assert child["reply"]["replied"] and child["reply"]["text"]=="paired child reply"
                     assert child["status"]["sessionId"]==(Path.cwd()/"spawned-thread").read_text()
+                for target,body,wait in [(peer,"paired third party",False),(child["status"]["sessionId"],"paired hold the child",True)]:
+                    send["params"]["arguments"]={"session_id":target,"message":body,"wait":wait}
+                    request=urllib.request.Request(sessions["url"],data=json.dumps(send).encode(),headers=session_headers)
+                    with urllib.request.urlopen(request,timeout=10) as response:
+                        result=json.loads(json.load(response)["result"]["content"][0]["text"])
+                    if wait:
+                        interrupted=result["reply"]
+                        assert interrupted["reason"]=="interrupted" and interrupted["replied"] is False,interrupted
+                        assert interrupted["by"]["kind"]=="session" and interrupted["by"]["sessionId"]==peer,interrupted
+                        assert "was not stopped" in interrupted["note"]
+                        (Path.cwd()/"parent-interrupted").touch()
+                import time
+                child_status=dict(send,params={"name":"session_status","arguments":{"session_ids":[child["status"]["sessionId"]]}})
+                for _ in range(100):
+                    request=urllib.request.Request(sessions["url"],data=json.dumps(child_status).encode(),headers=session_headers)
+                    with urllib.request.urlopen(request,timeout=5) as response:
+                        status=json.loads(json.load(response)["result"]["content"][0]["text"])["sessions"][0]
+                    if status["phase"]=="idle": break
+                    time.sleep(0.025)
+                assert status["phase"]=="idle",status["phase"]
                 send["params"]["arguments"]={"session_id":child["status"]["sessionId"],"message":"paired child needs approval","wait":True}
                 request=urllib.request.Request(sessions["url"],data=json.dumps(send).encode(),headers=session_headers)
                 with urllib.request.urlopen(request,timeout=10) as response:
@@ -179,7 +221,7 @@ for line in sys.stdin:
                     assert error.code==401
             except Exception as error:
                 import traceback
-                failure=traceback.extract_tb(error.__traceback__)[-1]
+                failure=[frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename==__file__][-1]
                 notice("item/agentMessage/delta",{"delta":f"session fixture failed at {failure.lineno}: {type(error).__name__}","itemId":"a","turnId":turn})
                 done()
                 continue
