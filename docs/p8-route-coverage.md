@@ -1,6 +1,6 @@
 # P8 route coverage
 
-**Gate open.** The sweep at `75aed6a` found 13 responses with status 501 across 193 HTTP method and route pairs. PUT on `/api/assistant/settings` and POST on `/api/tasks/notify-manager` returned 405. The group WebSocket upgraded successfully.
+**Gate open.** The sweep at `98dbaa6` found 6 responses with status 501 across 193 HTTP method and route pairs. PUT on `/api/assistant/settings` and POST on `/api/tasks/notify-manager` returned 405. The group WebSocket upgraded successfully.
 
 The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `62fbb88394bd6b3b340c352f5bd4ea69f04c507de42dc4bab4b9357e25bf4911`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
 
@@ -14,13 +14,13 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/ai-resources/content` | GET | 400 | p8-route-coverage |
 | `/api/ai-resources/content` | PUT | 400 | p8-route-coverage |
 | `/api/ai-resources/duplicate` | POST | 400 | p8-route-coverage |
-| `/api/assistant-mcp` | DELETE | 501 | p8-route-coverage |
-| `/api/assistant-mcp` | GET | 501 | p8-route-coverage |
-| `/api/assistant-mcp` | HEAD | 501 | p8-route-coverage |
-| `/api/assistant-mcp` | OPTIONS | 501 | p8-route-coverage |
-| `/api/assistant-mcp` | PATCH | 501 | p8-route-coverage |
-| `/api/assistant-mcp` | POST | 501 | p8-route-coverage |
-| `/api/assistant-mcp` | PUT | 501 | p8-route-coverage |
+| `/api/assistant-mcp` | DELETE | 401 | p8-spec-mcp, p8-route-coverage |
+| `/api/assistant-mcp` | GET | 401 | p8-spec-mcp, p8-route-coverage |
+| `/api/assistant-mcp` | HEAD | 401 | p8-spec-mcp, p8-route-coverage |
+| `/api/assistant-mcp` | OPTIONS | 204 | p8-spec-mcp, p8-route-coverage |
+| `/api/assistant-mcp` | PATCH | 401 | p8-spec-mcp, p8-route-coverage |
+| `/api/assistant-mcp` | POST | 401 | p8-spec-mcp, p8-route-coverage |
+| `/api/assistant-mcp` | PUT | 401 | p8-spec-mcp, p8-route-coverage |
 | `/api/assistant/cards` | GET | 200 | p8-route-coverage |
 | `/api/assistant/cards/:id/answer` | POST | 501 | p8-route-coverage |
 | `/api/assistant/cards/:id/choose` | POST | 501 | p8-route-coverage |
