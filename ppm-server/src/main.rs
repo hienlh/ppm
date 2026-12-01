@@ -30,6 +30,7 @@ mod import;
 mod storage;
 mod protected;
 mod design_share;
+mod database;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -176,6 +177,7 @@ async fn run() -> storage::Result<()> {
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(basic::routes())
+        .merge(database::routes())
         .merge(journal::routes())
         .merge(notifications::routes())
         .merge(schedules::routes())

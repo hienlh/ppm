@@ -1,0 +1,169 @@
+use crate::{
+    api::{self, bad, Failure, Reply},
+    files::{
+        project::{descriptor_path, Project},
+        system,
+    },
+    Server,
+};
+use axum::{
+    extract::{Query, State},
+    routing::get,
+    Router,
+};
+use rusqlite::{types::ValueRef, Connection, OpenFlags};
+use serde_json::{json, Map, Value};
+use std::{collections::HashMap, path::Path};
+
+type Params = HashMap<String, String>;
+
+pub fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/db/connections/file/tables", get(tables))
+        .route("/api/db/connections/file/data", get(data))
+        .route("/api/db/connections/file/schema", get(schema))
+}
+
+async fn read_file(
+    s: Server,
+    q: Params,
+    action: fn(&Connection, &Params) -> Result<Value, Failure>,
+) -> Reply {
+    let private = s.home.clone();
+    let guard = s.protected.clone();
+    api::db(s, move |store| {
+        if q.contains_key("database") {
+            return Err(bad("A database file holds no other databases"));
+        }
+        let name = q
+            .get("path")
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| bad("Missing query parameter: path"))?;
+        let file =
+            if let Some(project) = q.get("project").map(|p| p.trim()).filter(|p| !p.is_empty()) {
+                let root = api::project_path(store, project)?;
+                Project::open(root.into(), &private, name, guard)?
+                    .confined()
+                    .file(name)?
+            } else {
+                if !Path::new(name).is_absolute()
+                    && !name.starts_with("~/")
+                    && !name.starts_with("~\\")
+                    && name != "~"
+                {
+                    return Err(bad(
+                        "A database file outside a project needs an absolute path",
+                    ));
+                }
+                let path = system::resolve(name)?;
+                Project::system(&private, guard)?
+                    .file(path.to_str().ok_or_else(|| bad("Invalid file path"))?)?
+            };
+        let db =
+            Connection::open_with_flags(descriptor_path(&file), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(api::ok(action(&db, &q)?))
+    })
+    .await
+}
+
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+async fn tables(State(s): State<Server>, Query(q): Query<Params>) -> Reply {
+    read_file(s,q, |db,_| {
+        let mut stmt=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
+        let mut tables=Vec::new();
+        for name in stmt.query_map([], |r|r.get::<_,String>(0))? {
+            let name=name?;
+            let count:i64=db.query_row(&format!("SELECT COUNT(*) FROM {}", quote(&name)), [], |r|r.get(0))?;
+            tables.push(json!({"name":name,"schema":"main","rowCount":count}));
+        }
+        Ok(json!(tables))
+    }).await
+}
+
+async fn data(State(s): State<Server>, Query(q): Query<Params>) -> Reply {
+    read_file(s, q, |db, q| {
+        let table = q
+            .get("table")
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| bad("table query param required"))?;
+        let page = q
+            .get("page")
+            .map_or(Ok(1), |s| s.parse::<i64>())
+            .map_err(|_| bad("Invalid page"))?;
+        let limit = q
+            .get("limit")
+            .map_or(Ok(100), |s| s.parse::<i64>())
+            .map_err(|_| bad("Invalid limit"))?
+            .clamp(1, 1000);
+        let source = quote(table);
+        let total: i64 =
+            db.query_row(&format!("SELECT count(*) FROM {source}"), [], |r| r.get(0))?;
+        let direction = if q.get("orderDir").is_some_and(|d| d == "DESC") {
+            "DESC"
+        } else {
+            "ASC"
+        };
+        let order = q
+            .get("orderBy")
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("ORDER BY {} {direction}", quote(s)))
+            .unwrap_or_default();
+        let mut stmt = db.prepare(&format!(
+            "SELECT rowid,* FROM {source} {order} LIMIT ? OFFSET ?"
+        ))?;
+        let names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
+        let mut columns = vec!["rowid".to_string()];
+        columns.extend(
+            db.prepare("SELECT name FROM pragma_table_info(?) ORDER BY cid")?
+                .query_map([table], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        let mut rows = vec![];
+        let mut cursor = stmt.query([limit, page.saturating_sub(1).saturating_mul(limit)])?;
+        while let Some(row) = cursor.next()? {
+            let mut obj = Map::new();
+            for (i, name) in names.iter().enumerate() {
+                let value = match row.get_ref(i)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(n) => json!(n),
+                    ValueRef::Real(n) => json!(n),
+                    ValueRef::Text(s) => json!(String::from_utf8_lossy(s)),
+                    ValueRef::Blob(b) => Value::Object(
+                        b.iter()
+                            .enumerate()
+                            .map(|(i, v)| (i.to_string(), json!(v)))
+                            .collect(),
+                    ),
+                };
+                obj.insert(name.clone(), value);
+            }
+            rows.push(obj);
+        }
+        Ok(json!({"columns":columns,"rows":rows,"page":page,"limit":limit,"total":total}))
+    })
+    .await
+}
+
+async fn schema(State(s): State<Server>, Query(q): Query<Params>) -> Reply {
+    read_file(s, q, |db, q| {
+        let table = q.get("table").filter(|t| !t.is_empty()).ok_or_else(|| bad("table query param required"))?;
+        let mut fk = HashMap::new();
+        let mut foreign = db.prepare("SELECT \"from\",\"table\",\"to\" FROM pragma_foreign_key_list(?) ORDER BY id,seq")?;
+        let mut cursor = foreign.query([table])?;
+        while let Some(r) = cursor.next()? {
+            fk.insert(r.get::<_,String>(0)?, json!({"table": r.get::<_,String>(1)?, "column": r.get::<_,Option<String>>(2)?}));
+        }
+        let indexed:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_index_list(?) WHERE origin='pk')",[table],|r|r.get(0))?;
+        let mut stmt=db.prepare("SELECT name,type,\"notnull\",dflt_value,pk FROM pragma_table_info(?) ORDER BY cid")?;
+        let rows=stmt.query_map([table],|r| {
+            let name:String=r.get(0)?;
+            let pk:bool=r.get(4)?;
+            Ok(json!({"name":name,"type":r.get::<_,String>(1)?,"nullable":!r.get::<_,bool>(2)?,"pk":pk,"defaultValue":r.get::<_,Option<String>>(3)?,"autoIncrement":pk && !indexed,"fk":fk.get(&name)}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!(rows))
+    }).await
+}
