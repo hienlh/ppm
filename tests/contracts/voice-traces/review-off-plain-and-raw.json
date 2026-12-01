@@ -1,0 +1,14 @@
+{
+ "steps": [
+  {"op": "cfg", "review": false},
+  {"op": "voice"},
+  {"op": "cfg", "result": {"text": "deploy the hono app", "cleaned": false, "cleanupSkipped": true, "cleanupMs": 0}},
+  {"op": "voice"},
+  {"op": "cfg", "review": true},
+  {"op": "voice"},
+  {"op": "press", "label": "Send"},
+  {"op": "cfg", "review": false, "result": {"text": "deploy the hono app", "cleaned": false, "cleanupError": "Claude is out of quota until 17:20", "cleanupMs": 0}},
+  {"op": "voice"},
+  {"op": "press", "label": "Cancel"}
+ ]
+}

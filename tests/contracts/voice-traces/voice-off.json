@@ -1,0 +1,11 @@
+{
+ "steps": [
+  {"op": "cfg", "enabled": false, "whisperReady": true},
+  {"op": "voice"},
+  {"op": "press", "label": "Turn on voice messages"},
+  {"op": "voice", "duration": 5},
+  {"op": "press", "label": "Cancel"},
+  {"op": "cfg", "enabled": false, "whisperReady": false},
+  {"op": "voice"}
+ ]
+}

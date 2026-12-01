@@ -1,0 +1,7 @@
+{
+ "steps": [
+  {"op": "voice", "duration": 42},
+  {"op": "text", "text": "Deploy the Nxsys app.", "replyToButtons": true},
+  {"op": "press", "label": "Send"}
+ ]
+}

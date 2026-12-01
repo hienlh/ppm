@@ -55,6 +55,20 @@ pub async fn send(
     timeout_seconds: u64,
     follow: bool,
 ) -> Result<Reply, String> {
+    send_capped(method, url, headers, body, timeout_seconds, follow, 4 * 1024 * 1024).await
+}
+
+/// `send` with its own answer-size cap (curl refuses a file over `max_bytes` by its declared length and stops one that
+/// outgrows it): a file download is bigger than any API answer.
+pub async fn send_capped(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<Body<'_>>,
+    timeout_seconds: u64,
+    follow: bool,
+    max_bytes: u64,
+) -> Result<Reply, String> {
     let mut config = format!("request = {}\nurl = {}\n", quote(method)?, quote(url)?);
     for (name, value) in headers {
         if value.contains(['\r', '\n', '\0']) || name.contains(['\r', '\n', '\0', ':']) {
@@ -87,7 +101,7 @@ pub async fn send(
             "--max-time",
             &timeout_seconds.to_string(),
             "--max-filesize",
-            "4194304",
+            &max_bytes.to_string(),
             "--write-out",
             "\n%{http_code}",
             "--config",

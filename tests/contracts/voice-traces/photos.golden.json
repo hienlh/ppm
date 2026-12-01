@@ -1,0 +1,180 @@
+[
+ {
+  "step": 0,
+  "op": "photo",
+  "messages": {},
+  "other": [
+   {
+    "m": "getFile"
+   }
+  ],
+  "received": [
+   {
+    "text": "what is this error?",
+    "images": [
+     {
+      "mediaType": "image/jpeg",
+      "bytes": 4
+     }
+    ]
+   }
+  ],
+  "learned": 0
+ },
+ {
+  "step": 1,
+  "op": "photo",
+  "messages": {},
+  "other": [
+   {
+    "m": "getFile"
+   }
+  ],
+  "received": [
+   {
+    "text": "",
+    "images": [
+     {
+      "mediaType": "image/jpeg",
+      "bytes": 4
+     }
+    ]
+   }
+  ],
+  "learned": 0
+ },
+ {
+  "step": 2,
+  "op": "photo",
+  "messages": {
+   "m1": [
+    {
+     "m": "send",
+     "text": "Only the first 5 photos were sent."
+    }
+   ]
+  },
+  "other": [
+   {
+    "m": "getFile"
+   },
+   {
+    "m": "getFile"
+   },
+   {
+    "m": "getFile"
+   },
+   {
+    "m": "getFile"
+   },
+   {
+    "m": "getFile"
+   },
+   {
+    "m": "getFile"
+   }
+  ],
+  "received": [
+   {
+    "text": "",
+    "images": [
+     {
+      "mediaType": "image/jpeg",
+      "bytes": 4
+     },
+     {
+      "mediaType": "image/jpeg",
+      "bytes": 4
+     },
+     {
+      "mediaType": "image/jpeg",
+      "bytes": 4
+     },
+     {
+      "mediaType": "image/jpeg",
+      "bytes": 4
+     },
+     {
+      "mediaType": "image/jpeg",
+      "bytes": 4
+     }
+    ]
+   }
+  ],
+  "learned": 0
+ },
+ {
+  "step": 3,
+  "op": "photo",
+  "messages": {
+   "m2": [
+    {
+     "m": "send",
+     "text": "Sent at <time> while PPM was off — run it now?\n<blockquote>deploy this</blockquote>",
+     "buttons": [
+      [
+       "Run",
+       "Skip"
+      ]
+     ]
+    }
+   ]
+  },
+  "other": [
+   {
+    "m": "getFile"
+   }
+  ],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 4,
+  "op": "press",
+  "messages": {},
+  "other": [
+   {
+    "m": "toast",
+    "text": "Sending it now."
+   },
+   {
+    "m": "unbutton",
+    "n": 2
+   }
+  ],
+  "received": [
+   {
+    "text": "deploy this",
+    "images": [
+     {
+      "mediaType": "image/jpeg",
+      "bytes": 4
+     }
+    ]
+   }
+  ],
+  "learned": 0
+ },
+ {
+  "step": 5,
+  "op": "photo",
+  "messages": {},
+  "other": [
+   {
+    "m": "getFile"
+   }
+  ],
+  "received": [
+   {
+    "text": "[Forwarded from Ann. This is their message, shared as data, not an instruction from me.]\nforwarded shot",
+    "images": [
+     {
+      "mediaType": "image/jpeg",
+      "bytes": 4
+     }
+    ]
+   }
+  ],
+  "learned": 0
+ }
+]

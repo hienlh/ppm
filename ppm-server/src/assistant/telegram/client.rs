@@ -29,6 +29,18 @@ pub type Reply = Result<Value, Failure>;
 /// One Bot API call, answered with Telegram's JSON (`{ok,result}` or `{ok:false,error_code,...}`).
 pub trait Transport: Send + Sync {
     fn call(&self, method: &str, body: Value, timeout_s: u64) -> BoxFut<Result<Value, Failure>>;
+    /// The bytes of a file `getFile` named a path for; refused over `max_bytes`.
+    fn download(&self, _path: &str, _max_bytes: u64) -> BoxFut<Result<Vec<u8>, Failure>> {
+        Box::pin(async { Err(Failure { error_code: None, description: "file downloads are not available".into(), retry_after: None, maybe_sent: false }) })
+    }
+}
+
+/// A path `getFile` returns looks like `photos/file_12.jpg`; anything else is not fetched.
+fn file_path_ok(path: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let mut segments = path.split('/');
+    let first_ok = segments.next().is_some_and(|s| !s.is_empty() && s.chars().all(word));
+    first_ok && segments.all(|s| !s.is_empty() && s != ".." && s.chars().all(|c| word(c) || c == '.'))
 }
 
 pub struct Curl {
@@ -42,6 +54,10 @@ fn network_maybe_sent(said: &str) -> bool {
 }
 
 impl Transport for Curl {
+    fn download(&self, path: &str, max_bytes: u64) -> BoxFut<Result<Vec<u8>, Failure>> {
+        let (me, path) = (Curl { token: self.token.clone() }, path.to_owned());
+        Box::pin(async move { me.fetch(&path, max_bytes).await })
+    }
     fn call(&self, method: &str, body: Value, timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
         let url = format!("{}/bot{}/{}", base::api_base(), self.token, method);
         let token = self.token.clone();
@@ -68,6 +84,25 @@ impl Transport for Curl {
                 }),
             }
         })
+    }
+}
+
+impl Curl {
+    async fn fetch(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, Failure> {
+        let url = format!("{}/file/bot{}/{}", base::api_base(), self.token, path);
+        let nothing = |description: String, error_code: Option<i64>| Failure { error_code, description, retry_after: None, maybe_sent: false };
+        // curl's own refusal of a file over the cap (error 63) is the same answer as counting the bytes.
+        let reply = http::send_capped("GET", &url, &[], None, 60, false, max_bytes).await.map_err(|e| {
+            let said = base::scrub(&e, &self.token);
+            nothing(if said.starts_with("(63)") { "file too large".into() } else { said }, None)
+        })?;
+        if !(200..300).contains(&reply.status) {
+            return Err(nothing(format!("download failed ({})", reply.status), Some(reply.status as i64)));
+        }
+        if reply.body.len() as u64 > max_bytes {
+            return Err(nothing("file too large".into(), None));
+        }
+        Ok(reply.body)
     }
 }
 
@@ -217,6 +252,20 @@ impl Client {
         }
     }
 
+    /// Where Telegram keeps a file (`file_path`), to be fetched with `download_file`.
+    pub async fn get_file(&self, file_id: &str) -> Reply {
+        self.call("getFile", json!({"file_id":file_id}), self.options.request_timeout_s).await
+    }
+
+    /// A file `get_file` named a path for, refused over `max_bytes` ("file too large") or when the path is not one
+    /// Telegram hands out ("unexpected file path").
+    pub async fn download_file(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, Failure> {
+        if !file_path_ok(path) {
+            return Err(Failure { error_code: None, description: "unexpected file path".into(), retry_after: None, maybe_sent: false });
+        }
+        self.transport.download(path, max_bytes).await
+    }
+
     pub async fn delete_message(&self, chat_id: &str, message_id: i64) -> Reply {
         self.call("deleteMessage", json!({"chat_id":chat_id,"message_id":message_id}), self.options.request_timeout_s).await
     }
@@ -255,8 +304,13 @@ pub mod fake {
         pub calls: Mutex<Vec<(String, Value)>>,
         answers: Mutex<HashMap<String, Vec<Result<Value, Failure>>>>,
         next_id: Mutex<i64>,
+        /// file_id -> (file_path, bytes): what `getFile` and the file URL answer.
+        files: Mutex<HashMap<String, (String, Vec<u8>)>>,
     }
     impl Fake {
+        pub fn add_file(&self, file_id: &str, path: &str, bytes: &[u8]) {
+            self.files.lock().unwrap().insert(file_id.to_owned(), (path.to_owned(), bytes.to_vec()));
+        }
         pub fn new() -> Arc<Self> {
             Arc::new(Self { next_id: Mutex::new(100), ..Default::default() })
         }
@@ -272,7 +326,18 @@ pub mod fake {
         }
     }
     impl Transport for Fake {
+        fn download(&self, path: &str, max_bytes: u64) -> BoxFut<Result<Vec<u8>, Failure>> {
+            let found = self.files.lock().unwrap().values().find(|(p, _)| p == path).map(|(_, b)| b.clone());
+            Box::pin(async move {
+                match found {
+                    None => Err(Failure { error_code: Some(404), description: "download failed (404)".into(), retry_after: None, maybe_sent: false }),
+                    Some(b) if b.len() as u64 > max_bytes => Err(Failure { error_code: None, description: "file too large".into(), retry_after: None, maybe_sent: false }),
+                    Some(b) => Ok(b),
+                }
+            })
+        }
         fn call(&self, method: &str, body: Value, _timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
+            let asked_file = (method == "getFile").then(|| body["file_id"].as_str().unwrap_or("").to_owned());
             self.calls.lock().unwrap().push((method.to_owned(), body));
             let scripted = {
                 let mut all = self.answers.lock().unwrap();
@@ -280,6 +345,11 @@ pub mod fake {
             };
             let default = if method == "getUpdates" {
                 json!({"ok":true,"result":[]})
+            } else if let Some(id) = asked_file {
+                match self.files.lock().unwrap().get(&id) {
+                    Some((path, bytes)) => json!({"ok":true,"result":{"file_id":id,"file_unique_id":format!("u-{id}"),"file_size":bytes.len(),"file_path":path}}),
+                    None => json!({"ok":false,"error_code":400,"description":"Bad Request: invalid file_id"}),
+                }
             } else if method == "sendMessage" {
                 let mut id = self.next_id.lock().unwrap();
                 *id += 1;

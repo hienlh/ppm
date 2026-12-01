@@ -1,0 +1,95 @@
+[
+ {
+  "step": 0,
+  "op": "cfg",
+  "messages": {},
+  "other": [],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 1,
+  "op": "voice",
+  "messages": {
+   "m1": [
+    {
+     "m": "send",
+     "text": "🎙 Voice message — transcribing…"
+    },
+    {
+     "m": "edit",
+     "text": "🎙 <b>Transcript · cleaned</b>\n<blockquote>Deploy the Hono app.</blockquote>\nFixed: <s>BPM</s> → <b>PPM</b>\n<i>Whisper 4.1 s · Haiku 2.6 s</i>\n<i>Reply to this message with the corrected text to replace it.</i>",
+     "buttons": [
+      [
+       "Send",
+       "Cancel"
+      ]
+     ]
+    }
+   ]
+  },
+  "other": [
+   {
+    "m": "getFile"
+   }
+  ],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 2,
+  "op": "press",
+  "messages": {
+   "m1": [
+    {
+     "m": "edit",
+     "text": "<b>Cancelled</b> — nothing was sent."
+    }
+   ]
+  },
+  "other": [
+   {
+    "m": "toast",
+    "text": "Cancelled."
+   }
+  ],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 3,
+  "op": "cfg",
+  "messages": {},
+  "other": [],
+  "received": [],
+  "learned": 0
+ },
+ {
+  "step": 4,
+  "op": "voice",
+  "messages": {
+   "m2": [
+    {
+     "m": "send",
+     "text": "🎙 Voice message — transcribing…"
+    },
+    {
+     "m": "edit",
+     "text": "✅ <b>Sent</b>\n<blockquote>Deploy the Hono app.</blockquote>\nFixed: <s>BPM</s> → <b>PPM</b>\n<i>Whisper 4.1 s · Haiku 0.3 s</i>\n<i>Learned: PPM (heard as BPM). Undo in PPM → Settings → Voice.</i>"
+    }
+   ]
+  },
+  "other": [
+   {
+    "m": "getFile"
+   }
+  ],
+  "received": [
+   {
+    "text": "[Voice message (1:05), transcribed below; the audio needs no opening: <uploads>/<id>-telegram-voice.ogg]\n(Transcribed automatically from speech, so words may be misheard, especially technical terms and names. Read it in context; where something does not make sense, ask instead of guessing.)\nDeploy the Hono app.",
+    "images": []
+   }
+  ],
+  "learned": 0
+ }
+]

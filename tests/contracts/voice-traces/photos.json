@@ -1,0 +1,10 @@
+{
+ "steps": [
+  {"op": "photo", "caption": "what is this error?"},
+  {"op": "photo"},
+  {"op": "photo", "count": 6},
+  {"op": "photo", "caption": "deploy this", "old": true},
+  {"op": "press", "label": "Run"},
+  {"op": "photo", "caption": "forwarded shot", "forwarded": true}
+ ]
+}
