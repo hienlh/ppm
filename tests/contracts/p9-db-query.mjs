@@ -95,3 +95,41 @@ for(const [port,home,file,lookup] of listeners){
   assert.deepEqual(data.items.map(item=>[item.sql,item.status,item.rowCount,item.byAgent]),[["SELECT label FROM items WHERE id=1","ok",1,true]]);
 }
 console.log("PASS file-scoped query history");
+
+const savedResults=await Promise.all(listeners.map(async ([port,home,file,lookup])=>{
+  const db=new Database(home+"/"+file,{readonly:true});
+  const {token}=db.query(lookup).get();db.close();
+  const headers={Authorization:"Bearer "+token,"content-type":"application/json"};
+  const base="http://127.0.0.1:"+port+"/api/db/connections";
+  const path="/tmp/query-"+port+".db";
+  const config={type:"sqlite",name:"scratch",connectionConfig:{path},readonly:false,aiAccess:true};
+  const create=()=>fetch(base,{method:"POST",headers,body:JSON.stringify(config)});
+  const first=await create();
+  const added=await first.json();
+  assert.equal(first.status,201,JSON.stringify(added));
+  const saved=added.data;
+  const fetched=await fetch(base+"/"+saved.id,{headers}).then(r=>r.json());
+  assert.deepEqual(fetched.data,saved);
+  const rows=await fetch(base,{headers}).then(r=>r.json());
+  assert.deepEqual(rows.data,[saved]);
+  const duplicate=await create();
+  assert.equal(duplicate.status,409);
+  const toggled=await fetch(base+"/"+saved.id,{headers,method:"PUT",body:JSON.stringify({aiAccess:false,groupName:"reports",name:"renamed"})});
+  const edited=await toggled.json();
+  assert.equal(toggled.status,200,JSON.stringify(edited));
+  assert.equal(edited.data.ai_access,0);
+  assert.equal(edited.data.group_name,"reports");
+  const editable=await fetch(base+"/"+saved.id+"/config",{headers}).then(r=>r.json());
+  assert.deepEqual(editable.data,{type:"sqlite",path});
+  const removed=await fetch(base+"/"+saved.id,{headers,method:"DELETE"}).then(r=>r.json());
+  assert.deepEqual(removed,{ok:true,data:{deleted:true}});
+  assert.equal((await fetch(base+"/"+saved.id,{headers})).status,404);
+  assert.equal(saved.server,path);
+  assert.equal(saved.ai_access,1);
+  assert.equal(saved.readonly,0);
+  for(const key of ["created_at","updated_at"]){assert.equal(typeof saved[key],"string");delete saved[key];}
+  delete saved.server;
+  return [saved,await duplicate.json()];
+}));
+assert.deepEqual(...savedResults);
+console.log("PASS saved SQLite create, AI access, listing, lookup and removal");

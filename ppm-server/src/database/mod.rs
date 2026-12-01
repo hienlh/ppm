@@ -1,3 +1,4 @@
+mod saved;
 mod audit;
 mod changeset;
 mod export;
@@ -23,6 +24,9 @@ type Params = HashMap<String, String>;
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/db/connections", get(saved::list).post(saved::create))
+        .route("/api/db/connections/{id}", get(saved::get).delete(saved::remove).put(saved::update))
+        .route("/api/db/connections/{id}/config", get(saved::config))
         .route("/api/db/connections/file/history", get(audit::history))
         .route(
             "/api/db/connections/file/changeset/preview",
