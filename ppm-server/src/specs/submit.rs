@@ -110,3 +110,54 @@ pub(super) fn apply(
     };
     Ok(json!({"message":message,"spec":spec}))
 }
+
+pub(super) async fn undo_manager(
+    State(s): State<Server>,
+    Path((name, slug, phase)): Path<(String, String, String)>,
+) -> api::Reply {
+    if !matches!(phase.as_str(), "requirements" | "design" | "tasks") {
+        return Err(api::bad("Unknown phase"));
+    }
+    api::db(s.clone(), move |db| {
+        let path = api::project_path(db, &name)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut input = read::load(&s, &name, &path, &slug)?;
+        let handle = tokio::runtime::Handle::current();
+        let view = handle.block_on(read::view(input.clone()))?;
+        let state = &mut input["state"];
+        let approval = &state["approvals"][&phase];
+        let conflict = |text: String| Failure(StatusCode::CONFLICT, text);
+        if approval.is_null() { return Err(conflict(format!("{phase} is not approved."))); }
+        if approval["by"]["kind"] != "manager" {
+            return Err(conflict(format!("{phase} was approved by you, not by the manager.")));
+        }
+        if view["phases"][&phase]["status"] != "approved" {
+            return Err(conflict(format!("{phase} changed after it was approved; it already waits for a new approval.")));
+        }
+        let later: Vec<_> = view["order"].as_array().into_iter().flatten().filter_map(Value::as_str)
+            .skip_while(|p| *p != phase).skip(1).filter(|p| !state["approvals"][p].is_null()).collect();
+        if !later.is_empty() {
+            let (verb, pronoun) = if later.len()==1 { ("was","that") } else { ("were","those") };
+            return Err(conflict(format!("{} {verb} approved after it; take {pronoun} back first.", later.join(" and "))));
+        }
+        let hash = approval["hash"].clone();
+        if phase == "tasks" {
+            if state["tasks"].as_object().is_some_and(|v| !v.is_empty()) || state["run"]["active"] == true {
+                return Err(conflict("Tasks have already run; this approval can no longer be taken back.".into()));
+            }
+            if s.spec_runs.active(&name,&slug).iter().any(|k| k=="baseline") {
+                return Err(conflict("The suite's baseline is running; try again when it has finished.".into()));
+            }
+            if let Some(fields) = state.as_object_mut() { fields.remove("baseline"); fields.remove("suite"); }
+        }
+        state["approvals"].as_object_mut().unwrap().remove(&phase);
+        state["submitted"][&phase] = hash;
+        state["updatedAt"] = json!(format!("{:.3}",jiff::Timestamp::now()));
+        let saved = state.clone();
+        let spec = handle.block_on(read::view(input))?;
+        tasks::persist(&s,&path,&slug,&saved)?;
+        tx.commit()?;
+        let _ = s.events.send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
+        Ok(api::ok(json!({"message":format!("{phase} is waiting for your approval again."),"spec":spec})))
+    }).await
+}

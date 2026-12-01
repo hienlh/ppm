@@ -29,6 +29,7 @@ use std::{
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/project/{name}/specs/{slug}/suite/check",post(testing::suite_route))
+        .route("/api/project/{name}/specs/{slug}/undo-manager-approval/{phase}", post(submit::undo_manager))
         .route("/api/project/{name}/specs/{slug}/approve/{phase}", post(submit::approve))
         .route("/api/project/{name}/specs/{slug}/submit/{phase}", post(submit::route))
         .route("/api/project/{name}/specs/{slug}/tasks/{id}/{action}",post(testing::task_route))

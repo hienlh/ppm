@@ -222,6 +222,16 @@ for(const [port,home,file,sql] of [
             assert.equal(approved.data.spec.phases.requirements.status,"approved");
             assert.equal(approved.data.spec.phases.design.text,readFileSync(project+"/specs/"+testSlug+"/design.md","utf8"));
             assert.deepEqual(approved.data.spec,(await get(testSlug))[1].data);
+            const undo = () => post("project/demo/specs/"+testSlug+"/undo-manager-approval/requirements",{});
+            assert.deepEqual(await undo(),[409,{ok:false,error:"requirements was approved by you, not by the manager."}]);
+            const stateFile=saved.replace("/fixture-2.json","/"+testSlug+".json");
+            const managerState=JSON.parse(readFileSync(stateFile,"utf8"));
+            managerState.approvals.requirements.by={kind:"manager",sessionId:"fixture-manager"};
+            writeFileSync(stateFile,JSON.stringify(managerState));
+            const [undoStatus, undone]=await undo();
+            assert.equal(undoStatus,200,JSON.stringify(undone));
+            assert.equal(undone.data.spec.phases.requirements.submitted,true);
+            assert.equal((await approve())[0],200);
             const design=project+"/specs/"+testSlug+"/design.md";
             writeFileSync(design,readFileSync(design,"utf8").replace("suite: bun test","suite: printf fixture"));
             const check=()=>post("project/demo/specs/"+testSlug+"/suite/check",{});
