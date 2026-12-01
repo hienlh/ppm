@@ -51,6 +51,7 @@ pub mod staging;
 pub mod surface;
 pub mod tailscale_api;
 pub mod tunnel_config;
+pub mod tunnel_door;
 pub mod video_feed;
 pub mod video_pacer;
 pub mod ui_package;

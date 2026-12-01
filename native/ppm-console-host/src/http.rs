@@ -70,8 +70,15 @@ pub fn read_head(stream: &mut impl Read) -> Result<RequestHead, String> {
 pub const PAGE_CSP: &str = "default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors https:";
 
 pub fn response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    response_with_csp(status, content_type, body, PAGE_CSP, "")
+}
+
+/// [`response`] under another page policy (the tunnel door's, framed only by PPM's origins), with
+/// `extra` header lines (each ending in `\r\n`). HSTS goes only on the tunnel's own hostname: on a
+/// Tailscale name it would force HTTPS on every port of that machine, PPM's included.
+pub fn response_with_csp(status: &str, content_type: &str, body: &[u8], csp: &str, extra: &str) -> Vec<u8> {
     let mut out = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {PAGE_CSP}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store, no-transform\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {csp}\r\n{extra}Connection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();

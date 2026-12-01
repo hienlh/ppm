@@ -1,0 +1,190 @@
+//! The rules of the tunnel door's HTTP front (security design D19.3), apart from the Windows
+//! listener so they are tested anywhere: which `Host` it answers, who may frame its page, how the
+//! page learns which door it is on, and how much one Internet address may try.
+
+use crate::http::{RequestHead, PAGE_CSP};
+use std::collections::HashMap;
+use std::net::IpAddr;
+
+/// The name the page reads to know its door (and so which byte goes into the transcript hash):
+/// `<meta name="ppm-console-door" content="tunnel">`. The service writes it; the viewer never
+/// guesses its door from the address.
+pub const DOOR_META: &str = "ppm-console-door";
+
+/// Extra response headers on the tunnel door: the hostname is HTTPS-only at Cloudflare's edge.
+pub const DOOR_HEADERS: &str = "Strict-Transport-Security: max-age=31536000\r\n";
+
+/// The viewer page's policy, framed only by PPM's own origins on this door; none listed, no one.
+pub fn door_csp(ppm_origins: &[String]) -> String {
+    let ancestors = if ppm_origins.is_empty() { "'none'".to_string() } else { ppm_origins.join(" ") };
+    let base = PAGE_CSP.strip_suffix("frame-ancestors https:").expect("the page policy ends with its frame-ancestors");
+    format!("{base}frame-ancestors {ancestors}")
+}
+
+/// `Host` must be exactly the door's hostname (Cloudflare passes it through), before anything else:
+/// a second hostname pointed at the same tunnel gets nothing.
+pub fn host_matches(head: &RequestHead, hostname: &str) -> bool {
+    match head.header("host") {
+        Some(h) => {
+            let h = h.strip_suffix(":443").unwrap_or(h);
+            h.eq_ignore_ascii_case(hostname)
+        }
+        None => false,
+    }
+}
+
+/// The viewer's address as Cloudflare saw it. Trusted only because the door takes connections
+/// from the tunnel service's own process (checked by the listener before this is read).
+pub fn client_ip(head: &RequestHead) -> Option<IpAddr> {
+    head.header("cf-connecting-ip")?.parse().ok()
+}
+
+/// The page with the door's name written into its `<head>`, so the viewer knows its door from the
+/// service and not from the address it was opened on.
+pub fn with_door_name(html: &[u8], door: &str) -> Vec<u8> {
+    let meta = format!("<meta name=\"{DOOR_META}\" content=\"{door}\">");
+    let text = String::from_utf8_lossy(html);
+    let lower = text.to_ascii_lowercase();
+    let at = lower.find("<head").and_then(|i| lower[i..].find('>').map(|j| i + j + 1));
+    match at {
+        Some(i) => format!("{}{meta}{}", &text[..i], &text[i..]).into_bytes(),
+        None => format!("{meta}{text}").into_bytes(),
+    }
+}
+
+/// Connection attempts and failed sign-ins per address, before anything counts against the door
+/// as a whole: probing from the Internet only ever blocks the prober (D19.3, T6).
+pub struct IpLimiter {
+    seen: HashMap<IpAddr, Entry>,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    window_start: u64,
+    attempts: u32,
+    failures: u32,
+    blocked_until: u64,
+    last: u64,
+}
+
+/// Connections one address may open in a minute.
+pub const ATTEMPTS_PER_MINUTE: u32 = 20;
+/// Failed sign-ins before the address is held off for `BLOCK_MS`.
+pub const FAILURES_BEFORE_BLOCK: u32 = 5;
+pub const BLOCK_MS: u64 = 15 * 60 * 1000;
+/// Addresses remembered at once; the least recently seen goes first.
+const MAX_TRACKED: usize = 4096;
+
+impl Default for IpLimiter {
+    fn default() -> Self {
+        Self { seen: HashMap::new() }
+    }
+}
+
+impl IpLimiter {
+    /// Whether `ip` may open one more connection now.
+    pub fn allow(&mut self, ip: IpAddr, now_ms: u64) -> bool {
+        if !self.seen.contains_key(&ip) && self.seen.len() >= MAX_TRACKED {
+            if let Some(oldest) = self.seen.iter().min_by_key(|(_, e)| e.last).map(|(k, _)| *k) {
+                self.seen.remove(&oldest);
+            }
+        }
+        let e = self.seen.entry(ip).or_insert(Entry { window_start: now_ms, attempts: 0, failures: 0, blocked_until: 0, last: now_ms });
+        e.last = now_ms;
+        if now_ms < e.blocked_until {
+            return false;
+        }
+        if now_ms.saturating_sub(e.window_start) >= 60_000 {
+            e.window_start = now_ms;
+            e.attempts = 0;
+        }
+        e.attempts += 1;
+        e.attempts <= ATTEMPTS_PER_MINUTE
+    }
+
+    /// A sign-in from `ip` failed.
+    pub fn failed(&mut self, ip: IpAddr, now_ms: u64) {
+        if let Some(e) = self.seen.get_mut(&ip) {
+            e.failures += 1;
+            if e.failures >= FAILURES_BEFORE_BLOCK {
+                e.blocked_until = now_ms + BLOCK_MS;
+                e.failures = 0;
+            }
+        }
+    }
+
+    /// A sign-in from `ip` worked: its count of failures starts over.
+    pub fn succeeded(&mut self, ip: IpAddr) {
+        if let Some(e) = self.seen.get_mut(&ip) {
+            e.failures = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::parse_head;
+
+    fn head(raw: &str) -> RequestHead {
+        parse_head(raw.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn only_ppm_origins_may_frame_the_page() {
+        let csp = door_csp(&["https://ppm.example.com".into(), "https://hien-pc.tail1234.ts.net:3212".into()]);
+        assert!(csp.ends_with("frame-ancestors https://ppm.example.com https://hien-pc.tail1234.ts.net:3212"), "{csp}");
+        assert!(csp.starts_with("default-src 'self';") && !csp.contains("frame-ancestors https:;"));
+        assert!(door_csp(&[]).ends_with("frame-ancestors 'none'"));
+    }
+
+    #[test]
+    fn the_host_must_be_the_doors_hostname() {
+        assert!(host_matches(&head("GET / HTTP/1.1\r\nHost: console.example.com"), "console.example.com"));
+        assert!(host_matches(&head("GET / HTTP/1.1\r\nHost: Console.Example.com:443"), "console.example.com"));
+        assert!(!host_matches(&head("GET / HTTP/1.1\r\nHost: other.example.com"), "console.example.com"));
+        assert!(!host_matches(&head("GET / HTTP/1.1\r\nHost: console.example.com.evil.net"), "console.example.com"));
+        assert!(!host_matches(&head("GET / HTTP/1.1\r\nX: y"), "console.example.com"));
+    }
+
+    #[test]
+    fn the_page_learns_its_door_from_the_service() {
+        let html = b"<!doctype html><html><head><title>v</title></head><body></body></html>";
+        let out = String::from_utf8(with_door_name(html, "tunnel")).unwrap();
+        assert_eq!(out, "<!doctype html><html><head><meta name=\"ppm-console-door\" content=\"tunnel\"><title>v</title></head><body></body></html>");
+        let attrs = String::from_utf8(with_door_name(b"<HEAD lang=\"en\">x", "tunnel")).unwrap();
+        assert!(attrs.starts_with("<HEAD lang=\"en\"><meta name=\"ppm-console-door\""));
+        assert!(String::from_utf8(with_door_name(b"x", "tunnel")).unwrap().starts_with("<meta"));
+    }
+
+    #[test]
+    fn the_visitors_address_comes_from_cloudflare() {
+        assert_eq!(client_ip(&head("GET / HTTP/1.1\r\nCF-Connecting-IP: 203.0.113.7")), Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(client_ip(&head("GET / HTTP/1.1\r\nCF-Connecting-IP: not an ip")), None);
+        assert_eq!(client_ip(&head("GET / HTTP/1.1\r\nHost: x")), None);
+    }
+
+    #[test]
+    fn one_address_is_limited_and_blocked_without_touching_another() {
+        let (a, b): (IpAddr, IpAddr) = ("203.0.113.7".parse().unwrap(), "198.51.100.2".parse().unwrap());
+        let mut l = IpLimiter::default();
+        for _ in 0..ATTEMPTS_PER_MINUTE {
+            assert!(l.allow(a, 1_000));
+        }
+        assert!(!l.allow(a, 2_000), "21st in a minute");
+        assert!(l.allow(b, 2_000), "another address is untouched");
+        assert!(l.allow(a, 61_000), "a new minute");
+        for _ in 0..FAILURES_BEFORE_BLOCK {
+            l.failed(a, 62_000);
+        }
+        assert!(!l.allow(a, 63_000), "blocked after repeated failed sign-ins");
+        assert!(l.allow(a, 62_000 + BLOCK_MS + 1), "for a while only");
+        l.allow(b, 70_000);
+        l.failed(b, 70_000);
+        l.succeeded(b);
+        for _ in 0..FAILURES_BEFORE_BLOCK - 1 {
+            l.failed(b, 70_000);
+        }
+        assert!(l.allow(b, 71_000), "a success started the count over");
+    }
+}
