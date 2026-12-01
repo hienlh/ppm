@@ -329,10 +329,13 @@ export function listCardsWithIdPrefix(prefix: string, limit: number): CardRow[] 
     .all(`${prefix}%`, limit) as Raw[]).map(toRow);
 }
 
-/** Cards the user answered or dismissed themselves, the latest answer first. */
+/**
+ * Cards the user answered or dismissed themselves, the latest answer first. `resolved` is in: Allow
+ * or Deny pressed on Telegram ends a tool card that way.
+ */
 export function listUserAnsweredCardRows(limit: number): CardRow[] {
   return (getDb().query(`SELECT ${COLUMNS} FROM assistant_cards
-    WHERE status IN ('answered', 'dismissed') AND json_extract(answer_json, '$.by') = 'user'
+    WHERE status IN ('answered', 'dismissed', 'resolved') AND json_extract(answer_json, '$.by') = 'user'
     ORDER BY json_extract(answer_json, '$.at') DESC, rowid DESC LIMIT ?`).all(limit) as Raw[]).map(toRow);
 }
 

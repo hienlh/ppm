@@ -2,6 +2,8 @@
 // draft in PPM, a choice on a project that shows only titles on Telegram), then tells the Assistant
 // on Telegram they pressed the wrong one. Checks, with the real server, bridge and Assistant tool
 // endpoint (scripted provider, fake Telegram Bot API, no real model or PPM data):
+//   - Allow on Telegram and Deny in PPM on cards asking to run a tool are listed for the Assistant
+//     with the tool and the chat, never the command (it holds a fake token here);
 //   - each press is confirmed at once on Telegram: a toast naming it, and the card's message
 //     rewritten with ✅ beside the choice and "You chose: …" / "You gave your OK: send this draft to …";
 //   - the Assistant's next turn carries "Cards the user answered", newest first, with title, what the
@@ -217,6 +219,24 @@ try {
     .map((m) => `--- message ${m.message_id} (parse_mode ${m.parse_mode})\nHTML:\n${m.html}\n\nAs Telegram shows it:\n${m.text}\n`).join("\n") + `\nToast after the Telegram press: ${toast}\n`);
   ok("PPM OK on a draft: Telegram says \"You gave your OK: send this draft to Slack #nxsys-dev\"; the title-only card names no choice");
 
+  // ---- 2b. Cards asking to run a tool: Allow on Telegram, Deny in PPM ----
+  const SECRET = "SECRET-TOKEN-123";
+  const openApprovals = async () => (await k.cards()).filter((c) => c.kind === "approval" && c.status === "open");
+  await k.managerTurn("Nxsys", nxManager, "a-allow", [{ builtin: "Bash", input: { command: `npm run deploy -- --token ${SECRET}` } }], "Deploy nxsys to staging", "default");
+  const allowCard = await until("the first tool card", async () => (await openApprovals())[0], 30000);
+  const allowCopy = await tg.waitFor(OWNER, "the tool card on Telegram", (m) => m.text.includes("npm run deploy") && labelsOf(m).includes("Allow"));
+  const beforeAllow = (await tg.answers()).length;
+  await tg.pressLabel(OWNER, allowCopy, "Allow");
+  await tg.answerAfter(beforeAllow);
+  await until("Allow on Telegram ended the card", async () => (await k.cards()).find((c) => c.id === allowCard.id)?.status === "resolved", 30000);
+  await k.idle(nxManager);
+  await k.managerTurn("Nxsys", nxManager, "a-deny", [{ builtin: "Bash", input: { command: `rm -rf tmp --token ${SECRET}` } }], "Clean the temp folder", "default");
+  const denyCard = await until("the second tool card", async () => (await openApprovals()).find((c) => c.id !== allowCard.id), 30000);
+  await fx.api(`/api/assistant/cards/${denyCard.id}/answer`, { method: "POST", body: JSON.stringify({ decision: "deny" }) });
+  await until("Deny in PPM answered the card", async () => (await k.cards()).find((c) => c.id === denyCard.id)?.status === "answered", 30000);
+  await k.idle(nxManager);
+  ok("tool cards: Allow pressed on Telegram, Deny pressed in PPM");
+
   // ---- 3. "I pressed the wrong one" on Telegram: the Assistant's turn knows which cards ----
   const WRONG = "A mới nhấn lộn thẻ trên, hỏi lại a đi";
   await k.script("t-wrong", [{ mcp: "card_lookup", args: {} }], { match: WRONG, reply: "Anh vừa bấm 3 thẻ; thẻ mới nhất là PAY-12. Anh muốn chọn lại thẻ nào?" });
@@ -227,22 +247,31 @@ try {
   const block = ctx.slice(ctx.indexOf("Cards the user answered since your last turn"));
   assert.ok(block.startsWith("Cards the user answered"), "the turn carries the answered-cards entry");
   const at = (s) => block.indexOf(s);
-  assert.ok(at(`card ${priv.id.slice(0, 8)}`) > 0 && at(`card ${priv.id.slice(0, 8)}`) < at(`card ${post.id.slice(0, 8)}`) && at(`card ${post.id.slice(0, 8)}`) < at(`card ${ship.id.slice(0, 8)}`), "newest first");
+  const order = [denyCard, allowCard, priv, post, ship].map((c) => at(`card ${c.id.slice(0, 8)}`));
+  assert.ok(order.every((pos, i) => pos > 0 && (i === 0 || pos > order[i - 1])), `newest first: ${order.join(", ")}`);
+  assert.ok(block.includes(`, in PPM: approval card ${denyCard.id.slice(0, 8)}`) && block.includes(`, on Telegram: approval card ${allowCard.id.slice(0, 8)}`), "each tool card with its channel");
+  assert.ok(block.includes("Answer: pressed Deny on that project's manager chat's request to use \"Bash\"."));
+  assert.ok(block.includes("Answer: pressed Allow on that project's manager chat's request to use \"Bash\"."));
+  assert.ok(block.includes("it went ahead.") && block.includes("it was told no."));
+  assert.ok(!block.includes(SECRET) && !block.includes("npm run deploy") && !block.includes("rm -rf"), "no command or argument of a tool card");
   assert.ok(block.includes('Title: "PAY-12: rerun the March export?"'));
   assert.ok(block.includes("Answer: pressed one of its choices. The choice, draft and words are left out: this project shows card titles only on Telegram, and your answer can reach the phone."), "title-only details stay out on the phone");
   assert.ok(!block.includes("PRIVATE-DETAIL") && !block.includes("Rerun on Monday"));
   assert.ok(block.includes('Answer: OK on the draft: send this draft to "Slack #nxsys-dev"'));
   assert.ok(block.includes('Answer: pressed the choice "Test on staging first" (id staging-first). The card says this choice means: "Deploy the branch to staging, run the export once, then merge."'));
-  assert.match(block, /#3 \d\d:\d\d \d+ \w+ \(Asia\/Saigon\) = \d{4}-\d\d-\d\dT[\d:.]+Z, on Telegram/);
-  assert.match(block, /#2 \d\d:\d\d \d+ \w+ \(Asia\/Saigon\) = [^,]+, in PPM/);
+  assert.match(block, /#5 \d\d:\d\d \d+ \w+ \(Asia\/Saigon\) = \d{4}-\d\d-\d\dT[\d:.]+Z, on Telegram/);
+  assert.match(block, /#4 \d\d:\d\d \d+ \w+ \(Asia\/Saigon\) = [^,]+, in PPM/);
   const [lookupAll] = await k.answered("t-wrong", 1);
   assert.equal(lookupAll.isError, false, lookupAll.text);
   const listed = JSON.parse(lookupAll.text);
-  assert.deepEqual(listed.answered.map((c) => c.id), [priv.id, post.id, ship.id], "card_lookup lists the latest answers first");
+  assert.deepEqual(listed.answered.map((c) => c.id), [denyCard.id, allowCard.id, priv.id, post.id, ship.id], "card_lookup lists the latest answers first");
+  assert.equal(listed.answered[0].answer.what, "denied");
+  assert.equal(listed.answered[1].answer.what, "allowed");
+  assert.ok(!lookupAll.text.includes(SECRET), "card_lookup's list carries no command either");
   assert.ok(!lookupAll.text.includes("PRIVATE-DETAIL") && !lookupAll.text.includes("Rerun on Monday"), "and keeps the title-only project's details out on the phone");
-  assert.equal(listed.answered[2].answer.label, "Test on staging first");
+  assert.equal(listed.answered[4].answer.label, "Test on staging first");
   const reply = await tg.waitText(OWNER, "Anh vừa bấm 3 thẻ");
-  ok("Assistant turn from Telegram: answered cards newest first with title, effect, label, time and channel; title-only details left out; card_lookup lists them");
+  ok("Assistant turn from Telegram: answered cards newest first (Deny and Allow on tool cards included, with no command) with title, effect, label, time and channel; title-only details left out; card_lookup lists them");
 
   // ---- 4. In PPM: one card looked up, drawn as a tool card (desktop 1440, phone 390) ----
   await page.goto(`${web}/project/Nxsys/assistant`);
@@ -263,7 +292,7 @@ try {
   const listCard = toolCards.first();
   const oneCard = toolCards.last();
   await oneCard.waitFor({ timeout: 15000 });
-  assert.match(await listCard.textContent(), /Listed answered cards.*latest: “PAY-12: rerun the March export\?”.*3 cards/s);
+  assert.match(await listCard.textContent(), /Listed answered cards.*latest: “Bash” · denied.*5 cards/s);
   assert.match(await oneCard.textContent(), /Looked up card.*“NX-6402: export fix is ready — how do we ship it\?”.*chose “Test on staging first”/s);
   assert.equal(await oneCard.locator(`[data-ppm-tool-open-chat="${nxManager}"]`).count(), 1, "Open chat for the card's manager chat");
   assert.equal(await body.locator("[data-tool-ref]", { hasText: /mcp__ppm-assistant__card_lookup/ }).count(), 0, "never the raw tool name");

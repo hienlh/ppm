@@ -1474,12 +1474,17 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   `already_answered`; a request answered anywhere else resolves its card; a request that no longer
   waits resolves it with nothing run.
 - **What the Assistant knows about the user's answers.** Every OK, choice or reply the user gives on
-  a card (and every message about a task) is noted for the main Assistant session
+  a card (and every message about a task), every Allow or Deny pressed on a card asking to run a
+  tool (in PPM, or on Telegram where it ends the card as `resolved`) and every card the user
+  dismissed (`card-answer-notes-listener.ts`, from the card store's own changes, so each is noted
+  once) is noted for the main Assistant session
   (`card-answer-notes.ts`, in memory, at most 30) and rides its next turn, whoever starts it, as the
   shared-context entry "Cards the user answered", newest first (`card-answer-notes-text.ts`): per
   answer the time in the user's zone and exactly, the channel, the card's kind, id and project, its
   title, what the answer set off (the choice's label and description, "send this draft to <to>", or
-  the user's words after the vault scrubber) and that it already went to the chat. The latest 10
+  the user's words after the vault scrubber; for a tool card, Allow or Deny, the tool or step the
+  card named and the chat that asked, never its command, file or arguments) and that it already
+  went to the chat. The latest 10
   are written in full, older ones in one line. Titles, choices and recipients are a manager's words:
   cleaned, JSON-quoted, introduced as data, and the turn is marked untrusted with reason `cards`.
   `card_lookup` shows one card whole by id or prefix (body, choices or draft, the answer, the

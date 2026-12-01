@@ -1,7 +1,7 @@
 /**
  * Silent news for the main PPM Assistant session: the cards the user answered themselves since its
- * last turn (an OK, a choice, or their own words forwarded to a manager chat) and the tasks they
- * wrote about. Nothing starts a turn for it; the entry rides on the session's next turn, whoever
+ * last turn (an OK, a choice, their own words forwarded to a manager chat, Allow or Deny on a card
+ * asking to run a tool, a card they dismissed) and the tasks they wrote about. Nothing starts a turn for it; the entry rides on the session's next turn, whoever
  * starts it, so the Assistant knows which card the user means ("I pressed the wrong one") and does
  * not ask a manager about something the user already settled.
  *
@@ -19,7 +19,11 @@ export type NotedCardAnswer =
   /** One of the card's choices, by the id and label the card offered. */
   | { type: "choice"; id: string; label: string }
   /** Their own words; `text` is the reply (a voice message's transcript when `voice`). */
-  | { type: "reply"; text: string; voice?: boolean; images?: number };
+  | { type: "reply"; text: string; voice?: boolean; images?: number }
+  /** Allow (`approved`) or Deny pressed on a card asking to run a tool (`card-answer-notes-listener.ts`). */
+  | { type: "decision"; approved: boolean }
+  /** The user dismissed the card. */
+  | { type: "dismissed" };
 
 export type CardAnswerNote =
   | {
@@ -39,10 +43,16 @@ export type CardAnswerNote =
 export const MAX_CARD_ANSWER_NOTES = 30;
 const notes = new Map<string, CardAnswerNote[]>();
 
+/** The same answer, noted twice (a change event heard again): it is told once. */
+function sameAnswer(a: CardAnswerNote, b: CardAnswerNote): boolean {
+  return a.kind === "card" && b.kind === "card" && a.cardId === b.cardId && a.at === b.at && a.answer.type === b.answer.type;
+}
+
 /** One answer for `assistantSessionId`'s next turn. */
 export function noteCardAnswered(assistantSessionId: string, note: CardAnswerNote): void {
   const id = resolveMigratedSession(assistantSessionId);
   const list = notes.get(id) ?? [];
+  if (list.some((n) => sameAnswer(n, note))) return;
   list.push(note);
   notes.set(id, list.slice(-MAX_CARD_ANSWER_NOTES));
 }
