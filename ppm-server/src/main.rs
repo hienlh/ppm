@@ -261,7 +261,7 @@ async fn run() -> storage::Result<()> {
         .route("/ws/project/{name}/lsp",get(lsp::socket::upgrade))
         .route("/ws/extensions",get(extensions::upgrade))
         .route("/ws/global",get(api::socket))
-        .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).with_state(state);
+        .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).layer(axum::middleware::from_fn(design_share::protect_shell)).with_state(state);
     let listener = tokio::net::TcpListener::bind(address).await?;
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));

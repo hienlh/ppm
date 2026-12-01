@@ -5,6 +5,7 @@ const clients=[];
 const printers=[];
 const guests=[];
 const owners=[];
+const shells=[];
 const canvases=[];
 for(const [port,home,file,lookup] of [
   [process.env.PPM_TS_PORT,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
@@ -42,6 +43,18 @@ for(const [port,home,file,lookup] of [
   const shareBody=await share.json();
   assert.equal(share.status,201,JSON.stringify(shareBody));
   const link=shareBody.data.link.path;
+  shells.push(async () => {
+    const r=await fetch(base+link);
+    assert.equal(r.status,200);
+    const html=await r.text();
+    assert.match(html,/<html/i);
+    const direct=await fetch(base+"/design-share-page/index.html");
+    assert.equal(direct.status,404);
+    const head=await fetch(base+link,{method:"HEAD"});
+    assert.equal(head.status,200);
+    assert.equal(await head.text(),"");
+    return [html,...["content-security-policy","cache-control","x-robots-tag","referrer-policy","x-content-type-options"].map(k=>r.headers.get(k))];
+  });
   owners.push(async () => {
     const headers={Authorization:"Bearer "+token};
     const url=base+"/api/project/studio/designs/sample/shares";
@@ -130,6 +143,9 @@ assert.equal(canvasTs[1],"1");
 assert.deepEqual(canvasRs,canvasTs);
 console.log("PASS instrumented canvas bytes, CSS generations and refresh");
 
+const [shellTs,shellRs]=await Promise.all(shells.map(run=>run()));
+assert.deepEqual(shellRs,shellTs);
+console.log("PASS scoped guest shell bytes and policy");
 const [ownerTs,ownerRs]=await Promise.all(owners.map(run=>run()));
 assert.deepEqual(ownerRs,ownerTs);
 console.log("PASS share listing, scoped deletion and guest invalidation");
