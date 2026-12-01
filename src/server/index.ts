@@ -38,6 +38,7 @@ import { extensionWebSocket } from "./ws/extensions.ts";
 import { globalWebSocket } from "./ws/global.ts";
 import { groupChatWebSocket } from "./ws/group-chat.ts";
 import { remoteDesktopWebSocket } from "./ws/remote-desktop.ts";
+import { consoleHostRelayUpgradeRefusal, consoleHostRelayWebSocket } from "./ws/console-host-relay.ts";
 import { webBrowserWebSocket } from "./ws/web-browser.ts";
 import { checkWebBrowserAccess, isPublicRequest as isPublicWebBrowserRequest } from "../services/web-browser/web-browser-access.ts";
 import { lspWebSocket } from "./ws/lsp.ts";
@@ -1258,6 +1259,19 @@ if (process.argv.includes("__serve__")) {
         return upgradeFailed(url);
       }
 
+      if (url.pathname === "/ws/console-host-relay") {
+        // Explicit branch: a byte pipe to the desktop service must never fall through to the
+        // terminal handler, and must not inherit "auth disabled = open" from the check above.
+        const refusal = consoleHostRelayUpgradeRefusal(url);
+        if (refusal) {
+          wsLog.warn(`Refused ${url.pathname}: ${refusal.status}`);
+          return refusal;
+        }
+        const upgraded = server.upgrade(req, { data: { type: "console-host-relay" } });
+        if (upgraded) return undefined;
+        return upgradeFailed(url);
+      }
+
       if (url.pathname === "/ws/web-browser") {
         // Explicit branch, like Remote Desktop's: a socket that drives a browser carrying this
         // host's IP and logins must never fall through to another handler, and must not inherit
@@ -1344,6 +1358,7 @@ if (process.argv.includes("__serve__")) {
         else if (t === "extensions") extensionWebSocket.open(ws);
         else if (t === "global") globalWebSocket.open(ws);
         else if (t === "remote-desktop") remoteDesktopWebSocket.open(ws);
+        else if (t === "console-host-relay") consoleHostRelayWebSocket.open(ws);
         else if (t === "web-browser") webBrowserWebSocket.open(ws);
         else if (t === "android") androidWebSocket.open(ws);
         else if (t === "terminal") terminalWebSocket.open(ws);
@@ -1363,6 +1378,7 @@ if (process.argv.includes("__serve__")) {
           else if (t === "extensions") pending = extensionWebSocket.message(ws, msg);
           else if (t === "global") pending = globalWebSocket.message(ws, msg);
           else if (t === "remote-desktop") pending = remoteDesktopWebSocket.message(ws, msg);
+          else if (t === "console-host-relay") consoleHostRelayWebSocket.message(ws, msg);
           else if (t === "web-browser") pending = webBrowserWebSocket.message(ws, msg);
           else if (t === "android") pending = androidWebSocket.message(ws, msg);
           else if (t === "terminal") pending = terminalWebSocket.message(ws, msg);
@@ -1371,6 +1387,10 @@ if (process.argv.includes("__serve__")) {
         } catch (e) {
           failed(e);
         }
+      },
+      drain(ws: any) {
+        // Only the relay pauses its source while a browser is behind; it resumes here.
+        if (ws.data?.type === "console-host-relay") consoleHostRelayWebSocket.drain(ws);
       },
       close(ws: any, code: number, reason: string) {
         const t = ws.data?.type;
@@ -1383,6 +1403,7 @@ if (process.argv.includes("__serve__")) {
         else if (t === "extensions") extensionWebSocket.close(ws);
         else if (t === "global") globalWebSocket.close(ws);
         else if (t === "remote-desktop") remoteDesktopWebSocket.close(ws);
+        else if (t === "console-host-relay") consoleHostRelayWebSocket.close(ws);
         else if (t === "web-browser") webBrowserWebSocket.close(ws);
         else if (t === "android") androidWebSocket.close(ws);
         else if (t === "terminal") terminalWebSocket.close(ws);
