@@ -33,12 +33,12 @@ await runPaired("AI tab tools",async kit=>{
   // open_file and open_preview are offered only when the user switched them on (Settings → Tools).
   assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{open_file:true,open_preview:true}}))[0],200);
 
-  const session=async()=>(await call("POST","/api/project/app/chat/sessions",{providerId:"claude",title:"Tab tools"}))[1].data.id;
+  const session=async(proj="app")=>(await call("POST","/api/project/"+proj+"/chat/sessions",{providerId:"claude",title:"Tab tools"}))[1].data.id;
 
   // One turn: `items` are [tool, input]; every `tab_open` the server sends is answered by `answer(frame)` on the sending socket.
-  async function turn(chatId,items,answer,query=""){
-    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/app/chat/"+chatId+"?providerId=claude&token="+encodeURIComponent(token)+query);
-    const out={asked:[],results:[],cards:[]};
+  async function turn(chatId,items,answer,query="",proj="app"){
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/"+proj+"/chat/"+chatId+"?providerId=claude&token="+encodeURIComponent(token)+query);
+    const out={asked:[],results:[],errors:[],cards:[]};
     let sent=false;
     try{
       await new Promise((resolve,reject)=>{
@@ -53,7 +53,7 @@ await runPaired("AI tab tools",async kit=>{
             ws.send(JSON.stringify({type:"tab_open_result",requestId,...a}));
           }
           if(f.type==="approval_request")out.cards.push(f.tool);
-          if(f.type==="tool_result")out.results.push(toolText(f.output));
+          if(f.type==="tool_result"){out.results.push(toolText(f.output));out.errors.push(f.isError===true);}
           if(f.type==="done"){clearTimeout(timer);resolve();}
         };
       });
@@ -118,7 +118,7 @@ await runPaired("AI tab tools",async kit=>{
   const first=await codexTurn(codexChat,"tab tools fixture",()=>({opened:true}));
   assert.ok(first.migrated,"a new Codex chat is renamed to its thread during the first turn");
   // Only the tools ppm-rs serves so far are compared (the rest land with their own slices and this list widens with them).
-  const SERVED=["open_file","open_preview"];
+  const SERVED=["open_file","open_preview","list_session_turns","read_session_turns"];
   const only=r=>({...r,listed:r.listed.filter(n=>SERVED.includes(n))});
   const reported=only(JSON.parse(first.text));
   rec("codex: registration, listing and calls across the rename",{reported,asked:first.asked,renamed:first.migrated!==codexChat});
@@ -317,6 +317,66 @@ await runPaired("AI tab tools",async kit=>{
   await new Promise(r=>setTimeout(r,500));
   rec("journal: the events other devices got",globalEvents.length>0&&globalEvents.every(e=>e[0]==="app")?{projects:"app",days:[...new Set(globalEvents.map(e=>e[1]))].sort(),count:globalEvents.length}:globalEvents);
   gws.close();
+  // ---- the session-history tools: list_session_turns and read_session_turns, called by real Claude chats (each chat has its own rate
+  // window) against transcripts the real CLI wrote. Ids and times differ between the two servers, so each is shown as a placeholder.
+  assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{open_file:true,open_preview:true,memory_search:true,memory_read:true,memory_write:true,memory_forget:true,list_session_turns:true,read_session_turns:true,search_sessions:false}}))[0],200);
+  const idMap=new Map();
+  const norm=t=>String(t).replace(/(u:)?\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g,(m,u)=>{const bare=m.replace(/^u:/,"");if(!idMap.has(bare))idMap.set(bare,"ID"+(idMap.size+1));return (u??"")+idMap.get(bare);}).replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g,"TIME");
+  const sessHist=async(name,reader,items)=>{
+    const out=await turn(reader,items,()=>({opened:true}));
+    assert.deepEqual(out.cards,[],name+": a card was shown");
+    assert.equal(out.results.length,items.length,name+": every call answers: "+JSON.stringify(out.results));
+    rec("history: "+name,items.map(([t,input],i)=>[t,norm(JSON.stringify(input)),out.errors[i],norm(out.results[i])]));
+    return out;
+  };
+  const defs=JSON.parse((await mcp(secret,list))[1]).result.tools.filter(t=>/_session_/.test(t.name)||t.name==="search_sessions");
+  rec("history: the tools offered, with their definitions",defs);
+  mkdirSync(root+"/other",{recursive:true});
+  assert.equal((await call("POST","/api/projects",{path:root+"/other",name:"other"}))[0],201);
+  const subject=await session();
+  await turn(subject,[["open_file",{path:"src/a.txt"}]],()=>({opened:true}));
+  await turn(subject,[["open_file",{path:"docs/notes.md"}],["open_file",{path:"nope.txt"}]],()=>({opened:true}));
+  const turnsOf=async(proj,id)=>(await call("GET","/api/project/"+proj+"/chat/sessions/"+id+"/turns"))[1].data.turns.map(t=>t.turnId);
+  const [h1,h2]=await turnsOf("app",subject);
+  assert.ok(h1&&h2,"the subject chat has two turns");
+  const foreign=await session("other");
+  await turn(foreign,[["open_file",{path:"nope.txt"}]],()=>({opened:true}),"","other");
+  const [tf]=await turnsOf("other",foreign);
+  const UNKNOWN="00000000-0000-4000-8000-000000000000",NOPE="u:zzzzzzzz-0000";
+  // The reader chat asks for the outline of the subject, and of itself while its own turn runs.
+  const lister=await session();
+  await sessHist("list_session_turns",lister,[
+    ["list_session_turns",{session_id:subject}],["list_session_turns",{session_id:subject,limit:1}],["list_session_turns",{session_id:subject,limit:1,offset:1}],
+    ["list_session_turns",{session_id:subject,offset:5}],["list_session_turns",{session_id:subject,limit:0}],["list_session_turns",{session_id:subject,offset:"1"}],
+    ["list_session_turns",{session_id:subject,offset:-1}],["list_session_turns",{session_id:subject,limit:201}],["list_session_turns",{}],["list_session_turns",{session_id:"bad id!"}],
+    ["list_session_turns",{session_id:UNKNOWN}],["list_session_turns",{session_id:foreign}],["list_session_turns",{session_id:lister}],
+  ]);
+  const reader=await session();
+  await sessHist("read_session_turns",reader,[
+    ["read_session_turns",{session_id:subject,turn_ids:[h1]}],["read_session_turns",{session_id:subject,turn_ids:[h2,h1]}],["read_session_turns",{session_id:subject,turn_ids:[h1,h1]}],
+    ["read_session_turns",{session_id:subject,from_turn:1,to_turn:2}],["read_session_turns",{session_id:subject,from_turn:2,to_turn:2}],["read_session_turns",{session_id:subject,from_turn:3,to_turn:4}],
+    ["read_session_turns",{session_id:subject,turn_ids:[h1,NOPE]}],["read_session_turns",{session_id:subject,turn_ids:[NOPE]}],["read_session_turns",{session_id:subject,turn_ids:[h1],project:"app"}],
+  ]);
+  const refuser=await session();
+  await sessHist("read_session_turns refused",refuser,[
+    ["read_session_turns",{session_id:subject}],["read_session_turns",{session_id:subject,turn_ids:[h1],from_turn:1,to_turn:1}],
+    ["read_session_turns",{session_id:subject,turn_ids:Array.from({length:11},(_,i)=>"u:turn-0000000"+i.toString(16).padStart(2,"0"))}],
+    ["read_session_turns",{session_id:subject,from_turn:1,to_turn:11}],["read_session_turns",{session_id:subject,from_turn:2,to_turn:1}],["read_session_turns",{session_id:subject,from_turn:1}],
+    ["read_session_turns",{session_id:subject,from_turn:0,to_turn:1}],["read_session_turns",{session_id:subject,from_turn:null,to_turn:null}],
+    ["read_session_turns",{session_id:subject,turn_ids:"x"}],["read_session_turns",{session_id:subject,turn_ids:[]}],["read_session_turns",{session_id:subject,turn_ids:[5]}],
+    ["read_session_turns",{session_id:subject,turn_ids:["bad!"]}],["read_session_turns",{session_id:"bad id!",turn_ids:[h1]}],["read_session_turns",{session_id:UNKNOWN,turn_ids:[h1]}],
+    ["read_session_turns",{turn_ids:[h1]}],
+  ]);
+  // Another project: its sessions are not this project's, and without the user's links (the grant ledger) nothing of them is read.
+  const crosser=await session();
+  await sessHist("read_session_turns across projects",crosser,[
+    ["read_session_turns",{session_id:foreign,turn_ids:[tf]}],["read_session_turns",{session_id:foreign,turn_ids:[tf],project:"other"}],["read_session_turns",{session_id:foreign,from_turn:1,to_turn:1,project:"other"}],
+    ["read_session_turns",{session_id:foreign,project:"other"}],["read_session_turns",{session_id:foreign,turn_ids:[tf],project:"nowhere"}],["list_session_turns",{session_id:foreign}],
+  ]);
+  // The rate window: 20 calls a minute for one chat, the rest refused until it moves.
+  const spammer=await session();
+  const spam=await turn(spammer,Array.from({length:23},()=>["list_session_turns",{session_id:subject}]),()=>({opened:true}));
+  rec("history: the rate limit",{answers:spam.results.length,first:norm(spam.results[0]),beyond:spam.results.slice(18).map(r=>norm(r).slice(0,90))});
   assert.equal((await call("DELETE","/api/project/app/chat/sessions/"+first.migrated))[0],200);
   // The pinned build revokes the token under the id the chat was deleted by (the thread id), but Codex minted it under the id the
   // chat started with, so it keeps answering. ppm-rs revokes it (docs/deviations.md, "a Codex chat's tab-tools token"): the step

@@ -53,6 +53,84 @@
     }
   },
   {
+    "name": "list_session_turns",
+    "title": "List a chat's turns",
+    "description": "List the turns of one of this project's chat sessions: number, turn id, time, status and the first line of each prompt, newest last. Call it when you know the session but not the turn, then read the turns you need with read_session_turns. Shows the last 50 turns; pass offset to page back to older ones.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "The session's id, as search_sessions, list_session_turns or a turn link gave it."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Turns to skip, counted back from the newest (default 0)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "description": "Turns to list (default 50)."
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "read_session_turns",
+    "title": "Read turns of a chat",
+    "description": "Read 1 to 10 turns of a chat session: the prompt, the assistant's answers and one line per tool call (no tool output, no thinking). You must call it whenever the user's message references a turn — a turn link, a turn chip, or a <ppm-turnrefs-v1> block naming session_id and turn_id — before you say anything about that turn: the message carries only where the turn is, never what happened in it. Also call it after search_sessions or list_session_turns found the turn you need — read the turn rather than guessing what was said. Pass turn_ids, or from_turn and to_turn as turn numbers. A session of another project can be read only for the exact turns the user sent links to in this chat: pass those turn_ids (and the project named in the link).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "The session's id, as search_sessions, list_session_turns or a turn link gave it."
+        },
+        "turn_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 10,
+          "description": "Turn ids to read."
+        },
+        "from_turn": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "First turn number of a range (this project's sessions only)."
+        },
+        "to_turn": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Last turn number of the range; at most 10 turns."
+        },
+        "project": {
+          "type": "string",
+          "description": "The project a turn link named, when it is not this chat's project."
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "journal_append",
     "title": "Add a line to today's journal",
     "description": "Add one short entry to today's page of this project's journal in PPM, the daily log the user reads instead of asking what happened. Call it when you finish a meaningful piece of work, when a decision is settled, or when you hit a blocker you cannot get past — not for every step. One or two sentences in the user's language: what was done or decided and its result, naming the task (#12), Jira key, PR or file it concerns. PPM adds the time and a link to this chat. Never put a secret in it.",

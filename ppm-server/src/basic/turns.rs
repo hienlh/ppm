@@ -313,12 +313,12 @@ pub(crate) fn real_prompt(record: &Value) -> bool {
 
 pub(crate) struct Turn {
     pub id: String,
-    anchor: String,
+    pub(crate) anchor: String,
     pub started_at: String,
     pub prompt: String,
     pub messages: usize,
-    start: u64,
-    end: Option<u64>,
+    pub(crate) start: u64,
+    pub(crate) end: Option<u64>,
 }
 
 pub(crate) struct Scan {
@@ -547,7 +547,7 @@ fn records_in(path: &std::path::Path, from: u64, to: Option<u64>) -> std::io::Re
     Ok(out)
 }
 
-fn one_line(text: &str, max: usize) -> String {
+pub(crate) fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let units: Vec<u16> = flat.encode_utf16().collect();
     if units.len() > max {
@@ -557,7 +557,7 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-fn short_tool_arg(input: &Value) -> String {
+pub(crate) fn short_tool_arg(input: &Value) -> String {
     let input = if input["arguments"].is_object() { &input["arguments"] } else { input };
     if let Some(t) = input.as_str() {
         return one_line(t, 120);
@@ -812,7 +812,7 @@ fn window_range(counts: &[usize], index: usize, which: &Which) -> (usize, usize)
 }
 
 /// One turn's messages: its byte range parsed on its own, each compaction shown as one marker.
-fn read_turn(path: &std::path::Path, from: u64, to: u64, summaries: &HashSet<String>) -> std::io::Result<Vec<Value>> {
+pub(crate) fn read_turn(path: &std::path::Path, from: u64, to: u64, summaries: &HashSet<String>) -> std::io::Result<Vec<Value>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(from))?;

@@ -8,6 +8,8 @@
 mod journal;
 mod memory;
 mod open;
+mod session_history;
+mod turn_refs;
 pub(crate) use open::parse_tab_open_result;
 
 use crate::{
@@ -330,6 +332,9 @@ async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -
     let args = if args.is_object() { args.clone() } else { json!({}) };
     if memory::TOOLS.contains(&tool) {
         return memory::call(s, session, ai, tool, &args).await;
+    }
+    if session_history::TOOLS.contains(&tool) {
+        return session_history::call(s, session, tool, &args).await;
     }
     if journal::TOOLS.contains(&tool) {
         return journal::call(s, session, tool, &args).await;
