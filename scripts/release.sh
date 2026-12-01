@@ -166,21 +166,26 @@ else
   UI_STATE=$(printf '%s\n' "$UI_OUT" | grep -E '^UI_STATE=(unchanged|changed)$' | cut -d= -f2)
   UI_VERSION=$(printf '%s\n' "$UI_OUT" | grep -E '^UI_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' | cut -d= -f2)
   { [ -n "$UI_STATE" ] && [ -n "$UI_VERSION" ]; } || fail "could not read the viewer package's state."
+  # The release public key as a minisign .pub file: signing checks against it, and so does reuse.
+  UI_PUB=$(mktemp)
+  { echo "untrusted comment: PPM release key"; grep -vE '^\s*(#|$)' native/ppm-console-host/protocol/release-keys.txt | head -1; } > "$UI_PUB"
   if [ "$UI_STATE" = "changed" ]; then
     echo "  -> the viewer package changed: version $UI_VERSION needs your signature"
     { [ -t 0 ] && [ -t 1 ]; } \
       || fail "the viewer package changed and needs your signature: run this release yourself in a terminal (minisign asks for the key's password there)."
     { [ -n "${PPM_CONSOLE_UI_SIGNING_KEY:-}" ] && [ -f "$PPM_CONSOLE_UI_SIGNING_KEY" ]; } \
       || fail "set PPM_CONSOLE_UI_SIGNING_KEY to the path of your minisign secret key file (the file's path, never its password)."
-    UI_PUB=$(mktemp)
-    { echo "untrusted comment: PPM release key"; grep -vE '^\s*(#|$)' native/ppm-console-host/protocol/release-keys.txt | head -1; } > "$UI_PUB"
     bun scripts/sign-console-host-package.ts native/ppm-console-host/ui --name ppm-console-ui --version "$UI_VERSION" \
       --key "$PPM_CONSOLE_UI_SIGNING_KEY" --pub "$UI_PUB" || { rm -f "$UI_PUB"; fail "signing the viewer package failed."; }
-    rm -f "$UI_PUB"
-    bun scripts/console-host-ui-release.ts record || fail "recording the signed viewer package failed."
+    bun scripts/console-host-ui-release.ts record || { rm -f "$UI_PUB"; fail "recording the signed viewer package failed."; }
   else
-    echo "  -> the viewer package is unchanged: version $UI_VERSION, its signature reused"
+    # A reused signature is checked like a fresh one: against the release key, with no password involved.
+    command -v minisign >/dev/null 2>&1 || { rm -f "$UI_PUB"; fail "minisign is not installed: it checks the reused viewer package signature."; }
+    minisign -V -q -p "$UI_PUB" -m native/ppm-console-host/ui/manifest.json -x native/ppm-console-host/ui/manifest.json.minisig \
+      || { rm -f "$UI_PUB"; fail "the reused viewer package signature does not verify with the release key."; }
+    echo "  -> the viewer package is unchanged: version $UI_VERSION, its signature reused and verified"
   fi
+  rm -f "$UI_PUB"
   bun -e 'import { checkBundledUi } from "./src/services/console-host/console-host-bundle.ts";
 import { existsSync } from "node:fs";
 const r = checkBundledUi("native/ppm-console-host/ui");
