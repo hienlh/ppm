@@ -9,14 +9,14 @@ use std::{path::Path, time::Duration};
 
 /// `BoundedBuffer`: the first and last 16 KiB of what a run said, the middle dropped.
 #[derive(Default)]
-struct Buffer {
+pub struct Buffer {
     head: String,
     tail: String,
     dropped: usize,
 }
 const CAP: usize = 16 * 1024;
 impl Buffer {
-    fn append(&mut self, chunk: &str) {
+    pub fn append(&mut self, chunk: &str) {
         let mut chunk = chunk.to_owned();
         if self.head.chars().count() < CAP {
             let room = CAP - self.head.chars().count();
@@ -34,7 +34,7 @@ impl Buffer {
             self.tail = self.tail.chars().skip(n - CAP).collect();
         }
     }
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         if self.tail.is_empty() {
             return self.head.clone();
         }

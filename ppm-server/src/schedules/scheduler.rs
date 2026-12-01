@@ -24,10 +24,38 @@ struct Inner {
     /// not clear the other's mark.
     active: Mutex<HashMap<i64, usize>>,
     wake: Notify,
+    /// Script schedules' live processes (pid), always-on statuses, blocked schedules (the previous
+    /// child's pid) and each schedule's log ring.
+    scripts: Mutex<HashMap<i64, u32>>,
+    always_on: Mutex<HashMap<i64, Value>>,
+    blocked: Mutex<HashMap<i64, u32>>,
+    rings: Mutex<HashMap<i64, super::script::log::SharedRing>>,
 }
+
+/// What is running now, read once for a response.
+#[derive(Default)]
+pub struct Live {
+    pub prompt: HashSet<i64>,
+    pub scripts: HashMap<i64, u32>,
+    pub always_on: HashMap<i64, Value>,
+    pub blocked: HashMap<i64, u32>,
+}
+
 impl State {
-    pub fn active(&self) -> HashSet<i64> {
-        self.0.active.lock().unwrap().keys().copied().collect()
+    pub fn live(&self) -> Live {
+        Live {
+            prompt: self.0.active.lock().unwrap().keys().copied().collect(),
+            scripts: self.0.scripts.lock().unwrap().clone(),
+            always_on: self.0.always_on.lock().unwrap().clone(),
+            blocked: self.0.blocked.lock().unwrap().clone(),
+        }
+    }
+    /// The schedule's log ring, made on first use (`logRing`).
+    pub fn ring(&self, id: i64) -> super::script::log::SharedRing {
+        self.0.rings.lock().unwrap().entry(id).or_default().clone()
+    }
+    pub fn drop_ring(&self, id: i64) {
+        self.0.rings.lock().unwrap().remove(&id);
     }
     /// Look again at the schedules as saved, after anything that may have changed them.
     pub fn rearm(&self) {

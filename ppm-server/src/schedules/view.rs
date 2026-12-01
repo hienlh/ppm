@@ -1,10 +1,10 @@
 //! The shape a schedule leaves the server in (`scheduler-view.ts`, `schedules-overview.ts`): the row
 //! without its secrets or state, the status of its process, and what the Schedules window shows
 //! beside it. A prompt schedule's status is whether a run of it is in flight.
-use super::{cron, store};
+use super::{cron, scheduler::Live, secrets, store};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashMap, path::Path};
 
 /// `Number(text)` for the cases a query string produces.
 pub fn js_number(text: &str) -> f64 {
@@ -100,7 +100,7 @@ fn next_fires(row: &Value, count: usize) -> Vec<String> {
 }
 
 /// Each schedule as the Schedules window lists it (`toScheduleOverviews`).
-pub fn overviews(db: &Connection, active: &HashSet<i64>, rows: Vec<Value>) -> rusqlite::Result<Vec<Value>> {
+pub fn overviews(db: &Connection, home: &Path, live: &Live, rows: Vec<Value>) -> rusqlite::Result<Vec<Value>> {
     let projects: Vec<(String, String)> = {
         let mut st = db.prepare("SELECT name,path FROM projects")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -124,9 +124,8 @@ pub fn overviews(db: &Connection, active: &HashSet<i64>, rows: Vec<Value>) -> ru
         }
         v.insert("inputs".into(), parse_or(row["inputs_json"].as_str(), json!([])));
         v.insert("inputValues".into(), parse_or(row["input_values_json"].as_str(), json!({})));
-        v.insert("secretsSet".into(), json!([]));
-        let running = active.contains(&id);
-        v.insert("status".into(), json!({"state": if row["kind"] == "prompt" && running {"running"} else {"idle"}, "pid":null,"since":null,"restartAt":null,"restarts":0,"lastError":null}));
+        v.insert("secretsSet".into(), secret_keys(home, &row));
+        v.insert("status".into(), status(db, live, &row));
         if row["kind"] == "session" {
             let target = row["target_session_id"].as_str().and_then(|t| title(t));
             v.insert("target_title".into(), json!(target));
@@ -144,4 +143,62 @@ pub fn overviews(db: &Connection, active: &HashSet<i64>, rows: Vec<Value>) -> ru
         out.push(Value::Object(v));
     }
     Ok(out)
+}
+
+/// `secretKeys`: the keys of the secrets saved; none when they cannot be read with this PPM's key.
+pub fn secret_keys(home: &Path, row: &Value) -> Value {
+    let keys = secrets::read(home, row["secrets_enc"].as_str()).map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+    json!(keys)
+}
+
+/// `scheduleStatus`: what the schedule's process is doing.
+pub fn status(db: &Connection, live: &Live, row: &Value) -> Value {
+    let id = row["id"].as_i64().unwrap_or(0);
+    let idle = |state: &str| json!({"state":state,"pid":null,"since":null,"restartAt":null,"restarts":0,"lastError":null});
+    if row["kind"] == "prompt" {
+        return idle(if live.prompt.contains(&id) { "running" } else { "idle" });
+    }
+    if let Some(pid) = live.blocked.get(&id) {
+        let mut s = idle("blocked");
+        s["pid"] = json!(pid);
+        s["lastError"] = json!(format!("Its previous process (pid {pid}) is still running and could not be stopped"));
+        return s;
+    }
+    if row["mode"] == "always-on" {
+        if let Some(status) = live.always_on.get(&id) {
+            return status.clone();
+        }
+        let mut s = idle(if row["enabled"].as_i64() == Some(1) { "starting" } else { "stopped" });
+        let last: Option<String> = db.query_row("SELECT last_error FROM schedule_runtime WHERE schedule_id=?", [id], |r| r.get(0)).optional().ok().flatten().flatten();
+        s["lastError"] = json!(last);
+        return s;
+    }
+    match live.scripts.get(&id) {
+        Some(pid) => {
+            let mut s = idle("running");
+            s["pid"] = json!(pid);
+            s
+        }
+        None => idle("idle"),
+    }
+}
+
+/// `projectService.resolve`: a registered project by its name, else by its path; its name and path.
+pub fn resolve_project(db: &Connection, name_or_path: &str) -> Option<(String, String)> {
+    let mut st = db.prepare("SELECT name,path FROM projects ORDER BY sort_order,rowid").ok()?;
+    let all: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.filter_map(Result::ok).collect();
+    let key = folder_key(name_or_path);
+    all.iter().find(|(n, _)| n == name_or_path).or_else(|| all.iter().find(|(_, p)| folder_key(p) == key)).cloned()
+}
+
+/// `toScheduleView`: the overview without what only the Schedules window adds (its newest run,
+/// project, effective mode, next fires, task and chat titles).
+pub fn plain_view(db: &Connection, home: &Path, live: &Live, row: Value) -> rusqlite::Result<Value> {
+    let mut v = overviews(db, home, live, vec![row])?.remove(0);
+    if let Some(o) = v.as_object_mut() {
+        for k in ["last_run", "project_name", "effective_permission_mode", "next_fires", "task", "target_title", "owner_title"] {
+            o.remove(k);
+        }
+    }
+    Ok(v)
 }

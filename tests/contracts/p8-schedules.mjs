@@ -278,12 +278,177 @@ async function drive(port, home, file, query) {
   note("deleted get", (await call("GET", "/schedules/" + slow.id))[0]);
   assert.equal(db.query("SELECT count(*) n FROM schedule_runs WHERE schedule_id=?").get(slow.id).n, 0, "runs go with their schedule");
 
+  // Script schedules: the definition's rules, inputs and secrets, state, templates and the log.
+  const body0 = "export default async function (ctx) {}\n";
+  const sv = {name: "Script one", kind: "script", cron_expr: "0 0 1 1 *", script: body0, project_path: project, enabled: false};
+  const decl = (extra = {}) => ({key: "a", label: "A", type: "text", ...extra});
+  const scriptRefusals = [
+    ["no script", {...sv, script: undefined}], ["blank script", {...sv, script: " \n"}], ["null script", {...sv, script: null}], ["number script", {...sv, script: 5}],
+    ["huge script", {...sv, script: "x".repeat(1000001)}], ["prompt on script", {...sv, prompt: "p"}], ["empty prompt ok", {...sv, name: "Empty prompt", prompt: ""}, null, true],
+    ["inputs object", {...sv, inputs: {}}], ["inputs null ok", {...sv, name: "Null inputs", inputs: null}, null, true],
+    ["input string", {...sv, inputs: ["a"]}], ["input key digit", {...sv, inputs: [decl({key: "1a"})]}], ["input key long", {...sv, inputs: [decl({key: "k".repeat(65)})]}],
+    ["input key missing", {...sv, inputs: [{label: "A", type: "text"}]}], ["input twice", {...sv, inputs: [decl(), decl()]}],
+    ["input unknown field", {...sv, inputs: [decl({extra: 1})]}], ["input blank label", {...sv, inputs: [decl({label: " "})]}], ["input long label", {...sv, inputs: [decl({label: "L".repeat(101)})]}],
+    ["input bad type", {...sv, inputs: [decl({type: "date"})]}], ["input required string", {...sv, inputs: [decl({required: "yes"})]}],
+    ["input description long", {...sv, inputs: [decl({description: "d".repeat(501)})]}], ["secret default", {...sv, inputs: [decl({type: "secret", default: "x"})]}],
+    ["number default text", {...sv, inputs: [decl({type: "number", default: "5"})]}], ["boolean default", {...sv, inputs: [decl({type: "boolean", default: 1})]}],
+    ["text default null", {...sv, inputs: [decl({default: null})]}],
+    ["fifty-one inputs", {...sv, inputs: Array.from({length: 51}, (_, i) => decl({key: "k" + i}))}],
+    ["fifty inputs ok", {...sv, name: "Fifty", inputs: Array.from({length: 50}, (_, i) => decl({key: "k" + i}))}, null, true],
+    ["always-on with cron", {...sv, mode: "always-on"}], ["always-on empty cron ok", {...sv, name: "Daemon", mode: "always-on", cron_expr: ""}, null, true],
+    ["always-on timeout", {...sv, mode: "always-on", cron_expr: undefined, timeout_ms: 20000}], ["always-on null cron", {...sv, mode: "always-on", cron_expr: null}, null, true],
+    ["tick no cron", {...sv, cron_expr: undefined}], ["six fields ok", {...sv, name: "Seconds", cron_expr: "0 0 0 1 1 *"}, null, true],
+    ["every second", {...sv, cron_expr: "* * * * * *"}], ["every four seconds", {...sv, cron_expr: "*/4 * * * * *"}], ["every five seconds ok", {...sv, name: "Five", cron_expr: "*/5 * * * * *"}, null, true],
+    ["seven fields", {...sv, cron_expr: "0 0 0 1 1 * 2030"}], ["four fields", {...sv, cron_expr: "* * * *"}],
+    ["max turns", {...sv, max_turns: 3}], ["turns null ok", {...sv, name: "Null turns", max_turns: null}, null, true],
+    ["timeout script ok", {...sv, name: "Timed", timeout_ms: 10000}, null, true], ["timeout script low", {...sv, timeout_ms: 9999}],
+    ["permission bad", {...sv, permission_mode: "x"}], ["mode bad", {...sv, mode: "x"}],
+    ["zone ok", {...sv, name: "Zoned", timezone: "Asia/Ho_Chi_Minh"}, null, true], ["zone lower", {...sv, name: "Zone lower", timezone: "europe/london"}, null, true],
+    ["zone invalid", {...sv, timezone: "Mars/Base"}], ["zone number", {...sv, timezone: 5}], ["zone never fires", {...sv, timezone: "Europe/London", cron_expr: "0 0 30 2 *"}],
+    ["zone on prompt", {...valid, timezone: "Europe/London"}],
+    ["values unknown", {...sv, inputValues: {nope: 1}}], ["values secret input", {...sv, inputs: [decl({type: "secret"})], inputValues: {a: "x"}}],
+    ["secrets plain input", {...sv, inputs: [decl()], secrets: {a: "x"}}], ["secret empty", {...sv, inputs: [decl({type: "secret"})], secrets: {a: ""}}],
+    ["value wrong type", {...sv, inputs: [decl({type: "number"})], inputValues: {a: "x"}}], ["values array", {...sv, inputValues: []}], ["secrets string", {...sv, secrets: "x"}],
+    ["required missing on", {...sv, enabled: true, inputs: [decl({required: true})]}], ["required secret missing on", {...sv, enabled: true, inputs: [decl({type: "secret", required: true})]}],
+    ["required default on ok", {...sv, name: "Required default", enabled: true, inputs: [decl({required: true, default: "x"})]}, null, true],
+    ["required missing off ok", {...sv, name: "Required off", inputs: [decl({required: true})]}, null, true],
+    ["several", {kind: "script", name: "", cron_expr: "x", script: "", project_path: ""}],
+  ];
+  const scriptKept = [];
+  for (const [label, body, raw, creates] of scriptRefusals) {
+    const out = await call("POST", "/schedules", body ?? undefined, raw);
+    note("script create " + label, [out[0], creates ? out[1].ok ? out[1].data : out[1] : out[1]]);
+    if (creates && out[1].ok) scriptKept.push(out[1].data.id);
+  }
+  for (const kid of scriptKept) assert.equal((await call("DELETE", "/schedules/" + kid))[0], 200);
+
+  const withInputs = [
+    {key: "name", label: "Name", type: "text", required: true, default: "world", description: "who"},
+    {key: "count", label: "Count", type: "number", default: 3}, {key: "loud", label: "Loud", type: "boolean"},
+    {key: "token", label: "Token", type: "secret", required: true, description: "api token"},
+  ];
+  const [scriptCreated, scripted] = await changed("script create", () => call("POST", "/schedules", {...sv, name: "Script inputs", description: "s", inputs: withInputs, inputValues: {count: 7.0}, secrets: {token: "tok-123456"}}));
+  assert.equal(scriptCreated, 201);
+  const sid = scripted.data.id;
+  assert.deepEqual(scripted.data.secretsSet, ["token"]);
+  assert(!JSON.stringify(scripted).includes("tok-123456"), port + " leaked a secret");
+  note("script created", scripted);
+  note("script listed", (await call("GET", "/schedules"))[1].data.find(x => x.id === sid));
+  const spatch = (body, raw) => call("PATCH", "/schedules/" + sid, body, raw);
+  const sbefore = await stable(sid);
+  const sno = await spatch({});
+  assert.equal(sno[1].data.updated_at, sbefore.updated_at, port + " touched a schedule an empty patch left alone");
+  const same = await spatch({inputs: withInputs, inputValues: {count: 7}, secrets: {token: "tok-123456"}});
+  note("script patch same", same);
+  note("script patch name only", await spatch({name: "Script renamed"}));
+  for (const [label, body] of [
+    ["kind", {kind: "prompt"}], ["prompt", {prompt: "p"}], ["no script", {script: ""}], ["script null", {script: null}], ["max turns", {max_turns: 2}],
+    ["inputs bad", {inputs: [decl({key: "9"})]}], ["values unknown", {inputValues: {zzz: 1}}], ["secret via values", {inputValues: {token: "x"}}], ["values wrong type", {inputValues: {count: "x"}}],
+    ["always-on cron", {mode: "always-on", cron_expr: "0 0 1 1 *"}], ["tick no cron", {mode: "tick", cron_expr: ""}], ["every second", {cron_expr: "* * * * * *"}],
+  ]) note("script patch " + label, await spatch(body));
+  note("script patch values", await spatch({inputValues: {name: "Ada", loud: true, count: null}}));
+  note("script patch secret cleared on", await spatch({secrets: {token: null}, enabled: true}));
+  note("script patch secret set", await spatch({secrets: {token: "other-secret-9"}}));
+  note("script patch enable", await spatch({enabled: true}));
+  note("script patch enable off", await spatch({enabled: false}));
+  note("script patch inputs drop", await spatch({inputs: withInputs.slice(0, 2)}));
+  note("script patch inputs restore", await spatch({inputs: withInputs, secrets: {token: "third-secret-3"}}));
+  note("script patch cron six", await spatch({cron_expr: "0 30 4 * * *"}));
+  note("script patch timeout", await spatch({timeout_ms: 60000}));
+  note("script patch mode always-on", await spatch({mode: "always-on"}));
+  const daemon = await stable(sid);
+  assert.equal(daemon.next_fire_at, null);
+  note("script always-on view", daemon);
+  note("script patch name on always-on", await spatch({name: "Daemon renamed"}));
+  note("script patch back to tick", await spatch({mode: "tick", cron_expr: "0 0 1 1 *"}));
+
+  // State: JSON text kept in the order the script wrote it, secrets masked.
+  const state = (method, body, raw) => call(method, "/schedules/" + sid + "/state", body, raw);
+  note("state initial", await state("GET"));
+  note("state put array body ok", (await state("PUT", undefined, "[]"))[0]);
+  note("state put no key", await state("PUT", {}));
+  note("state put bad json", (await state("PUT", undefined, "{"))[0]);
+  note("state put string body", (await state("PUT", undefined, "\"x\""))[0]);
+  note("state put missing", await call("PUT", "/schedules/999/state", {state: null}));
+  note("state get missing", (await call("GET", "/schedules/999/state"))[0]);
+  note("state on prompt", await call("GET", "/schedules/" + id + "/state"));
+  note("state put on prompt", await call("PUT", "/schedules/" + id + "/state", {state: {}}));
+  await spatch({enabled: true});
+  note("state put enabled", await state("PUT", {state: {a: 1}}));
+  await spatch({enabled: false});
+  note("state put object", await state("PUT", {state: {z: [1, {b: 2.0, a: "é"}], a: {}, e: [], n: null, big: 12345678901234567890}}));
+  note("state get object", await state("GET"));
+  note("state put secret value", await state("PUT", {state: {seen: "third-secret-3", url: "x?t=third-secret-3"}}));
+  note("state with masked", await state("PUT", {state: {seen: "••••"}}));
+  note("state put huge", (await state("PUT", {state: {text: "x".repeat(2 * 1024 * 1024)}}))[0]);
+  note("state put scalar", await state("PUT", {state: 5}));
+  note("state put null", await state("PUT", {state: null}));
+  note("state after null", await state("GET"));
+  note("state put on prompt before", (await call("GET", "/schedules/" + id))[1].data.kind);
+
+  // The log ring is empty until something prints; `after` is read as Number(x) || 0.
+  for (const query of ["", "?after=5", "?after=abc", "?after=-1"]) note("logs" + query, await call("GET", "/schedules/" + sid + "/logs" + query));
+  note("logs prompt", await call("GET", "/schedules/" + id + "/logs"));
+  note("logs missing", (await call("GET", "/schedules/999/logs"))[0]);
+
+  // Templates: export of each kind, and what import refuses and creates.
+  note("export prompt", await call("GET", "/schedules/" + id + "/export"));
+  const tpl = (await call("GET", "/schedules/" + sid + "/export"));
+  note("export script", tpl);
+  note("export missing", (await call("GET", "/schedules/999/export"))[0]);
+  await spatch({inputs: [{key: "dir", label: "Dir", type: "text", default: "d"}, {key: "tok", label: "Tok", type: "secret"}], inputValues: {dir: "/home/someone/x"}, script: "// " + project + "/data\nexport default async function (ctx) {}\n"});
+  note("export path warnings", await call("GET", "/schedules/" + sid + "/export"));
+  await spatch({inputValues: {dir: "relative"}});
+  const exported = (await call("GET", "/schedules/" + sid + "/export"))[1].data;
+  note("export kept value", exported.template.inputs);
+  const imp = (body, raw) => call("POST", "/schedules/import", body, raw);
+  const template = exported.template;
+  note("import bad json", (await imp(undefined, "{"))[0]);
+  note("import null body", (await imp(undefined, "null"))[0]);
+  note("import array body", await imp(undefined, "[]"));
+  note("import no trust", await imp({template, projectName: "sched"}));
+  note("import trust string", await imp({trust: "true", template, projectName: "sched"}));
+  note("import no template", await imp({trust: true, projectName: "sched"}));
+  note("import template text", await imp({trust: true, template: "nope", projectName: "sched"}));
+  note("import template not template", await imp({trust: true, template: {a: 1}, projectName: "sched"}));
+  note("import newer format", await imp({trust: true, template: {ppmScheduleTemplate: 2}, projectName: "sched"}));
+  note("import unknown format", await imp({trust: true, template: {ppmScheduleTemplate: "x"}, projectName: "sched"}));
+  note("import unknown field", await imp({trust: true, template: {...template, extra: 1}, projectName: "sched"}));
+  note("import several problems", await imp({trust: true, template: {ppmScheduleTemplate: 1, name: "", kind: "x"}, projectName: "sched"}));
+  note("import no project", await imp({trust: true, template}));
+  note("import unknown project", await imp({trust: true, template, projectName: "nope"}));
+  note("import secret default", await imp({trust: true, template: {...template, inputs: [{key: "t", label: "T", type: "secret", default: "x"}]}, projectName: "sched"}));
+  const imported = await changed("import", () => imp({trust: true, template: JSON.stringify(template), projectName: "sched"}));
+  note("import ok", imported);
+  assert.equal(imported[1].data.enabled, 0, port + " imported a schedule turned on");
+  const byPath = await imp({trust: true, template: {...template, name: "By path"}, projectName: project});
+  note("import by path", byPath);
+  note("import with values", await imp({trust: true, template: {...template, name: "With values"}, projectName: "sched", inputValues: {dir: "mine"}, secrets: {tok: "imported-secret"}}));
+  note("import wrong values", await imp({trust: true, template: {...template, name: "Wrong values"}, projectName: "sched", inputValues: {tok: "x"}}));
+  const promptExport = (await call("GET", "/schedules/" + id + "/export"))[1].data.template;
+  note("import prompt", await imp({trust: true, template: promptExport, projectName: "sched"}));
+  note("import always-on", await imp({trust: true, template: {ppmScheduleTemplate: 1, name: "Always", kind: "script", mode: "always-on", script: body0}, projectName: "sched"}));
+  note("import prompt always-on", await imp({trust: true, template: {ppmScheduleTemplate: 1, name: "Bad", kind: "prompt", mode: "always-on", prompt: "x"}, projectName: "sched"}));
+  note("import null cron", await imp({trust: true, template: {ppmScheduleTemplate: 1, name: "Null cron", kind: "prompt", mode: "tick", cron: null, prompt: "x"}, projectName: "sched"}));
+  note("import six fields", await imp({trust: true, template: {ppmScheduleTemplate: 1, name: "Six", kind: "script", mode: "tick", cron: "*/10 * * * * *", script: body0, timeoutMs: 15000, permissionMode: "plan"}, projectName: "sched"}));
+  note("export file names", await Promise.all(["Báo cáo Đêm!", "!!!", "a".repeat(70), "Ünï cødé  spaced"].map(async name => {
+    const made = (await call("POST", "/schedules", {...sv, name, script: body0}))[1].data;
+    const file = (await call("GET", "/schedules/" + made.id + "/export"))[1].data.fileName;
+    await call("DELETE", "/schedules/" + made.id);
+    return file;
+  })));
+
+  // Deleting a script schedule removes its row; the log goes with it.
+  note("script delete", await changed("script delete", () => call("DELETE", "/schedules/" + sid)));
+  note("script deleted state", (await call("GET", "/schedules/" + sid + "/state"))[0]);
+  note("script deleted logs", (await call("GET", "/schedules/" + sid + "/logs"))[0]);
+  assert.equal(db.query("SELECT count(*) n FROM schedule_runtime WHERE schedule_id=?").get(sid).n, 0);
+
   // Rust-only: what is not built answers 501 rather than pretending (docs/p8-schedules.md).
   if (port === 8303) {
     for (const [method, path, body] of [
-      ["POST", "/schedules", {...valid, kind: "session", target_session_id: chat}], ["POST", "/schedules", {...valid, kind: "script", script: "x"}],
-      ["GET", "/schedules/owners"], ["POST", "/schedules/owners"], ["GET", "/schedules/" + id + "/export"], ["GET", "/schedules/" + id + "/logs"],
-      ["GET", "/schedules/" + id + "/state"], ["PUT", "/schedules/" + id + "/state", {state: null}], ["POST", "/schedules/import", {}],
+      ["POST", "/schedules", {...valid, kind: "session", target_session_id: chat}],
+      ["GET", "/schedules/owners"], ["POST", "/schedules/owners"],
     ]) assert.equal((await call(method, path, body))[0], 501, method + " " + path);
   }
 
