@@ -194,7 +194,7 @@ pub(super) async fn script(State(s): State<Server>, Param(id): Param<String>, Qu
         response
     };
     if write_once {
-        if let Some((status, message)) = ppm_password::refusal(body["writeOnce"].get("password"), &s.token) {
+        if let Some((status, message)) = ppm_password::refusal(body["writeOnce"].get("password"), &s.token.get()) {
             let message = if status == 429 { message } else { WRONG_PASSWORD.to_string() };
             let failed = blocked(&message);
             return Ok(refused(StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN), &message, failed));

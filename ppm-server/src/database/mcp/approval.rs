@@ -60,7 +60,7 @@ pub(super) async fn ask(
         session,
         id: id.clone(),
     };
-    let mut input = json!({"connectionId":conn["id"],"connectionName":conn["name"],"dbType":conn["type"],"group":conn["group_name"],"color":conn["color"],"readonly":conn["readonly"]==1,"sql":sql,"reason":reason,"passwordRequired":!s.token.is_empty()});
+    let mut input = json!({"connectionId":conn["id"],"connectionName":conn["name"],"dbType":conn["type"],"group":conn["group_name"],"color":conn["color"],"readonly":conn["readonly"]==1,"sql":sql,"reason":reason,"passwordRequired":!s.token.is(Some(""))});
     if let Some(database)=params.get("database") {input["database"]=database.clone();}
     if let Some(n) = expected {
         input["expectedRows"] = json!(n);
@@ -117,9 +117,10 @@ pub(crate) async fn answer(
     let approved = body["approved"]
         .as_bool()
         .ok_or_else(|| bad("approved must be true or false"))?;
-    if approved && !s.token.is_empty() {
+    let token = s.token.get();
+    if approved && !token.is_empty() {
         if let Some((status, message)) =
-            super::super::ppm_password::refusal(body.get("password"), &s.token)
+            super::super::ppm_password::refusal(body.get("password"), &token)
         {
             return Err(if status == 403 {
                 Failure(StatusCode::FORBIDDEN, "Wrong password".into())
