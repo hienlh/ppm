@@ -74,6 +74,15 @@ impl<T: Clone> Codes<T> {
         Take::Ok { action: all[i].action.clone(), group: all[i].group.clone() }
     }
 
+    /// Moves a group's codes to the newest end, so a card still being answered is the last whose buttons the store evicts when
+    /// it is full (a step-by-step card makes all its codes up front).
+    pub fn touch_group(&self, group: &str) {
+        let mut all = self.codes.lock().unwrap();
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|h| h.group == group);
+        all.extend(others);
+        all.extend(mine);
+    }
+
     pub fn drop_group(&self, group: &str) {
         self.codes.lock().unwrap().retain(|h| h.group != group);
     }

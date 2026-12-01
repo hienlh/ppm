@@ -858,7 +858,7 @@ mod wake_trace {
                         turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(),
                     });
                 }
-                "approvalResolved" => { let _ = tx.send(Lifecycle::ApprovalResolved { session_id: session, request_id: String::new(), approved: true, reason: String::new() }); }
+                "approvalResolved" => { let _ = tx.send(Lifecycle::ApprovalResolved { session_id: session, request_id: String::new(), approved: true, reason: String::new(), by: None, answers: None }); }
                 "migrated" => { let _ = tx.send(Lifecycle::Migrated { old_session_id: step["old"].as_str().unwrap().into(), new_session_id: step["new"].as_str().unwrap().into() }); }
                 other => panic!("unknown op {other}"),
             }

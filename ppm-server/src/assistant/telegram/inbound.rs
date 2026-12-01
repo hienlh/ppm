@@ -10,6 +10,7 @@
 //! Not in this build (Rust has no cards or tasks services yet): replies to cards, task words, the card desk, and a voice
 //! message that answers a card or a task. Photos and voice messages are read here (`photos.rs`, `voice.rs`).
 use super::{
+    approval_cards::{ApprovalCards, ApprovalPress},
     backend::{Backend, Bound},
     buttons::{Codes, Take},
     client::{Client, SendOptions},
@@ -19,6 +20,7 @@ use super::{
     ports::{self, BoxFut, Delivery, Image, SendRequest},
     redact::redact_for_telegram,
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
+    typed_answers::TypedMessage,
     voice::{Bundle, Pending as PendingVoices, Voice, VoiceDeps},
     voice_card::*,
 };
@@ -47,6 +49,8 @@ pub enum Action {
     VoiceEnable,
     /// OK, one of a card's choices, or Send anyway, on one of the Assistant's cards.
     Card(CardPress),
+    /// A button on an approval or question card of a chat (Allow, Deny, a choice, Send, Other…).
+    Approval(ApprovalPress),
 }
 
 struct Pending {
@@ -87,6 +91,8 @@ pub struct Deps {
     pub voice: Arc<dyn VoiceDeps>,
     /// The Assistant's cards: buttons on them, and replies to their messages.
     pub cards: Arc<CardReplies>,
+    /// Approval and question cards of chats: their buttons, and words typed to them.
+    pub approvals: ApprovalCards,
 }
 
 pub struct Inbound {
@@ -434,9 +440,22 @@ impl Inbound {
             }
         }
 
+        let has_photo = m["photo"].as_array().is_some_and(|p| !p.is_empty());
+        // An answer in the user's own words to a chat's question card: a reply to it, or the message after its ✏️ Other. One
+        // sent while PPM was off is not: it goes on and is asked about below.
+        if (self.deps.now_ms)() - m["date"].as_i64().unwrap_or(0) * 1000 <= BACKLOG_AGE_MS {
+            let said = self.deps.approvals.typed(
+                chat,
+                &TypedMessage { text: text.to_owned(), reply_to_message_id: m["reply_to_message"]["message_id"].as_i64(), not_the_users: from.is_some(), has_photo },
+            );
+            if let Some(said) = said {
+                self.flush(chat).await;
+                self.reply(chat, said, None);
+                return false;
+            }
+        }
         // A reply to one of the Assistant's cards answers that card, word for word, and is never merged into a gathered
         // message. One sent while PPM was off is not: it is asked about below like any other.
-        let has_photo = m["photo"].as_array().is_some_and(|p| !p.is_empty());
         if let Some(replied) = m["reply_to_message"]["message_id"].as_i64() {
             let recent = (self.deps.now_ms)() - m["date"].as_i64().unwrap_or(0) * 1000 <= BACKLOG_AGE_MS;
             if recent && self.deps.cards.is_card_message(chat, replied).await {
@@ -683,12 +702,19 @@ impl Inbound {
             let _ = client.answer_callback_query(id, Some(&toast)).await;
             return;
         }
+        // An approval or question card's buttons: the card checks the press against the request it still waits on, spends its
+        // own codes and rewrites its own message.
+        if let Action::Approval(press) = &action {
+            let toast = self.deps.approvals.press(chat, press, &group);
+            let _ = client.answer_callback_query(id, Some(&toast)).await;
+            return;
+        }
         self.deps.codes.drop_group(&group);
         if let Some(message_id) = cq["message"]["message_id"].as_i64() {
             self.remove_buttons(chat, message_id);
         }
         match action {
-            Action::Voice { .. } | Action::Card(_) => {}
+            Action::Voice { .. } | Action::Card(_) | Action::Approval(_) => {}
             Action::VoiceEnable => {
                 let toast = match self.deps.voice.enable() {
                     Ok(()) => "Voice messages are on. Send the voice message again.",
@@ -860,8 +886,14 @@ pub mod tests {
         pub images: Mutex<Vec<Vec<Image>>>,
         pub running: Mutex<bool>,
         pub cancelled: Mutex<Vec<String>>,
+        /// Approvals answered through `answer_approval`: session, request, the answer.
+        pub answered: Mutex<Vec<(String, String, Value)>>,
     }
     impl ChatControl for FakeControl {
+        fn answer_approval(&self, session_id: &str, request_id: &str, answer: &Value, _: &'static str) -> Option<String> {
+            self.answered.lock().unwrap().push((session_id.into(), request_id.into(), answer.clone()));
+            Some("answered".into())
+        }
         fn send_user_message(&self, r: SendRequest) -> BoxFut<Result<Delivery, String>> {
             self.images.lock().unwrap().push(r.images);
             self.sent.lock().unwrap().push((r.session_id, r.text, r.origin));
@@ -906,12 +938,21 @@ pub mod tests {
         let log = delivered.clone();
         let now = Arc::new(AtomicI64::new(1_000_000_000_000));
         let clock = now.clone();
+        let codes = Arc::new(Codes::system_clock());
+        let approvals = ApprovalCards::for_backend(
+            queue.clone(),
+            codes.clone(),
+            super::super::state::Store::new(super::super::state::State::default(), Arc::new(|_| {})),
+            backend.clone(),
+            Arc::new(|| 1_000_000_000_000),
+        );
         let inbound = Inbound::new(Deps {
+            approvals,
             client: c,
             token: "1:x".into(),
             queue: queue.clone(),
             backend: backend.clone(),
-            codes: Arc::new(Codes::system_clock()),
+            codes,
             delivered: Arc::new(move |id| log.lock().unwrap().push(id)),
             now_ms: Arc::new(move || clock.load(Ordering::Relaxed)),
             scale: |_| Duration::ZERO,
@@ -1142,5 +1183,37 @@ pub mod tests {
         // Both were handed on: the reply was answered, the other sent.
         let delivered = r.delivered.lock().unwrap();
         assert!(delivered.contains(&2) && delivered.contains(&3));
+    }
+
+    #[tokio::test]
+    async fn an_approval_card_is_answered_by_its_button_and_words_typed_to_a_question_never_reach_the_assistant() {
+        let _g = PORTS_LOCK.lock().await;
+        let r = rig();
+        let press = |code: &str, id: i64| json!({"update_id":id,"callback_query":{"id":"q","data":code,"from":{"id":5},"message":{"message_id":9,"chat":{"id":5,"type":"private"}}}});
+        r.inbound.deps.approvals.shown("5", "s1", &json!({"requestId":"a1","tool":"Bash","input":{"command":"git status"},"isQuestion":false}));
+        r.inbound.deps.approvals.shown("5", "s1", &json!({"requestId":"q1","tool":"AskUserQuestion","input":{},"isQuestion":true,
+            "questions":[{"id":"q1","question":"Which name?","options":[],"multiSelect":false,"allowsFreeText":true}]}));
+        r.settle().await;
+        let sent = r.fake.sent("sendMessage");
+        let allow = sent[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().unwrap().to_owned();
+        // The button answers the chat the card names, and the toast says so; the card rewrites its own message.
+        r.inbound.dispatch(press(&allow, 1));
+        r.settle().await;
+        assert_eq!(r.fake.sent("answerCallbackQuery").pop().unwrap()["text"], "Allowed.");
+        assert_eq!(*r.control.answered.lock().unwrap(), [("s1".to_owned(), "a1".to_owned(), json!({"approved": true}))]);
+        assert!(r.fake.sent("editMessageReplyMarkup").is_empty());
+        // The same button again is spent.
+        r.inbound.dispatch(press(&allow, 2));
+        r.settle().await;
+        assert_eq!(r.fake.sent("answerCallbackQuery").pop().unwrap()["text"], "This button is no longer valid.");
+        // A reply to the question card answers it in words and is not sent to the Assistant.
+        let mut reply = r.text(3, "Nova");
+        reply["message"]["reply_to_message"] = json!({"message_id": 102});
+        r.inbound.dispatch(reply);
+        r.settle().await;
+        assert_eq!(r.control.answered.lock().unwrap()[1], ("s1".to_owned(), "q1".to_owned(), json!({"approved": true, "answersById": {"q1": ["Nova"]}})));
+        assert_eq!(r.fake.texts().last().unwrap(), "✅ Answer sent: <b>Nova</b>");
+        assert!(r.control.sent.lock().unwrap().is_empty());
+        assert!(r.delivered.lock().unwrap().contains(&3));
     }
 }

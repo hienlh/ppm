@@ -2,6 +2,7 @@
 //! which chats are connected, which conversation each talks to, and "use this conversation on
 //! Telegram". Only connected private chats are listed or accepted.
 pub mod access;
+pub mod approval_cards;
 pub mod approval_format;
 mod approval_golden;
 pub mod backend;

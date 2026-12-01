@@ -1,9 +1,10 @@
 //! Mirrors an Assistant session into the Telegram chats bound to it (`assistant-telegram.service.ts`, the part that
 //! listens to the chat lifecycle): what is typed in PPM shows as one line, the answer streams into a draft that is
 //! edited as text arrives, and the turn ends with its footer. It only consumes `ports::Lifecycle`; it makes no card
-//! transitions. Cards (`ApprovalShown`/`ApprovalResolved`) are explicitly not relayed yet: they wait for the shared
-//! card service (see `docs/p8-checklist`), and the bridge never creates or answers one on its own.
+//! transitions. A session's approval and question cards (`ApprovalShown`/`ApprovalResolved`) are handed to `ApprovalCards`,
+//! which shows them in every bound chat and answers them through `ChatControl::answer_approval`.
 use super::{
+    approval_cards::ApprovalCards,
     backend::Backend,
     client::strip_html,
     ports::{ChatControl, Lifecycle, Outcome as TurnOutcome},
@@ -33,6 +34,8 @@ struct Inner {
     chats: Mutex<HashMap<String, (i64, Vec<String>)>>,
     /// One renderer per session and chat while a turn is being written.
     turns: Mutex<HashMap<(String, String), Renderer>>,
+    /// The approval and question cards; none until the bridge hands them over.
+    approvals: Mutex<Option<ApprovalCards>>,
 }
 
 impl Mirror {
@@ -43,7 +46,12 @@ impl Mirror {
         store: Store,
         now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Self {
-        Self(Arc::new(Inner { backend, control, queue, store, now_ms, chats: Mutex::default(), turns: Mutex::default() }))
+        Self(Arc::new(Inner { backend, control, queue, store, now_ms, chats: Mutex::default(), turns: Mutex::default(), approvals: Mutex::default() }))
+    }
+
+    /// The cards the session's approvals and questions are shown on.
+    pub fn set_approvals(&self, cards: ApprovalCards) {
+        *self.0.approvals.lock().unwrap() = Some(cards);
     }
 
     /// Reads the bus until it closes or the task is aborted.
@@ -71,6 +79,9 @@ impl Mirror {
     }
 
     pub fn forget_chat(&self, chat_id: &str) {
+        if let Some(cards) = self.0.approvals.lock().unwrap().as_ref() {
+            cards.forget_chat(chat_id);
+        }
         self.0.turns.lock().unwrap().retain(|(_, c), _| c != chat_id);
         self.0.chats.lock().unwrap().clear();
     }
@@ -158,8 +169,18 @@ impl Mirror {
                 drop(turns);
                 inner.chats.lock().unwrap().clear();
             }
-            // Pending the shared card service: nothing here creates, answers or relays a card.
-            Lifecycle::ApprovalShown { .. } | Lifecycle::ApprovalResolved { .. } => {}
+            // The session's approval and question cards go to every chat bound to it, and leave again when answered anywhere.
+            Lifecycle::ApprovalShown { session_id, card, .. } => {
+                let Some(cards) = inner.approvals.lock().unwrap().clone() else { return };
+                for chat in inner.chats_for(&session_id) {
+                    cards.shown(&chat, &session_id, &card);
+                }
+            }
+            Lifecycle::ApprovalResolved { request_id, approved, reason, by, answers, .. } => {
+                if let Some(cards) = inner.approvals.lock().unwrap().clone() {
+                    cards.resolved(&request_id, approved, &reason, by.as_deref(), answers.as_ref());
+                }
+            }
         }
     }
 }
@@ -365,9 +386,32 @@ mod tests {
         r.mirror.handle(Lifecycle::Migrated { old_session_id: "s1".into(), new_session_id: "s2".into() });
         assert!(!r.mirror.telling("s1") && r.mirror.telling("s2"));
         r.mirror.handle(Lifecycle::ApprovalShown { session_id: "s2".into(), request_id: "a".into(), card: json!({}) });
-        r.mirror.handle(Lifecycle::ApprovalResolved { session_id: "s2".into(), request_id: "a".into(), approved: true, reason: String::new() });
+        r.mirror.handle(Lifecycle::ApprovalResolved { session_id: "s2".into(), request_id: "a".into(), approved: true, reason: String::new(), by: None, answers: None });
         r.queue.when_idle().await;
-        assert_eq!(r.fake.texts(), ["hi …"], "nothing sent for a card");
+        assert_eq!(r.fake.texts(), ["hi …"], "nothing sent for a card when no card service is attached");
+    }
+
+    #[tokio::test]
+    async fn a_session_s_cards_reach_its_bound_chats_and_close_when_resolved_anywhere() {
+        let r = rig();
+        r.mirror.set_approvals(ApprovalCards::for_backend(
+            r.queue.clone(),
+            Arc::new(super::super::buttons::Codes::system_clock()),
+            Store::new(State::default(), Arc::new(|_| {})),
+            Arc::new(FakeBackend::default()),
+            Arc::new(|| 0),
+        ));
+        let card = json!({"requestId": "a1", "tool": "Bash", "input": {"command": "ls"}, "isQuestion": false});
+        r.mirror.handle(Lifecycle::ApprovalShown { session_id: "s1".into(), request_id: "a1".into(), card });
+        r.queue.when_idle().await;
+        assert_eq!(r.fake.texts().len(), 1, "one card, in the one chat bound to s1");
+        assert!(r.fake.texts()[0].starts_with("🔐 <b>"));
+        // Another session's card has no bound chat here.
+        r.mirror.handle(Lifecycle::ApprovalShown { session_id: "other".into(), request_id: "a2".into(), card: json!({"requestId": "a2", "tool": "Bash", "input": {"command": "ls"}, "isQuestion": false}) });
+        r.mirror.handle(Lifecycle::ApprovalResolved { session_id: "s1".into(), request_id: "a1".into(), approved: false, reason: "turn_ended".into(), by: None, answers: None });
+        r.queue.when_idle().await;
+        let edit = r.fake.sent("editMessageText").pop().unwrap();
+        assert!(edit["text"].as_str().unwrap().ends_with("<i>No longer waiting: the turn ended.</i>"), "{edit}");
     }
 
     #[tokio::test]

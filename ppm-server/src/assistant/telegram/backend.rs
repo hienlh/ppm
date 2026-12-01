@@ -45,6 +45,14 @@ pub trait Backend: Send + Sync {
     fn set_quiet(&self, on: bool) -> Result<bool, String>;
     fn debounce_ms(&self) -> u64;
     fn assistant_name(&self) -> String;
+    /// The time zone saved in the Assistant's settings: a card's expiry is shown as a clock in it.
+    fn assistant_zone(&self) -> Option<String> {
+        None
+    }
+    /// Whether the Assistant's quiet hours are on now.
+    fn in_quiet_hours(&self) -> bool {
+        false
+    }
     fn org_enabled(&self) -> bool;
     fn reminder_sentence(&self) -> String;
     fn status_html(&self) -> BoxFut<String>;
@@ -190,6 +198,16 @@ impl Backend for ServerBackend {
         self.with("PPM Assistant".into(), |db| {
             let name = notifications::read(db, "assistant").and_then(|v| v["persona"]["name"].as_str().map(str::to_owned)).unwrap_or_default();
             Ok(if name.is_empty() { "PPM Assistant".into() } else { name })
+        })
+    }
+    fn assistant_zone(&self) -> Option<String> {
+        self.with(None, |db| Ok(notifications::read(db, "assistant").and_then(|v| v["timezone"].as_str().map(str::to_owned))))
+    }
+    fn in_quiet_hours(&self) -> bool {
+        self.with(false, |db| {
+            let settings = notifications::read(db, "assistant").unwrap_or(Value::Null);
+            let quiet = crate::assistant::quiet_hours::Quiet::from_settings(&settings);
+            Ok(crate::assistant::quiet_hours::in_quiet(jiff::Timestamp::now().as_millisecond(), &quiet, settings["timezone"].as_str()))
         })
     }
     fn org_enabled(&self) -> bool {

@@ -6,6 +6,7 @@
 //! it is reading this bot, and passes `/start <token>` to the connect code before any access check.
 //! Nothing runs on its own: `sync` starts the bridge when the Telegram side is switched on and a bot is set.
 use super::{
+    approval_cards::ApprovalCards,
     backend::{Backend, ServerBackend},
     binding, bots,
     buttons::Codes,
@@ -139,7 +140,9 @@ fn start_with(parts: Parts, s: Option<&Server>) {
             }
         })
     };
+    let approvals = ApprovalCards::for_backend(queue.clone(), codes.clone(), store.clone(), backend.clone(), Arc::new(|| jiff::Timestamp::now().as_millisecond()));
     let inbound = Inbound::new(Deps {
+        approvals: approvals.clone(),
         client: client.clone(),
         token: token.clone(),
         queue: queue.clone(),
@@ -200,6 +203,7 @@ fn start_with(parts: Parts, s: Option<&Server>) {
     // The chat engine installs its ports at startup, before the bridge is synced; without them there is nothing to mirror.
     let mirror = ports::get().map(|p| {
         let m = Mirror::new(backend.clone(), p.control.clone(), queue.clone(), store.clone(), Arc::new(|| jiff::Timestamp::now().as_millisecond()));
+        m.set_approvals(approvals.clone());
         let handle = m.spawn(p.lifecycle.subscribe());
         (m, handle)
     });
