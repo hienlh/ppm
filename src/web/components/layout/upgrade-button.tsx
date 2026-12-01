@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { api } from "@/lib/api-client";
 import { toast } from "sonner";
 import { Loader2, ArrowUpCircle, RefreshCw, Download, History, Maximize2 } from "@/lib/icons";
@@ -115,7 +115,8 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
   /** The phone's full release notes; a desktop opens them in a window instead. */
   const [notesSheetOpen, setNotesSheetOpen] = useState(false);
   // Unknown counts as stable until the first poll answers: a beta is never offered on a guess.
-  const channel = useUpdateChannelStore((s) => s.channel) ?? "stable";
+  const storeChannel = useUpdateChannelStore((s) => s.channel);
+  const channel = storeChannel ?? "stable";
   const setChannelFromStatus = useUpdateChannelStore((s) => s.setFromStatus);
 
   // `force` asks the server to bypass its registry cache. The background poll
@@ -149,6 +150,15 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
   useEffect(() => {
     if (open) check(true);
   }, [open, check]);
+
+  // A channel switch (Settings, or another tab's poll seeing one) re-checks at once rather than
+  // at the next poll, so a beta appears — or disappears — as soon as the channel changes.
+  const lastChannel = useRef(storeChannel);
+  useEffect(() => {
+    const previous = lastChannel.current;
+    lastChannel.current = storeChannel;
+    if (previous !== null && storeChannel !== null && previous !== storeChannel) check(true);
+  }, [storeChannel, check]);
 
   const current = currentVersion ?? version;
   // QA hook (latched in sessionStorage — see getTestTarget). Forces the update
