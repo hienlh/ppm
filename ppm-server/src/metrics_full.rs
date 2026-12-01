@@ -1,0 +1,907 @@
+//! The full tier of the resources stream (`?processes=1`): the process table with its per-process rates, the app
+//! grouping, the guard's `protected` flag, and the whole-machine disk and network rates. Linux only, like the host.
+//!
+//! Every rule here is the reference's (`system-metrics-tick.ts`, `process-collector-linux.ts`, `process-rows-builder.ts`,
+//! `process-grouping.ts`, `process-cpu-delta.ts`, `process-io-delta.ts`, `rate-delta.ts`). What this build does not
+//! collect — GPUs, per-drive and per-interface devices, fans, the Apps page — is left out of the snapshot rather than
+//! sent as an empty answer: the reference reads an absent `apps` as "this server does not list apps".
+use crate::basic::appearance::js_trim;
+use crate::basic::system_procs::{allowed, descendants, protected, redact_secrets, Maps, Row};
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) const INTERVAL_MS: u64 = 2000;
+const COMMAND_MAX_UNITS: usize = 160;
+const MAX_PLAUSIBLE_BPS: f64 = 100.0 * 1024.0 * 1024.0 * 1024.0;
+const SIGNALS: [&str; 8] = ["TERM", "KILL", "STOP", "CONT", "HUP", "INT", "USR1", "USR2"];
+const UNIT_SUFFIXES: [&str; 5] = [".service", ".scope", ".socket", ".mount", ".swap"];
+
+/// The last full snapshot any stream produced, which `GET /api/system/resources?processes=1` answers.
+static LATEST: Mutex<Option<Value>> = Mutex::new(None);
+
+pub(crate) fn latest() -> Value {
+    LATEST.lock().unwrap().clone().unwrap_or(Value::Null)
+}
+
+// ---- JavaScript's numbers
+
+fn js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+fn round1(n: f64) -> f64 {
+    js_round(n * 10.0) / 10.0
+}
+/// A whole number prints as an integer, like `JSON.stringify`.
+fn num(n: f64) -> Value {
+    if n.is_finite() && n.fract() == 0.0 && n.abs() < 9.0e15 {
+        json!(n as i64)
+    } else {
+        json!(n)
+    }
+}
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}
+
+// ---- the process table, from /proc
+
+pub(crate) struct Raw {
+    pid: i64,
+    ppid: i64,
+    name: String,
+    command: Option<String>,
+    cpu_ms: f64,
+    ram_mb: f64,
+    swap_mb: Option<f64>,
+    unit_key: Option<String>,
+    started_at: i64,
+    disk_read: Option<f64>,
+    disk_write: Option<f64>,
+    gpu_pct: Option<f64>,
+    gpu_mem_mb: Option<f64>,
+}
+
+fn read(path: &str) -> Option<String> {
+    fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// JS `parseInt(x, 10)`: the digits at the front, or `None` for NaN.
+fn parse_int(text: &str) -> Option<i64> {
+    let t = js_trim(text);
+    let (negative, rest) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let n: i64 = digits.parse().ok()?;
+    Some(if negative { -n } else { n })
+}
+
+struct Stat {
+    comm: String,
+    ppid: i64,
+    utime: f64,
+    stime: f64,
+    start_ticks: f64,
+    rss_pages: f64,
+}
+
+/// `/proc/<pid>/stat`, split on the LAST `)`: a name may hold spaces and parentheses.
+fn stat_of(pid: i64) -> Option<Stat> {
+    let text = read(&format!("/proc/{pid}/stat"))?;
+    let (open, close) = (text.find('(')?, text.rfind(')')?);
+    if close < open {
+        return None;
+    }
+    let f: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    let num = |i: usize| f.get(i).and_then(|v| parse_int(v)).unwrap_or(0) as f64;
+    Some(Stat { comm: text[open + 1..close].to_string(), ppid: parse_int(f.get(1).copied().unwrap_or(""))?, utime: num(11), stime: num(12), start_ticks: num(19), rss_pages: num(21) })
+}
+
+/// `read_bytes` / `write_bytes` from `/proc/<pid>/io`: `None` when neither is there (another user's process refuses).
+fn io_of(pid: i64) -> Option<(f64, f64)> {
+    let text = read(&format!("/proc/{pid}/io"))?;
+    let (mut r, mut w): (Option<f64>, Option<f64>) = (None, None);
+    for line in text.split('\n') {
+        let line = js_trim(line);
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let value = value.trim_start();
+        if key != "read_bytes" && key != "write_bytes" || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(n) = value.parse::<f64>() else { continue };
+        if key == "read_bytes" {
+            r = Some(n);
+        } else {
+            w = Some(n);
+        }
+    }
+    if r.is_none() && w.is_none() {
+        None
+    } else {
+        Some((r.unwrap_or(0.0), w.unwrap_or(0.0)))
+    }
+}
+
+/// `VmSwap` in MB: a kernel thread has no such line, which is 0 swapped, not unknown; an unreadable process is `None`.
+fn swap_of(pid: i64) -> Option<f64> {
+    let status = read(&format!("/proc/{pid}/status"))?;
+    let kb = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmSwap:"))
+        .and_then(|rest| {
+            let rest = rest.trim_start();
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            (!digits.is_empty() && rest[digits.len()..].trim_start().starts_with("kB")).then(|| digits.parse::<f64>().ok()).flatten()
+        })
+        .unwrap_or(0.0);
+    Some(kb / 1024.0)
+}
+
+// ---- which Services row owns a pid (`app-cgroup-linux.ts`)
+
+fn systemd_hierarchy(cgroup: &str) -> Option<String> {
+    for line in cgroup.split('\n') {
+        let Some(first) = line.find(':') else { continue };
+        let Some(second) = line[first + 1..].find(':').map(|i| i + first + 1) else { continue };
+        let controllers = &line[first + 1..second];
+        if controllers.is_empty() || controllers == "name=systemd" {
+            let path = js_trim(&line[second + 1..]);
+            return (!path.is_empty()).then(|| path.to_string());
+        }
+    }
+    None
+}
+
+fn unit_from_cgroup(cgroup: &str) -> Option<String> {
+    let path = systemd_hierarchy(cgroup)?;
+    path.split('/').filter(|s| !s.is_empty()).rev().find(|s| UNIT_SUFFIXES.iter().any(|suffix| s.ends_with(suffix))).map(str::to_string)
+}
+
+/// `<scope>:<unit>`, or `None` for a pid in no unit or in another user's manager.
+fn service_key(cgroup: &str, self_uid: u64) -> Option<String> {
+    let unit = unit_from_cgroup(cgroup)?;
+    let path = systemd_hierarchy(cgroup).unwrap_or_default();
+    let Some(at) = path.find("/user@") else { return Some(format!("system:{unit}")) };
+    let rest = &path[at + "/user@".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() || !rest[digits.len()..].starts_with(".service/") {
+        return Some(format!("system:{unit}"));
+    }
+    (digits.parse::<u64>().ok() == Some(self_uid)).then(|| format!("user:{unit}"))
+}
+
+/// The whole table, or `None` when `/proc` cannot be read.
+fn read_table() -> Option<Vec<Raw>> {
+    let names: Vec<String> = fs::read_dir("/proc").ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let uptime: f64 = read("/proc/uptime")?.split_whitespace().next()?.parse().ok()?;
+    let boot_ms = read("/proc/stat")
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("btime").and_then(|r| r.trim().parse::<f64>().ok())))
+        .map(|s| s * 1000.0)
+        .unwrap_or_else(|| now_ms() as f64 - uptime * 1000.0);
+    let uid = rustix::process::getuid().as_raw() as u64;
+    let mut out = Vec::new();
+    for name in names {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<i64>() else { continue };
+        if pid <= 0 {
+            continue;
+        }
+        let Some(stat) = stat_of(pid) else { continue };
+        let args = read(&format!("/proc/{pid}/cmdline")).map(|c| c.split('\0').filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        let started = boot_ms + stat.start_ticks / 100.0 * 1000.0;
+        let io = io_of(pid);
+        out.push(Raw {
+            pid,
+            ppid: if stat.ppid >= 0 { stat.ppid } else { -1 },
+            name: stat.comm,
+            command: (!args.is_empty()).then_some(args),
+            cpu_ms: (stat.utime + stat.stime) / 100.0 * 1000.0,
+            ram_mb: stat.rss_pages * 4.0 / 1024.0,
+            swap_mb: swap_of(pid),
+            unit_key: service_key(&read(&format!("/proc/{pid}/cgroup")).unwrap_or_default(), uid),
+            started_at: if started.is_finite() && started > 0.0 { js_round(started) as i64 } else { 0 },
+            disk_read: io.map(|i| i.0),
+            disk_write: io.map(|i| i.1),
+            gpu_pct: None,
+            gpu_mem_mb: None,
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+// ---- per-process GPU, from DRM fdinfo (`gpu-fdinfo-linux.ts`)
+
+/// How far apart the full `/proc` rescans are; in between only the pids already known to hold a DRM fd are re-read.
+const DRM_RESCAN_MS: i64 = 10_000;
+
+struct DrmClient {
+    pdev: String,
+    client_id: String,
+    pid: i64,
+    engines: Vec<(String, f64)>,
+    vram_bytes: f64,
+    shared_bytes: f64,
+}
+
+/// "74920 KiB" (i915) or a bare byte count (amdgpu).
+fn memory_value(value: &str) -> f64 {
+    let mut parts = value.split_whitespace();
+    let Some(n) = parts.next().and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()) else { return 0.0 };
+    match parts.next() {
+        Some("KiB") => n * 1024.0,
+        Some("MiB") => n * 1024.0 * 1024.0,
+        Some("GiB") => n * 1024.0 * 1024.0 * 1024.0,
+        _ => n,
+    }
+}
+
+/// One fdinfo file: `None` when it is not a DRM fd, which is nearly all of them.
+fn parse_drm_fdinfo(text: &str, pid: i64) -> Option<DrmClient> {
+    let (mut pdev, mut client_id) = (String::new(), String::new());
+    let (mut vram, mut shared) = (0.0, 0.0);
+    let mut engines: Vec<(String, f64)> = Vec::new();
+    for line in text.split('\n') {
+        if !line.starts_with("drm-") {
+            continue;
+        }
+        let Some(sep) = line.find(':') else { continue };
+        let (key, value) = (&line[..sep], js_trim(&line[sep + 1..]));
+        if key == "drm-pdev" {
+            pdev = value.to_string();
+        } else if key == "drm-client-id" {
+            client_id = value.to_string();
+        } else if let Some(engine) = key.strip_prefix("drm-engine-") {
+            if let Some(ns) = value.split_whitespace().next().and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite()) {
+                match engines.iter_mut().find(|(e, _)| e == engine) {
+                    Some(slot) => slot.1 = ns,
+                    None => engines.push((engine.to_string(), ns)),
+                }
+            }
+        } else if let Some(region) = key.strip_prefix("drm-total-") {
+            let bytes = memory_value(value);
+            if region.starts_with("vram") {
+                vram += bytes;
+            } else if region.starts_with("system") || region.starts_with("gtt") {
+                shared += bytes;
+            }
+        }
+    }
+    (!pdev.is_empty() && !client_id.is_empty()).then_some(DrmClient { pdev, client_id, pid, engines, vram_bytes: vram, shared_bytes: shared })
+}
+
+/// Every distinct DRM client, by (pdev, client id); the lowest pid holding one is its owner.
+fn collect_drm_clients(only: Option<&[i64]>) -> Vec<DrmClient> {
+    let candidates: Vec<i64> = match only {
+        Some(pids) => pids.to_vec(),
+        None => fs::read_dir("/proc").map(|d| d.flatten().filter_map(|e| e.file_name().to_string_lossy().parse::<i64>().ok()).collect()).unwrap_or_default(),
+    };
+    let mut order: Vec<String> = Vec::new();
+    let mut by_key: HashMap<String, DrmClient> = HashMap::new();
+    for pid in candidates.into_iter().filter(|p| *p > 0) {
+        let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else { continue };
+        for fd in fds.flatten() {
+            let fd = fd.file_name().to_string_lossy().into_owned();
+            let Ok(link) = fs::read_link(format!("/proc/{pid}/fd/{fd}")) else { continue };
+            if !link.to_string_lossy().starts_with("/dev/dri/") {
+                continue;
+            }
+            let Some(text) = read(&format!("/proc/{pid}/fdinfo/{fd}")).filter(|t| !t.is_empty()) else { continue };
+            let Some(client) = parse_drm_fdinfo(&text, pid) else { continue };
+            let key = format!("{}/{}", client.pdev, client.client_id);
+            match by_key.get(&key) {
+                Some(existing) if client.pid >= existing.pid => {}
+                Some(_) => {
+                    by_key.insert(key, client);
+                }
+                None => {
+                    order.push(key.clone());
+                    by_key.insert(key, client);
+                }
+            }
+        }
+    }
+    order.into_iter().filter_map(|k| by_key.remove(&k)).collect()
+}
+
+/// Per-process GPU use: engine busy over the wall interval and the memory each process holds.
+#[derive(Default)]
+pub(crate) struct Drm {
+    /// "<pdev>/<client id>" → engine → cumulative ns, and the clock they were read at.
+    state: Option<(f64, HashMap<String, Vec<(String, f64)>>)>,
+    known: Vec<i64>,
+    last_full: i64,
+}
+
+impl Drm {
+    /// pid → (gpuPct, vramMB + sharedMB). A client absent from the previous read adds no busy time, or a window opened
+    /// a moment ago would read as thousands of percent.
+    fn usage(&mut self, now: i64) -> HashMap<i64, (f64, f64)> {
+        let full = self.known.is_empty() || now - self.last_full >= DRM_RESCAN_MS;
+        let clients = collect_drm_clients(if full { None } else { Some(&self.known) });
+        if full {
+            self.last_full = now;
+            let mut known: Vec<i64> = Vec::new();
+            for c in &clients {
+                if !known.contains(&c.pid) {
+                    known.push(c.pid);
+                }
+            }
+            self.known = known;
+        }
+        let at_sec = now as f64 / 1000.0;
+        let dt_ns = self.state.as_ref().map_or(0.0, |(at, _)| (at_sec - at) * 1e9);
+        const MB: f64 = 1024.0 * 1024.0;
+        let mut rows: HashMap<i64, (f64, f64, f64)> = HashMap::new();
+        for c in &clients {
+            let row = rows.entry(c.pid).or_insert((0.0, 0.0, 0.0));
+            row.1 += c.vram_bytes / MB;
+            row.2 += c.shared_bytes / MB;
+            if dt_ns > 0.0 {
+                if let Some(before) = self.state.as_ref().and_then(|(_, m)| m.get(&format!("{}/{}", c.pdev, c.client_id))) {
+                    for (engine, ns) in &c.engines {
+                        let delta = ns - before.iter().find(|(e, _)| e == engine).map_or(0.0, |(_, v)| *v);
+                        if delta > 0.0 {
+                            row.0 += (delta / dt_ns * 100.0).min(100.0);
+                        }
+                    }
+                }
+            }
+            row.0 = row.0.min(100.0);
+        }
+        self.state = Some((at_sec, clients.iter().map(|c| (format!("{}/{}", c.pdev, c.client_id), c.engines.clone())).collect()));
+        rows.into_iter().map(|(pid, (pct, vram, shared))| (pid, (round1(pct), round1(round1(vram) + round1(shared))))).collect()
+    }
+}
+
+// ---- rows
+
+struct Proc {
+    pid: i64,
+    ppid: i64,
+    name: String,
+    command: String,
+    cpu: f64,
+    ram_mb: f64,
+    swap_mb: Option<f64>,
+    unit_key: Option<String>,
+    started_at: i64,
+    ppm: bool,
+    protected: bool,
+    disk_read_bps: Option<f64>,
+    disk_write_bps: Option<f64>,
+    gpu_pct: Option<f64>,
+    gpu_mem_mb: Option<f64>,
+}
+
+/// Redact first, truncate second: secrets live at the front of argv. The limit counts UTF-16 units, as `String.length`
+/// does; a cut through a surrogate pair drops the half (JSON cannot carry a lone one here).
+fn sanitize(command: Option<&str>, fallback: &str) -> String {
+    let Some(command) = command else { return fallback.to_string() };
+    let redacted = redact_secrets(command);
+    let mut units = 0;
+    let mut out = String::new();
+    for ch in redacted.chars() {
+        units += ch.len_utf16();
+        if units > COMMAND_MAX_UNITS {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[derive(Default)]
+pub(crate) struct Counter {
+    in_bytes: f64,
+    out_bytes: f64,
+    at_sec: f64,
+}
+
+/// What a stream keeps from one tick to the next.
+#[derive(Default)]
+pub(crate) struct State {
+    cpu: Option<(i64, HashMap<String, f64>)>,
+    io: Option<(i64, HashMap<String, (Option<f64>, Option<f64>)>)>,
+    disk: Option<Counter>,
+    net: Option<Counter>,
+    /// disk, gpu, net, swap: advertised once measured and never withdrawn.
+    columns: [bool; 4],
+    drm: Drm,
+}
+
+fn bps(before: Option<f64>, current: Option<f64>, wall_sec: f64) -> Option<f64> {
+    let current = current.filter(|c| c.is_finite())?;
+    let Some(before) = before.filter(|_| wall_sec > 0.0) else { return Some(0.0) };
+    let delta = current - before;
+    if !delta.is_finite() || delta <= 0.0 {
+        return Some(0.0);
+    }
+    let rate = js_round(delta / wall_sec);
+    Some(if rate > MAX_PLAUSIBLE_BPS { 0.0 } else { rate })
+}
+
+struct Built {
+    processes: Vec<Proc>,
+    warnings: Vec<String>,
+    roots: HashSet<i64>,
+}
+
+fn build_rows(rows: Vec<Raw>, now: i64, cores: usize, state: &mut State) -> Built {
+    let mut warnings = Vec::new();
+    // A pid is in a real table once; the first row wins, so a forged duplicate cannot replace what the guard trusts.
+    let mut seen = HashSet::new();
+    let mut kept = Vec::new();
+    for row in rows {
+        if !seen.insert(row.pid) {
+            warnings.push(format!("Duplicate row for PID {} ignored (name \"{}\")", row.pid, row.name));
+            continue;
+        }
+        kept.push(row);
+    }
+    let maps = Maps::of(kept.iter().map(|r| Row { pid: r.pid, ppid: r.ppid, name: r.name.clone(), command: r.command.clone(), started_at: r.started_at }).collect());
+    let pids = protected(&maps);
+    // Roots and the guard's set are the same here: this server and the parent that started it.
+    let roots = pids.clone();
+    let mut ppm: HashSet<i64> = HashSet::new();
+    for root in &roots {
+        if maps.by_pid.contains_key(root) {
+            ppm.insert(*root);
+            ppm.extend(descendants(*root, &maps));
+        }
+    }
+    ppm.extend(pids.iter().filter(|p| maps.by_pid.contains_key(p)));
+
+    let key = |r: &Raw| format!("{}:{}", r.pid, r.started_at);
+    let wall_ms = state.cpu.as_ref().map_or(0, |(at, _)| now - at);
+    let usable_cpu = state.cpu.is_some() && wall_ms > 0;
+    let cores = cores.max(1) as f64;
+    let wall_sec = state.io.as_ref().map_or(0.0, |(at, _)| (now - at) as f64 / 1000.0);
+    let usable_io = state.io.is_some() && wall_sec > 0.0;
+
+    let mut next_cpu = HashMap::new();
+    let mut next_io = HashMap::new();
+    let mut processes = Vec::with_capacity(kept.len());
+    for r in &kept {
+        let k = key(r);
+        let mut cpu = 0.0;
+        if usable_cpu {
+            if let Some(before) = state.cpu.as_ref().and_then(|(_, m)| m.get(&k)) {
+                let delta = r.cpu_ms - before;
+                if delta >= 0.0 {
+                    cpu = round1((delta / (wall_ms as f64 * cores) * 100.0).min(100.0));
+                }
+            }
+        }
+        next_cpu.insert(k.clone(), r.cpu_ms);
+        let before = if usable_io { state.io.as_ref().and_then(|(_, m)| m.get(&k)).copied() } else { None };
+        next_io.insert(k, (r.disk_read, r.disk_write));
+        processes.push(Proc {
+            pid: r.pid,
+            ppid: r.ppid,
+            name: r.name.clone(),
+            command: sanitize(r.command.as_deref(), &r.name),
+            cpu,
+            ram_mb: round1(r.ram_mb),
+            swap_mb: r.swap_mb.map(round1),
+            unit_key: r.unit_key.clone(),
+            started_at: r.started_at,
+            ppm: ppm.contains(&r.pid),
+            protected: allowed(r.pid, &r.name, false, &maps).is_err(),
+            disk_read_bps: bps(before.and_then(|b| b.0), r.disk_read, wall_sec),
+            disk_write_bps: bps(before.and_then(|b| b.1), r.disk_write, wall_sec),
+            gpu_pct: r.gpu_pct,
+            gpu_mem_mb: r.gpu_mem_mb,
+        });
+    }
+    state.cpu = Some((now, next_cpu));
+    state.io = Some((now, next_io));
+    Built { processes, warnings, roots }
+}
+
+// ---- grouping
+
+fn is_boundary(p: &Proc) -> bool {
+    p.pid <= 1 || matches!(p.name.to_lowercase().as_str(), "launchd" | "systemd" | "init")
+}
+
+/// Climbs `ppid` until the parent is absent, a boundary, or started after the child; the chain runs from `p` upward.
+fn chain<'a>(p: &'a Proc, by_pid: &HashMap<i64, &'a Proc>) -> Vec<&'a Proc> {
+    let mut out = vec![p];
+    let mut visited = HashSet::from([p.pid]);
+    let mut cur = p;
+    loop {
+        let Some(parent) = by_pid.get(&cur.ppid).copied() else { break };
+        if visited.contains(&parent.pid) || is_boundary(parent) {
+            break;
+        }
+        if parent.started_at != 0 && cur.started_at != 0 && parent.started_at > cur.started_at {
+            break;
+        }
+        visited.insert(parent.pid);
+        out.push(parent);
+        cur = parent;
+    }
+    out
+}
+
+/// Sum over the members that have a value; `None` when none does.
+fn sum_optional(procs: &[&Proc], field: impl Fn(&Proc) -> Option<f64>) -> Option<f64> {
+    let mut total = 0.0;
+    let mut measured = false;
+    for p in procs {
+        if let Some(v) = field(p).filter(|v| v.is_finite()) {
+            total += v;
+            measured = true;
+        }
+    }
+    measured.then(|| round1(total))
+}
+
+/// ICU's collation puts a lowercase letter before its capital and ignores nothing a process name holds: compared by
+/// lowercase first, then lowercase before uppercase. It only breaks ties between groups that agree on CPU and memory.
+fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| b.cmp(a))
+}
+
+struct Group<'a> {
+    key: String,
+    label: String,
+    root_pid: Option<i64>,
+    procs: Vec<&'a Proc>,
+}
+
+fn group(procs: &[Proc], roots: &HashSet<i64>, self_pid: i64) -> Vec<Value> {
+    let by_pid: HashMap<i64, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut order: Vec<String> = Vec::new();
+    let mut members: HashMap<String, Group> = HashMap::new();
+    for p in procs {
+        let (key, label, root_pid) = if p.ppid == -1 {
+            (format!("exe:{}", p.name.to_lowercase()), p.name.clone(), None)
+        } else {
+            let chain = chain(p, &by_pid);
+            // The topmost PPM root in the chain wins, so the supervisor, the server and its children form one group.
+            let root = chain.iter().rev().find(|c| roots.contains(&c.pid)).copied().unwrap_or(chain[chain.len() - 1]);
+            let label = if roots.contains(&root.pid) { format!("PPM (pid {})", root.pid) } else { root.name.clone() };
+            (format!("root:{}", root.pid), label, Some(root.pid))
+        };
+        members.entry(key.clone()).or_insert_with(|| {
+            order.push(key.clone());
+            Group { key: key.clone(), label, root_pid, procs: Vec::new() }
+        });
+        members.get_mut(&key).expect("just inserted").procs.push(p);
+    }
+    let mut groups: Vec<(f64, f64, String, Value)> = Vec::new();
+    for key in order {
+        let mut g = members.remove(&key).expect("listed");
+        if g.root_pid.is_some_and(|r| roots.contains(&r)) && g.procs.iter().any(|p| p.pid == self_pid) {
+            g.label = "PPM (this server)".into();
+        }
+        g.procs.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.ram_mb.total_cmp(&a.ram_mb)).then(a.pid.cmp(&b.pid)));
+        let cpu = round1(g.procs.iter().map(|p| p.cpu).sum());
+        let ram = round1(g.procs.iter().map(|p| p.ram_mb).sum());
+        let mut o = Map::new();
+        o.insert("key".into(), json!(g.key));
+        o.insert("label".into(), json!(g.label));
+        o.insert("rootPid".into(), json!(g.root_pid));
+        o.insert("cpu".into(), num(cpu));
+        o.insert("ramMB".into(), num(ram));
+        o.insert("count".into(), json!(g.procs.len()));
+        o.insert("ppm".into(), json!(g.procs.iter().any(|p| p.ppm)));
+        o.insert("pids".into(), json!(g.procs.iter().map(|p| p.pid).collect::<Vec<_>>()));
+        for (name, value) in [
+            ("swapMB", sum_optional(&g.procs, |p| p.swap_mb)),
+            ("diskReadBps", sum_optional(&g.procs, |p| p.disk_read_bps)),
+            ("diskWriteBps", sum_optional(&g.procs, |p| p.disk_write_bps)),
+            // A group's engine busy is still a share of one GPU, so it cannot pass 100.
+            ("gpuPct", sum_optional(&g.procs, |p| p.gpu_pct).map(|v| v.min(100.0))),
+            ("gpuMemMB", sum_optional(&g.procs, |p| p.gpu_mem_mb)),
+        ] {
+            if let Some(v) = value {
+                o.insert(name.into(), num(v));
+            }
+        }
+        groups.push((cpu, ram, g.label, Value::Object(o)));
+    }
+    groups.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1)).then_with(|| locale_compare(&a.2, &b.2)));
+    groups.into_iter().map(|g| g.3).collect()
+}
+
+fn process_json(p: &Proc) -> Value {
+    let mut o = Map::new();
+    o.insert("pid".into(), json!(p.pid));
+    o.insert("ppid".into(), json!(p.ppid));
+    o.insert("name".into(), json!(p.name));
+    o.insert("command".into(), json!(p.command));
+    o.insert("cpu".into(), num(p.cpu));
+    o.insert("ramMB".into(), num(p.ram_mb));
+    if let Some(v) = p.swap_mb {
+        o.insert("swapMB".into(), num(v));
+    }
+    if let Some(v) = &p.unit_key {
+        o.insert("unitKey".into(), json!(v));
+    }
+    o.insert("startedAt".into(), json!(p.started_at));
+    o.insert("ppm".into(), json!(p.ppm));
+    o.insert("protected".into(), json!(p.protected));
+    if let Some(v) = p.disk_read_bps {
+        o.insert("diskReadBps".into(), num(v));
+    }
+    if let Some(v) = p.disk_write_bps {
+        o.insert("diskWriteBps".into(), num(v));
+    }
+    if let Some(v) = p.gpu_pct {
+        o.insert("gpuPct".into(), num(v));
+    }
+    if let Some(v) = p.gpu_mem_mb {
+        o.insert("gpuMemMB".into(), num(v));
+    }
+    Value::Object(o)
+}
+
+// ---- whole-machine disk and network counters (`disk-net-collector-linux.ts`, `rate-delta.ts`)
+
+fn is_whole_device(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let letters = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase());
+    name.strip_prefix("sd").is_some_and(letters)
+        || name.strip_prefix("vd").is_some_and(letters)
+        || name.strip_prefix("xvd").is_some_and(letters)
+        || name.strip_prefix("mmcblk").is_some_and(digits)
+        || name.strip_prefix("nvme").and_then(|r| r.split_once('n')).is_some_and(|(c, n)| digits(c) && digits(n))
+}
+
+fn parse_diskstats(text: &str) -> Option<(f64, f64)> {
+    let (mut read, mut written, mut matched) = (0.0, 0.0, false);
+    for line in text.split('\n') {
+        let f: Vec<&str> = js_trim(line).split_whitespace().collect();
+        if f.len() < 10 || !is_whole_device(f[2]) {
+            continue;
+        }
+        let (Ok(r), Ok(w)) = (f[5].parse::<f64>(), f[9].parse::<f64>()) else { continue };
+        matched = true;
+        read += r;
+        written += w;
+    }
+    matched.then_some((read * 512.0, written * 512.0))
+}
+
+fn parse_net_dev(text: &str) -> Option<(f64, f64)> {
+    let (mut rx, mut tx, mut matched) = (0.0, 0.0, false);
+    for line in text.split('\n') {
+        let Some(colon) = line.find(':') else { continue };
+        let iface = js_trim(&line[..colon]);
+        if iface.is_empty() || iface == "lo" {
+            continue;
+        }
+        let f: Vec<&str> = js_trim(&line[colon + 1..]).split_whitespace().collect();
+        if f.len() < 9 {
+            continue;
+        }
+        let (Ok(r), Ok(t)) = (f[0].parse::<f64>(), f[8].parse::<f64>()) else { continue };
+        matched = true;
+        rx += r;
+        tx += t;
+    }
+    matched.then_some((rx, tx))
+}
+
+fn delta_rate(delta: f64, dt: f64) -> Option<f64> {
+    if !delta.is_finite() {
+        return None;
+    }
+    // A 32-bit counter that wrapped: retry with 2^32 and accept only a plausible rate.
+    let corrected = if delta < 0.0 { delta + 4_294_967_296.0 } else { delta };
+    if corrected < 0.0 {
+        return None;
+    }
+    let rate = js_round(corrected / dt);
+    (rate <= MAX_PLAUSIBLE_BPS).then_some(rate)
+}
+
+fn rate(prev: &Option<Counter>, next: &Counter) -> Value {
+    let unavailable = json!({"inBps": 0, "outBps": 0, "available": false});
+    let Some(prev) = prev else { return unavailable };
+    let dt = next.at_sec - prev.at_sec;
+    if !dt.is_finite() || dt <= 0.0 {
+        return unavailable;
+    }
+    match (delta_rate(next.in_bytes - prev.in_bytes, dt), delta_rate(next.out_bytes - prev.out_bytes, dt)) {
+        (Some(i), Some(o)) => json!({"inBps": num(i), "outBps": num(o), "available": true}),
+        _ => unavailable,
+    }
+}
+
+// ---- one tick
+
+/// Assembles one full snapshot on top of the light one (`cpu`, `mem` and the clock), advancing `state` once it is whole.
+pub(crate) fn tick(mut snapshot: Value, cores: usize, state: &mut State) -> Value {
+    let now = now_ms();
+    let mut warnings: Vec<String> = Vec::new();
+    let self_pid = std::process::id() as i64;
+    let mut processes: Vec<Proc> = Vec::new();
+    let mut groups: Vec<Value> = Vec::new();
+    match read_table() {
+        None => warnings.push("Process list unavailable: /proc is not readable".into()),
+        Some(mut rows) => {
+            // Both sources list only the processes using the GPU, so a pid they lack is measured and holds none.
+            let gpu = state.drm.usage(now);
+            for r in rows.iter_mut() {
+                let (pct, mem) = gpu.get(&r.pid).copied().unwrap_or((0.0, 0.0));
+                r.gpu_pct = Some(pct);
+                r.gpu_mem_mb = Some(mem);
+            }
+            state.columns[1] = true;
+            let any_io = rows.iter().any(|r| r.disk_read.is_some());
+            let any_swap = rows.iter().any(|r| r.swap_mb.is_some());
+            let built = build_rows(rows, now, cores, state);
+            warnings.extend(built.warnings);
+            state.columns[0] |= any_io;
+            state.columns[3] |= any_swap;
+            groups = group(&built.processes, &built.roots, self_pid);
+            processes = built.processes;
+        }
+    }
+    let at_sec = now as f64 / 1000.0;
+    let mut disk = json!({"inBps": 0, "outBps": 0, "available": false});
+    let mut net = disk.clone();
+    match read("/proc/diskstats").and_then(|t| parse_diskstats(&t)) {
+        Some((i, o)) => {
+            let counter = Counter { in_bytes: i, out_bytes: o, at_sec };
+            disk = rate(&state.disk, &counter);
+            state.disk = Some(counter);
+        }
+        None => warnings.push("Disk throughput unavailable: /proc/diskstats has no whole-device rows".into()),
+    }
+    match read("/proc/net/dev").and_then(|t| parse_net_dev(&t)) {
+        Some((i, o)) => {
+            let counter = Counter { in_bytes: i, out_bytes: o, at_sec };
+            net = rate(&state.net, &counter);
+            state.net = Some(counter);
+        }
+        None => warnings.push("Network throughput unavailable: /proc/net/dev unreadable".into()),
+    }
+    let count = processes.len();
+    snapshot["tier"] = json!("full");
+    snapshot["intervalMs"] = json!(INTERVAL_MS);
+    snapshot["system"]["disk"] = disk;
+    snapshot["system"]["net"] = net;
+    snapshot["system"]["processCount"] = json!(count);
+    snapshot["groups"] = Value::Array(groups);
+    snapshot["processes"] = Value::Array(processes.iter().map(process_json).collect());
+    snapshot["processColumns"] = json!({"disk": state.columns[0], "gpu": state.columns[1], "net": state.columns[2], "swap": state.columns[3]});
+    snapshot["total"]["processCount"] = json!(count);
+    snapshot["warnings"] = json!(warnings);
+    snapshot["signals"] = json!(SIGNALS);
+    *LATEST.lock().unwrap() = Some(snapshot.clone());
+    snapshot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_unit_key_names_the_innermost_unit_and_the_manager_it_runs_under() {
+        let mine = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-foo.scope/inner.service\n";
+        assert_eq!(service_key(mine, 1000).as_deref(), Some("user:inner.service"));
+        assert_eq!(service_key(mine, 1001), None);
+        assert_eq!(service_key("0::/user.slice/user-1000.slice/session-2.scope\n", 1000).as_deref(), Some("system:session-2.scope"));
+        assert_eq!(service_key("0::/system.slice/sshd.service\n", 0).as_deref(), Some("system:sshd.service"));
+        assert_eq!(service_key("0::/\n", 0), None);
+        assert_eq!(service_key("", 0), None);
+        assert_eq!(service_key("1:name=systemd:/system.slice/x.mount\n2:cpu:/other.service\n", 0).as_deref(), Some("system:x.mount"));
+    }
+
+    #[test]
+    fn whole_devices_only_are_counted() {
+        for name in ["sda", "nvme0n1", "vdb", "mmcblk0", "xvdc"] {
+            assert!(is_whole_device(name), "{name}");
+        }
+        for name in ["sda1", "nvme0n1p1", "loop0", "dm-0", "mmcblk0p1", "sd", "nvme0", ""] {
+            assert!(!is_whole_device(name), "{name}");
+        }
+        let text = "   8       0 sda 1 2 100 4 5 6 200 8 9 10 11\n   8       1 sda1 1 2 999 4 5 6 999 8 9 10 11\n";
+        assert_eq!(parse_diskstats(text), Some((51200.0, 102400.0)));
+        assert_eq!(parse_diskstats("   7 0 loop0 1 2 3 4 5 6 7 8 9 10 11\n"), None);
+    }
+
+    #[test]
+    fn network_counters_skip_loopback() {
+        let text = "Inter-|   Receive\n lo: 100 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0\neth0: 10 1 0 0 0 0 0 0 20 1 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(text), Some((10.0, 20.0)));
+        assert_eq!(parse_net_dev(" lo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n"), None);
+    }
+
+    #[test]
+    fn a_rate_needs_a_baseline_and_corrects_one_wrap() {
+        let a = Counter { in_bytes: 100.0, out_bytes: 100.0, at_sec: 10.0 };
+        let b = Counter { in_bytes: 300.0, out_bytes: 100.0, at_sec: 12.0 };
+        assert_eq!(rate(&None, &b), json!({"inBps": 0, "outBps": 0, "available": false}));
+        assert_eq!(rate(&Some(a), &b), json!({"inBps": 100, "outBps": 0, "available": true}));
+        let c = Counter { in_bytes: 5.0, out_bytes: 0.0, at_sec: 11.0 };
+        let wrapped = Counter { in_bytes: 4_294_967_000.0, out_bytes: 0.0, at_sec: 10.0 };
+        assert_eq!(rate(&Some(wrapped), &c)["available"], json!(true));
+        let same_clock = Counter { in_bytes: 1.0, out_bytes: 1.0, at_sec: 10.0 };
+        assert_eq!(rate(&Some(Counter { in_bytes: 0.0, out_bytes: 0.0, at_sec: 10.0 }), &same_clock)["available"], json!(false));
+    }
+
+    #[test]
+    fn counters_per_process_are_zero_at_first_and_absent_when_unreadable() {
+        assert_eq!(bps(None, Some(100.0), 2.0), Some(0.0));
+        assert_eq!(bps(Some(100.0), Some(300.0), 2.0), Some(100.0));
+        assert_eq!(bps(Some(300.0), Some(100.0), 2.0), Some(0.0));
+        assert_eq!(bps(Some(100.0), None, 2.0), None);
+        assert_eq!(bps(Some(0.0), Some(1.0e15), 1.0), Some(0.0));
+    }
+
+    #[test]
+    fn a_command_is_redacted_before_it_is_cut() {
+        let long = format!("node --token=abc123 {}", "x".repeat(400));
+        let cut = sanitize(Some(&long), "node");
+        assert!(cut.starts_with("node --token=[REDACTED] xxx"));
+        assert_eq!(cut.chars().count(), 160);
+        assert_eq!(sanitize(None, "kthreadd"), "kthreadd");
+        let wide = "😀".repeat(100);
+        assert_eq!(sanitize(Some(&wide), "x").chars().count(), 80);
+    }
+
+    fn proc(pid: i64, ppid: i64, name: &str, cpu: f64, ram: f64, started: i64) -> Proc {
+        Proc { pid, ppid, name: name.into(), command: name.into(), cpu, ram_mb: ram, swap_mb: Some(0.0), unit_key: None, started_at: started, ppm: false, protected: false, disk_read_bps: None, disk_write_bps: Some(1.0), gpu_pct: Some(0.0), gpu_mem_mb: Some(0.0) }
+    }
+
+    #[test]
+    fn a_process_joins_the_nearest_ancestor_below_a_boundary_and_ppm_splits_out() {
+        let procs = vec![
+            proc(1, 0, "systemd", 0.0, 10.0, 1),
+            proc(10, 1, "konsole", 1.0, 20.0, 2),
+            proc(11, 10, "zsh", 0.5, 5.0, 3),
+            proc(12, 11, "bun", 4.0, 100.0, 4),
+            proc(13, 12, "node", 2.0, 50.0, 5),
+            proc(20, 0, "kthreadd", 0.0, 0.0, 1),
+        ];
+        let roots = HashSet::from([12]);
+        let groups = group(&procs, &roots, 12);
+        let labels: Vec<&str> = groups.iter().map(|g| g["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["PPM (this server)", "konsole", "systemd", "kthreadd"]);
+        assert_eq!(groups[0]["pids"], json!([12, 13]));
+        assert_eq!(groups[0]["rootPid"], json!(12));
+        assert_eq!(groups[0]["cpu"], json!(6));
+        assert_eq!(groups[0]["ppm"], json!(false));
+        assert_eq!(groups[1]["pids"], json!([10, 11]));
+        assert!(groups[0].get("diskReadBps").is_none());
+        assert_eq!(groups[0]["diskWriteBps"], json!(2));
+    }
+
+    #[test]
+    fn a_parent_that_started_later_is_not_a_parent() {
+        let procs = vec![proc(5, 0, "a", 0.0, 1.0, 100), proc(6, 5, "b", 0.0, 1.0, 50)];
+        let groups = group(&procs, &HashSet::new(), -1);
+        assert_eq!(groups.len(), 2);
+    }
+
+    #[test]
+    fn a_drm_fdinfo_names_its_client_engines_and_memory() {
+        let text = "pos:\t0\ndrm-driver:\ti915\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t42\ndrm-engine-render:\t1500 ns\ndrm-engine-copy: 7 ns\ndrm-total-system0:\t2048 KiB\ndrm-total-vram0:\t1 MiB\ndrm-total-other:\t99 MiB\n";
+        let c = parse_drm_fdinfo(text, 7).expect("a client");
+        assert_eq!((c.pdev.as_str(), c.client_id.as_str(), c.pid), ("0000:00:02.0", "42", 7));
+        assert_eq!(c.engines, vec![("render".to_string(), 1500.0), ("copy".to_string(), 7.0)]);
+        assert_eq!((c.vram_bytes, c.shared_bytes), (1048576.0, 2097152.0));
+        assert!(parse_drm_fdinfo("pos:\t0\nflags:\t02\n", 1).is_none());
+        assert!(parse_drm_fdinfo("drm-pdev:\tx\n", 1).is_none());
+        assert_eq!((memory_value("5"), memory_value("1 GiB"), memory_value("x")), (5.0, 1073741824.0, 0.0));
+    }
+
+    #[test]
+    fn an_empty_value_prints_like_json() {
+        assert_eq!(num(5.0).to_string(), "5");
+        assert_eq!(num(0.1).to_string(), "0.1");
+    }
+}

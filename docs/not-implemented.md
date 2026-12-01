@@ -13,6 +13,6 @@ This inventory was taken at `66502256`. Reference paths and line numbers refer t
 | basic/file_changes.rs:44 | A real edit requires a snapshot, Git comparison, undo journal or transcript | `basic-file-changes` pairs list and diff for a stored baseline, a tracked CRLF file compared with Git HEAD, stale and current review versions, and a subsequent edit compared with the reviewed text. `basic-turns` pairs transcript turn listing and revert with empty file history. Capturing new writes, block answers, journal-backed undo and turn revert remain open. |
 | database/server_routes.rs:27 | Saved SQLite connection reaches the server-connection helper | Open. Exercise each caller with a saved SQLite file and compare the response. |
 | main.rs:275 | Unknown API path or an unmounted feature | Open. Distinguish a genuinely unknown path from an unmounted TypeScript route before changing the fallback. |
-| metrics.rs:125 | Full process metrics requested | Open. Compare a request with processes enabled and disposable fixture children. |
+| metrics.rs:125 | Full process metrics requested | `basic-system-processes` pairs the full stream on disposable processes, including grouping, command redaction and subscription lifetime. Metrics implementation and fixture from `0af0ee1e`. The fixture does not compare GPU or per-device measurements. |
 
 The tab tools endpoint needs a valid chat capability fixture as well. Its guard-only checks cannot verify opening files and previews or calling memory, journal and session-turn tools.

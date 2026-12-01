@@ -26,6 +26,7 @@ mod basic;
 mod files;
 mod metrics;
 mod voice_settings;
+mod metrics_full;
 mod git_repos;
 mod git;
 mod import;
