@@ -7,6 +7,7 @@ mod ppm_password;
 mod secret_box;
 mod url;
 mod config;
+mod filter_pattern;
 mod tls;
 mod driver;
 mod rows;

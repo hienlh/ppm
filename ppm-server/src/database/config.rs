@@ -283,9 +283,8 @@ fn read_settings(input: &Value) -> Result<Vec<(String, J)>, ConfigError> {
         };
         let pattern = js_trim(text);
         if !pattern.is_empty() {
-            if let Err(e) = regex::RegexBuilder::new(pattern).case_insensitive(true).build() {
-                let first = e.to_string().lines().last().unwrap_or("invalid").trim_start_matches("error: ").to_string();
-                return fail(format!("Allowed databases regular expression: {first}"), "allowedDatabasesRegex");
+            if let Some(problem) = super::filter_pattern::problem(pattern) {
+                return fail(format!("Allowed databases regular expression: {problem}"), "allowedDatabasesRegex");
             }
             out.push(("allowedDatabasesRegex".into(), J::str(pattern)));
         }
