@@ -1,0 +1,155 @@
+use super::*;
+use axum::body::Bytes;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::oneshot;
+
+type Pair = (String, String);
+struct Entry {
+    message: String,
+    done: oneshot::Sender<Value>,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Waits(Arc<Mutex<HashMap<Pair, Entry>>>);
+pub(crate) struct Wait {
+    waits: Waits,
+    pair: Pair,
+    message: String,
+    rx: oneshot::Receiver<Value>,
+}
+impl Drop for Wait {
+    fn drop(&mut self) {
+        let mut waits = self.waits.0.lock().unwrap();
+        if waits
+            .get(&self.pair)
+            .is_some_and(|entry| entry.message == self.message)
+        {
+            waits.remove(&self.pair);
+        }
+    }
+}
+impl Wait {
+    pub(crate) async fn outcome(mut self, timeout: Duration) -> Value {
+        match tokio::time::timeout(timeout, &mut self.rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => json!({"replied":false,"reason":"cancelled"}),
+            Err(_) => json!({"replied":false,"reason":"timeout"}),
+        }
+    }
+}
+impl Waits {
+    pub(crate) fn start(
+        &self,
+        caller: &str,
+        target: &str,
+        message: &str,
+    ) -> Result<Wait, &'static str> {
+        let pair = (caller.to_owned(), target.to_owned());
+        let mut waits = self.0.lock().unwrap();
+        if waits.contains_key(&pair) {
+            return Err("You are already waiting for this session; one wait per session at a time.");
+        }
+        let (tx, rx) = oneshot::channel();
+        waits.insert(
+            pair.clone(),
+            Entry {
+                message: message.to_string(),
+                done: tx,
+            },
+        );
+        Ok(Wait {
+            waits: self.clone(),
+            pair,
+            message: message.to_string(),
+            rx,
+        })
+    }
+    pub(crate) fn settle(&self, caller: &str, target: Option<&str>, outcome: Value) -> usize {
+        let mut waits = self.0.lock().unwrap();
+        let keys: Vec<_> = waits
+            .keys()
+            .filter(|(a, b)| a == caller && target.is_none_or(|id| id == b))
+            .cloned()
+            .collect();
+        keys.iter()
+            .filter(|k| {
+                waits
+                    .remove(k)
+                    .is_some_and(|e| e.done.send(outcome.clone()).is_ok())
+            })
+            .count()
+    }
+    pub(crate) fn turn_ended(&self, target: &str, message: &str) {
+        let mut waits = self.0.lock().unwrap();
+        let keys: Vec<_> = waits
+            .iter()
+            .filter(|((_, id), e)| id == target && e.message == message)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            if let Some(e) = waits.remove(&k) {
+                let _ = e
+                    .done
+                    .send(json!({"replied":false,"reason":"turn_ended_without_reply"}));
+            }
+        }
+    }
+}
+pub(super) async fn stop(
+    State(s): State<Server>,
+    Path((project, id)): Path<(String, String)>,
+    body: Bytes,
+) -> Reply {
+    if !valid(&id) {
+        return Err(api::bad("Invalid session id"));
+    }
+    let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let target = match input.get("target") {
+        Some(v) => Some(
+            v.as_str()
+                .filter(|x| valid(x))
+                .ok_or_else(|| api::bad("Invalid target session id"))?
+                .to_string(),
+        ),
+        None => None,
+    };
+    api::db(s.clone(),move|db|{
+        api::project_path(db,&project)?;
+        let caller=original(db,&project,&id)?.ok_or_else(||Failure(StatusCode::NOT_FOUND,"Session not found in this project".into()))?;
+        let target=match target {Some(id)=>Some(original(db,&project,&id)?.unwrap_or(id)),None=>None};
+        let stopped=s.collab_waits.settle(&caller,target.as_deref(),json!({"replied":false,"reason":"interrupted","by":{"kind":"user","stopped":true},"note":"The user stopped this wait so you can go on with other work. The other session was not stopped and keeps working. If it replies with send_to_session, that arrives as a new message; if it only finishes its turn, its answer shows in session_status. Look there rather than sending the request again or waiting again."}));
+        Ok(api::ok(json!({"stopped":stopped})))
+    }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn turn_end_and_stop_are_scoped_to_the_delivery() {
+        let waits = Waits::default();
+        let first = waits.start("caller", "child", "one").unwrap();
+        assert!(waits.start("caller", "child", "two").is_err());
+        waits.turn_ended("child", "older-turn");
+        assert!(waits.start("caller", "child", "two").is_err());
+        waits.turn_ended("child", "one");
+        let second = waits.start("caller", "child", "two").unwrap();
+        assert_eq!(
+            first.outcome(Duration::from_secs(1)).await["reason"],
+            "turn_ended_without_reply"
+        );
+        assert_eq!(waits.settle("caller", Some("other"), Value::Null), 0);
+        assert_eq!(
+            waits.settle("caller", Some("child"), json!({"replied":true})),
+            1
+        );
+        assert_eq!(
+            second.outcome(Duration::from_secs(1)).await["replied"],
+            true
+        );
+    }
+}

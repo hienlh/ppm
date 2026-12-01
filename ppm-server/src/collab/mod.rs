@@ -1,3 +1,4 @@
+pub(crate) mod waits;
 pub(crate) mod approvals;
 use crate::{
     api::{self, Failure, Reply},
@@ -13,7 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 
 pub fn routes() -> Router<Server> {
-    Router::new().route("/api/sessions-collab/approvals/{id}",post(approvals::answer)).route(
+    Router::new().route("/api/project/{project}/chat/sessions/{id}/stop-waiting",post(waits::stop)).route("/api/sessions-collab/approvals/{id}",post(approvals::answer)).route(
         "/api/project/{project}/chat/sessions/{id}/stop-children",
         post(stop_children),
     )
