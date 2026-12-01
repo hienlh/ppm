@@ -3,9 +3,8 @@
  * no switch for it:
  * - the service's own page over Tailscale, framed here (or in its own window when PPM is on
  *   plain HTTP), which is the only way to the sign-in, lock and UAC screens;
- * - PPM's copy of the viewer through the relay, where the service asks for the passkey again
- *   before each sensitive action (a UAC prompt, an administrator window, the lock or sign-in
- *   screen, Ctrl+Alt+Del);
+ * - PPM's copy of the viewer through the relay, which acts with the signed-in user's rights:
+ *   the sign-in and lock screens, administrator prompts and Ctrl+Alt+Del need the direct path;
  * - the old Remote Desktop (`legacy`), only while the service is not installed or is off.
  *
  * The frame is only ever told its size (`fit`); everything a person does happens inside it.
@@ -31,7 +30,7 @@ const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
     "This PPM address changes every time PPM starts, so a passkey cannot be kept for it. Set up a fixed address in Settings → Remote Access, or use a device on your tailnet.",
 };
 
-export function ConsoleHostContainer({ legacy }: { legacy: ReactNode }) {
+export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; onClose?: () => void }) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const { state, retry } = useConsoleHostPath(frameRef);
@@ -69,14 +68,14 @@ export function ConsoleHostContainer({ legacy }: { legacy: ReactNode }) {
 
   if (choice?.path === "legacy") return <>{legacy}</>;
   const bar = choice?.path === "direct" || choice?.path === "relay"
-    ? <ConsoleHostBar label={choice.path === "direct" ? "Over Tailscale" : "Through PPM"} filesOpen={filesOpen} onFilesOpenChange={setFilesOpen} />
+    ? <ConsoleHostBar label={choice.path === "direct" ? "Over Tailscale" : "Through PPM"} filesOpen={filesOpen} onFilesOpenChange={setFilesOpen} onClose={onClose} />
     : null;
   if (choice?.path === "relay") {
     return (
       <div className="flex h-full w-full flex-col bg-black" data-testid="console-host-shell">
         {bar}
         <div className="min-h-0 flex-1">
-          <ConsoleHostRelayView files={{ onSendFiles: (f) => void sendFilesToMachine(f), onPullCopiedFiles: () => setFilesOpen(true) }} />
+          <ConsoleHostRelayView onClose={onClose} files={{ onSendFiles: (f) => void sendFilesToMachine(f), onPullCopiedFiles: () => setFilesOpen(true) }} />
         </div>
       </div>
     );
