@@ -36,6 +36,23 @@ for(const [port,home,file,sql] of [
     assert.equal((await call("POST","",params))[0],400);
     assert.equal((await call("POST","/duplicate",{...params,name:"copy",path:local}))[0],201);
     assert.ok(readFileSync(root+"/copy/SKILL.md","utf8").includes("name: copy"));
+    const low=project+"/.claude/commands";
+    const high=project+"/.ppm/commands";
+    for(const dir of [low,high]){
+        mkdirSync(dir,{recursive:true});
+        writeFileSync(dir+"/same.md","---\ndescription: Fixture command\n---\nbody");
+    }
+    const [listStatus,listing]=await call("GET","",{});
+    assert.equal(listStatus,200);
+    const entries=listing.data.groups.find(g=>g.type==="command").items.filter(i=>i.name==="same");
+    assert.equal(entries.length,2);
+    assert.deepEqual(entries.map(i=>[i.source,i.filePath,i.shadowed,i.readOnly]),[
+        ["project-ppm",high+"/same.md",false,false],["project-claude",low+"/same.md",true,false]
+    ]);
+    assert.equal(entries[0].overrides,1);
+    assert.deepEqual(entries[1].shadowedBy,{name:"same",source:"project-ppm"});
+    assert.ok(listing.data.stats.shadowed>=1);
+    console.log("PASS AI resources listing and shadowed definitions",port);
     symlinkSync(outside,root+"/local/nested");
     assert.equal((await call("DELETE","",{path:local,type:"skill"}))[0],200);
     assert.ok(existsSync(outside+"/SKILL.md"));

@@ -20,7 +20,7 @@ use std::{
 
 pub fn routes() -> Router<Server> {
     Router::new()
-        .route("/api/ai-resources", post(create).delete(remove))
+        .route("/api/ai-resources", get(list).post(create).delete(remove))
         .route("/api/ai-resources/content", get(read).put(write))
         .route("/api/ai-resources/duplicate", post(duplicate))
 }
@@ -259,4 +259,16 @@ async fn duplicate(State(s): State<Server>, Json(b): Json<Value>) -> Result<Resp
 }
 async fn remove(State(s): State<Server>, Json(b): Json<Value>) -> Result<Response, Failure> {
     run(s, b, Op::Delete).await
+}
+
+async fn list(
+    State(s): State<Server>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> api::Reply {
+    let project = absolute(q.get("project").map(String::as_str).unwrap_or(""))?;
+    tokio::task::spawn_blocking(move || {
+        api::ok(definitions::managed_list(&project, &s.home, &s.protected))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))
 }

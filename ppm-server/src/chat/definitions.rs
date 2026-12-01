@@ -165,10 +165,26 @@ fn roots(project: &Path, data: &Path, protected: &Protected) -> Vec<Root> {
     roots
 }
 pub fn discover(project: &Path, data: &Path, protected: &Protected) -> Vec<Value> {
-    let mut out: Vec<(usize, Value)> = vec![];
+    let mut out: Vec<(usize, Value)> = Vec::new();
     let mut seen = HashMap::new();
+    for (priority, item) in items(roots(project, data, protected), protected, false) {
+        let key = (
+            item["type"].as_str().unwrap().to_owned(),
+            item["name"].as_str().unwrap().to_owned(),
+        );
+        let index = *seen.entry(key).or_insert(out.len());
+        if index == out.len() {
+            out.push((priority, item));
+        } else if priority < out[index].0 {
+            out[index] = (priority, item);
+        }
+    }
+    out.into_iter().map(|(_, item)| item).collect()
+}
+fn items(roots: Vec<Root>, protected: &Protected, detailed: bool) -> Vec<(usize, Value)> {
+    let mut out = Vec::new();
     let mut visited = HashSet::new();
-    for root in roots(project, data, protected) {
+    for root in roots {
         if !visited.insert(root.path.clone()) || !root.path.is_dir() {
             continue;
         }
@@ -255,18 +271,22 @@ pub fn discover(project: &Path, data: &Path, protected: &Protected) -> Vec<Value
                     }
                 }
             }
-            let index = *seen.entry((kind, name)).or_insert(out.len());
-            if index == out.len() {
-                out.push((root.priority, item));
-            } else if root.priority < out[index].0 {
-                out[index] = (root.priority, item);
+            if detailed {
+                item["rootPath"] =
+                    json!(std::path::absolute(&root.path).unwrap_or_else(|_| root.path.clone()));
+                item["filePath"] =
+                    json!(std::path::absolute(file).unwrap_or_else(|_| file.clone()));
+                item["source"] = json!(SOURCES[root.priority]);
+                item["readOnly"] = json!(root.scope == "bundled");
+                item.as_object_mut().unwrap().remove("aliases");
             }
+            out.push((root.priority, item));
         }
     }
-    out.into_iter().map(|(_, v)| v).collect()
+    out
 }
 
-pub(crate) fn managed_paths(project: &Path, data: &Path, protected: &Protected) -> Vec<PathBuf> {
+fn managed_roots(project: &Path, data: &Path, protected: &Protected) -> Vec<Root> {
     let mut candidates = roots(project, data, protected);
     for parent in project.ancestors().take_while(|p| p.parent().is_some()) {
         add(&mut candidates, &parent.join(".agents"), "project", 4, None);
@@ -289,9 +309,70 @@ pub(crate) fn managed_paths(project: &Path, data: &Path, protected: &Protected) 
             );
         }
     }
+    candidates.sort_by_key(|r| r.priority);
     candidates
+}
+const SOURCES: [&str; 13] = [
+    "project-ppm",
+    "project-claw",
+    "project-codex",
+    "project-claude",
+    "project-agents",
+    "env-var",
+    "user-ppm",
+    "user-claw",
+    "user-codex",
+    "user-claude",
+    "user-antigravity",
+    "user-plugin",
+    "bundled",
+];
+pub(crate) fn managed_paths(project: &Path, data: &Path, protected: &Protected) -> Vec<PathBuf> {
+    managed_roots(project, data, protected)
         .into_iter()
         .map(|r| r.path)
         .filter(|p| p.is_dir())
         .collect()
+}
+pub(crate) fn managed_list(project: &Path, data: &Path, protected: &Protected) -> Value {
+    let mut winners = HashMap::<(String, String), usize>::new();
+    let mut rows = Vec::<Value>::new();
+    let mut stats = json!({"active":0,"project":0,"user":0,"bundled":0,"shadowed":0});
+    for (_, mut item) in items(managed_roots(project, data, protected), protected, true) {
+        let key = (
+            item["type"].as_str().unwrap().to_owned(),
+            item["name"].as_str().unwrap().to_owned(),
+        );
+        if let Some(i) = winners.get(&key) {
+            let winner = &mut rows[*i];
+            winner["overrides"] = json!(winner["overrides"].as_u64().unwrap_or(0) + 1);
+            item["shadowed"] = json!(true);
+            item["shadowedBy"] = json!({"name":winner["name"],"source":winner["source"]});
+            stats["shadowed"] = json!(stats["shadowed"].as_u64().unwrap() + 1);
+        } else {
+            winners.insert(key, rows.len());
+            item["shadowed"] = json!(false);
+            for key in ["active", item["scope"].as_str().unwrap()] {
+                stats[key] = json!(stats[key].as_u64().unwrap() + 1);
+            }
+        }
+        rows.push(item);
+    }
+    let collator = icu_collator::Collator::try_new(Default::default(), Default::default()).unwrap();
+    rows.sort_by(|a, b| {
+        a["shadowed"]
+            .as_bool()
+            .cmp(&b["shadowed"].as_bool())
+            .then_with(|| {
+                collator.compare(a["name"].as_str().unwrap(), b["name"].as_str().unwrap())
+            })
+    });
+    let groups: Vec<_> = ["skill", "agent", "command"]
+        .into_iter()
+        .filter_map(|kind| {
+            let entries: Vec<_> = rows.iter().filter(|v| v["type"] == kind).collect();
+            (!entries.is_empty()).then(|| json!({"type":kind,"items":entries}))
+        })
+        .collect();
+    json!({"groups":groups,"stats":stats})
 }
