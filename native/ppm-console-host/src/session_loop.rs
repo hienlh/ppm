@@ -97,6 +97,12 @@ const CLIPBOARD_EVERY_MS: u64 = 250;
 /// A clipboard read the worker has not answered by then is reported as failed.
 const CLIPBOARD_REPLY_MS: u64 = 3_000;
 
+/// Surfaces on which no sound is sent, for any session (security design D14): sign-in, lock, UAC and
+/// the secure desktop, where Narrator would read a typed PIN aloud. Unknown counts as one of them.
+pub fn sound_paused_on(surface: SurfaceKind) -> bool {
+    matches!(surface, SurfaceKind::Login | SurfaceKind::Lock | SurfaceKind::Uac | SurfaceKind::Secure | SurfaceKind::Unknown)
+}
+
 /// The test build streams the whole virtual screen as one picture; one entry stands for it.
 fn displays(v: &ScreenView) -> Vec<Display> {
     if v.displays.is_empty() {
@@ -355,7 +361,12 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 pacer.sent(s.seq, &s.unit, now);
             }
         }
-        if let Some(seen) = audio_seen {
+        // No sound goes out while sign-in, lock, UAC or the secure desktop shows (security design
+        // D14): Narrator reads every character typed into a PIN box aloud. Checked every pass, so it
+        // stops the moment the surface changes; what was captured meanwhile is skipped, never sent late.
+        if audio_seen.is_some() && sound_paused_on(v.surface) {
+            audio_seen = Some(screen.audio_last());
+        } else if let Some(seen) = audio_seen {
             for (n, packet) in screen.audio_since(seen) {
                 let h = AudioHeader { codec: AUDIO_CODEC_OPUS, channels: 2, seq: n as u32, ts_us: now * 1000 };
                 let f = out.g.sealer.seal(KIND_AUDIO, &[&h.encode()[..], &packet[..]].concat()).expect("audio is sealed");

@@ -578,7 +578,7 @@ fn privacy_mode_is_direct_only_and_ends_with_the_session() {
 /// its header, nothing from before the request, and it is off again for the next session.
 #[test]
 fn sound_is_off_by_default_and_sent_in_audio_frames_once_asked_for() {
-    let w = World::new(SurfaceKind::Lock);
+    let w = World::new(SurfaceKind::None);
     let (mut link, mut v, session, svc) = enroll(&w, Path::Direct, Some("nPHONE"), 12, &Authenticator::new(12));
     assert_eq!(session["caps"]["audio"], true);
     w.screen.audio.lock().unwrap().push(vec![0xAA]);
@@ -828,4 +828,46 @@ fn changing_the_tunnel_door_ends_its_session_and_a_new_hostname_drops_its_passke
     assert_eq!(next(&mut l, &mut v3, "bye")["reason"], "auth-failed", "the passkey went with its hostname");
     assert!(s3.join().unwrap().is_none());
     assert_eq!(w.gate.set_tunnel(None, &|_| {}).removed_passkeys, 0, "nothing left to remove");
+}
+/// The next audio frame, skipping everything else; `None` if none comes within `wait`.
+fn next_audio(link: &mut MemoryLink, v: &mut Viewer, wait: Duration) -> Option<Vec<u8>> {
+    let end = Instant::now() + wait;
+    while Instant::now() < end {
+        if let Some(f) = link.recv(Duration::from_millis(20)).unwrap() {
+            let (kind, pt) = v.open_any(&f);
+            if kind == ppm_console_host::sealed_frame::KIND_AUDIO {
+                return Some(pt);
+            }
+        }
+    }
+    None
+}
+
+/// Sound playing on the desktop stops the moment a UAC prompt shows (and on sign-in, lock and the
+/// secure desktop), for every session: Narrator would read a typed PIN aloud. What was captured
+/// meanwhile is never sent late; sound comes back with the desktop.
+#[test]
+fn sound_stops_the_moment_uac_shows_and_what_played_meanwhile_is_never_sent() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, _session, _svc) = enroll(&w, Path::Direct, Some("nPHONE"), 70, &Authenticator::new(70));
+    link.send(&v.seal(&json!({"t":"audio","on":true}))).unwrap();
+    next(&mut link, &mut v, "audio");
+    w.screen.audio.lock().unwrap().push(vec![0xFC, 1]);
+    let first = next_audio(&mut link, &mut v, Duration::from_secs(5)).expect("sound on the desktop");
+    assert_eq!(&first[16..], &[0xFC, 1]);
+    // A UAC prompt: no message from the viewer, the next pass of the loop already holds sound back.
+    *w.screen.surface.lock().unwrap() = SurfaceKind::Uac;
+    std::thread::sleep(Duration::from_millis(60));
+    w.screen.audio.lock().unwrap().push(vec![0xFC, 2]);
+    assert!(next_audio(&mut link, &mut v, Duration::from_millis(400)).is_none(), "nothing while UAC shows");
+    // Back to the desktop: only sound from now on.
+    *w.screen.surface.lock().unwrap() = SurfaceKind::None;
+    std::thread::sleep(Duration::from_millis(60));
+    w.screen.audio.lock().unwrap().push(vec![0xFC, 3]);
+    let after = next_audio(&mut link, &mut v, Duration::from_secs(5)).expect("sound back on the desktop");
+    assert_eq!(&after[16..], &[0xFC, 3], "the packet captured during UAC was skipped");
+    for s in [SurfaceKind::Login, SurfaceKind::Lock, SurfaceKind::Uac, SurfaceKind::Secure] {
+        assert!(session_loop::sound_paused_on(s), "{s:?}");
+    }
+    assert!(!session_loop::sound_paused_on(SurfaceKind::None) && !session_loop::sound_paused_on(SurfaceKind::Elevated));
 }
