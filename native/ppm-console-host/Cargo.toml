@@ -74,6 +74,9 @@ features = [
 opt-level = 2
 debug = 1
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 # Signs test packages; never part of the service.
 minisign = "0.10"
