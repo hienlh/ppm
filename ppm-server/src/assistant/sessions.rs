@@ -85,6 +85,9 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> Reply {
         if tx.execute("DELETE FROM assistant_sessions WHERE id=?", [&id])? == 0 {
             return Err(Failure(StatusCode::NOT_FOUND, "Session not found".into()));
         }
+        if was_main {
+            tx.execute("INSERT INTO settings(key,value) VALUES('assistant',json_object('main_session',NULL)) ON CONFLICT(key) DO UPDATE SET value=json_set(value,'$.main_session',NULL)", [])?;
+        }
         tx.commit()?;
         if was_main {
             announce(&s, None);

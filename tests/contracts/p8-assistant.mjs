@@ -18,6 +18,9 @@ for (const [port,home,file,query] of [
     transcript.push([method,path,res.status,JSON.parse(JSON.stringify(value,(k,v)=>["createdAt","updatedAt"].includes(k)?"<time>":v))]);
     return value;
   }
+  const settings=(await request("GET","settings")).data;
+  assert.equal(settings.settings.act_on_own,false);
+  assert.ok(settings.managerTemplateBuiltIn.includes("Manager rules"));
   assert.deepEqual((await request("GET","notes")).data,{notes:[],used:0,cap:4000,noteMax:300});
   await request("POST","notes",{text:"   "});
   await request("POST","notes",{text:"🍎".repeat(151)});
@@ -96,6 +99,24 @@ for (const [port,home,file,query] of [
   for(let i=0;i<100 && changes.length<3;i++)await Bun.sleep(10);
   ws.close();
   assert.deepEqual(changes,[[first.id,"claude"],[second.id,"claude"],[null,null]]);
+  const synthetic="fixture-secret-value";
+  const servers=[
+    {id:"stdio",name:"local-peer",enabled:true,transport:"stdio",command:"fixture-command",args:[],env:{EXAMPLE:synthetic}},
+    {id:"http",name:"http-peer",enabled:false,transport:"http",url:"http://127.0.0.1/fixture",headers:{Authorization:synthetic}}
+  ];
+  if(port===8305){
+    const result=await fetch(base+"assistant/settings",{method:"PUT",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify({...settings.settings,mcp_servers:servers})});
+    assert.equal(result.status,200);
+  }else{
+    const scratch=new Database(home+"/"+file);
+    scratch.query("UPDATE settings SET value=json_patch(value,?) WHERE key='assistant'").run(JSON.stringify({mcp_servers:servers}));
+    scratch.close();
+  }
+  const masked=(await request("GET","settings")).data.settings.mcp_servers;
+  assert.equal(masked[0].env.EXAMPLE,"");
+  assert.equal(masked[1].headers.Authorization,"");
+  assert.ok(!JSON.stringify(masked).includes(synthetic));
+  for(const server of transcript.at(-1)[3].data.settings.mcp_servers)server.id="<generated>";
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant",port,transcript.length,"steps");

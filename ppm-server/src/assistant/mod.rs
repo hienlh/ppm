@@ -1,3 +1,4 @@
+mod settings;
 pub(crate) mod sessions;
 mod managers;
 use crate::{
@@ -17,6 +18,7 @@ use serde_json::{json, Value};
 pub fn routes() -> Router<Server> {
     Router::new()
         .merge(managers::routes())
+        .route("/api/assistant/settings",get(settings::get))
         .merge(sessions::routes())
         .route("/api/assistant/waiting", get(waiting))
         .route("/api/assistant/notes", get(list).post(add))
