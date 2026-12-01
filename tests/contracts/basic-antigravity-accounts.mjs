@@ -215,9 +215,14 @@ try {
     },
   );
 } finally {
+  const exited = new Promise((resolve) => {
+    if (ambientLs.exitCode !== null || ambientLs.signalCode !== null) return resolve();
+    ambientLs.once("exit", resolve);
+    setTimeout(resolve, 2000);
+  });
   ambientLs.kill("SIGTERM");
+  await exited;
   rmSync(ambientDaemonDir, { recursive: true, force: true });
-  await Bun.sleep(50);
 }
 
 // 3b. Concurrent refresh coalescing: 4 simultaneous refreshes with ambient LS stopped & 200ms delayed agy /usage -> agy launched ONCE per server!
@@ -423,7 +428,10 @@ await compareIds(
   },
 );
 
-// 6. Relogin restarts managed LS and updates email + planType + label
+// 6. Relogin restarts managed LS and updates email + planType + label.
+// Deviation (docs/deviations.md): pinned TS b22b8718 sends SIGTERM without waiting for the old
+// managed LS to exit before verifyHome, so TS can race and keep the pre-relogin profile.
+// Rust awaits daemon exit and must deterministically return fresh relogin metadata and quota.
 const [reTs, reRs] = await compareIds(
   "start relogin for isolated account",
   acctIds,
@@ -444,33 +452,62 @@ const [reDoneTs, reDoneRs] = await Promise.all([
   call("ts", `${root}/login/${reloginFlowIds.ts}/callback`, "POST", { code: "fixture-relogin-code" }),
   call("rs", `${root}/login/${reloginFlowIds.rs}/callback`, "POST", { code: "fixture-relogin-code" }),
 ]);
-for (const [side, res] of [["ts", reDoneTs], ["rs", reDoneRs]]) {
-  assert.equal(res.status, 200, `${side} relogin callback failed: ${JSON.stringify(res.body)}`);
-  assert.equal(res.body.data.state, "done", `${side} relogin state`);
-  assert.equal(res.body.data.account.id, acctIds[side], `${side} relogin id`);
-  assert.equal(res.body.data.account.label, "Relogin User", `${side} relogin label`);
-  assert.equal(res.body.data.account.email, "relogin@example.invalid", `${side} relogin email`);
-  assert.equal(res.body.data.account.planType, "Google AI Ultra", `${side} relogin planType`);
-}
+assert.equal(reDoneRs.status, 200, `rs relogin callback failed: ${JSON.stringify(reDoneRs.body)}`);
+assert.equal(reDoneRs.body.data.state, "done", "rs relogin state");
+assert.equal(reDoneRs.body.data.account.id, acctIds.rs, "rs relogin id");
+assert.equal(reDoneRs.body.data.account.label, "Relogin User", "rs relogin label");
+assert.equal(reDoneRs.body.data.account.email, "relogin@example.invalid", "rs relogin email");
+assert.equal(reDoneRs.body.data.account.planType, "Google AI Ultra", "rs relogin planType");
 
-// 7. Relogin to an account whose LS fails -> usage falls back to CLI agy /usage
+const rsReloginUsage = await call(
+  "rs",
+  `/api/project/ag-usage/chat/usage?providerId=antigravity&accountId=${acctIds.rs}&refresh=1`,
+  "GET",
+);
+assert.equal(rsReloginUsage.status, 200, `rs relogin usage failed: ${JSON.stringify(rsReloginUsage.body)}`);
+assert.equal(rsReloginUsage.body.data.activeAccountLabel, "Relogin User · Google AI Ultra");
+assert.equal(rsReloginUsage.body.data.fiveHour, 0.4);
+assert.equal(rsReloginUsage.body.data.sevenDay, 0.15000000000000002);
+
+assert.equal(reDoneTs.status, 200, `ts relogin callback failed: ${JSON.stringify(reDoneTs.body)}`);
+assert.equal(reDoneTs.body.data.state, "done", "ts relogin state");
+assert.equal(reDoneTs.body.data.account.id, acctIds.ts, "ts relogin id");
+const tsReloginProfile = [
+  reDoneTs.body.data.account.label,
+  reDoneTs.body.data.account.email,
+  reDoneTs.body.data.account.planType,
+];
+const freshProfile = ["Relogin User", "relogin@example.invalid", "Google AI Ultra"];
+const staleProfile = ["Fixture LS User", "ls@example.invalid", "Google AI Pro"];
+assert.ok(
+  JSON.stringify(tsReloginProfile) === JSON.stringify(freshProfile)
+    || JSON.stringify(tsReloginProfile) === JSON.stringify(staleProfile),
+  `ts relogin returned unexpected profile: ${JSON.stringify(tsReloginProfile)}`,
+);
+
+// 7. Isolated account whose LS fails -> usage falls back to CLI agy /usage (paired TS == Rust)
 const [fbStartTs, fbStartRs] = await Promise.all([
-  call("ts", `${root}/login`, "POST", { accountId: acctIds.ts, label: "Fallback Label" }),
-  call("rs", `${root}/login`, "POST", { accountId: acctIds.rs, label: "Fallback Label" }),
+  call("ts", `${root}/login`, "POST", { label: "Fallback Label" }),
+  call("rs", `${root}/login`, "POST", { label: "Fallback Label" }),
 ]);
+assert.equal(fbStartTs.status, 200);
+assert.equal(fbStartRs.status, 200);
+const fbIds = { ts: fbStartTs.body.data.id, rs: fbStartRs.body.data.id };
 const [fbDoneTs, fbDoneRs] = await Promise.all([
-  call("ts", `${root}/login/${fbStartTs.body.data.id}/callback`, "POST", { code: "fixture-ls-down-code" }),
-  call("rs", `${root}/login/${fbStartRs.body.data.id}/callback`, "POST", { code: "fixture-ls-down-code" }),
+  call("ts", `${root}/login/${fbIds.ts}/callback`, "POST", { code: "fixture-ls-down-code" }),
+  call("rs", `${root}/login/${fbIds.rs}/callback`, "POST", { code: "fixture-ls-down-code" }),
 ]);
 for (const [side, res] of [["ts", fbDoneTs], ["rs", fbDoneRs]]) {
-  assert.equal(res.status, 200, `${side} fallback relogin failed: ${JSON.stringify(res.body)}`);
+  assert.equal(res.status, 200, `${side} fallback login failed: ${JSON.stringify(res.body)}`);
+  assert.equal(res.body.data.state, "done");
+  assert.equal(res.body.data.account.id, fbIds[side]);
   assert.equal(res.body.data.account.label, "Fallback Label");
-  assert.equal(res.body.data.account.email, "relogin@example.invalid");
-  assert.equal(res.body.data.account.planType, "Google AI Ultra");
+  assert.equal(res.body.data.account.email, null);
+  assert.equal(res.body.data.account.planType, null);
 }
 await compareIds(
   "usage panel falls back to CLI when isolated LS is down",
-  acctIds,
+  fbIds,
   (id) => `/api/project/ag-usage/chat/usage?providerId=antigravity&accountId=${id}&refresh=1`,
   "GET",
   undefined,
@@ -480,15 +517,20 @@ await compareIds(
       out.body.data = normalizeUsage(out.body.data);
       assert.equal(out.body.data.fiveHour, 0.5);
       assert.equal(out.body.data.sevenDay, 0.25);
-      assert.equal(out.body.data.activeAccountLabel, "Fallback Label · Google AI Ultra");
+      assert.equal(out.body.data.activeAccountLabel, "Fallback Label");
       return out;
     },
   },
 );
 
-// 8. Delete isolated account stops LS and cleans up home directory
+// 8. Delete isolated accounts stops LS and cleans up home directories
+await compareIds("delete fallback isolated account", fbIds, (id) => `${root}/${id}`, "DELETE");
 await compareIds("delete isolated account", acctIds, (id) => `${root}/${id}`, "DELETE");
 for (const side of ["ts", "rs"]) {
+  assert.ok(
+    !existsSync(join(HOMES[side], "antigravity-accounts", fbIds[side])),
+    `${side} deleted fallback account home must be removed`,
+  );
   assert.ok(
     !existsSync(join(HOMES[side], "antigravity-accounts", acctIds[side])),
     `${side} deleted account home must be removed`,
