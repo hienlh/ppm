@@ -22,6 +22,73 @@ pub(crate) enum Failure {
     Limit(String, Option<i64>),
 }
 
+static CODEX_AUTH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b401\b[^\n]{0,40}unauthori[sz]ed|unauthori[sz]ed[^\n]{0,40}\b401\b|\btoken_revoked\b|invalidated\s+oauth\s+token|refresh\s+token\s+(?:was|has\s+been)\s+(?:revoked|invalidated|already\s+used)|(?:log|sign)\s+(?:out\s+and\s+sign\s+)?in\s+again").unwrap()
+});
+static CODEX_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)hit\s+your\s+(?:usage|rate)\s+limit|reached\s+your\s+usage\s+limit|usage\s+limit\s+reached").unwrap()
+});
+static RELATIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)try\s+again\s+in\s+([0-9]+)\s*(second|minute|hour|day)s?").unwrap()
+});
+static AGAIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)try\s+again\s+(?:at\s+)?").unwrap());
+
+pub(crate) async fn codex_rejection(
+    s: &Server,
+    id: &str,
+    p: &Value,
+) -> Result<Option<String>, api::Failure> {
+    let reason = p["error"]["message"]
+        .as_str()
+        .or(p["message"].as_str())
+        .unwrap_or("");
+    let details = [
+        reason,
+        p["error"]["additionalDetails"].as_str().unwrap_or(""),
+        p["message"].as_str().unwrap_or(""),
+    ]
+    .join(" — ");
+    if CODEX_AUTH.is_match(&details) {
+        let lookup = id.to_string();
+        let label = api::db(s.clone(), move |db| {
+            Ok(store::account(db, "codex", &lookup)?
+                .and_then(|a| a["label"].as_str().map(str::to_owned)))
+        })
+        .await?;
+        s.account_codex.refuse(id, None);
+        let who = label.filter(|s| !s.is_empty()).map_or_else(
+            || "The Codex account".into(),
+            |s| format!("Codex account {s}"),
+        );
+        return Ok(Some(format!("{who} is signed out (its login was revoked or expired). Press \"Sign in again\" on its card in Settings → Accounts → Codex.")));
+    }
+    if !CODEX_LIMIT.is_match(reason) {
+        return Ok(None);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let end = if let Some(c) = RELATIVE.captures(reason) {
+        let count = c[1].parse::<i64>().unwrap_or(i64::MAX);
+        let unit = c[2].to_ascii_lowercase();
+        let scale = match unit.as_str() {
+            "minute" => 60,
+            "hour" => 3600,
+            "day" => 86400,
+            _ => 1,
+        };
+        Some(now.saturating_add(count.saturating_mul(scale)))
+    } else {
+        let hint = AGAIN.replace(reason, "resets ");
+        parse_reset(&hint).and_then(|(_, end)| end)
+    };
+    s.account_codex.refuse(
+        id,
+        Some(end.filter(|end| *end > now).unwrap_or(now + 18000)),
+    );
+    // The app-server delivers the final error in turn/completed.
+    Ok(None)
+}
+
 pub(crate) fn classify(frame: &Value) -> Option<Failure> {
     let result = frame["type"] == "result" && frame["subtype"] == "error_during_execution";
     if !result && frame["type"] != "assistant" {
@@ -50,63 +117,82 @@ pub(crate) fn classify(frame: &Value) -> Option<Failure> {
             .collect::<String>()
     };
     let lower = text.to_lowercase();
-    if !result && LIMIT.is_match(&text) {
-        if let Some(c) = RESET.captures(&text) {
-            let mut h = c[2].parse::<u32>().ok()?;
-            let m = c
-                .get(3)
-                .and_then(|v| v.as_str().parse::<u32>().ok())
-                .unwrap_or(0);
-            match c.get(4).map(|v| v.as_str().to_lowercase()).as_deref() {
-                Some("pm") if h < 12 => h += 12,
-                Some("am") if h == 12 => h = 0,
-                _ => {}
-            }
-            let now = Local::now();
-            let date = now.date_naive();
-            let at = date
-                .and_hms_opt(h, m, 0)
-                .and_then(|t| Local.from_local_datetime(&t).earliest())
-                .and_then(|t| {
-                    if t > now {
-                        Some(t)
-                    } else {
-                        date.succ_opt()?
-                            .and_hms_opt(h, m, 0)
-                            .and_then(|t| Local.from_local_datetime(&t).earliest())
-                    }
-                });
-            return Some(Failure::Limit(
-                c[1].trim().into(),
-                at.map(|v| v.timestamp()),
-            ));
+    if result {
+        if lower.contains("429")
+            || lower.contains("rate limit")
+            || lower.contains("overloaded")
+            || LIMIT.is_match(&text)
+        {
+            return Some(Failure::Transient);
         }
+        return (lower.contains("401")
+            || lower.contains("unauthorized")
+            || lower.contains("invalid api key"))
+        .then_some(Failure::Auth);
     }
-    if frame["error"] == "rate_limit"
-        || LIMIT.is_match(&text)
-        || result
-            && (lower.contains("429")
-                || lower.contains("rate limit")
-                || lower.contains("overloaded"))
-    {
-        return Some(Failure::Transient);
+    match frame["error"].as_str().unwrap_or("") {
+        "authentication_failed" => Some(Failure::Auth),
+        "rate_limit" => Some(Failure::Transient),
+        "server_error" => Some(Failure::Overloaded),
+        "" if AUTH_ERROR.is_match(&text) => Some(Failure::Auth),
+        "" if LIMIT.is_match(&text) => Some(
+            parse_reset(&text).map_or(Failure::Transient, |(label, end)| {
+                Failure::Limit(label, end)
+            }),
+        ),
+        "" if SERVER_ERROR.is_match(&text) => Some(Failure::Overloaded),
+        _ => None,
     }
-    if frame["error"] == "server_error" || SERVER_ERROR.is_match(&text) {
-        return Some(Failure::Overloaded);
+}
+
+fn parse_reset(text: &str) -> Option<(String, Option<i64>)> {
+    let c = RESET.captures(text)?;
+    let mut h = c[2].parse::<u32>().ok()?;
+    let m = c
+        .get(3)
+        .and_then(|v| v.as_str().parse::<u32>().ok())
+        .unwrap_or(0);
+    match c.get(4).map(|v| v.as_str().to_lowercase()).as_deref() {
+        Some("pm") if h < 12 => h += 12,
+        Some("am") if h == 12 => h = 0,
+        _ => {}
     }
-    if frame["error"] == "authentication_failed"
-        || AUTH_ERROR.is_match(&text)
-        || result
-            && (lower.contains("401")
-                || lower.contains("unauthorized")
-                || lower.contains("invalid api key"))
-    {
-        return Some(Failure::Auth);
-    }
-    None
+    let now = Local::now();
+    let date = now.date_naive();
+    let at = date
+        .and_hms_opt(h, m, 0)
+        .and_then(|t| Local.from_local_datetime(&t).earliest())
+        .and_then(|t| {
+            if t > now {
+                Some(t)
+            } else {
+                date.succ_opt()?
+                    .and_hms_opt(h, m, 0)
+                    .and_then(|t| Local.from_local_datetime(&t).earliest())
+            }
+        });
+    Some((c[1].trim().into(), at.map(|v| v.timestamp())))
+}
+
+pub(crate) async fn rate_limited(s: Server, id: String, prior: usize) -> Result<(), api::Failure> {
+    let end = chrono::Utc::now().timestamp() + (1_i64 << prior.min(11)).min(1800);
+    update_cooldown(s, id, Some(end), false).await
+}
+
+pub(crate) async fn auth_failed(s:Server,id:String)->Result<(),api::Failure>{
+    update_cooldown(s,id,Some(chrono::Utc::now().timestamp()+300),false).await
 }
 
 pub(crate) async fn park(s: Server, id: String, until: Option<i64>) -> Result<(), api::Failure> {
+    update_cooldown(s, id, until, true).await
+}
+
+async fn update_cooldown(
+    s: Server,
+    id: String,
+    until: Option<i64>,
+    hard: bool,
+) -> Result<(), api::Failure> {
     api::db(s, move |db| {
         let Some(mut a) = store::account(db, "claude", &id)? else {
             return Ok(());
@@ -114,11 +200,13 @@ pub(crate) async fn park(s: Server, id: String, until: Option<i64>) -> Result<()
         if a["status"] != "disabled" {
             let now = chrono::Utc::now().timestamp();
             let end = until.filter(|t| *t > now).unwrap_or(now + 3600);
-            crate::basic::settings_store::put(
-                db,
-                &format!("claude_limit_until/{id}"),
-                &json!(end),
-            )?;
+            if hard {
+                crate::basic::settings_store::put(
+                    db,
+                    &format!("claude_limit_until/{id}"),
+                    &json!(end),
+                )?;
+            }
             if crate::basic::settings_store::get(db, "account_cooldown_enabled")?
                 == Some(json!(true))
             {

@@ -73,11 +73,12 @@ async fn update_settings(State(s): State<Server>, Json(body): Json<Value>) -> ap
 }
 
 async fn codex_list(State(s): State<Server>) -> api::Reply {
-    api::db(s, |db| {
+    let accounts_state=s.account_codex.clone();
+    api::db(s, move |db| {
         let strategy = stored_codex_strategy(db)?;
         let mut accounts = store::all(db, "codex")?;
         for a in &mut accounts {
-            a["signedOut"] = json!(false);
+            a["signedOut"] = json!(accounts_state.refusal(a["id"].as_str().unwrap_or(""))==Some(None));
         }
         Ok(api::ok(json!({"accounts":accounts,"strategy":strategy})))
     })
@@ -252,6 +253,7 @@ pub(crate) async fn session_login(
         return Ok(None);
     }
     if provider=="codex"{
+        if bound.as_ref().is_some_and(|id|s.account_codex.refusal(id).is_some()){bound=None;}
         if let Some(key)=bound.clone(){
             let record=api::db(s.clone(),move|db|store::account(db,"codex",&key)).await?;
             if let Some(record)=record{

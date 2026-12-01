@@ -37,7 +37,13 @@ for line in sys.stdin:
             transcript.write(json.dumps(answer)+"\n")
         prompt=json.dumps(frame["message"]["content"])
         oauth=os.environ.get("CLAUDE_CODE_OAUTH_TOKEN","")
-        if "fixture-401" in prompt and oauth.endswith("-renewed"):
+        retry_once=next((msg for marker,msg in (("fixture-result-overload","Overloaded"),("fixture-result-limit","You've hit your session limit")) if marker in prompt),None)
+        seen=base/("retry-"+session)
+        if retry_once and not seen.exists():
+            seen.touch()
+            send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":[retry_once]})
+            break
+        if "fixture-401" in prompt and "fixture-401-rejected" not in prompt and oauth.endswith("-renewed"):
             label="same-account-renewed"
             message["content"][0]["text"]=label
         elif "fixture-429" in prompt or "fixture-401" in prompt:

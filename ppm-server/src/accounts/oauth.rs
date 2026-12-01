@@ -274,7 +274,8 @@ pub(super) async fn refresh_if_current(s: Server, id: String, force: bool, rejec
         if a["status"] != "active" {
             return Err(api::bad("Account unavailable"));
         }
-        if t["accessToken"].as_str().is_some_and(|current| current != token) {
+        if t["accessToken"].as_str().is_some_and(|current| current != token)
+            && a["expiresAt"].as_i64().is_none_or(|end|end-chrono::Utc::now().timestamp()>60) {
             return Ok(());
         }
     }

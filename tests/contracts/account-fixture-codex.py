@@ -49,6 +49,13 @@ for line in sys.stdin:
         label=json.loads(auth.read_text()).get("fixture","") if auth.is_file() else ""
         label={"fixture-next":"next","fixture-full":"full","fixture-room":"room","fixture-reset":"reset"}.get(label,"unbound")
         send({"id":request["id"],"result":{"turn":{"id":turn,"status":"inProgress","items":[]}}})
+        prompt=json.dumps(params.get("input",[]))
+        if "fixture-codex-auth" in prompt or "fixture-codex-limit" in prompt:
+            auth_error="fixture-codex-auth" in prompt
+            error={"message":"Reconnecting...","additionalDetails":"401 Unauthorized"} if auth_error else {"message":"You have hit your usage limit. Try again in 3 minutes"}
+            send({"method":"error","params":{"threadId":thread,"turnId":turn,"willRetry":auth_error,"error":error}})
+            send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":error,"items":[]}}})
+            continue
         for event,fields in [("turn/started",{"turn":{"id":turn,"status":"inProgress","items":[]}}),("item/agentMessage/delta",{"delta":label,"itemId":"answer","turnId":turn}),("turn/completed",{"turn":{"id":turn,"status":"completed","items":[],"error":None}})]:
             send({"method":event,"params":{"threadId":thread,**fields}})
         continue

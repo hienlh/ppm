@@ -24,6 +24,26 @@ use url::Url;
 pub(crate) struct StateStore {
     flows: Arc<Mutex<HashMap<String, Flow>>>,
     cursor: Arc<AtomicUsize>,
+    refusals: Arc<Mutex<HashMap<String, Option<i64>>>>,
+}
+impl StateStore {
+    pub(super) fn refusal(&self, id: &str) -> Option<Option<i64>> {
+        let mut entries=self.refusals.lock().unwrap();
+        let value=*entries.get(id)?;
+        if value.is_some_and(|at| at<=chrono::Utc::now().timestamp()) {
+            entries.remove(id);
+            return None;
+        }
+        Some(value)
+    }
+
+    pub(crate) fn refuse(&self,id:&str,until:Option<i64>) {
+        self.refusals.lock().unwrap().insert(id.to_owned(),until);
+    }
+
+    pub(crate) fn clear_refusal(&self,id:&str) {
+        self.refusals.lock().unwrap().remove(id);
+    }
 }
 struct Flow {
     finalizing: bool,
@@ -350,6 +370,7 @@ pub(super) async fn start(
             }
         };
         let done = tokio::select! {_ = rx.changed()=>Err(bad("Login cancelled")),r=tokio::time::timeout(Duration::from_secs(if web{600}else{200}),exchange)=>r.unwrap_or_else(|_|Err(bad("timed out")))};
+        if let Ok(a)=&done {if let Some(id)=a["id"].as_str(){s.account_codex.clear_refusal(id);}}
         if done.is_err() && target.is_none() {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -559,7 +580,13 @@ pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
     })
     .await?;
     let mut candidates = Vec::new();
+    let has_fresh=accounts.iter().any(|a|a["status"]=="active" && s.account_codex.refusal(a["id"].as_str().unwrap_or("")).is_none());
     for a in accounts.into_iter().filter(|a| a["status"] == "active") {
+        match s.account_codex.refusal(a["id"].as_str().unwrap_or("")) {
+            Some(None)=>continue,
+            Some(Some(_)) if has_fresh=>continue,
+            _=>{}
+        }
         let q = quota(&a).await.unwrap_or_default();
         candidates.push((
             a,
