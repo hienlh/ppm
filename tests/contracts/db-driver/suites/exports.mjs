@@ -1,4 +1,5 @@
 // Exports: the one-click CSV/JSON download and the grid export in every format, each fetched through its one-use ticket.
+import { exportDigest } from "../export-digest.mjs";
 import { inflateRawSync } from "node:zlib";
 
 // An .xlsx is a zip, and two deflate implementations (the oracle's Bun and a Rust one) write different bytes for the same
@@ -84,7 +85,7 @@ export default async function (ctx) {
       const bytes = new Uint8Array(await response.arrayBuffer());
       const out = { status: response.status, type: (response.headers.get("content-type") ?? "").split(";")[0], disposition: response.headers.get("content-disposition") };
       if (binary) return { ...out, magic: Buffer.from(bytes.slice(0, 2)).toString("hex"), zip: unzip(bytes) };
-      return { ...out, text: new TextDecoder().decode(bytes).replaceAll(side.database, "<db>") };
+      return { ...out, sha256: exportDigest(bytes, side.database), text: new TextDecoder().decode(bytes).replaceAll(side.database, "<db>") };
     }));
     return results;
   }

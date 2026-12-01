@@ -590,11 +590,12 @@ fn pretty(v: &Value, depth: usize, out: &mut String) {
             out.push_str(&pad(depth));
             out.push('}');
         }
+        Value::Number(n) => out.push_str(&grid::js_number(n)),
         other => out.push_str(&other.to_string()),
     }
 }
 
-fn pretty_rows(columns: &[String], rows: &[Value]) -> String {
+fn pretty_rows(columns: &[String], rows: &[Value], pg_cols: &[super::rows::Col]) -> String {
     if rows.is_empty() {
         return "[]".into();
     }
@@ -603,7 +604,14 @@ fn pretty_rows(columns: &[String], rows: &[Value]) -> String {
         out.push_str("  {\n");
         for (j, c) in columns.iter().enumerate() {
             out.push_str(&format!("    {}: ", Value::String(c.clone())));
-            pretty(row.get(c).unwrap_or(&Value::Null), 2, &mut out);
+            let value = row.get(c).unwrap_or(&Value::Null);
+            if pg_cols.iter().any(|col| col.name == *c && col.type_name == "bytea") && value.is_object() {
+                out.push_str("{\n      \"type\": \"Buffer\",\n      \"data\": ");
+                pretty(&value["data"], 3, &mut out);
+                out.push_str("\n    }");
+            } else {
+                pretty(value, 2, &mut out);
+            }
             out.push_str(if j + 1 < columns.len() { ",\n" } else { "\n" });
         }
         out.push_str(if i + 1 < rows.len() { "  },\n" } else { "  }\n" });
@@ -625,22 +633,22 @@ pub(super) async fn legacy(State(s): State<Server>, Param(id): Param<String>, Qu
     let as_json = q.get("format").is_some_and(|f| f == "json");
     let limit = q.get("limit").map_or(LEGACY_LIMIT, |l| l.trim().split(|c: char| !(c.is_ascii_digit() || c == '-')).next().and_then(|n| n.parse::<i64>().ok()).unwrap_or(LEGACY_LIMIT)).min(LEGACY_LIMIT);
     let data = match driver_session(&r).await {
-        Ok(Session::Pg(c)) => super::catalog_pg::table_data(&c, &table, schema.as_deref().unwrap_or("public"), 1, limit, None, false).await.map_err(|e| driver::pg_error(&e, "").message),
+        Ok(Session::Pg(c)) => super::catalog_pg::table_page(&c, &table, schema.as_deref().unwrap_or("public"), 1, limit, None, false).await.map_err(|e| driver::pg_error(&e, "").message),
         Ok(Session::My(mut c)) => {
             let out = super::catalog_my::table_data(&mut c, &table, schema.as_deref(), 1, limit, None, false).await.map_err(|e| driver::my_error(&e, "").message);
             let _ = c.disconnect().await;
-            out
+            out.map(|page| (page, Vec::new()))
         }
         Err(message) => Err(message),
     };
-    let data = match data {
+    let (data, pg_cols) = match data {
         Ok(d) => d,
         Err(message) => return Ok(refuse(StatusCode::INTERNAL_SERVER_ERROR, &message)),
     };
     let columns: Vec<String> = data["columns"].as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let rows: &[Value] = data["rows"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let (body, content_type, ext) = if as_json {
-        (pretty_rows(&columns, rows), "application/json", "json")
+        (pretty_rows(&columns, rows, &pg_cols), "application/json", "json")
     } else {
         let mut lines = vec![columns.iter().map(|c| legacy_csv_field(c)).collect::<Vec<_>>().join(",")];
         for row in rows {

@@ -7,6 +7,7 @@
 //           exits 0 unless the TS side itself did not behave as the suite expects.
 //   paired  fail on any difference between the two transcripts.
 //   check   compare the TS transcript with the committed golden, to prove the oracle is deterministic.
+import { exportDigest } from "./export-digest.mjs";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -146,6 +147,7 @@ async function http(side, method, path, body, options = {}) {
   const result = { status: response.status, type: type.split(";")[0] };
   const disposition = response.headers.get("content-disposition");
   if (disposition) result.disposition = disposition;
+  if (suiteName === "exports" && disposition && response.ok) result.sha256 = exportDigest(buffer, side.database);
   if (options.binary) {
     result.size = buffer.length;
     result.magic = Buffer.from(buffer.slice(0, 4)).toString("hex");

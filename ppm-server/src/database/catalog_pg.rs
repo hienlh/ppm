@@ -384,6 +384,10 @@ pub(crate) async fn table_schema(c: &Client, table: &str, schema: &str) -> R<Val
 
 /// The paged read behind `/data`: no `toJsonValue`, so a `bytea` is a Buffer's JSON and a `bigint` text.
 pub(crate) async fn table_data(c: &Client, table: &str, schema: &str, page: i64, limit: i64, order_by: Option<&str>, desc: bool) -> R<Value> {
+    table_page(c, table, schema, page, limit, order_by, desc).await.map(|(page, _)| page)
+}
+
+pub(crate) async fn table_page(c: &Client, table: &str, schema: &str, page: i64, limit: i64, order_by: Option<&str>, desc: bool) -> R<(Value, Vec<super::rows::Col>)> {
     let offset = (page - 1) * limit;
     let full = pg_ident_path(&format!("{schema}.{table}"));
     let count = pg_read(c, &format!("SELECT COUNT(*)::int as cnt FROM {full}")).await?;
@@ -393,7 +397,7 @@ pub(crate) async fn table_data(c: &Client, table: &str, schema: &str, page: i64,
     // postgres.js reads the column names from the first row: with none there are none.
     let columns: Vec<Value> = if data.rows.is_empty() { vec![] } else { unique_keys(&data) };
     let rows: Vec<Value> = data.objects().into_iter().map(Value::Object).collect();
-    Ok(json!({"columns": columns, "rows": rows, "total": total, "page": page, "limit": limit}))
+    Ok((json!({"columns": columns, "rows": rows, "total": total, "page": page, "limit": limit}), data.cols))
 }
 
 fn unique_keys(t: &Table) -> Vec<Value> {
