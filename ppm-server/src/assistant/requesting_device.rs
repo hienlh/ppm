@@ -1,0 +1,280 @@
+//! Which device a UI tool's request goes to (`deliverToChattingDevice` of the pinned `ws/chat.ts`, `strict` form).
+//!
+//! The device the user is talking from is the one that sent the turn's message (`note_sender`), so the Assistant's UI
+//! operations (switching project, running a command, opening a tab) happen on that screen and on no other:
+//!  - the sender's socket, while it is still connected and still showing the chat (`non_viewer` sockets — a CLI stopping a
+//!    turn — can neither open a tab nor answer, and are skipped);
+//!  - when it has gone, the *same tab* reconnected (a network blip, or a Codex rename reopening the chat under the
+//!    thread id), found by the per-tab `client_id` the sender carried: one socket only, even when a duplicated tab carries
+//!    the same id;
+//!  - otherwise nowhere: a locked phone, a closed laptop, a message that came from Telegram or a watch. A non-strict call
+//!    (a tab tool, which only opens a tab) goes to every device showing the chat instead.
+//! A request is never buffered for replay: a device that reconnects later must not act on it again.
+//!
+//! The chat socket layer owns the connections; it registers each one here with a [`Socket`] that sends one text frame
+//! without waiting (a failed send evicts the socket, as in TS).
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+/// One open chat socket. `send` answers false when the frame could not be sent (the socket is dead).
+pub(crate) trait Socket: Send + Sync {
+    fn send(&self, frame: &str) -> bool;
+}
+
+#[derive(Clone)]
+pub(crate) struct Client {
+    /// Unique per socket.
+    pub id: u64,
+    /// The browser tab's own id, `?clientId=` on the socket; absent for an older bundle.
+    pub client_id: Option<String>,
+    /// A socket that shows nothing.
+    pub non_viewer: bool,
+    pub socket: Arc<dyn Socket>,
+}
+
+#[derive(Default)]
+struct Entry {
+    clients: Vec<Client>,
+    last_sender: Option<u64>,
+    last_sender_client_id: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Devices(Mutex<HashMap<String, Entry>>);
+
+impl Devices {
+    pub(crate) fn connect(&self, session: &str, client: Client) {
+        self.0.lock().unwrap().entry(session.to_owned()).or_default().clients.push(client);
+    }
+
+    /// A socket closed (TS `evictClient`).
+    pub(crate) fn disconnect(&self, session: &str, socket: u64) {
+        if let Some(entry) = self.0.lock().unwrap().get_mut(session) {
+            evict(entry, socket);
+        }
+    }
+
+    /// The session's entry goes away (the session ended).
+    pub(crate) fn drop_session(&self, session: &str) {
+        self.0.lock().unwrap().remove(session);
+    }
+
+    /// The session was re-keyed (a provider rename): its sockets and its sender move with it.
+    pub(crate) fn rekey(&self, old: &str, new: &str) {
+        let mut all = self.0.lock().unwrap();
+        if let Some(entry) = all.remove(old) {
+            all.insert(new.to_owned(), entry);
+        }
+    }
+
+    /// A message opened or joined a turn. `sender` is the socket that typed it, `None` when nobody at a PPM screen did
+    /// (Telegram, a watch, another session's AI): the UI tools then answer "no device" rather than drive the screen the
+    /// user last typed on, which may be in another room. `keep` leaves the previous sender alone (a message that is not
+    /// the user's own turn start).
+    pub(crate) fn note_sender(&self, session: &str, sender: Option<u64>, keep: bool) {
+        if keep {
+            return;
+        }
+        let mut all = self.0.lock().unwrap();
+        let entry = all.entry(session.to_owned()).or_default();
+        match sender {
+            Some(id) => {
+                entry.last_sender = Some(id);
+                // A tab that sends no id (an older bundle) must not inherit the previous sender's.
+                entry.last_sender_client_id = entry.clients.iter().find(|c| c.id == id).and_then(|c| c.client_id.clone());
+            }
+            None => {
+                entry.last_sender = None;
+                entry.last_sender_client_id = None;
+            }
+        }
+    }
+
+    /// Hands `frame` (already serialised) to the device chatting in `session`; how many sockets it went to.
+    pub(crate) fn deliver(&self, session: &str, payload: &Value, strict: bool) -> usize {
+        let frame = payload.to_string();
+        let (clients, last_sender, client_id) = {
+            let all = self.0.lock().unwrap();
+            let Some(entry) = all.get(session) else { return 0 };
+            (entry.clients.clone(), entry.last_sender, entry.last_sender_client_id.clone())
+        };
+        let send_to = |targets: Vec<&Client>| -> usize {
+            let mut sent = 0;
+            // A socket that shows nothing can neither open a tab nor answer.
+            for client in targets.into_iter().filter(|c| !c.non_viewer) {
+                if client.socket.send(&frame) {
+                    sent += 1;
+                } else if let Some(entry) = self.0.lock().unwrap().get_mut(session) {
+                    evict(entry, client.id);
+                }
+            }
+            sent
+        };
+        if let Some(sender) = clients.iter().find(|c| Some(c.id) == last_sender) {
+            if send_to(vec![sender]) > 0 {
+                return 1;
+            }
+        }
+        // What is left after a failed send evicted its socket.
+        let clients = self.0.lock().unwrap().get(session).map(|e| e.clients.clone()).unwrap_or_default();
+        if !strict {
+            return send_to(clients.iter().collect());
+        }
+        // The sender's socket is gone; the same tab reconnected is still the device the user is talking from.
+        let Some(id) = client_id.filter(|id| !id.is_empty()) else { return 0 };
+        for client in clients.iter().filter(|c| c.client_id.as_deref() == Some(&id)) {
+            if send_to(vec![client]) > 0 {
+                return 1;
+            }
+        }
+        0
+    }
+}
+
+fn evict(entry: &mut Entry, socket: u64) {
+    entry.clients.retain(|c| c.id != socket);
+    if entry.last_sender == Some(socket) {
+        entry.last_sender = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Fake {
+        frames: Mutex<Vec<String>>,
+        dead: AtomicBool,
+    }
+    impl Fake {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { frames: Mutex::default(), dead: AtomicBool::new(false) })
+        }
+        fn got(&self) -> usize {
+            self.frames.lock().unwrap().len()
+        }
+    }
+    impl Socket for Fake {
+        fn send(&self, frame: &str) -> bool {
+            if self.dead.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.frames.lock().unwrap().push(frame.to_owned());
+            true
+        }
+    }
+    fn client(id: u64, tab: Option<&str>, viewer: bool, s: &Arc<Fake>) -> Client {
+        Client { id, client_id: tab.map(str::to_owned), non_viewer: !viewer, socket: s.clone() }
+    }
+    const REQ: fn() -> Value = || json!({"type": "assistant_ui", "requestId": "x"});
+
+    #[test]
+    fn only_the_device_that_sent_the_message_is_asked() {
+        let d = Devices::default();
+        let (laptop, phone) = (Fake::new(), Fake::new());
+        d.connect("s", client(1, Some("a"), true, &laptop));
+        d.connect("s", client(2, Some("b"), true, &phone));
+        d.note_sender("s", Some(2), false);
+        assert_eq!(d.deliver("s", &REQ(), true), 1);
+        assert_eq!((laptop.got(), phone.got()), (0, 1));
+    }
+
+    #[test]
+    fn no_sender_means_no_device_for_strict_and_every_device_for_open_tab() {
+        let d = Devices::default();
+        let (laptop, phone) = (Fake::new(), Fake::new());
+        d.connect("s", client(1, Some("a"), true, &laptop));
+        d.connect("s", client(2, Some("b"), true, &phone));
+        // Telegram or a watch wrote: nobody is at a PPM screen.
+        d.note_sender("s", Some(1), false);
+        d.note_sender("s", None, false);
+        assert_eq!(d.deliver("s", &REQ(), true), 0);
+        assert_eq!((laptop.got(), phone.got()), (0, 0));
+        assert_eq!(d.deliver("s", &REQ(), false), 2);
+    }
+
+    #[test]
+    fn a_kept_sender_survives_a_message_that_is_not_the_users() {
+        let d = Devices::default();
+        let laptop = Fake::new();
+        d.connect("s", client(1, Some("a"), true, &laptop));
+        d.note_sender("s", Some(1), false);
+        d.note_sender("s", None, true);
+        assert_eq!(d.deliver("s", &REQ(), true), 1);
+    }
+
+    #[test]
+    fn the_same_tab_reconnected_is_the_device_but_a_different_tab_is_not() {
+        let d = Devices::default();
+        let (old, other, again) = (Fake::new(), Fake::new(), Fake::new());
+        d.connect("s", client(1, Some("a"), true, &old));
+        d.connect("s", client(2, Some("b"), true, &other));
+        d.note_sender("s", Some(1), false);
+        d.disconnect("s", 1);
+        assert_eq!(d.deliver("s", &REQ(), true), 0, "another tab is not the device the user talks from");
+        d.connect("s", client(3, Some("a"), true, &again));
+        assert_eq!(d.deliver("s", &REQ(), true), 1);
+        assert_eq!((other.got(), again.got()), (0, 1));
+    }
+
+    #[test]
+    fn one_socket_only_even_when_a_duplicated_tab_carries_the_same_id() {
+        let d = Devices::default();
+        let (old, one, two) = (Fake::new(), Fake::new(), Fake::new());
+        d.connect("s", client(1, Some("a"), true, &old));
+        d.note_sender("s", Some(1), false);
+        d.disconnect("s", 1);
+        d.connect("s", client(2, Some("a"), true, &one));
+        d.connect("s", client(3, Some("a"), true, &two));
+        assert_eq!(d.deliver("s", &REQ(), true), 1);
+        assert_eq!((one.got(), two.got()), (1, 0));
+    }
+
+    #[test]
+    fn a_tab_with_no_id_does_not_inherit_the_previous_senders() {
+        let d = Devices::default();
+        let (old_bundle, same_id) = (Fake::new(), Fake::new());
+        d.connect("s", client(1, Some("a"), true, &Fake::new()));
+        d.connect("s", client(2, None, true, &old_bundle));
+        d.note_sender("s", Some(1), false);
+        d.note_sender("s", Some(2), false);
+        d.disconnect("s", 2);
+        d.connect("s", client(3, Some("a"), true, &same_id));
+        assert_eq!(d.deliver("s", &REQ(), true), 0, "the id of the earlier sender must not come back");
+        assert_eq!(same_id.got(), 0);
+    }
+
+    #[test]
+    fn a_socket_that_shows_nothing_is_skipped_and_a_dead_one_is_evicted() {
+        let d = Devices::default();
+        let (hidden, dead, live) = (Fake::new(), Fake::new(), Fake::new());
+        d.connect("s", client(1, Some("a"), false, &hidden));
+        d.connect("s", client(2, Some("b"), true, &dead));
+        d.connect("s", client(3, Some("c"), true, &live));
+        d.note_sender("s", Some(1), false);
+        assert_eq!(d.deliver("s", &REQ(), true), 0, "a non-viewer sender cannot answer");
+        assert_eq!(d.deliver("s", &REQ(), false), 2);
+        assert_eq!(hidden.got(), 0);
+        dead.dead.store(true, Ordering::SeqCst);
+        d.note_sender("s", Some(2), false);
+        assert_eq!(d.deliver("s", &REQ(), false), 1, "falls back to the live device after evicting the dead one");
+        assert_eq!(d.deliver("s", &REQ(), true), 0, "the dead sender is gone and its tab id has no live socket");
+    }
+
+    #[test]
+    fn an_unknown_session_and_a_rekeyed_one() {
+        let d = Devices::default();
+        let s = Fake::new();
+        assert_eq!(d.deliver("nope", &REQ(), true), 0);
+        d.connect("old", client(1, Some("a"), true, &s));
+        d.note_sender("old", Some(1), false);
+        d.rekey("old", "thread");
+        assert_eq!(d.deliver("old", &REQ(), true), 0);
+        assert_eq!(d.deliver("thread", &REQ(), true), 1);
+    }
+}

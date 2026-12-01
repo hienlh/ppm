@@ -28,6 +28,7 @@ mod grid;
 mod grid_routes;
 mod table_opens;
 pub(crate) use table_opens::TableOpens;
+pub(crate) use sqlsplit::js_trim;
 mod ovalue;
 mod cs_build;
 mod changeset_routes;
