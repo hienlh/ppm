@@ -98,6 +98,7 @@ fn read_reports(mut up: File, hub: Hub, generation: u64) {
                     log::line(&format!("displays: {} (capturing {})", displays.iter().map(|d| format!("{} {}x{}", d.id, d.width, d.height)).collect::<Vec<_>>().join(", "), selected.as_deref().unwrap_or("the whole screen")));
                     hub.set_displays(generation, displays, selected);
                 }
+                Ok(WorkerReport::Clipboard { text }) => hub.set_clipboard_reply(generation, text),
                 Ok(WorkerReport::Encoder { name }) => {
                     log::line(&format!("encoder: {name}"));
                     hub.set_encoder(generation, name);

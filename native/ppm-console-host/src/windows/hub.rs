@@ -46,6 +46,8 @@ struct Inner {
     wanted_display: Option<String>,
     /// Whether the pictures carry the pointer, handed again to a worker that replaces the last one.
     cursor: bool,
+    /// The worker's answer to the last clipboard read, until the session takes it.
+    clipboard_reply: Option<Option<String>>,
     /// Which worker the hub listens to. Reports from a replaced worker carry an older number and
     /// are ignored, so its last surface or frame can never stand in for the new worker's.
     generation: u64,
@@ -73,7 +75,7 @@ impl Hub {
             refused_target: 0,
             refused_image: String::new(),
         };
-        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, wanted_display: None, cursor: true, generation: 0 };
+        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, wanted_display: None, cursor: true, clipboard_reply: None, generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
     }
 
@@ -226,6 +228,17 @@ impl Hub {
             inner.snap.displays = displays;
             inner.snap.display_selected = selected;
         }
+    }
+
+    pub fn set_clipboard_reply(&self, generation: u64, text: Option<String>) {
+        let mut inner = self.lock();
+        if inner.generation == generation {
+            inner.clipboard_reply = Some(text);
+        }
+    }
+
+    pub fn take_clipboard_reply(&self) -> Option<Option<String>> {
+        self.lock().clipboard_reply.take()
     }
 
     pub fn set_encoder(&self, generation: u64, name: String) {

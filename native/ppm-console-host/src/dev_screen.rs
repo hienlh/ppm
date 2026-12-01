@@ -30,6 +30,9 @@ struct State {
     streaming: bool,
     encoder: PictureEncoder,
     cursor_on: bool,
+    /// The developer mode's clipboard lives in memory: the owner's real clipboard is never touched.
+    clipboard: Option<String>,
+    clipboard_reply: Option<Option<String>>,
 }
 
 pub struct DevScreen {
@@ -45,7 +48,7 @@ impl DevScreen {
     pub fn new(surface: SurfaceKind, source: FrameSource, report: Report, open_h264: Option<OpenH264>) -> Self {
         let codecs = if open_h264.is_some() { vec!["h264", "jpeg"] } else { vec!["jpeg"] };
         let (ratio, fps) = ratio_and_fps(Choice::Tier(DEFAULT_TIER));
-        let state = State { surface, surface_version: 1, feed: VideoFeed::default(), pictures: 0, size: (0, 0), last_frame: None, streaming: false, encoder: PictureEncoder::new(open_h264, ratio, fps), cursor_on: true };
+        let state = State { surface, surface_version: 1, feed: VideoFeed::default(), pictures: 0, size: (0, 0), last_frame: None, streaming: false, encoder: PictureEncoder::new(open_h264, ratio, fps), cursor_on: true, clipboard: None, clipboard_reply: None };
         Self { state: Mutex::new(state), source, report, codecs, pointer: test_pointer() }
     }
 
@@ -174,6 +177,20 @@ impl Screen for DevScreen {
 
     fn cursor(&self, on: bool) {
         self.lock().cursor_on = on;
+    }
+
+    fn clipboard_set(&self, text: &str) {
+        self.lock().clipboard = Some(text.to_string());
+        (self.report)(&format!(r#"{{"event":"clipboard","dir":"in","chars":{}}}"#, text.chars().count()));
+    }
+
+    fn clipboard_pull(&self) {
+        let mut st = self.lock();
+        st.clipboard_reply = Some(st.clipboard.clone());
+    }
+
+    fn clipboard_reply(&self) -> Option<Option<String>> {
+        self.lock().clipboard_reply.take()
     }
 
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {

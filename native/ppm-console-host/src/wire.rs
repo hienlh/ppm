@@ -45,6 +45,8 @@ pub enum WorkerReport {
     Encoder { name: String },
     /// The console's monitors (ordered as PPM's viewer orders them) and the one being captured.
     Displays { displays: Vec<DisplayInfo>, selected: Option<String> },
+    /// Answer to `ClipboardGet`: the clipboard's text, or `None` when it holds none or could not be read.
+    Clipboard { text: Option<String> },
 }
 
 /// Service to worker.
@@ -68,6 +70,10 @@ pub enum WorkerCommand {
     Quality { ratio: f64, fps: u32 },
     /// Draw the mouse pointer into the pictures (on until told otherwise).
     Cursor(bool),
+    /// Put this text on the console's clipboard (the normal desktop only, checked again by the worker).
+    ClipboardSet { text: String },
+    /// Read the clipboard's text; answered by `WorkerReport::Clipboard`.
+    ClipboardGet,
 }
 
 impl<'de> Deserialize<'de> for SurfaceKind {

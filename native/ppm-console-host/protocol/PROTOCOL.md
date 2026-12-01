@@ -192,8 +192,8 @@ that surface is open. Releases always pass. The direct path never asks.
 | `quality{tier}` or `quality{percent, fps?}` | `tier` ∈ best/balanced/low; `percent` 10-2000 (RustDesk custom quality), `fps` 5-120. Exactly one of `tier`/`percent` |
 | `display{id}` | Choose a display by `displays[].id` |
 | `audio{on}` | Speaker loopback on/off (off by default) |
-| `clipboard{text}` | Paste into the host, ≤ 1 MB, normal desktop only |
-| `clipboard-pull` | Ask for the host clipboard (answered by `clipboard{text}`) |
+| `clipboard{text}` | Paste into the host, ≤ 1 MB. Needs control on (else `blocked{view-only}`), the normal desktop only (sign-in, lock, UAC: `blocked{not-desktop}`; an admin window in front on the relay: `blocked{needs-direct}`). One paste or pull per 250 ms (`blocked{rate-limited}`). Not answered |
+| `clipboard-pull` | Ask for the host clipboard, same rules as `clipboard`. Answered by `clipboard{text}`, or `blocked{unsupported}` when it holds no text, is over 1 MB or does not answer within 3 s |
 | `privacy{on}` | Black screen at the machine |
 | `ack{seq}` | Last video `seq` drawn; drives congestion control (see How the service sends video). A viewer that never acks is never treated as congested |
 | `keyframe` | Ask for a keyframe (decoder reset) |

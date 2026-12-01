@@ -4,6 +4,7 @@
 
 pub mod admin_pipe;
 pub mod capture;
+pub mod clipboard;
 pub mod cursor;
 pub mod desktop;
 pub mod dev_mode;

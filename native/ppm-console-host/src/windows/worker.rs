@@ -204,7 +204,31 @@ impl State {
                 self.last_frame.clear();
             }
             WorkerCommand::Cursor(_) => {}
-        }
+            WorkerCommand::ClipboardSet { text } => {
+                if !self.on_working_desktop() {
+                    return self.log("clipboard paste dropped: not on the normal desktop");
+                }
+                // Only the length is logged, never the text.
+                match super::clipboard::set_text(&text) {
+                    Ok(()) => self.log(&format!("clipboard: {} characters pasted in", text.chars().count())),
+                    Err(e) => self.log(&format!("clipboard paste failed: {e}")),
+                }
+            }
+            WorkerCommand::ClipboardGet => {
+                let text = if !self.on_working_desktop() {
+                    self.log("clipboard read refused: not on the normal desktop");
+                    None
+                } else {
+                    match super::clipboard::get_text() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.log(&format!("clipboard read failed: {e}"));
+                            None
+                        }
+                    }
+                };
+                self.send_report(&WorkerReport::Clipboard { text });
+            }        }
     }
 
     /// A relay input: release only what this worker pressed, without moving the pointer; anything
@@ -343,6 +367,12 @@ impl State {
         let px = left as f64 + x * (w as f64 - 1.0);
         let py = top as f64 + y * (h as f64 - 1.0);
         ((px - vl as f64) / (vw as f64 - 1.0), (py - vt as f64) / (vh as f64 - 1.0))
+    }
+
+    /// The console shows the normal desktop as the worker classified it last: the clipboard is
+    /// never touched at sign-in, lock, UAC or the secure desktop (security design D13).
+    fn on_working_desktop(&self) -> bool {
+        matches!(self.surface, SurfaceKind::None | SurfaceKind::Elevated)
     }
 
     fn on_desktop_switch(&mut self) {

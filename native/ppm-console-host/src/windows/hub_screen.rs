@@ -72,6 +72,19 @@ impl Screen for Hub {
         self.send(&WorkerCommand::Cursor(on));
     }
 
+    fn clipboard_set(&self, text: &str) {
+        self.send(&WorkerCommand::ClipboardSet { text: text.to_string() });
+    }
+
+    fn clipboard_pull(&self) {
+        self.take_clipboard_reply();
+        self.send(&WorkerCommand::ClipboardGet);
+    }
+
+    fn clipboard_reply(&self) -> Option<Option<String>> {
+        self.take_clipboard_reply()
+    }
+
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {
         self.send(&match approval {
             Some(approval) => WorkerCommand::BoundInput { ev, approval },

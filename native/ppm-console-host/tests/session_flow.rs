@@ -45,6 +45,8 @@ struct FakeScreen {
     displays: Mutex<Vec<DisplayInfo>>,
     display: Mutex<usize>,
     cursor: Mutex<Vec<bool>>,
+    clipboard: Mutex<Option<String>>,
+    clipboard_reply: Mutex<Option<Option<String>>>,
 }
 
 impl Screen for FakeScreen {
@@ -87,6 +89,17 @@ impl Screen for FakeScreen {
     fn cursor(&self, on: bool) {
         self.cursor.lock().unwrap().push(on);
     }
+    fn clipboard_set(&self, text: &str) {
+        *self.clipboard.lock().unwrap() = Some(text.to_string());
+    }
+    /// Like the worker, which answers each read with what the clipboard holds.
+    fn clipboard_pull(&self) {
+        let now = self.clipboard.lock().unwrap().clone();
+        *self.clipboard_reply.lock().unwrap() = Some(now);
+    }
+    fn clipboard_reply(&self) -> Option<Option<String>> {
+        self.clipboard_reply.lock().unwrap().take()
+    }
     /// Like the worker: switches at once and starts the new display on a key frame.
     fn select_display(&self, id: &str) -> bool {
         let list = self.displays.lock().unwrap().clone();
@@ -122,7 +135,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
 
     fn now(&self) -> u64 {
@@ -479,4 +492,26 @@ fn the_pointer_is_shown_by_default_and_a_viewer_can_hide_it() {
     l2.send(&v2.seal(&auth.assert(&v2.th(), RP, ORIGIN))).unwrap();
     next(&mut l2, &mut v2, "session");
     assert_eq!(w.screen.cursor.lock().unwrap().last(), Some(&true));
+}
+/// A paste and a read with control on, on the normal desktop; refused while view-only and on the
+/// lock screen, so a password typed there never leaves through the clipboard.
+#[test]
+fn the_clipboard_works_on_the_desktop_with_control_and_nowhere_else() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Direct, Some("nPHONE"), 9, &Authenticator::new(9));
+    assert_eq!(session["caps"]["clipboard"], true);
+    link.send(&v.seal(&json!({"t":"clipboard","text":"xin chào"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "view-only");
+    assert_eq!(*w.screen.clipboard.lock().unwrap(), None);
+    link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut link, &mut v, "control");
+    link.send(&v.seal(&json!({"t":"clipboard","text":"xin chào"}))).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    link.send(&v.seal(&json!({"t":"clipboard-pull"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "clipboard")["text"], "xin chào", "the paste landed and reads back");
+    *w.screen.surface.lock().unwrap() = SurfaceKind::Lock;
+    std::thread::sleep(Duration::from_millis(300));
+    link.send(&v.seal(&json!({"t":"clipboard-pull"}))).unwrap();
+    let b = next(&mut link, &mut v, "blocked");
+    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("not-desktop"), Some("lock")));
 }

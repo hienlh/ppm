@@ -11,9 +11,9 @@ use crate::limits::InputLimiter;
 use crate::media_header::{VideoHeader, VIDEO_FLAG_KEY, VIDEO_FLAG_RESET};
 use crate::protocol;
 use crate::quality::{ratio_and_fps, Choice, DEFAULT_TIER};
-use crate::sealed_frame::{KIND_CONTROL, KIND_VIDEO, MAX_VIEWER_FRAME};
+use crate::sealed_frame::{KIND_CONTROL, KIND_VIDEO, MAX_SERVICE_FRAME, MAX_VIEWER_FRAME};
 use crate::service_messages::*;
-use crate::session_policy::{Decision, RELAY_CONFIRMATIONS};
+use crate::session_policy::{clipboard_decision, Decision, RELAY_CONFIRMATIONS};
 use crate::surface::SurfaceKind;
 use crate::displays::DisplayInfo;
 use crate::video_feed::Pending;
@@ -38,6 +38,12 @@ pub trait Screen {
     fn draws_cursor(&self) -> bool;
     /// Draw the pointer into the pictures, or stop.
     fn cursor(&self, on: bool);
+    /// Put text on the console's clipboard.
+    fn clipboard_set(&self, text: &str);
+    /// Ask for the clipboard's text; the answer comes back through `clipboard_reply`.
+    fn clipboard_pull(&self);
+    /// The answer to the last pull, once: `Some(None)` when there was no text or it could not be read.
+    fn clipboard_reply(&self) -> Option<Option<String>>;
     /// `approval`: a relay input, injected only if the console still matches it at that moment.
     fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>);
     fn sas(&self) -> Result<(), String>;
@@ -73,6 +79,10 @@ const POLL: Duration = Duration::from_millis(15);
 const BLOCKED_EVERY_MS: u64 = 2_000;
 /// A refused click names what `confirm-begin` on the desktop confirms, for this long and once.
 const REFUSED_TARGET_FOR_MS: u64 = 15_000;
+/// At most one paste or clipboard read this often.
+const CLIPBOARD_EVERY_MS: u64 = 250;
+/// A clipboard read the worker has not answered by then is reported as failed.
+const CLIPBOARD_REPLY_MS: u64 = 3_000;
 
 /// The test build streams the whole virtual screen as one picture; one entry stands for it.
 fn displays(v: &ScreenView) -> Vec<Display> {
@@ -160,7 +170,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         control: gate.control(g),
         displays: displays(&view),
         display: shown(&view) as u16,
-        caps: Caps { codecs: screen.codecs(), audio: false, clipboard: false, privacy: false, sas: true, cursor: screen.draws_cursor(), enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
+        caps: Caps { codecs: screen.codecs(), audio: false, clipboard: true, privacy: false, sas: true, cursor: screen.draws_cursor(), enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
         quality,
         expires_at: gate.expires_at_ms(g),
         core_version: gate.core_version(),
@@ -188,6 +198,10 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     let mut last_kind = (view.surface, view.instance);
     let mut seen_refused = view.refused;
     let mut refused_click: Option<(u64, String, u64)> = None;
+    let mut last_clipboard = 0u64;
+    // When the pending clipboard read was asked for; an answer with none pending is thrown away.
+    let mut pull_since: Option<u64> = None;
+    let _ = screen.clipboard_reply();
     loop {
         let now = clock();
         if stopping() {
@@ -242,8 +256,34 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 return ByeReason::Closed;
             }
         }
-        if v.surface.is_served() {
-            let plan = pacer.plan(screen.video_since(pacer.seen()), now);
+        match (pull_since, screen.clipboard_reply()) {
+            (Some(_), Some(Some(text))) => {
+                pull_since = None;
+                let m = ServiceMsg::Clipboard { text };
+                // Escaping can grow the text past what one sealed frame holds; refuse rather than fail to seal.
+                if m.to_json().len() + 64 > MAX_SERVICE_FRAME {
+                    out.msg(&ServiceMsg::Blocked { reason: BlockedReason::Unsupported, surface: v.surface.to_wire() });
+                } else {
+                    if let ServiceMsg::Clipboard { text } = &m {
+                        log(&format!("clipboard: {} characters sent to the viewer", text.chars().count()));
+                    }
+                    if !out.msg(&m) {
+                        return ByeReason::Closed;
+                    }
+                }
+            }
+            (Some(_), Some(None)) => {
+                pull_since = None;
+                out.msg(&ServiceMsg::Blocked { reason: BlockedReason::Unsupported, surface: v.surface.to_wire() });
+            }
+            (Some(t), None) if now.saturating_sub(t) > CLIPBOARD_REPLY_MS => {
+                pull_since = None;
+                log("clipboard read: no answer from the console");
+                out.msg(&ServiceMsg::Blocked { reason: BlockedReason::Unsupported, surface: v.surface.to_wire() });
+            }
+            _ => {}
+        }
+        if v.surface.is_served() {            let plan = pacer.plan(screen.video_since(pacer.seen()), now);
             if plan.ask_keyframe {
                 screen.keyframe();
             }
@@ -361,8 +401,22 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 out.msg(&ServiceMsg::Cursor { on: *on });
             }
             ViewerMsg::Cursor { .. } => blocked(&mut out, BlockedReason::Unsupported),
-            ViewerMsg::Audio { .. } | ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} | ViewerMsg::Privacy { .. } => {
-                blocked(&mut out, BlockedReason::Unsupported)
+            ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} => match clipboard_decision(gate.control(out.g), path, surface) {
+                Err(reason) => blocked(&mut out, reason),
+                Ok(()) if now.saturating_sub(last_clipboard) < CLIPBOARD_EVERY_MS || pull_since.is_some() => blocked(&mut out, BlockedReason::RateLimited),
+                Ok(()) => {
+                    last_clipboard = now;
+                    if let ViewerMsg::Clipboard { text } = &msg {
+                        // Only the length is logged, never the text (security design D6).
+                        log(&format!("clipboard: {} characters pasted from the viewer", text.chars().count()));
+                        screen.clipboard_set(text);
+                    } else {
+                        pull_since = Some(now);
+                        screen.clipboard_pull();
+                    }
+                }
+            },
+            ViewerMsg::Audio { .. } | ViewerMsg::Privacy { .. } => {                blocked(&mut out, BlockedReason::Unsupported)
             }
             ViewerMsg::ConfirmBegin {} => {
                 let fresh = refused_click.take().filter(|(_, _, t)| now.saturating_sub(*t) <= REFUSED_TARGET_FOR_MS);

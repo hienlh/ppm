@@ -198,9 +198,23 @@ impl SessionPolicy {
     }
 }
 
+/// Whether a session may paste into or read the console's clipboard now (security design D13):
+/// with control on, on the normal desktop only, so a password typed at sign-in, lock or UAC never
+/// leaves through it. An admin window in front is the direct path's alone, as for input.
+pub fn clipboard_decision(control: bool, path: Path, surface: SurfaceKind) -> Result<(), BlockedReason> {
+    if !control {
+        return Err(BlockedReason::ViewOnly);
+    }
+    match surface {
+        SurfaceKind::None => Ok(()),
+        SurfaceKind::Elevated if path == Path::Direct => Ok(()),
+        SurfaceKind::Elevated => Err(BlockedReason::NeedsDirect),
+        _ => Err(BlockedReason::NotDesktop),
+    }
+}
+
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests {    use super::*;
     use crate::viewer_messages::parse_viewer;
 
     fn msg(json: &str) -> ViewerMsg {
@@ -353,5 +367,18 @@ mod tests {
         assert!(s.expired(MAX_SESSION_MS));
         s.connection_dropped(MAX_SESSION_MS - 10);
         assert!(s.may_resume(Path::Relay, "cred", None, MAX_SESSION_MS).is_err());
+    }
+
+    #[test]
+    fn the_clipboard_is_the_normal_desktop_s_and_needs_control() {
+        use SurfaceKind::*;
+        assert_eq!(clipboard_decision(false, Path::Direct, None), Err(BlockedReason::ViewOnly));
+        assert_eq!(clipboard_decision(true, Path::Direct, None), Ok(()));
+        assert_eq!(clipboard_decision(true, Path::Relay, None), Ok(()));
+        assert_eq!(clipboard_decision(true, Path::Direct, Elevated), Ok(()));
+        assert_eq!(clipboard_decision(true, Path::Relay, Elevated), Err(BlockedReason::NeedsDirect));
+        for s in [Login, Lock, Uac, Secure, Unknown] {
+            assert_eq!(clipboard_decision(true, Path::Direct, s), Err(BlockedReason::NotDesktop), "{s:?}");
+        }
     }
 }
