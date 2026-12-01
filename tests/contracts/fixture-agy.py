@@ -6,6 +6,8 @@ import re
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -110,6 +112,8 @@ if argv and argv[0] == "acp":
         "step_idx": 0,
         "perm_events": {},
         "cancel_events": {},
+        "mcp_servers": [],
+        "open_method": None,
     }
 
     def append_transcript(sid, user_text, reply_text):
@@ -224,6 +228,85 @@ if argv and argv[0] == "acp":
             send({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
             return
 
+        if text == "MCP_INFO":
+            names = sorted(s.get("name", "") for s in state["mcp_servers"] if isinstance(s, dict))
+            reply = json.dumps({"method": state["open_method"], "names": names})
+            notify_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+            append_transcript(sid, text, reply)
+            send({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+            return
+
+        if text.startswith("PROBE_MCP "):
+            target = text.split(" ", 1)[1].strip()
+            entry = next((s for s in state["mcp_servers"] if isinstance(s, dict) and s.get("name") == target), None)
+            if not entry:
+                reply = f"MCP_PROBE:{target}:MISSING"
+            else:
+                headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+                for h in entry.get("headers") or []:
+                    if isinstance(h, dict) and h.get("name") and h.get("value"):
+                        headers[h["name"]] = h["value"]
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("utf-8")
+                req = urllib.request.Request(entry["url"], data=body, headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        raw = resp.read().decode("utf-8")
+                        parsed = json.loads(raw)
+                        tools = sorted(t.get("name", "") for t in (parsed.get("result") or {}).get("tools") or [])
+                        reply = f"MCP_PROBE:{target}:{resp.status}:{','.join(tools)}"
+                except urllib.error.HTTPError as e:
+                    reply = f"MCP_PROBE:{target}:HTTP_{e.code}"
+                except Exception as e:
+                    reply = f"MCP_PROBE:{target}:ERR_{type(e).__name__}"
+            notify_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+            append_transcript(sid, text, reply)
+            send({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+            return
+
+        if text == "BG_TASK":
+            sys_dir = home / ".gemini" / store / "brain" / sid / ".system_generated"
+            (sys_dir / "tasks").mkdir(parents=True, exist_ok=True)
+            (sys_dir / "messages").mkdir(parents=True, exist_ok=True)
+            (sys_dir / "tasks" / "task-1.log").write_text("running\n")
+            reply = "started bg task"
+            notify_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+            append_transcript(sid, text, reply)
+            send({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+
+            def report_later(conv_id, msg_dir):
+                time.sleep(0.3)
+                (msg_dir / "report-1.json").write_text(json.dumps({"sender": f"{conv_id}/task-1", "content": "done"}))
+
+            threading.Thread(target=report_later, args=(sid, sys_dir / "messages"), daemon=True).start()
+            return
+
+        if text == "A background task you started has finished. Continue from where you left off.":
+            reply = "BG_CONTINUED"
+            notify_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+            append_transcript(sid, text, reply)
+            send({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+            return
+
+        if text == "OUT_OF_TURN":
+            reply = "initial reply"
+            notify_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+            append_transcript(sid, text, reply)
+            send({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+
+            def stream_late(conv_id):
+                time.sleep(0.15)
+                notify_update(conv_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "STREAMED_LATE"}})
+
+            threading.Thread(target=stream_late, args=(sid,), daemon=True).start()
+            return
+
+        if text == "Continue from where you left off.":
+            reply = "OOT_DONE"
+            notify_update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+            append_transcript(sid, text, reply)
+            send({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+            return
+
         # Default / HELLO turn: thinking + tool_call + tool_result + text + usage
         notify_update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking..."}})
         notify_update(
@@ -296,6 +379,8 @@ if argv and argv[0] == "acp":
         elif method == "session/new":
             sid = str(uuid.uuid4())
             state["sid"] = sid
+            state["open_method"] = "new"
+            state["mcp_servers"] = params.get("mcpServers") or []
             notify_update(sid, {"sessionUpdate": "available_commands_update", "availableCommands": COMMANDS})
             send(
                 {
@@ -311,6 +396,8 @@ if argv and argv[0] == "acp":
         elif method == "session/load":
             sid = params["sessionId"]
             state["sid"] = sid
+            state["open_method"] = "load"
+            state["mcp_servers"] = params.get("mcpServers") or []
             # Emit available_commands_update (kept) AND historical replay updates (must be dropped!)
             notify_update(sid, {"sessionUpdate": "available_commands_update", "availableCommands": COMMANDS})
             notify_update(

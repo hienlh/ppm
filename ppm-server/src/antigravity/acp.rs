@@ -558,4 +558,12 @@ pub struct LiveAcp {
     pub agy_models: Option<AgyModels>,
     pub mode_id: Option<String>,
     pub permission_mode: Option<String>,
+    pub opened_at_ms: i64,
+    pub out_of_turn: Vec<Value>,
+    pub out_of_turn_tools: AcpToolState,
+    pub out_of_turn_deadline: Option<tokio::time::Instant>,
+    pub continue_asked: bool,
+    pub task_watch: Option<crate::antigravity::background_watch::BackgroundTaskWatch>,
+    pub _spec_access: Option<crate::specs::mcp::Access>,
+    pub _db_access: Option<crate::database::mcp::Access>,
 }

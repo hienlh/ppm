@@ -1,12 +1,38 @@
 use super::connection::resolve_paths;
+use crate::api;
+use axum::http::StatusCode;
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
+
+/// Upper bound on total bytes read when loading an Antigravity transcript (including full-line
+/// expansions and subagent children), matching Claude transcripts (`chat/history.rs`).
+pub const MAX_TRANSCRIPT_BYTES: u64 = 50 * 1024 * 1024;
+/// Upper bound per transcript scanned during session listing (title + workspace match).
+const LIST_SCAN_BYTES: u64 = 256 * 1024;
+
+fn open_regular_nofollow(path: &Path) -> std::io::Result<(File, u64)> {
+    let file = File::options()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, meta.len()))
+}
 
 #[derive(Debug, Clone)]
 pub struct TranscriptLocation {
@@ -289,25 +315,10 @@ struct PendingCall {
 }
 
 pub fn parse_transcript_steps(
-    lines: &[&str],
-    full_lines: Option<&[&str]>,
+    steps: Vec<Value>,
+    mut full_by_index: HashMap<i64, Value>,
     parent_session_id: Option<&str>,
 ) -> Vec<Value> {
-    let mut full_by_index: HashMap<i64, Value> = HashMap::new();
-    if let Some(fl) = full_lines {
-        for line in fl {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                if let Some(idx) = parsed.get("step_index").and_then(Value::as_i64) {
-                    full_by_index.insert(idx, parsed);
-                }
-            }
-        }
-    }
-
     static SENDER_SYS_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bsender=system\b").unwrap());
     static LOW_PRIO_RE: LazyLock<Regex> =
@@ -376,22 +387,15 @@ pub fn parse_transcript_steps(
         *has_current = false;
     };
 
-    for raw_line in lines {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(mut step) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
+    for mut step in steps {
         if step
             .get("truncated_fields")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty())
         {
             if let Some(idx) = step.get("step_index").and_then(Value::as_i64) {
-                if let Some(full) = full_by_index.get(&idx) {
-                    step = full.clone();
+                if let Some(full) = full_by_index.remove(&idx) {
+                    step = full;
                 }
             }
         }
@@ -595,10 +599,15 @@ pub fn parse_transcript_steps(
     messages
 }
 
-pub fn load_history(db: &Connection, ppm_home: &Path, session_id: &str) -> Vec<Value> {
+pub fn load_history(
+    db: &Connection,
+    ppm_home: &Path,
+    session_id: &str,
+) -> Result<Vec<Value>, api::Failure> {
     let dirs = all_brain_dirs(db, ppm_home);
     let mut seen = HashSet::new();
-    load_history_inner(session_id, &dirs, 0, &mut seen)
+    let mut budget = MAX_TRANSCRIPT_BYTES;
+    load_history_inner(session_id, &dirs, 0, &mut seen, &mut budget)
 }
 
 fn load_history_inner(
@@ -606,51 +615,130 @@ fn load_history_inner(
     brain_dirs: &[PathBuf],
     depth: usize,
     seen: &mut HashSet<String>,
-) -> Vec<Value> {
+    budget: &mut u64,
+) -> Result<Vec<Value>, api::Failure> {
     if depth > 2 || !seen.insert(session_id.to_owned()) {
-        return vec![];
+        return Ok(vec![]);
     }
     let Some(loc) = find_transcript_path(session_id, brain_dirs) else {
-        return vec![];
+        return Ok(vec![]);
     };
-    let Ok(raw) = std::fs::read_to_string(&loc.transcript_path) else {
-        return vec![];
+    let Ok((file, file_len)) = open_regular_nofollow(&loc.transcript_path) else {
+        return Ok(vec![]);
     };
-    let lines: Vec<&str> = raw.split('\n').collect();
-    let full_raw = if raw.contains("\"truncated_fields\"") {
-        loc.full_transcript_path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-    } else {
-        None
-    };
-    let full_lines: Option<Vec<&str>> = full_raw.as_deref().map(|s| s.split('\n').collect());
-    let mut messages = parse_transcript_steps(&lines, full_lines.as_deref(), Some(session_id));
+    if file_len > MAX_TRANSCRIPT_BYTES || file_len > *budget {
+        if depth == 0 {
+            return Err(api::Failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Transcript exceeds 50 MiB".into(),
+            ));
+        }
+        return Ok(vec![]);
+    }
 
-    if depth < 2 {
+    let mut steps: Vec<Value> = Vec::new();
+    let mut wanted_full: HashSet<i64> = HashSet::new();
+    let mut reader = BufReader::new(file.take(*budget));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        *budget = budget.saturating_sub(n as u64);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if parsed
+                .get("truncated_fields")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                if let Some(idx) = parsed.get("step_index").and_then(Value::as_i64) {
+                    wanted_full.insert(idx);
+                }
+            }
+            steps.push(parsed);
+        }
+    }
+
+    let mut full_by_index: HashMap<i64, Value> = HashMap::new();
+    if !wanted_full.is_empty() && *budget > 0 {
+        if let Some(full_path) = loc.full_transcript_path.as_ref() {
+            if let Ok((full_file, full_len)) = open_regular_nofollow(full_path) {
+                if full_len <= MAX_TRANSCRIPT_BYTES && full_len <= *budget {
+                    let mut full_reader = BufReader::new(full_file.take(*budget));
+                    line.clear();
+                    loop {
+                        line.clear();
+                        let Ok(n) = full_reader.read_line(&mut line) else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        *budget = budget.saturating_sub(n as u64);
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                            if let Some(idx) = parsed.get("step_index").and_then(Value::as_i64) {
+                                if wanted_full.contains(&idx) {
+                                    full_by_index.insert(idx, parsed);
+                                    if full_by_index.len() == wanted_full.len() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if depth == 0 && full_len > MAX_TRANSCRIPT_BYTES {
+                    return Err(api::Failure(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Transcript exceeds 50 MiB".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut messages = parse_transcript_steps(steps, full_by_index, Some(session_id));
+
+    if depth < 2 && *budget > 0 {
         for msg in &mut messages {
             if let Some(events) = msg.get_mut("events").and_then(Value::as_array_mut) {
                 for ev in events {
+                    if *budget == 0 {
+                        break;
+                    }
                     if ev["type"] == "tool_use" && ev["tool"] == "Agent" {
                         if let Some(sub_id) = ev["toolUseId"]
                             .as_str()
                             .and_then(|s| s.strip_prefix("subagent-"))
                             .map(str::to_owned)
                         {
-                            let sub_msgs =
-                                load_history_inner(&sub_id, brain_dirs, depth + 1, seen);
-                            let child_events: Vec<Value> = sub_msgs
-                                .into_iter()
-                                .flat_map(|m| {
-                                    m.get("events")
-                                        .and_then(Value::as_array)
-                                        .cloned()
-                                        .unwrap_or_default()
-                                })
-                                .collect();
-                            if !child_events.is_empty() {
-                                ev["children"] = Value::Array(child_events);
-                                ev["transcriptAvailable"] = json!(true);
+                            if let Ok(sub_msgs) =
+                                load_history_inner(&sub_id, brain_dirs, depth + 1, seen, budget)
+                            {
+                                let child_events: Vec<Value> = sub_msgs
+                                    .into_iter()
+                                    .flat_map(|m| {
+                                        m.get("events")
+                                            .and_then(Value::as_array)
+                                            .cloned()
+                                            .unwrap_or_default()
+                                    })
+                                    .collect();
+                                if !child_events.is_empty() {
+                                    ev["children"] = Value::Array(child_events);
+                                    ev["transcriptAvailable"] = json!(true);
+                                }
                             }
                         }
                     }
@@ -658,7 +746,7 @@ fn load_history_inner(
             }
         }
     }
-    messages
+    Ok(messages)
 }
 
 fn normalize_path_for_match(p: &str) -> String {
@@ -769,69 +857,141 @@ pub fn list_disk_sessions(
             let Some(loc) = find_transcript_path(&sid, std::slice::from_ref(&brain_dir)) else {
                 continue;
             };
-            let matches = if let Some(sum) = summaries.as_ref().and_then(|m| m.get(&sid)) {
-                if !sum.workspace_paths.is_empty() {
-                    sum.workspace_paths.iter().any(|p| p == &norm_project)
-                } else {
-                    false
-                }
-            } else {
-                std::fs::read_to_string(&loc.transcript_path)
-                    .ok()
-                    .is_some_and(|raw| {
-                        if let Some(cap) = CWD_RE.captures(&raw).and_then(|c| c.get(1)) {
-                            let norm_cwd =
-                                normalize_path_for_match(&cap.as_str().replace("\\\\", "\\").trim());
-                            norm_cwd == norm_project
-                                || norm_cwd.starts_with(&format!("{norm_project}/"))
-                        } else {
-                            raw.contains(&norm_project)
-                        }
-                    })
-            };
-            if !matches {
+            let summary_match: Option<bool> = summaries.as_ref().and_then(|m| m.get(&sid)).map(|sum| {
+                !sum.workspace_paths.is_empty()
+                    && sum.workspace_paths.iter().any(|p| p == &norm_project)
+            });
+            if summary_match == Some(false) {
                 continue;
             }
-            seen.insert(sid.clone());
-            let mut title = format!("Antigravity {}", &sid[..8.min(sid.len())]);
-            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let mut created_at = now.clone();
-            let mut updated_at = now;
-            if let Ok(meta) = std::fs::metadata(&loc.transcript_path) {
-                if let Ok(mt) = meta.modified() {
-                    let dt: chrono::DateTime<chrono::Utc> = mt.into();
-                    updated_at = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                    created_at = updated_at.clone();
-                }
-            }
-            if let Ok(raw) = std::fs::read_to_string(&loc.transcript_path) {
-                for line in raw.lines() {
-                    let t = line.trim();
-                    if t.is_empty() {
-                        continue;
+            // Single bounded streaming pass (at most LIST_SCAN_BYTES) for workspace match,
+            // created_at (step_index 0), and first USER_INPUT title.
+            let mut matches = summary_match.unwrap_or(false);
+            let mut cwd_decided = summary_match.is_some();
+            let mut title: Option<String> = None;
+            let mut created_at: Option<String> = None;
+            let mut seen_step0 = false;
+            if let Ok((file, _)) = open_regular_nofollow(&loc.transcript_path) {
+                let mut reader = BufReader::new(file.take(LIST_SCAN_BYTES));
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(n) = reader.read_line(&mut line) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
                     }
-                    if let Ok(step) = serde_json::from_str::<Value>(t) {
-                        if step["step_index"].as_i64() == Some(0) {
-                            if let Some(ca) = step["created_at"].as_str() {
-                                created_at = ca.to_owned();
+                    if !cwd_decided {
+                        if let Some(cap) = CWD_RE.captures(&line).and_then(|c| c.get(1)) {
+                            let norm_cwd = normalize_path_for_match(
+                                cap.as_str().replace("\\\\", "\\").trim(),
+                            );
+                            matches = norm_cwd == norm_project
+                                || norm_cwd.starts_with(&format!("{norm_project}/"));
+                            cwd_decided = true;
+                            if !matches {
+                                break;
                             }
+                        } else if line.contains(&norm_project) {
+                            matches = true;
                         }
-                        if step["type"] == "USER_INPUT" {
-                            if let Some(c) = step["content"].as_str() {
-                                let cleaned = clean_user_input(c);
-                                if let Some(first) =
-                                    cleaned.lines().map(str::trim).find(|l| !l.is_empty())
-                                {
-                                    title = first.chars().take(80).collect();
-                                    break;
+                    }
+                    if title.is_none() || !seen_step0 {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            if let Ok(step) = serde_json::from_str::<Value>(t) {
+                                if !seen_step0 && step["step_index"].as_i64() == Some(0) {
+                                    seen_step0 = true;
+                                    if let Some(ca) = step["created_at"].as_str() {
+                                        created_at = Some(ca.to_owned());
+                                    }
+                                }
+                                if title.is_none() && step["type"] == "USER_INPUT" {
+                                    if let Some(c) = step["content"].as_str() {
+                                        let cleaned = clean_user_input(c);
+                                        if let Some(first) = cleaned
+                                            .lines()
+                                            .map(str::trim)
+                                            .find(|l| !l.is_empty())
+                                        {
+                                            title = Some(first.chars().take(80).collect());
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    if matches && title.is_some() && seen_step0 {
+                        break;
+                    }
                 }
             }
+            if !matches {
+                continue;
+            }
+            seen.insert(sid.clone());
+            let title = title.unwrap_or_else(|| format!("Antigravity {}", &sid[..8.min(sid.len())]));
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let mut updated_at = now.clone();
+            if let Ok(meta) = std::fs::metadata(&loc.transcript_path) {
+                if let Ok(mt) = meta.modified() {
+                    let dt: chrono::DateTime<chrono::Utc> = mt.into();
+                    updated_at = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                }
+            }
+            let created_at = created_at.unwrap_or_else(|| updated_at.clone());
             out.push((sid, title, created_at, updated_at));
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn rss_kib() -> Option<u64> {
+        let s = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next()?.parse().ok();
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn large_transcript_listing_is_bounded_and_history_returns_413() {
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path().join("brain");
+        let sid = "aaaaaaaa-1111-2222-3333-444444444444";
+        let logs = brain.join(sid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript.jsonl");
+
+        // Write valid header lines followed by 200 MiB sparse tail.
+        let mut f = File::create(&path).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T00:00:00.000Z","content":"Command Working Directory: /scratch/huge-proj\n<USER_REQUEST>\nHuge transcript title\n</USER_REQUEST>"})
+        )
+        .unwrap();
+        f.set_len(200 * 1024 * 1024).unwrap();
+        drop(f);
+
+        let before = rss_kib().unwrap_or(0);
+        let mut seen = HashSet::new();
+        let mut budget = MAX_TRANSCRIPT_BYTES;
+        let err = load_history_inner(sid, std::slice::from_ref(&brain), 0, &mut seen, &mut budget)
+            .expect_err("200 MiB transcript must be rejected with 413");
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+        let after = rss_kib().unwrap_or(0);
+        assert!(
+            after.saturating_sub(before) < 32 * 1024,
+            "RSS grew too much on 200 MiB transcript: before={before}KiB after={after}KiB"
+        );
+    }
 }

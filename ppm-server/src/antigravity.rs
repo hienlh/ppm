@@ -20,6 +20,7 @@ use std::{
 };
 
 pub mod acp;
+pub mod background_watch;
 pub mod connection;
 pub mod history;
 mod login;

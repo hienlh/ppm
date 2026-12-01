@@ -151,7 +151,7 @@ async fn read(
         let is_ag=ag_acp.is_some() || q.get("providerId").is_some_and(|v|v=="antigravity");
         let all=if is_ag {
             let target = ag_acp.flatten().unwrap_or_else(|| id.clone());
-            crate::antigravity::history::load_history(db, &s.home, &target)
+            crate::antigravity::history::load_history(db, &s.home, &target)?
         } else if thread.is_some() || q.get("providerId").is_some_and(|v|v=="codex"){super::rollout::read(&s,&path,thread.as_deref().unwrap_or(&id))?}else{transcript(&s,&path,&id)?};let total=all.len();
         let index=|name:&str|q.get(name)?.parse::<f64>().ok().filter(|n|n.is_finite()).map(|n|n.max(0.0) as usize);
         let (mut start,mut end)=(0,total);

@@ -90,6 +90,19 @@ impl Access {
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
     }
+    pub(crate) fn acp_descriptor(&self) -> Value {
+        json!({
+            "type": "http",
+            "name": "ppm-db",
+            "url": self.url,
+            "headers": [{"name": "Authorization", "value": format!("Bearer {}", self.token)}],
+        })
+    }
+    pub(crate) fn rekey_session(&self, new_session: &str) {
+        if let Some(entry) = self.tokens.0.lock().unwrap().get_mut(&self.token) {
+            entry.1 = new_session.to_owned();
+        }
+    }
 }
 impl Drop for Access {
     fn drop(&mut self) {

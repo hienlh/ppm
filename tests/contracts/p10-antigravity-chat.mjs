@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, closeSync, ftruncateSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { call, compare, compareIds, finish, HOMES, maskPaths, PORTS, tokens } from "/contracts/basic-lib.mjs";
 
@@ -441,5 +441,230 @@ await compareIds(
 );
 
 await compareIds("delete isolated chat test account", isoAcctIds, (id) => `/api/antigravity-accounts/${id}`, "DELETE");
+
+// 7. MCP server descriptors on session/new and session/load, scoped tool availability, and capability opt-out
+// Compare server NAMES and tool lists ONLY (tokens/URLs are never logged or printed).
+const SPEC_TOOLS = [
+  "spec_create",
+  "spec_open_design",
+  "spec_run_sessions",
+  "spec_status",
+  "spec_submit",
+  "suite_check",
+  "task_done",
+  "task_green",
+  "task_red",
+  "task_start",
+];
+const withoutTabs = (names) => names.filter((n) => n !== "ppm-tabs");
+
+{
+  // 7a. Stock session/new: both TS & Rust expose ppm-specs and serve the same 10 spec tools
+  const stockNew = {};
+  const stockProbe = {};
+  for (const side of ["ts", "rs"]) {
+    const created = await call(side, "/api/project/ag-chat/chat/sessions", "POST", {
+      providerId: "antigravity",
+      title: "MCP Stock",
+    });
+    assert.equal(created.status, 201);
+    const ws = openChatWs(side, created.body.data.id);
+    await waitSessionState(ws, `${side} mcp stock`);
+    const infoFrames = await runTurn(ws, { content: "MCP_INFO", permissionMode: "default" }, { label: `${side} MCP_INFO stock` });
+    stockNew[side] = JSON.parse(infoFrames.filter((f) => f.type === "text").map((f) => f.content).join(""));
+    const probeFrames = await runTurn(ws, { content: "PROBE_MCP ppm-specs", permissionMode: "default" }, { label: `${side} PROBE_MCP ppm-specs` });
+    stockProbe[side] = probeFrames.filter((f) => f.type === "text").map((f) => f.content).join("");
+    ws.close();
+  }
+  assert.equal(stockNew.ts.method, "new");
+  assert.equal(stockNew.rs.method, "new");
+  // ppm-tabs is omitted in ppm-rs by documented deviation (docs/deviations.md); all other offered servers must match.
+  assert.deepEqual(withoutTabs(stockNew.rs.names), withoutTabs(stockNew.ts.names), `stock session/new MCP servers mismatch: ts=${JSON.stringify(stockNew.ts)} rs=${JSON.stringify(stockNew.rs)}`);
+  assert.ok(stockNew.rs.names.includes("ppm-specs"), `rs missing ppm-specs: ${JSON.stringify(stockNew.rs)}`);
+  assert.equal(stockProbe.rs, stockProbe.ts, `ppm-specs tools/list mismatch: ts=${stockProbe.ts} rs=${stockProbe.rs}`);
+  assert.equal(stockProbe.rs, `MCP_PROBE:ppm-specs:200:${SPEC_TOOLS.join(",")}`);
+  console.log(`PASS paired stock session/new MCP descriptors & ppm-specs tools/list`);
+
+  // 7b. Scoped tool availability (enable session_status -> ppm-sessions added on BOTH session/new and session/load!)
+  await compare(
+    "enable session_status in ppm_tools",
+    "/api/settings/ai",
+    "PUT",
+    { ppm_tools: { session_status: true } },
+    { expectStatus: 200, normalize: (r) => r.status },
+  );
+  const collabNew = {};
+  const collabLoad = {};
+  const collabProbe = {};
+  const collabLoadProbe = {};
+  for (const side of ["ts", "rs"]) {
+    const created = await call(side, "/api/project/ag-chat/chat/sessions", "POST", {
+      providerId: "antigravity",
+      title: "MCP Collab",
+    });
+    assert.equal(created.status, 201);
+    const ws = openChatWs(side, created.body.data.id);
+    await waitSessionState(ws, `${side} mcp collab`);
+    const infoFrames = await runTurn(ws, { content: "MCP_INFO", permissionMode: "default" }, { label: `${side} MCP_INFO collab new` });
+    const mig = infoFrames.find((f) => f.type === "session_migrated");
+    assert.ok(mig?.newSessionId);
+    collabNew[side] = JSON.parse(infoFrames.filter((f) => f.type === "text").map((f) => f.content).join(""));
+    const probeFrames = await runTurn(ws, { content: "PROBE_MCP ppm-sessions", permissionMode: "default" }, { label: `${side} PROBE_MCP ppm-sessions` });
+    collabProbe[side] = probeFrames.filter((f) => f.type === "text").map((f) => f.content).join("");
+    // Crash child so next connection uses session/load
+    await runTurn(ws, { content: "CRASH", permissionMode: "default" }, { label: `${side} crash for load mcp`, stopOnIdleAfterError: true });
+    ws.close();
+
+    const ws2 = openChatWs(side, mig.newSessionId);
+    await waitSessionState(ws2, `${side} mcp collab load`);
+    const loadInfoFrames = await runTurn(ws2, { content: "MCP_INFO", permissionMode: "default" }, { label: `${side} MCP_INFO collab load` });
+    collabLoad[side] = JSON.parse(loadInfoFrames.filter((f) => f.type === "text").map((f) => f.content).join(""));
+    const loadProbeFrames = await runTurn(ws2, { content: "PROBE_MCP ppm-specs", permissionMode: "default" }, { label: `${side} PROBE_MCP load ppm-specs` });
+    collabLoadProbe[side] = loadProbeFrames.filter((f) => f.type === "text").map((f) => f.content).join("");
+    ws2.close();
+  }
+  assert.deepEqual(withoutTabs(collabNew.rs.names), withoutTabs(collabNew.ts.names));
+  assert.ok(collabNew.rs.names.includes("ppm-sessions"), `rs missing ppm-sessions on new: ${JSON.stringify(collabNew.rs)}`);
+  assert.ok(collabProbe.rs.startsWith("MCP_PROBE:ppm-sessions:200:") && collabProbe.rs.includes("session_status"), `rs ppm-sessions probe failed: ${collabProbe.rs}`);
+  assert.ok(collabProbe.ts.startsWith("MCP_PROBE:ppm-sessions:200:") && collabProbe.ts.includes("session_status"), `ts ppm-sessions probe failed: ${collabProbe.ts}`);
+  assert.equal(collabLoad.ts.method, "load");
+  assert.equal(collabLoad.rs.method, "load");
+  assert.deepEqual(withoutTabs(collabLoad.rs.names), withoutTabs(collabLoad.ts.names), `session/load MCP servers mismatch`);
+  assert.equal(collabLoadProbe.rs, collabLoadProbe.ts);
+  assert.equal(collabLoadProbe.rs, `MCP_PROBE:ppm-specs:200:${SPEC_TOOLS.join(",")}`);
+  console.log(`PASS paired session/new + session/load scoped MCP (ppm-specs + ppm-sessions)`);
+
+  // 7c. Capability opt-out: disabling all spec tools removes ppm-specs on BOTH TS and Rust
+  const optOutTools = Object.fromEntries(SPEC_TOOLS.map((t) => [t, false]));
+  optOutTools.session_status = false;
+  await compare(
+    "opt out all spec and collab tools in ppm_tools",
+    "/api/settings/ai",
+    "PUT",
+    { ppm_tools: optOutTools },
+    { expectStatus: 200, normalize: (r) => r.status },
+  );
+  const optOutNew = {};
+  for (const side of ["ts", "rs"]) {
+    const created = await call(side, "/api/project/ag-chat/chat/sessions", "POST", {
+      providerId: "antigravity",
+      title: "MCP OptOut",
+    });
+    assert.equal(created.status, 201);
+    const ws = openChatWs(side, created.body.data.id);
+    await waitSessionState(ws, `${side} mcp optout`);
+    const infoFrames = await runTurn(ws, { content: "MCP_INFO", permissionMode: "default" }, { label: `${side} MCP_INFO optout` });
+    optOutNew[side] = JSON.parse(infoFrames.filter((f) => f.type === "text").map((f) => f.content).join(""));
+    ws.close();
+  }
+  assert.deepEqual(withoutTabs(optOutNew.rs.names), withoutTabs(optOutNew.ts.names), `opt-out mismatch: ts=${JSON.stringify(optOutNew.ts)} rs=${JSON.stringify(optOutNew.rs)}`);
+  assert.ok(!optOutNew.rs.names.includes("ppm-specs"), `rs should omit ppm-specs when opted out`);
+  assert.ok(!optOutNew.rs.names.includes("ppm-sessions"), `rs should omit ppm-sessions when opted out`);
+  console.log(`PASS paired MCP capability opt-out (ppm-specs + ppm-sessions removed)`);
+
+  // Restore spec tools for any later checks
+  const restoreTools = Object.fromEntries(SPEC_TOOLS.map((t) => [t, true]));
+  await compare(
+    "restore spec tools in ppm_tools",
+    "/api/settings/ai",
+    "PUT",
+    { ppm_tools: restoreTools },
+    { expectStatus: 200, normalize: (r) => r.status },
+  );
+}
+
+// 8. Large scratch transcript (200 MiB): bounded listing succeeds + history read returns 413 without allocating 200 MiB
+{
+  const bigSid = "bbbbbbbb-1111-2222-3333-444444444444";
+  const bigDir = join("/scratch/home/.gemini/antigravity-cli/brain", bigSid);
+  const bigLogs = join(bigDir, ".system_generated", "logs");
+  mkdirSync(bigLogs, { recursive: true });
+  const bigPath = join(bigLogs, "transcript.jsonl");
+  const header = JSON.stringify({
+    step_index: 0,
+    type: "USER_INPUT",
+    created_at: "2026-12-01T12:00:00.000Z",
+    content: "Command Working Directory: /scratch/ag-chat-proj\n<USER_REQUEST>\nBig 200MiB Chat\n</USER_REQUEST>",
+  }) + "\n";
+  writeFileSync(bigPath, header);
+  const fd = openSync(bigPath, "r+");
+  ftruncateSync(fd, 200 * 1024 * 1024);
+  closeSync(fd);
+  try {
+    const rsList = await call("rs", "/api/project/ag-chat/chat/sessions?providerId=antigravity", "GET");
+    assert.equal(rsList.status, 200);
+    const found = (rsList.body?.data?.sessions ?? []).find((s) => s.id === bigSid);
+    assert.ok(found, `rs failed to list 200 MiB transcript session`);
+    assert.equal(found.title, "Big 200MiB Chat");
+
+    const rsHist = await call("rs", `/api/project/ag-chat/chat/sessions/${bigSid}/messages?providerId=antigravity`, "GET");
+    assert.equal(rsHist.status, 413, `rs must reject 200 MiB transcript with 413, got ${rsHist.status}`);
+    console.log(`PASS rs bounded 200 MiB transcript (listed cleanly + 413 on history read)`);
+  } finally {
+    rmSync(bigDir, { recursive: true, force: true });
+  }
+}
+
+// 9. Background-task continuation AND out-of-turn streaming continuation (paired TS == Rust)
+async function waitAutoTurn(ws, label) {
+  const frames = [];
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label}: auto-continue timeout, frames=${JSON.stringify(frames.map((f) => f.type === "phase_changed" ? `phase:${f.phase}` : f.type))}`));
+    }, 15000);
+    const onMsg = (e) => {
+      const f = JSON.parse(e.data);
+      frames.push(f);
+      if (f.type === "done") {
+        clearTimeout(timer);
+        ws.removeEventListener("message", onMsg);
+        resolve(frames);
+      }
+    };
+    ws.addEventListener("message", onMsg);
+  });
+}
+
+for (const side of ["ts", "rs"]) {
+  // 9a. Background-task continuation
+  const createdBg = await call(side, "/api/project/ag-chat/chat/sessions", "POST", {
+    providerId: "antigravity",
+    title: "BG Task Continue",
+  });
+  assert.equal(createdBg.status, 201);
+  const wsBg = openChatWs(side, createdBg.body.data.id);
+  await waitSessionState(wsBg, `${side} bg`);
+  const bgTurn1 = await runTurn(wsBg, { content: "BG_TASK", permissionMode: "default" }, { label: `${side} BG_TASK` });
+  assert.equal(bgTurn1.filter((f) => f.type === "text").map((f) => f.content).join(""), "started bg task");
+  const bgTurn2 = await waitAutoTurn(wsBg, `${side} BG auto-continue`);
+  assert.ok(
+    bgTurn2.some((f) => f.type === "user_message" && f.content === "A background task you started has finished. Continue from where you left off."),
+    `${side}: expected AUTO_CONTINUE_PROMPT user_message, got ${JSON.stringify(bgTurn2)}`,
+  );
+  assert.equal(bgTurn2.filter((f) => f.type === "text").map((f) => f.content).join(""), "BG_CONTINUED");
+  wsBg.close();
+  console.log(`PASS ${side} background-task auto-continuation`);
+
+  // 9b. Out-of-turn streaming continuation
+  const createdOot = await call(side, "/api/project/ag-chat/chat/sessions", "POST", {
+    providerId: "antigravity",
+    title: "Out Of Turn Continue",
+  });
+  assert.equal(createdOot.status, 201);
+  const wsOot = openChatWs(side, createdOot.body.data.id);
+  await waitSessionState(wsOot, `${side} oot`);
+  const ootTurn1 = await runTurn(wsOot, { content: "OUT_OF_TURN", permissionMode: "default" }, { label: `${side} OUT_OF_TURN` });
+  assert.equal(ootTurn1.filter((f) => f.type === "text").map((f) => f.content).join(""), "initial reply");
+  const ootTurn2 = await waitAutoTurn(wsOot, `${side} OOT auto-continue`);
+  assert.ok(
+    ootTurn2.some((f) => f.type === "user_message" && f.content === "Continue from where you left off."),
+    `${side}: expected OUT_OF_TURN_CONTINUE_PROMPT user_message, got ${JSON.stringify(ootTurn2)}`,
+  );
+  const ootText = ootTurn2.filter((f) => f.type === "text").map((f) => f.content).join("");
+  assert.ok(ootText.includes("STREAMED_LATE"), `${side}: missing held out-of-turn text in ${JSON.stringify(ootText)}`);
+  assert.ok(ootText.includes("OOT_DONE"), `${side}: missing continuation reply in ${JSON.stringify(ootText)}`);
+  wsOot.close();
+  console.log(`PASS ${side} out-of-turn streaming auto-continuation`);
+}
 
 finish("p10-antigravity-chat");

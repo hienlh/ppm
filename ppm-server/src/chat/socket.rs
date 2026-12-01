@@ -1241,8 +1241,9 @@ async fn run(
     };
     loop {
         let queued=if turn.queue_paused {None} else {turn.take_queued()};
-        let accepted=queued.is_some();
-        let msg=match queued {Some(msg)=>msg,None=>match rx.recv(turn.queue.is_empty()).await {Some(msg)=>msg,None=>break}};
+        let mut accepted=queued.is_some();
+        let msg=match queued {Some(msg)=>msg,None=>match turn.next_idle_command(&mut rx).await {Some(msg)=>msg,None=>break}};
+        if msg["_providerContinue"] == true { accepted = true; }
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
         if msg["type"]=="cancel" {
             if let Some(live) = turn.acp.take() {
@@ -1304,6 +1305,141 @@ async fn run(
 }
 
 impl Turn {
+    async fn next_idle_command(&mut self, rx: &mut CommandInbox) -> Option<Value> {
+        use crate::antigravity::{
+            acp::{map_acp_update, AcpIncoming},
+            background_watch::{
+                AUTO_CONTINUE_PROMPT, OUT_OF_TURN_CONTINUE_PROMPT, OUT_OF_TURN_MAX_EVENTS,
+                OUT_OF_TURN_SETTLE_MS,
+            },
+            models::remember_agy_commands,
+        };
+
+        loop {
+            if self.acp.is_none() {
+                return rx.recv(self.queue.is_empty()).await;
+            }
+            let queue_empty = self.queue.is_empty();
+            let mut live = self.acp.take().unwrap();
+            let has_watch = live.task_watch.is_some();
+            let oot_deadline = live.out_of_turn_deadline;
+
+            let action: Result<Option<Value>, bool> = tokio::select! {
+                cmd = rx.recv(queue_empty) => Ok(cmd),
+                fired = async {
+                    live.task_watch.as_mut().unwrap().wait().await
+                }, if has_watch => {
+                    live.task_watch = None;
+                    if fired && !live.continue_asked {
+                        live.continue_asked = true;
+                        live.out_of_turn_deadline = None;
+                        self.emit(json!({"type": "user_message", "content": AUTO_CONTINUE_PROMPT}));
+                        Ok(Some(json!({
+                            "type": "message",
+                            "content": AUTO_CONTINUE_PROMPT,
+                            "clientMessageId": uuid::Uuid::new_v4().to_string(),
+                            "_providerContinue": true,
+                        })))
+                    } else {
+                        Err(true)
+                    }
+                }
+                _ = async {
+                    tokio::time::sleep_until(oot_deadline.unwrap()).await;
+                }, if oot_deadline.is_some() => {
+                    live.out_of_turn_deadline = None;
+                    if !live.continue_asked && !live.out_of_turn.is_empty() {
+                        live.continue_asked = true;
+                        live.task_watch = None;
+                        self.emit(json!({"type": "user_message", "content": OUT_OF_TURN_CONTINUE_PROMPT}));
+                        Ok(Some(json!({
+                            "type": "message",
+                            "content": OUT_OF_TURN_CONTINUE_PROMPT,
+                            "clientMessageId": uuid::Uuid::new_v4().to_string(),
+                            "_providerContinue": true,
+                        })))
+                    } else {
+                        Err(true)
+                    }
+                }
+                ev = live.client.incoming.recv() => {
+                    match ev {
+                        Some(AcpIncoming::Notification { method, params }) if method == "session/update" => {
+                            let update = &params["update"];
+                            match update.get("sessionUpdate").and_then(Value::as_str) {
+                                Some("available_commands_update") => {
+                                    let cmds = update["availableCommands"].clone();
+                                    let cwd_save = self.cwd.to_string_lossy().into_owned();
+                                    let _ = api::db(self.server.clone(), move |db| {
+                                        remember_agy_commands(db, &cwd_save, &cmds);
+                                        Ok(())
+                                    })
+                                    .await;
+                                }
+                                Some("session_info_update") => {
+                                    if let Some(title) = update
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|t| !t.is_empty())
+                                    {
+                                        let short: String = title.chars().take(80).collect();
+                                        self.state.lock().unwrap()["sessionTitle"] = json!(short);
+                                    }
+                                }
+                                _ => {
+                                    let mapped = map_acp_update(update, &mut live.out_of_turn_tools);
+                                    if !mapped.is_empty() {
+                                        let room = OUT_OF_TURN_MAX_EVENTS.saturating_sub(live.out_of_turn.len());
+                                        live.out_of_turn.extend(mapped.into_iter().take(room));
+                                        if !live.continue_asked && live.out_of_turn_deadline.is_none() {
+                                            live.out_of_turn_deadline = Some(
+                                                tokio::time::Instant::now()
+                                                    + std::time::Duration::from_millis(OUT_OF_TURN_SETTLE_MS),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(true)
+                        }
+                        Some(AcpIncoming::Request { id, method, .. }) => {
+                            if method == "session/request_permission" {
+                                live.client
+                                    .rpc
+                                    .respond(id, json!({"outcome": {"outcome": "cancelled"}}))
+                                    .await;
+                            } else {
+                                live.client
+                                    .rpc
+                                    .respond_error(id, -32601, &format!("Method not found: {method}"))
+                                    .await;
+                            }
+                            Err(true)
+                        }
+                        Some(AcpIncoming::Closed { .. }) | None => {
+                            Err(false)
+                        }
+                        _ => Err(true),
+                    }
+                }
+            };
+
+            match action {
+                Ok(cmd) => {
+                    self.acp = Some(live);
+                    return cmd;
+                }
+                Err(true) => {
+                    self.acp = Some(live);
+                }
+                Err(false) => {
+                    live.client.close().await;
+                }
+            }
+        }
+    }
+
     async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut CommandInbox)->io::Result<()> {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
@@ -1491,7 +1627,7 @@ impl Turn {
         let id = self.id.clone();
         let project = self.project.clone();
         let ppm_home = self.server.home.clone();
-        let (cfg, known_acp_id, brain_dirs, stored_models) = api::db(self.server.clone(), move |db| {
+        let (ai, cfg, known_acp_id, brain_dirs, stored_models, design, extension) = api::db(self.server.clone(), move |db| {
             db.execute(
                 "INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",
                 rusqlite::params![id, project],
@@ -1513,10 +1649,7 @@ impl Turn {
                 [&id],
             )?;
             db.execute("DELETE FROM chat_turn_stops WHERE id=?", [&id])?;
-            let raw: Option<String> = db
-                .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| r.get(0))
-                .optional()?;
-            let ai: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
+            let ai = super::prepare::config(db)?;
             let acp_id: Option<String> = db
                 .query_row(
                     "SELECT acp_id FROM antigravity_sessions WHERE id=?",
@@ -1525,9 +1658,20 @@ impl Turn {
                 )
                 .optional()?
                 .flatten();
+            let design = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            let extension = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
             let dirs = all_brain_dirs(db, &ppm_home);
             let stored = stored_agy_models(db);
-            Ok((ai["providers"]["antigravity"].clone(), acp_id, dirs, stored))
+            let cfg = ai["providers"]["antigravity"].clone();
+            Ok((ai, cfg, acp_id, dirs, stored, design, extension))
         })
         .await
         .map_err(|e| io::Error::other(e.1))?;
@@ -1537,7 +1681,9 @@ impl Turn {
 
         // Drop a warm ACP client if it died while idle between turns.
         if let Some(ref mut live) = self.acp {
-            let mut dead = false;
+            live.task_watch = None;
+            live.out_of_turn_deadline = None;
+            let mut dead = live.client.rpc.is_closed();
             while let Ok(ev) = live.client.incoming.try_recv() {
                 match ev {
                     AcpIncoming::Closed { .. } => {
@@ -1644,7 +1790,35 @@ impl Turn {
                 return Ok(());
             }
 
-            let mcp_servers = Value::Array(vec![]);
+            let ppm_tools = !design && !extension && self.project != "__assistant__";
+            let specs_on = ppm_tools && crate::specs::mcp::any_spec_enabled(&ai);
+            let sessions_on = ppm_tools && crate::collab::any_enabled(&ai);
+            let mut spec_access = if specs_on || sessions_on {
+                Some(crate::specs::mcp::Access::new_scoped(
+                    &self.server,
+                    &self.project,
+                    &self.id,
+                    specs_on,
+                    sessions_on,
+                )?)
+            } else {
+                None
+            };
+            let db_access = if ppm_tools {
+                crate::database::mcp::Access::offered(&self.server, &self.project, &self.id)
+                    .await?
+            } else {
+                None
+            };
+            let mut mcp_list: Vec<Value> = Vec::new();
+            if let Some(ref db_acc) = db_access {
+                mcp_list.push(db_acc.acp_descriptor());
+            }
+            if let Some(ref spec_acc) = spec_access {
+                mcp_list.extend(spec_acc.acp_descriptors());
+            }
+            let mcp_servers = Value::Array(mcp_list);
+            let opened_at_ms = jiff::Timestamp::now().as_millisecond();
             let cwd_str = self.cwd.to_string_lossy().into_owned();
             let open_res: Result<(String, Value), String> = if existing.is_some() {
                 // Run session/load while draining and dropping all replayed session/update events!
@@ -1827,6 +2001,12 @@ impl Turn {
                 })
                 .await;
                 if acp_session_id != self.id {
+                    if let Some(ref mut sa) = spec_access {
+                        sa.rekey_session(&acp_session_id);
+                    }
+                    if let Some(ref da) = db_access {
+                        da.rekey_session(&acp_session_id);
+                    }
                     self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
                     self.emit(json!({
                         "type": "session_migrated",
@@ -1835,6 +2015,14 @@ impl Turn {
                     }));
                 }
             } else {
+                if acp_session_id != self.id {
+                    if let Some(ref mut sa) = spec_access {
+                        sa.rekey_session(&acp_session_id);
+                    }
+                    if let Some(ref da) = db_access {
+                        da.rekey_session(&acp_session_id);
+                    }
+                }
                 self.preview.lock().unwrap().canonical = Some(acp_session_id.clone());
             }
 
@@ -1855,6 +2043,14 @@ impl Turn {
                 agy_models,
                 mode_id,
                 permission_mode: None,
+                opened_at_ms,
+                out_of_turn: Vec::new(),
+                out_of_turn_tools: AcpToolState::default(),
+                out_of_turn_deadline: None,
+                continue_asked: false,
+                task_watch: None,
+                _spec_access: spec_access,
+                _db_access: db_access,
             });
         }
 
@@ -1964,14 +2160,24 @@ impl Turn {
             prompt_tx.clone(),
         );
         let mut in_flight: usize = 1;
-        let mut tools = AcpToolState::default();
+        let mut live = self.acp.take().unwrap();
+        live.continue_asked = false;
+        live.out_of_turn_deadline = None;
+        live.task_watch = None;
+        let held_events: Vec<Value> = live.out_of_turn.drain(..).collect();
+        let mut tools = std::mem::take(&mut live.out_of_turn_tools);
         let mut turn_usage: Option<Value> = None;
         let mut pending_perms: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
 
         self.emit(json!({"type": "turn_started", "turnId": turn_id, "clientMessageId": client_id}));
         self.emit(json!({"type": "phase_changed", "phase": "thinking"}));
+        for ev in held_events {
+            if ev["type"] == "text" {
+                self.emit(json!({"type": "phase_changed", "phase": "streaming"}));
+            }
+            self.emit(ev);
+        }
 
-        let mut live = self.acp.take().unwrap();
         let mut keep_alive = true;
         'turn: loop {
             tokio::select! {
@@ -2254,6 +2460,22 @@ impl Turn {
         }
 
         if keep_alive {
+            let sys_dir = find_transcript_path(&live.acp_session_id, &brain_dirs)
+                .map(|loc| loc.brain_dir.join(&live.acp_session_id).join(".system_generated"))
+                .or_else(|| {
+                    brain_dirs
+                        .iter()
+                        .map(|d| d.join(&live.acp_session_id).join(".system_generated"))
+                        .find(|p| p.is_dir())
+                });
+            if let Some(dir) = sys_dir {
+                live.task_watch = crate::antigravity::background_watch::watch_background_tasks(
+                    dir,
+                    live.acp_session_id.clone(),
+                    live.opened_at_ms,
+                    None,
+                );
+            }
             self.acp = Some(live);
         } else {
             live.client.close().await;
