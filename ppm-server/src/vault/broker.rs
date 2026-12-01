@@ -192,30 +192,39 @@ impl VaultUnlockBroker {
 
     pub fn cancel_session(&self, session_id: &str, message: &str) -> bool {
         let mut map = self.pending.lock().unwrap();
-        let key = map
+        Self::cancel_session_locked(&mut map, session_id, message)
+    }
+
+    /// Atomically cancel any waiting cards for `session_id` and revoke its window grants under
+    /// the `pending` lock so a concurrent card approval can never publish a grant after deletion.
+    /// Lock order is always `pending` -> `grants` (same as `answer_inner`), preventing deadlock.
+    pub fn revoke_session(&self, grants: &VaultGrants, session_id: &str, message: &str) -> bool {
+        let mut map = self.pending.lock().unwrap();
+        let cancelled = Self::cancel_session_locked(&mut map, session_id, message);
+        grants.lock_session(session_id);
+        cancelled
+    }
+
+    fn cancel_session_locked(
+        map: &mut HashMap<String, PendingCard>,
+        session_id: &str,
+        message: &str,
+    ) -> bool {
+        let keys: Vec<String> = map
             .iter()
-            .find(|(_, p)| p.session_id == session_id)
-            .map(|(k, _)| k.clone());
-        if let Some(k) = key {
-            if let Some(mut entry) = map.remove(&k) {
+            .filter(|(_, p)| p.session_id == session_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut cancelled = false;
+        for key in keys {
+            if let Some(mut entry) = map.remove(&key) {
                 if let Some(tx) = entry.tx.take() {
                     let _ = tx.send(CardOutcome::Cancelled(message.to_string()));
                 }
-                return true;
+                cancelled = true;
             }
         }
-        false
-    }
-
-    fn settle(&self, request_id: &str, outcome: CardOutcome) -> bool {
-        let mut map = self.pending.lock().unwrap();
-        if let Some(mut entry) = map.remove(request_id) {
-            if let Some(tx) = entry.tx.take() {
-                let _ = tx.send(outcome);
-            }
-            return true;
-        }
-        false
+        cancelled
     }
 
     fn over_limit(&self, session_id: &str, tier: LockedTier) -> bool {
@@ -705,7 +714,12 @@ impl VaultUnlockBroker {
                     UnlockResult::Ok(d) => d,
                     UnlockResult::Err(f) => return AnswerOutcome::from_unlock_failure(f),
                 };
-                if !self.has(request_id) {
+                // Hold `pending` across the final check, decrypt, window grant publication, and
+                // settlement so a concurrent session delete (`revoke_session`) is strictly
+                // ordered either before this block (we abort with 404 and publish no grant) or
+                // after this block (it revokes the grant we just published).
+                let mut map = self.pending.lock().unwrap();
+                if !map.contains_key(request_id) {
                     zero_bytes(&mut dek);
                     return AnswerOutcome::Err {
                         status: StatusCode::NOT_FOUND,
@@ -728,13 +742,15 @@ impl VaultUnlockBroker {
                     let _ = grants.open_window(LockedTier::Secure, session_id, &ids, m, dek);
                 }
                 zero_bytes(&mut dek);
-                self.settle(
-                    request_id,
-                    CardOutcome::ReadItems {
-                        tier: LockedTier::Secure,
-                        items: out_items,
-                    },
-                );
+                if let Some(mut entry) = map.remove(request_id) {
+                    if let Some(tx) = entry.tx.take() {
+                        let _ = tx.send(CardOutcome::ReadItems {
+                            tier: LockedTier::Secure,
+                            items: out_items,
+                        });
+                    }
+                }
+                drop(map);
                 AnswerOutcome::Ok(json!({ "approved": true }))
             }
             CardKind::ReadSealed {
@@ -767,7 +783,8 @@ impl VaultUnlockBroker {
                     UnlockResult::Ok(d) => d,
                     UnlockResult::Err(f) => return AnswerOutcome::from_unlock_failure(f),
                 };
-                if !self.has(request_id) {
+                let mut map = self.pending.lock().unwrap();
+                if !map.contains_key(request_id) {
                     zero_bytes(&mut dek);
                     return AnswerOutcome::Err {
                         status: StatusCode::NOT_FOUND,
@@ -783,19 +800,26 @@ impl VaultUnlockBroker {
                     Err(e) => return vault_err_to_answer(e),
                 };
                 if give_to_ai {
-                    self.settle(
-                        request_id,
-                        CardOutcome::ReadItems {
-                            tier: LockedTier::Sealed,
-                            items: vec![val],
-                        },
-                    );
+                    if let Some(mut entry) = map.remove(request_id) {
+                        if let Some(tx) = entry.tx.take() {
+                            let _ = tx.send(CardOutcome::ReadItems {
+                                tier: LockedTier::Sealed,
+                                items: vec![val],
+                            });
+                        }
+                    }
+                    drop(map);
                     AnswerOutcome::Ok(json!({ "approved": true }))
                 } else {
                     let name = val["name"].as_str().unwrap_or(&item.name).to_string();
                     let secret = val["value"].as_str().unwrap_or("").to_string();
                     let id = val["id"].as_str().unwrap_or(&item.id).to_string();
-                    self.settle(request_id, CardOutcome::ShownToUser { id, name: name.clone() });
+                    if let Some(mut entry) = map.remove(request_id) {
+                        if let Some(tx) = entry.tx.take() {
+                            let _ = tx.send(CardOutcome::ShownToUser { id, name: name.clone() });
+                        }
+                    }
+                    drop(map);
                     AnswerOutcome::Ok(json!({ "approved": true, "shown": { "name": name, "value": secret } }))
                 }
             }
@@ -849,25 +873,39 @@ impl VaultUnlockBroker {
                     .cloned()
                     .unwrap_or_else(|| json!(default_name));
                 if tier == "public" {
-                    let res = tokio::task::spawn_blocking(move || {
-                        let db = open_db()?;
-                        add_item(
-                            &db,
-                            "public",
-                            Some(&final_name),
-                            Some(&json!(item_kind)),
-                            Some(&json!(value)),
-                            None,
-                            None,
-                        )
-                    })
-                    .await;
-                    let saved = match res {
-                        Ok(Ok(v)) => v,
+                    let db_res = tokio::task::spawn_blocking(move || open_db()).await;
+                    let db = match db_res {
+                        Ok(Ok(d)) => d,
                         Ok(Err(e)) => return vault_err_to_answer(e),
                         Err(_) => return internal_answer_err(),
                     };
-                    self.settle(request_id, CardOutcome::Saved(saved));
+                    let mut map = self.pending.lock().unwrap();
+                    if !map.contains_key(request_id) {
+                        return AnswerOutcome::Err {
+                            status: StatusCode::NOT_FOUND,
+                            error: "This card is no longer waiting.".into(),
+                            attempts_left: None,
+                            retry_after_ms: None,
+                        };
+                    }
+                    let saved = match add_item(
+                        &db,
+                        "public",
+                        Some(&final_name),
+                        Some(&json!(item_kind)),
+                        Some(&json!(value)),
+                        None,
+                        None,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return vault_err_to_answer(e),
+                    };
+                    if let Some(mut entry) = map.remove(request_id) {
+                        if let Some(tx) = entry.tx.take() {
+                            let _ = tx.send(CardOutcome::Saved(saved));
+                        }
+                    }
+                    drop(map);
                     return AnswerOutcome::Ok(json!({ "approved": true }));
                 }
                 let lt = LockedTier::parse(&tier).unwrap();
@@ -888,7 +926,8 @@ impl VaultUnlockBroker {
                     UnlockResult::Ok(d) => d,
                     UnlockResult::Err(f) => return AnswerOutcome::from_unlock_failure(f),
                 };
-                if !self.has(request_id) {
+                let mut map = self.pending.lock().unwrap();
+                if !map.contains_key(request_id) {
                     zero_bytes(&mut dek);
                     return AnswerOutcome::Err {
                         status: StatusCode::NOT_FOUND,
@@ -911,7 +950,12 @@ impl VaultUnlockBroker {
                     Ok(v) => v,
                     Err(e) => return vault_err_to_answer(e),
                 };
-                self.settle(request_id, CardOutcome::Saved(saved));
+                if let Some(mut entry) = map.remove(request_id) {
+                    if let Some(tx) = entry.tx.take() {
+                        let _ = tx.send(CardOutcome::Saved(saved));
+                    }
+                }
+                drop(map);
                 AnswerOutcome::Ok(json!({ "approved": true }))
             }
         }
@@ -939,5 +983,391 @@ fn internal_answer_err() -> AnswerOutcome {
         error: "The vault could not complete this; nothing was given to the AI.".into(),
         attempts_left: None,
         retry_after_ms: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::crypto::KdfParams;
+    use crate::vault::service::enable_tier_sync;
+    use std::path::PathBuf;
+    use std::sync::Barrier;
+
+    fn setup_vault_db() -> (PathBuf, String, String, String) {
+        let dir = std::env::temp_dir().join(format!("ppm-vault-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vault.db");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        let pw_sec = "synthetic-race-secure-pw-01".to_string();
+        let pw_seal = "synthetic-race-sealed-pw-02".to_string();
+        let fast_kdf = KdfParams { n: 1024, r: 8, p: 1 };
+        enable_tier_sync(&db, LockedTier::Secure, Some(&json!(pw_sec)), "test-token", fast_kdf)
+            .unwrap();
+        enable_tier_sync(&db, LockedTier::Sealed, Some(&json!(pw_seal)), "test-token", fast_kdf)
+            .unwrap();
+        let sec_dek = match unlock_sync(&db, LockedTier::Secure, Some(&json!(pw_sec))).unwrap() {
+            UnlockResult::Ok(d) => d,
+            _ => panic!("unlock secure failed"),
+        };
+        let seal_dek = match unlock_sync(&db, LockedTier::Sealed, Some(&json!(pw_seal))).unwrap() {
+            UnlockResult::Ok(d) => d,
+            _ => panic!("unlock sealed failed"),
+        };
+        let sec_item = add_item(
+            &db,
+            "secure",
+            Some(&json!("Race Secure Item")),
+            Some(&json!("other")),
+            Some(&json!("SYNTH-RACE-SEC")),
+            None,
+            Some(&sec_dek),
+        )
+        .unwrap();
+        let seal_item = add_item(
+            &db,
+            "sealed",
+            Some(&json!("Race Sealed Item")),
+            Some(&json!("other")),
+            Some(&json!("SYNTH-RACE-SEAL")),
+            None,
+            Some(&seal_dek),
+        )
+        .unwrap();
+        (
+            db_path,
+            sec_item["id"].as_str().unwrap().to_string(),
+            seal_item["id"].as_str().unwrap().to_string(),
+            pw_sec,
+        )
+    }
+
+    fn json_obj(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().unwrap()
+    }
+
+    #[tokio::test]
+    async fn delete_during_secure_window_unlock_publishes_no_grant() {
+        let (db_path, sec_id, _, pw_sec) = setup_vault_db();
+        let broker = Arc::new(VaultUnlockBroker::default());
+        let grants = Arc::new(VaultGrants::default());
+        let kdf_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let rx = broker.register_for_test(
+            "req-sec-race".into(),
+            "sess-race-1".into(),
+            CardKind::ReadSecure {
+                items: vec![CardItem {
+                    id: sec_id.clone(),
+                    name: "Race Secure Item".into(),
+                    kind: "other".into(),
+                }],
+            },
+            None,
+        );
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let b2 = broker.clone();
+        let g2 = grants.clone();
+        let k2 = kdf_lock.clone();
+        let p2 = db_path.clone();
+        let e2 = entered.clone();
+        let r2 = release.clone();
+        let sid_item = sec_id.clone();
+        let answer_task = tokio::spawn(async move {
+            b2.answer(
+                "req-sec-race",
+                Some(json_obj(json!({
+                    "approved": true,
+                    "itemIds": [sid_item],
+                    "mode": "window",
+                    "minutes": 5,
+                    "password": pw_sec,
+                }))),
+                &k2,
+                &g2,
+                move || {
+                    // Pause deterministically mid-unlock while approval is in flight.
+                    e2.wait();
+                    r2.wait();
+                    Connection::open(&p2).map_err(|e| VaultError::bad(e.to_string()))
+                },
+            )
+            .await
+        });
+
+        // Wait until `answer` has passed the initial check and entered unlock.
+        tokio::task::spawn_blocking(move || entered.wait()).await.unwrap();
+        // Now delete the session while approval is mid-KDF.
+        assert!(broker.revoke_session(&grants, "sess-race-1", "The chat was deleted."));
+        assert!(matches!(rx.await.unwrap(), CardOutcome::Cancelled(_)));
+        // Release unlock so `answer` reaches its final commit check.
+        tokio::task::spawn_blocking(move || release.wait()).await.unwrap();
+
+        match answer_task.await.unwrap() {
+            AnswerOutcome::Err { status, .. } => assert_eq!(status, StatusCode::NOT_FOUND),
+            AnswerOutcome::Ok(v) => panic!("expected 404 after concurrent delete, got Ok({v})"),
+        }
+        // No window grant may exist for the deleted session.
+        assert!(grants.list().is_empty());
+        assert!(grants
+            .key_for(LockedTier::Secure, "sess-race-1", Some(&[sec_id]))
+            .is_none());
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_during_sealed_unlock_returns_not_found() {
+        let (db_path, _, seal_id, _) = setup_vault_db();
+        let pw_seal = "synthetic-race-sealed-pw-02".to_string();
+        let broker = Arc::new(VaultUnlockBroker::default());
+        let grants = Arc::new(VaultGrants::default());
+        let kdf_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let rx = broker.register_for_test(
+            "req-seal-race".into(),
+            "sess-race-seal".into(),
+            CardKind::ReadSealed {
+                item: CardItem {
+                    id: seal_id.clone(),
+                    name: "Race Sealed Item".into(),
+                    kind: "other".into(),
+                },
+                allow_give_to_ai: true,
+            },
+            None,
+        );
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let b2 = broker.clone();
+        let g2 = grants.clone();
+        let k2 = kdf_lock.clone();
+        let p2 = db_path.clone();
+        let e2 = entered.clone();
+        let r2 = release.clone();
+        let answer_task = tokio::spawn(async move {
+            b2.answer(
+                "req-seal-race",
+                Some(json_obj(json!({
+                    "approved": true,
+                    "giveToAi": false,
+                    "password": pw_seal,
+                }))),
+                &k2,
+                &g2,
+                move || {
+                    e2.wait();
+                    r2.wait();
+                    Connection::open(&p2).map_err(|e| VaultError::bad(e.to_string()))
+                },
+            )
+            .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait()).await.unwrap();
+        assert!(broker.revoke_session(&grants, "sess-race-seal", "The chat was deleted."));
+        assert!(matches!(rx.await.unwrap(), CardOutcome::Cancelled(_)));
+        tokio::task::spawn_blocking(move || release.wait()).await.unwrap();
+
+        match answer_task.await.unwrap() {
+            AnswerOutcome::Err { status, .. } => assert_eq!(status, StatusCode::NOT_FOUND),
+            AnswerOutcome::Ok(_) => panic!("expected 404 for cancelled sealed card"),
+        }
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_during_propose_public_and_locked_saves_no_item() {
+        let (db_path, _, _, pw_sec) = setup_vault_db();
+        let broker = Arc::new(VaultUnlockBroker::default());
+        let grants = Arc::new(VaultGrants::default());
+        let kdf_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        for (req_id, tier, name) in [
+            ("req-prop-pub", "public", "Cancelled Public Item"),
+            ("req-prop-sec", "secure", "Cancelled Secure Item"),
+        ] {
+            let rx = broker.register_for_test(
+                req_id.into(),
+                "sess-race-prop".into(),
+                CardKind::Propose {
+                    name: name.into(),
+                    item_kind: "other".into(),
+                    suggested_tier: tier.into(),
+                },
+                Some("SYNTH-RACE-PROP".into()),
+            );
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let b2 = broker.clone();
+            let g2 = grants.clone();
+            let k2 = kdf_lock.clone();
+            let p2 = db_path.clone();
+            let e2 = entered.clone();
+            let r2 = release.clone();
+            let pw = pw_sec.clone();
+            let tier_s = tier.to_string();
+            let req_s = req_id.to_string();
+            let answer_task = tokio::spawn(async move {
+                b2.answer(
+                    &req_s,
+                    Some(json_obj(json!({
+                        "approved": true,
+                        "tier": tier_s,
+                        "password": pw,
+                    }))),
+                    &k2,
+                    &g2,
+                    move || {
+                        e2.wait();
+                        r2.wait();
+                        Connection::open(&p2).map_err(|e| VaultError::bad(e.to_string()))
+                    },
+                )
+                .await
+            });
+
+            tokio::task::spawn_blocking(move || entered.wait()).await.unwrap();
+            assert!(broker.revoke_session(&grants, "sess-race-prop", "The chat was deleted."));
+            assert!(matches!(rx.await.unwrap(), CardOutcome::Cancelled(_)));
+            tokio::task::spawn_blocking(move || release.wait()).await.unwrap();
+
+            match answer_task.await.unwrap() {
+                AnswerOutcome::Err { status, .. } => assert_eq!(status, StatusCode::NOT_FOUND),
+                AnswerOutcome::Ok(_) => panic!("expected 404 for cancelled {tier} proposal"),
+            }
+            let db = Connection::open(&db_path).unwrap();
+            let count: i64 = db
+                .query_row("SELECT COUNT(*) FROM vault_items WHERE name = ?1", [name], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{tier} proposal must not persist after concurrent cancel");
+        }
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn concurrent_delete_vs_window_approval_never_leaves_grant() {
+        let (db_path, sec_id, _, pw_sec) = setup_vault_db();
+        let broker = Arc::new(VaultUnlockBroker::default());
+        let grants = Arc::new(VaultGrants::default());
+        let kdf_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        for round in 0..8 {
+            let req_id = format!("req-concurrent-{round}");
+            let sess_id = format!("sess-concurrent-{round}");
+            let _rx = broker.register_for_test(
+                req_id.clone(),
+                sess_id.clone(),
+                CardKind::ReadSecure {
+                    items: vec![CardItem {
+                        id: sec_id.clone(),
+                        name: "Race Secure Item".into(),
+                        kind: "other".into(),
+                    }],
+                },
+                None,
+            );
+            let gate = Arc::new(tokio::sync::Barrier::new(2));
+            let b1 = broker.clone();
+            let g1 = grants.clone();
+            let k1 = kdf_lock.clone();
+            let p1 = db_path.clone();
+            let gate1 = gate.clone();
+            let req1 = req_id.clone();
+            let item1 = sec_id.clone();
+            let pw1 = pw_sec.clone();
+            let approve_fut = tokio::spawn(async move {
+                gate1.wait().await;
+                b1.answer(
+                    &req1,
+                    Some(json_obj(json!({
+                        "approved": true,
+                        "itemIds": [item1],
+                        "mode": "window",
+                        "minutes": 5,
+                        "password": pw1,
+                    }))),
+                    &k1,
+                    &g1,
+                    move || Connection::open(&p1).map_err(|e| VaultError::bad(e.to_string())),
+                )
+                .await
+            });
+            let b2 = broker.clone();
+            let g2 = grants.clone();
+            let sess2 = sess_id.clone();
+            let delete_fut = tokio::spawn(async move {
+                gate.wait().await;
+                // Slight staggered yield so some rounds race before unlock and some during commit.
+                for _ in 0..(round % 4) {
+                    tokio::task::yield_now().await;
+                }
+                b2.revoke_session(&g2, &sess2, "The chat was deleted.")
+            });
+
+            let (ans, _cancelled) = tokio::join!(approve_fut, delete_fut);
+            let ans = ans.unwrap();
+            assert!(
+                matches!(
+                    ans,
+                    AnswerOutcome::Ok(_)
+                        | AnswerOutcome::Err {
+                            status: StatusCode::NOT_FOUND,
+                            ..
+                        }
+                ),
+                "unexpected outcome in round {round}"
+            );
+            assert!(
+                grants.list().is_empty(),
+                "round {round} left a lingering grant for deleted session"
+            );
+            assert!(!broker.has(&req_id));
+        }
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_right_after_window_approval_revokes_grant() {
+        let (db_path, sec_id, _, pw_sec) = setup_vault_db();
+        let broker = Arc::new(VaultUnlockBroker::default());
+        let grants = Arc::new(VaultGrants::default());
+        let kdf_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let rx = broker.register_for_test(
+            "req-sec-win-first".into(),
+            "sess-win-first".into(),
+            CardKind::ReadSecure {
+                items: vec![CardItem {
+                    id: sec_id.clone(),
+                    name: "Race Secure Item".into(),
+                    kind: "other".into(),
+                }],
+            },
+            None,
+        );
+        let p2 = db_path.clone();
+        let ans = broker
+            .answer(
+                "req-sec-win-first",
+                Some(json_obj(json!({
+                    "approved": true,
+                    "itemIds": [sec_id],
+                    "mode": "window",
+                    "minutes": 5,
+                    "password": pw_sec,
+                }))),
+                &kdf_lock,
+                &grants,
+                move || Connection::open(&p2).map_err(|e| VaultError::bad(e.to_string())),
+            )
+            .await;
+        assert!(matches!(ans, AnswerOutcome::Ok(_)));
+        assert!(matches!(rx.await.unwrap(), CardOutcome::ReadItems { .. }));
+        assert_eq!(grants.list().len(), 1);
+        // Immediate session deletion revokes the published window grant.
+        assert!(!broker.revoke_session(&grants, "sess-win-first", "The chat was deleted."));
+        assert!(grants.list().is_empty());
+        let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
     }
 }
