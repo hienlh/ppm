@@ -57,10 +57,14 @@ impl Chats {
     /// The id a chat goes by now, whatever project it is in: a provider renames a new chat during its first turn (a Codex thread id, an
     /// Antigravity session id), after a tool's token was issued under the old one.
     pub(crate) fn canonical_of(&self,id:&str)->String{
-        for handle in self.0.lock().unwrap().values(){
-            let preview=handle.preview.lock().unwrap();
-            if handle.state.lock().unwrap()["sessionId"]==id {return preview.canonical.clone().unwrap_or_else(||id.to_owned());}
-            if preview.canonical.as_deref()==Some(id){return id.to_owned();}
+        // Handles are copied out so the map is not held, and a handle's two locks are taken one after the other, never nested:
+        // `collab_status` holds `state` while it waits for `preview`, so holding `preview` while waiting for `state` could deadlock.
+        let handles:Vec<Handle>=self.0.lock().unwrap().values().cloned().collect();
+        for handle in handles{
+            let session_id=handle.state.lock().unwrap()["sessionId"].clone();
+            let canonical=handle.preview.lock().unwrap().canonical.clone();
+            if session_id==id {return canonical.unwrap_or_else(||id.to_owned());}
+            if canonical.as_deref()==Some(id){return id.to_owned();}
         }
         id.to_owned()
     }
@@ -2662,4 +2666,28 @@ impl Turn {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn canonical_of_never_waits_on_a_chat_that_another_thread_is_reading_its_status() {
+    let (commands, _commands_rx) = mpsc::channel(1);
+    let (wakes, _wakes_rx) = mpsc::channel(1);
+    let preview:Arc<Mutex<Preview>>=Default::default();
+    preview.lock().unwrap().canonical=Some("thread".into());
+    let handle=Handle{provider:Provider::Codex,wakes,cards:Default::default(),tab_results:broadcast::channel(1).0,preview,commands,events:broadcast::channel(1).0,
+        state:Arc::new(Mutex::new(json!({"sessionId":"start","phase":"idle","pendingApproval":null})))};
+    let chats=Chats::default();
+    chats.0.lock().unwrap().insert("app/start".into(),handle);
+    let (done,finished)=std::sync::mpsc::channel();
+    // Four threads each ask for the chat's status (state, then preview) and for its canonical id, for a bounded number of rounds.
+    let threads:Vec<_>=(0..4).map(|n|{let chats=chats.clone();let done=done.clone();std::thread::spawn(move||{
+        for _ in 0..2_000{
+            if n%2==0 {let _=chats.collab_status("app","start");} else {assert_eq!(chats.canonical_of("start"),"thread");assert_eq!(chats.canonical_of("thread"),"thread");}
+        }
+        done.send(()).unwrap();
+    })}).collect();
+    for _ in 0..4{finished.recv_timeout(std::time::Duration::from_secs(20)).expect("a status read and canonical_of deadlocked");}
+    for t in threads{t.join().unwrap();}
+    assert_eq!(chats.canonical_of("nobody"),"nobody");
 }
