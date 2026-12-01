@@ -1831,10 +1831,11 @@ function startTunnelProbe() {
 async function checkAvailableVersion() {
   try {
     const { checkForUpdate } = await import("./upgrade.service.ts");
+    // Follows this machine's update channel (read fresh from the database each time).
     const result = await checkForUpdate();
     if (result.available && result.latest) {
       updateStatus({ availableVersion: result.latest });
-      log("INFO", `New version available: ${result.latest} (current: ${result.current})`);
+      log("INFO", `New version available on the ${result.channel} channel: ${result.latest} (current: ${result.current})`);
     } else {
       updateStatus({ availableVersion: null });
     }

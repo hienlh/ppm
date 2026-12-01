@@ -73,3 +73,31 @@ describe("resolveAvailableVersion", () => {
     expect(await resolveAvailableVersion(offline)).toBeNull();
   });
 });
+
+describe("resolveAvailableVersion and update channels", () => {
+  const BETA = "999.0.0-beta.1";
+
+  it("asks the version check for this machine's channel", async () => {
+    let seen: { channel?: string } | undefined;
+    await resolveAvailableVersion(async (o) => { seen = o; return null; }, { channel: "beta" });
+    expect(seen?.channel).toBe("beta");
+  });
+
+  it("never offers a stable machine a beta the supervisor recorded on the beta channel", async () => {
+    // Moved back to stable after the supervisor's last check found a beta.
+    expect(await resolveAvailableVersion(offline, { channel: "stable", recorded: BETA })).toBeNull();
+    expect(await resolveAvailableVersion(async () => NEWER, { channel: "stable", recorded: BETA })).toBe(NEWER);
+  });
+
+  it("never offers a stable machine a prerelease even if the check returned one", async () => {
+    expect(await resolveAvailableVersion(async () => BETA, { channel: "stable", recorded: null })).toBeNull();
+  });
+
+  it("offers a beta machine the recorded beta", async () => {
+    expect(await resolveAvailableVersion(offline, { channel: "beta", recorded: BETA })).toBe(BETA);
+  });
+
+  it("offers a beta machine the stable once it passes the beta", async () => {
+    expect(await resolveAvailableVersion(async () => "999.0.0", { channel: "beta", recorded: BETA })).toBe("999.0.0");
+  });
+});

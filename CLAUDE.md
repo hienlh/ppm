@@ -32,11 +32,18 @@ Config is stored in **SQLite** (`~/.ppm/ppm.db`). Dev uses a separate DB:
 
 ## Release Process
 
+Two channels (policy: `plans/261201-0757-release-channels/policy.md`; details: `docs/deployment-guide.md` → Releasing):
+- **Beta** `X.Y.Z-beta.N` → npm dist-tag `next`, GitHub pre-release. New features go here first (0.27.0-beta.1, -beta.2, …).
+- **Stable** `X.Y.Z` → npm dist-tag `latest`. A beta is promoted only after 3 clean days and the user's OK; a hotfix on stable is a patch (0.26.52) from a `release/*` branch, and the same fix also goes into the next beta.
+
 1. Commit feature/fix changes
-2. Update `CHANGELOG.md` with all changes
-3. Bump version in `package.json` — patch for small changes, minor/major for large ones
-4. Commit: `chore: bump version to x.x.x`
-5. Publish: `npm publish --access public`
+2. Update `CHANGELOG.md`: a full section for a stable; for a beta, `## [X.Y.Z-beta.N] - date` and **one line** (the app shows it only to beta machines)
+3. Bump version in `package.json` — the next beta number, or a stable patch for a hotfix
+4. Commit: `chore: bump version to x.x.x`, push
+5. `bash scripts/release.sh --dry-run` — check the channel, dist-tag and preflight; it changes nothing
+6. `bash scripts/release.sh` — publishes with the right `--tag`, binaries, tag, GitHub release (pre-release for a beta). Never `npm publish` by hand: without `--tag`, npm moves `latest`
+
+Machines choose with `update_channel` (`stable` default, or `beta`): Settings → General, or `ppm config set update_channel beta`. A stable machine is never offered a prerelease (`src/shared/update-channel.ts`).
 
 ## Quick SDK Tool Test
 

@@ -95,3 +95,19 @@ describe("prepareConfigWrite", () => {
     expect((cfg.query_audit as { retention_days: number }).retention_days).toBe(30);
   });
 });
+
+describe("update_channel", () => {
+  it("is set by a person, never from an AI chat", () => {
+    expect(configKeyTier("update_channel")).toBe("exposure");
+    expect(configWriteRefusal("update_channel", person)).toBeNull();
+    expect(configWriteRefusal("update_channel", ai)).toContain("not changed from an AI chat");
+  });
+
+  it("takes stable or beta when nothing is stored yet, and nothing else", () => {
+    const beta = prepareConfigWrite("update_channel", "beta", current(), person);
+    expect(beta).toEqual({ ok: true, topKey: "update_channel", topValue: "beta", value: "beta" });
+    expect(prepareConfigWrite("update_channel", "stable", current(), person).ok).toBe(true);
+    const bad = prepareConfigWrite("update_channel", "next", current(), person);
+    expect(bad).toEqual({ ok: false, status: 400, error: "update_channel must be one of: stable, beta" });
+  });
+});

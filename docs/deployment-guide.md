@@ -501,6 +501,29 @@ Typical sizes: frontend ~400–500 KB gzipped; binary ~80–120 MB (the runtime 
 
 Releases publish to **npm** (`@hienlh/ppm`) and attach **platform binaries** to a matching **GitHub Release**. GitHub Actions release is disabled (billing), so binaries are built and uploaded **locally** by `scripts/release.sh`. The npm version and the GitHub binary tag always share the same version, so `bunx @hienlh/ppm` and the `curl … | sh` installers stay in sync.
 
+### Channels: beta and stable
+
+Since 0.27.0 PPM ships on two channels (policy: `plans/261201-0757-release-channels/policy.md`):
+
+| | Version | npm dist-tag | GitHub | Release notes |
+|---|---|---|---|---|
+| **Beta** | `X.Y.Z-beta.N` (N from 1) | `next`, never `latest` | pre-release | one line in `CHANGELOG.md`, shown only to beta machines |
+| **Stable** | `X.Y.Z` | `latest` | release, marked Latest | full section in `CHANGELOG.md` |
+
+- New features go out as betas of the next minor (`0.27.0-beta.1`, `-beta.2`, …); the stable
+  `0.27.0` follows once a beta has run cleanly for three days and the user has approved it.
+- A **hotfix on stable** is a patch on the stable line (`0.26.52`) holding only that fix, released
+  from a `release/*` branch cut from the last stable tag once `main` carries beta work. The same
+  fix also goes into the next beta.
+- A beta's CHANGELOG section is a heading and one line, e.g.
+  `## [0.27.0-beta.2] - 2026-12-04` then `- **Phone Remote Desktop** takes touch and the keyboard.`
+  The app hides these sections from stable machines and shows them as a single line on beta ones.
+- The script picks the channel from the version: anything other than `X.Y.Z` or `X.Y.Z-beta.N`
+  is refused, and so is a version older than what its dist-tag names now (it would offer every
+  machine on that channel a downgrade).
+- Binary installs from `scripts/install.sh` / `install.ps1` read GitHub's `/releases/latest`,
+  which never names a pre-release, so a fresh install is always a stable.
+
 ### Prerequisites (one-time)
 
 - `bun`, `git`, `gh`, `zip`, `tar` on PATH (Git Bash provides these on Windows).
@@ -518,34 +541,43 @@ git add <files> && git commit -m "fix: …"
 #    and document ALL user-facing changes, not just this session's.
 git log --oneline <last-version-tag>..HEAD
 
-# 3. Bump package.json version (PATCH by default: 0.17.7 → 0.17.8;
-#    minor/major only when explicitly warranted)
+# 3. Bump package.json version: the next beta (0.27.0-beta.1 → 0.27.0-beta.2),
+#    or a stable patch for a hotfix (0.26.51 → 0.26.52). The stable that promotes a
+#    beta line drops the suffix (0.27.0-beta.4 → 0.27.0).
 
 # 4. Commit the bump and push — the script refuses to run if local is
-#    ahead of or behind origin/main.
+#    ahead of or behind its origin branch.
 git add CHANGELOG.md package.json && git commit -m "chore: bump version to X.Y.Z"
-git push origin main
+git push origin main            # or the release/* branch for a stable hotfix
 ```
 
-> **Multi-device note:** PPM is released from multiple machines. Another device may have already bumped/published while you worked. Always `git fetch origin` and rebase before bumping so you don't reuse a version. The release script's preflight enforces this (aborts if not on `main`, tree dirty, or out of sync with `origin/main`).
+> **Multi-device note:** PPM is released from multiple machines. Another device may have already bumped/published while you worked. Always `git fetch origin` and rebase before bumping so you don't reuse a version. The release script's preflight enforces this (aborts if on the wrong branch, tree dirty, or out of sync with the origin branch).
 
-### Step 2 — run the release script
+### Step 2 — dry run, then release
 
 ```bash
-bash scripts/release.sh            # version from package.json
-bash scripts/release.sh 0.17.8     # or explicit (must match package.json)
+bash scripts/release.sh --dry-run            # what would happen, for package.json's version
+bash scripts/release.sh --dry-run 0.27.0-beta.2
+bash scripts/release.sh                      # the real release, version from package.json
+bash scripts/release.sh 0.27.0-beta.2        # or explicit (must match package.json)
 ```
 
-It performs, in order:
+`--dry-run` builds, publishes, tags and pushes nothing. It reads (`git fetch`, `npm view`), prints
+the channel, the dist-tag and the GitHub release kind, lists every preflight problem rather than
+stopping at the first, and prints each command a real run would execute. It works on any branch
+and for a version package.json does not hold yet, so it can check a planned release in advance.
 
-1. **Preflight** — on `main`, clean tracked tree, in sync with `origin/main`, package.json version matches.
-2. **Regenerate skill assets + build frontend** (`generate:skill` + `build:web`). If `assets/skills/**` changed, it commits `chore: regenerate skill assets for vX` and pushes.
-3. **npm publish** — idempotent; skipped if that version is already on npm.
-4. **Compile binaries** for all targets.
-5. **Package** each binary with `dist/web` (`.tar.gz` for Unix, `.zip` for Windows). Names match the installers.
-6. **Tag + push** `vX`, then **create/update the GitHub Release** and upload the archives.
+A real run performs, in order:
 
-Every step is idempotent — safe to re-run if it fails partway (e.g. npm already published but binaries not yet uploaded).
+1. **Channel** — `X.Y.Z` is stable (`latest`), `X.Y.Z-beta.N` is beta (`next`); anything else stops.
+2. **Preflight** — package.json version matches; the dist-tag would not move backwards; a beta is on `main`, a stable on `main` or `release/*`; clean tracked tree; in sync with the origin branch; Bun not a leaking version.
+3. **Regenerate skill assets + build frontend** (`generate:skill` + `build:web`). If `assets/skills/**` changed, it commits `chore: regenerate skill assets for vX` and pushes.
+4. **npm publish** with `--tag next` (beta) or `--tag latest` (stable) — idempotent; skipped if that version is already on npm. The tag is always named, so a beta can never land on `latest`.
+5. **Compile binaries** for all targets.
+6. **Package** each binary with `dist/web` (`.tar.gz` for Unix, `.zip` for Windows). Names match the installers.
+7. **Tag + push** `vX`, then **create/update the GitHub Release** — `--prerelease` for a beta, `--latest` for a stable — and upload the archives.
+
+Every step is idempotent — safe to re-run if it fails partway (e.g. npm already published but binaries not yet uploaded); a re-run also corrects the GitHub release's kind.
 
 ### Binary targets & artifact names
 
@@ -569,8 +601,24 @@ ppm upgrade             # download, verify and swap the binary in place
 ```
 
 The supervisor also polls for new versions and surfaces a one-click upgrade banner in the UI. For
-Bun installs, `bun update -g @hienlh/ppm` works as well; for installer-script installs, re-running
-the installer is equivalent.
+Bun installs, `bun update -g @hienlh/ppm` works as well (stable only; use `@hienlh/ppm@next` for a
+beta); for installer-script installs, re-running the installer is equivalent (it installs the newest
+stable).
+
+**Update channel.** Each machine follows `stable` (the default) or `beta`:
+
+```bash
+ppm config set update_channel beta     # or Settings → General → Update channel
+ppm config set update_channel stable
+```
+
+- `stable` follows npm's `latest` and is never offered a prerelease — not by `ppm upgrade`, the
+  status-bar chip, the supervisor's check, nor a beta section in the release notes.
+- `beta` follows npm's `next` while it is newer than `latest`, else `latest`, so a beta machine
+  moves on to each stable as it ships. Betas are announced in one line; stables keep full notes.
+- Switching back to `stable` never downgrades: a machine on `0.27.0-beta.3` stays there until a
+  stable passes it. The setting is per machine (stored in `ppm.db`) and cannot be changed from an
+  AI chat's `ppm config set`.
 
 Config carries over — `~/.ppm/ppm.db` is untouched by an upgrade. Back it up first if you want a
 guaranteed rollback point:

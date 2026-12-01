@@ -1,9 +1,15 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { api } from "@/lib/api-client";
 import { toast } from "sonner";
 import { Loader2, ArrowUpCircle, RefreshCw, Download, History, Maximize2 } from "@/lib/icons";
 import { useSettingsStore } from "@/stores/settings-store";
-import { fetchRecentChangelog, newestSectionVersion, compareSemver, type ChangelogSection } from "@/lib/changelog";
+import {
+  fetchRecentChangelog, newestSectionVersion, compareSemver, notesForChannel, isBetaSection, betaNoticeLine,
+  type ChangelogSection,
+} from "@/lib/changelog";
+import { useUpdateChannelStore } from "@/stores/update-channel-store";
+import { channelAllows } from "../../../shared/update-channel";
+import { isPrerelease } from "../../../shared/semver";
 import { looksLikeServerRestart } from "@/lib/upgrade-restart";
 import { cn } from "@/lib/utils";
 import { PHONE_TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
@@ -42,6 +48,8 @@ interface UpgradeStatus {
   currentVersion: string;
   availableVersion: string | null;
   installMethod: string;
+  /** This machine's update channel; absent from a server older than channels (stable). */
+  channel?: string;
 }
 
 interface UpgradeResult {
@@ -106,6 +114,10 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
   const isMobile = useIsMobile();
   /** The phone's full release notes; a desktop opens them in a window instead. */
   const [notesSheetOpen, setNotesSheetOpen] = useState(false);
+  // Unknown counts as stable until the first poll answers: a beta is never offered on a guess.
+  const storeChannel = useUpdateChannelStore((s) => s.channel);
+  const channel = storeChannel ?? "stable";
+  const setChannelFromStatus = useUpdateChannelStore((s) => s.setFromStatus);
 
   // `force` asks the server to bypass its registry cache. The background poll
   // stays cached (one request per client per minute must not hit the registry),
@@ -115,6 +127,7 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
     try {
       const data = await api.get<UpgradeStatus>(force ? "/api/upgrade?refresh=1" : "/api/upgrade");
       setCurrentVersion(data.currentVersion);
+      setChannelFromStatus(data.channel);
       if (data.availableVersion) {
         setAvailableVersion(data.availableVersion);
         setDismissed(!!sessionStorage.getItem(DISMISS_KEY_PREFIX + data.availableVersion));
@@ -124,7 +137,7 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
     } catch {
       // ignore — chip just shows the known version
     }
-  }, []);
+  }, [setChannelFromStatus]);
 
   useEffect(() => {
     check();
@@ -138,6 +151,15 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
     if (open) check(true);
   }, [open, check]);
 
+  // A channel switch (Settings, or another tab's poll seeing one) re-checks at once rather than
+  // at the next poll, so a beta appears — or disappears — as soon as the channel changes.
+  const lastChannel = useRef(storeChannel);
+  useEffect(() => {
+    const previous = lastChannel.current;
+    lastChannel.current = storeChannel;
+    if (previous !== null && storeChannel !== null && previous !== storeChannel) check(true);
+  }, [storeChannel, check]);
+
   const current = currentVersion ?? version;
   // QA hook (latched in sessionStorage — see getTestTarget). Forces the update
   // state on dev; `Update now` becomes a no-op. Off in normal use.
@@ -146,7 +168,9 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
   const testTarget = latchedTarget || (current ? nextMinor(current) : "9.9.9");
   // Only a strictly-newer version counts as an update (guards against the
   // upgrade check reporting an equal/older version — e.g. a stale registry).
-  const realUpdate = !!availableVersion && !!current && compareSemver(availableVersion, current) > 0
+  // The server already filters by channel; checked again so a stable machine can never be shown a beta.
+  const realUpdate = !!availableVersion && !!current && channelAllows(channel, availableVersion)
+    && compareSemver(availableVersion, current) > 0
     ? availableVersion
     : null;
 
@@ -170,23 +194,27 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
   // installed one, offer the upgrade — seeing a release in this panel and not
   // being able to take it is never the right outcome, so the panel's own
   // content is a first-class update signal, not decoration.
+  // A stable machine reads only the stable sections: a beta announced in the changelog is not
+  // an update for it, and its one-line notice is not shown there either.
+  const channelNotes = useMemo(() => notes && notesForChannel(notes, channel), [notes, channel]);
   const changelogUpdate = useMemo(() => {
-    if (!notes || !current) return null;
-    const newest = newestSectionVersion(notes);
+    if (!channelNotes || !current) return null;
+    const newest = newestSectionVersion(channelNotes);
     return newest && compareSemver(newest, current) > 0 ? newest : null;
-  }, [notes, current]);
+  }, [channelNotes, current]);
 
   const effectiveAvailable = realUpdate ?? changelogUpdate ?? (isTest ? testTarget : null);
   const hasUpdate = !!effectiveAvailable && !dismissed;
+  const betaUpdate = hasUpdate && !!effectiveAvailable && isPrerelease(effectiveAvailable);
 
   // In update mode the list answers "what am I about to get", so drop anything
   // already installed. If that leaves nothing (registry ahead of the changelog)
   // keep the full list rather than an empty panel.
   const visibleNotes = useMemo(() => {
-    if (!notes || !hasUpdate || isTest || !current) return notes;
-    const newer = notes.filter((s) => compareSemver(s.version, current) > 0);
-    return newer.length > 0 ? newer : notes;
-  }, [notes, hasUpdate, isTest, current]);
+    if (!channelNotes || !hasUpdate || isTest || !current) return channelNotes;
+    const newer = channelNotes.filter((s) => compareSemver(s.version, current) > 0);
+    return newer.length > 0 ? newer : channelNotes;
+  }, [channelNotes, hasUpdate, isTest, current]);
 
   // The server is restarting into the new version — stop showing "Updating…",
   // switch to the reconnect state, and auto-reload once it's listening again
@@ -308,7 +336,7 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
               </span>
               <div className="min-w-0 flex-1">
                 <div className="text-[13px] font-semibold text-text leading-tight">
-                  {hasUpdate ? "Update available" : "Release notes"}
+                  {betaUpdate ? "Beta available" : hasUpdate ? "Update available" : "Release notes"}
                 </div>
                 <div className="text-[11px] text-text-3 font-mono mt-0.5">
                   {hasUpdate ? `v${current} → v${effectiveAvailable}` : `PPM v${current}`}
@@ -323,12 +351,19 @@ export function UpgradeButton({ align = "right" }: { align?: "left" | "right" })
               ) : visibleNotes && visibleNotes.length > 0 ? (
                 <div className="space-y-2.5">
                   {visibleNotes.map((s) => (
-                    <ReleaseNotesEntry key={s.version} version={s.version} body={s.body} />
+                    <ReleaseNotesEntry
+                      key={s.version}
+                      version={s.version}
+                      body={s.body}
+                      betaLine={isBetaSection(s) ? betaNoticeLine(s) : undefined}
+                    />
                   ))}
                 </div>
               ) : (
                 <span className="text-text-3">
-                  {hasUpdate
+                  {betaUpdate
+                    ? `Beta v${effectiveAvailable} is out. You get betas because this machine is on the beta channel.`
+                    : hasUpdate
                     ? "A new version of PPM is available. Open the release notes for details."
                     : "No release notes available right now."}
                 </span>

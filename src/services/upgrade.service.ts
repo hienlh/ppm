@@ -1,6 +1,6 @@
 /**
- * Upgrade service — checks npm registry for latest version, compares with local,
- * detects install method, runs install command.
+ * Upgrade service — asks the npm registry which version this machine's update channel follows,
+ * compares it with the local version, detects the install method, runs the install command.
  */
 import { resolve, dirname } from "node:path";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
@@ -9,11 +9,40 @@ import { isCompiledBinary } from "./autostart-generator.ts";
 import { getPpmDir } from "./ppm-dir.ts";
 import { applyBinaryUpgrade } from "./binary-upgrade-apply.ts";
 import { createLogger } from "./logger.ts";
+import { getConfigValue } from "./db.service.ts";
+import { compareSemver } from "../shared/semver.ts";
+import { channelTarget, parseUpdateChannel, type DistTags, type UpdateChannel } from "../shared/update-channel.ts";
+
+export { compareSemver };
 
 const log = createLogger("upgrade");
 
-const NPM_REGISTRY_URL = "https://registry.npmjs.org/@hienlh/ppm/latest";
+/** Every dist-tag in one small answer (`{"latest":"0.26.51","next":"0.27.0-beta.1"}`). */
+const NPM_DIST_TAGS_URL = "https://registry.npmjs.org/-/package/@hienlh/ppm/dist-tags";
 const FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * This machine's update channel, read from the database on every call rather than from
+ * `configService`: the supervisor holds no loaded config, and `ppm config set update_channel`
+ * or Settings may have changed it from another process a moment ago. An unreadable value means
+ * stable, so a broken read can never put a machine on betas.
+ */
+export function readUpdateChannel(): UpdateChannel {
+  try {
+    const raw = getConfigValue("update_channel");
+    return parseUpdateChannel(raw === null ? null : JSON.parse(raw));
+  } catch {
+    return "stable";
+  }
+}
+
+export interface UpdateCheck {
+  available: boolean;
+  current: string;
+  /** The newest version this machine's channel follows (not necessarily dist-tag `latest`). */
+  latest: string | null;
+  channel: UpdateChannel;
+}
 
 export type InstallMethod = "bun" | "npm" | "binary";
 
@@ -24,45 +53,34 @@ export function getInstallMethod(): InstallMethod {
   return "npm";
 }
 
-/** Compare two semver strings (ignores pre-release tags). Returns -1 (a < b), 0 (equal), 1 (a > b) */
-export function compareSemver(a: string, b: string): -1 | 0 | 1 {
-  // Strip pre-release suffix (e.g. "1.0.0-beta.1" → "1.0.0")
-  const pa = (a.split("-")[0] ?? "0").split(".").map(Number);
-  const pb = (b.split("-")[0] ?? "0").split(".").map(Number);
-  for (let i = 0; i < 3; i++) {
-    const va = pa[i] ?? 0;
-    const vb = pb[i] ?? 0;
-    if (va < vb) return -1;
-    if (va > vb) return 1;
-  }
-  return 0;
-}
-
-/** Check npm registry for a newer version */
-export async function checkForUpdate(): Promise<{
-  available: boolean;
-  current: string;
-  latest: string | null;
-}> {
+/** Ask the npm registry for the version this machine's channel follows. */
+export async function checkForUpdate(opts?: {
+  channel?: UpdateChannel;
+  fetchFn?: typeof fetch;
+}): Promise<UpdateCheck> {
+  const channel = opts?.channel ?? readUpdateChannel();
+  const fetchFn = opts?.fetchFn ?? fetch;
   let httpStatus: number | null = null;
   try {
-    const res = await fetch(NPM_REGISTRY_URL, {
+    const res = await fetchFn(NPM_DIST_TAGS_URL, {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!res.ok) httpStatus = res.status;
-    const data = await res.json();
-    const latest = data.version as string;
+    const tags = (await res.json()) as DistTags;
+    if (typeof tags?.latest !== "string") throw new Error("registry answer has no latest dist-tag");
+    const latest = channelTarget(channel, tags);
     const result = {
-      available: compareSemver(VERSION, latest) < 0,
+      available: !!latest && compareSemver(VERSION, latest) < 0,
       current: VERSION,
       latest,
+      channel,
     };
     noteRegistryCheck(null);
     return result;
   } catch (e) {
     // A 429/5xx body has no version, so it fails here too — name the status, not the parse.
     noteRegistryCheck(httpStatus !== null ? `HTTP ${httpStatus}` : e instanceof Error ? e.message : String(e));
-    return { available: false, current: VERSION, latest: null };
+    return { available: false, current: VERSION, latest: null, channel };
   }
 }
 
@@ -85,8 +103,12 @@ function noteRegistryCheck(failure: string | null): void {
 
 const LATEST_VERSION_CACHE_MS = 300_000; // 5min
 
-/** A cached registry check; `force` skips the TTL and asks the registry now. */
-export type LatestVersionCheck = (opts?: { force?: boolean }) => Promise<string | null>;
+/**
+ * A cached registry check; `force` skips the TTL and asks the registry now. `channel` is the
+ * channel to answer for: an answer cached for another channel is never reused, so a switch to
+ * beta (or back) shows at the next poll rather than five minutes later.
+ */
+export type LatestVersionCheck = (opts?: { force?: boolean; channel?: UpdateChannel }) => Promise<string | null>;
 
 /**
  * Build a cached, in-flight-deduped "what is the newest published version"
@@ -104,27 +126,33 @@ export type LatestVersionCheck = (opts?: { force?: boolean }) => Promise<string 
  * the upgrade popover) is rare and must see the registry as it is right now.
  */
 export function createLatestVersionCheck(
-  checkFn: typeof checkForUpdate = checkForUpdate,
+  checkFn: (opts?: { channel?: UpdateChannel }) => Promise<Pick<UpdateCheck, "latest">> = checkForUpdate,
   ttlMs = LATEST_VERSION_CACHE_MS,
 ): LatestVersionCheck {
-  let cache: { at: number; version: string | null } | null = null;
-  let inflight: Promise<string | null> | null = null;
+  let cache: { at: number; version: string | null; channel: UpdateChannel | undefined } | null = null;
+  let inflight: { channel: UpdateChannel | undefined; promise: Promise<string | null> } | null = null;
 
-  const remember = (version: string | null) => {
-    cache = { at: Date.now(), version: version ?? cache?.version ?? null };
+  const remember = (version: string | null, channel: UpdateChannel | undefined) => {
+    // A failed attempt keeps the last good version, but only one found for the same channel.
+    const kept = cache && cache.channel === channel ? cache.version : null;
+    cache = { at: Date.now(), version: version ?? kept, channel };
     return cache.version;
   };
 
   return function getLatestVersion(opts) {
-    if (!opts?.force && cache && Date.now() - cache.at < ttlMs) return Promise.resolve(cache.version);
+    const channel = opts?.channel;
+    if (!opts?.force && cache && cache.channel === channel && Date.now() - cache.at < ttlMs) {
+      return Promise.resolve(cache.version);
+    }
     // A forced check still joins a request already on the wire — that request
     // is itself live, so waiting for it is fresher than starting a second one.
-    if (inflight) return inflight;
-    inflight = checkFn()
-      .then((r) => remember(r.latest))
-      .catch(() => remember(null))
-      .finally(() => { inflight = null; });
-    return inflight;
+    if (inflight && inflight.channel === channel) return inflight.promise;
+    const promise = checkFn(channel ? { channel } : undefined)
+      .then((r) => remember(r.latest, channel))
+      .catch(() => remember(null, channel))
+      .finally(() => { if (inflight?.promise === promise) inflight = null; });
+    inflight = { channel, promise };
+    return promise;
   };
 }
 
@@ -159,7 +187,7 @@ export function buildUpgradeCommand(method: "bun" | "npm", pkg: string): string[
  *  swap the on-disk file + web dir (see applyBinaryUpgrade). Deps are
  *  injectable for tests; production calls pass none. */
 export async function applyUpgrade(deps?: {
-  checkFn?: typeof checkForUpdate;
+  checkFn?: () => Promise<Pick<UpdateCheck, "available" | "current" | "latest">>;
   spawnFn?: typeof Bun.spawn;
 }): Promise<{
   success: boolean;
@@ -170,7 +198,7 @@ export async function applyUpgrade(deps?: {
     return { success: false, error: "Upgrade already in progress" };
   }
 
-  const checkFn = deps?.checkFn ?? checkForUpdate;
+  const checkFn = deps?.checkFn ?? (() => checkForUpdate());
   const spawnFn = deps?.spawnFn ?? Bun.spawn;
   const method = getInstallMethod();
 

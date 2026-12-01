@@ -1,6 +1,7 @@
 import { configKeyHasPrefix, isSecretConfigKey } from "./config-secret-keys.ts";
 import { coerceConfigValue, getNestedValue, setNestedValue, type ConfigValueType } from "../cli/utils/config-key-path.ts";
 import { parseLogLevel, LOG_LEVELS } from "../shared/log-levels.ts";
+import { isUpdateChannel, UPDATE_CHANNELS } from "../shared/update-channel.ts";
 import { isValidLeftoverIdleMinutes, MAX_LEFTOVER_IDLE_MINUTES } from "../shared/leftover-processes.ts";
 import { isValidFreeGB, isValidIdleCliReleaseMinutes, MAX_IDLE_CLI_RELEASE_MINUTES, MAX_MEMORY_FREE_GB } from "../shared/memory-guard.ts";
 
@@ -41,12 +42,16 @@ export const EXPOSURE_CONFIG_KEYS: readonly string[] = [
   "auth", "host", "port", "tunnel", "share_host", "cloud_url", "ntfy", "assistant", "android",
   "ai.providers.*.cli_command", "ai.providers.*.base_url", "ai.providers.*.api_key_env", "ai.providers.*.permission_mode",
   "ai.ppm_tools", "ai.tab_tools", "web_browser",
+  // Beta builds are what this machine installs next; switching to them is the person's call.
+  "update_channel",
 ];
 
 /** Plain preferences, with the type each holds when it is not set yet. */
 const ALLOWED: Readonly<Record<string, ConfigValueType>> = {
   log_level: "string",
   device_name: "string",
+  // Also an exposure key (checked first, so an AI chat is refused); listed here for its type.
+  update_channel: "string",
   "query_audit.retention_days": "number",
   "query_audit.max_size_mb": "number",
   "session_trace.retention_days": "number",
@@ -90,6 +95,9 @@ function checkValue(key: string, value: string | number | boolean, current: Reco
   if (key === "log_level") {
     const level = parseLogLevel(String(value));
     return level === null ? { error: `Unknown log level "${value}". Use one of: ${LOG_LEVELS.join(", ")}` } : { value: level };
+  }
+  if (key === "update_channel" && !isUpdateChannel(value)) {
+    return { error: `update_channel must be one of: ${UPDATE_CHANNELS.join(", ")}` };
   }
   if (key === "ai.new_chat_provider_mode" && value !== "default" && value !== "follow-focus") {
     return { error: "ai.new_chat_provider_mode must be default or follow-focus" };

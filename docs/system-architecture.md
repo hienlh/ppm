@@ -164,7 +164,8 @@ POST   /api/db/connections/:id/changeset/apply    → Save grid edits in one tra
 POST   /api/db/connections/:id/query/script       → Run a Query tab script (NDJSON stream)
 POST   /api/db/connections/:id/query              → Execute one query (CLI, agents)
                                                     (full list: data-and-storage.md → Database Management)
-GET    /api/upgrade/status                        → Get current + available versions, install method
+GET    /api/upgrade                               → Current + available version (for this machine's update channel), install method, channel
+PUT    /api/upgrade/channel                       → Set the update channel (`stable` | `beta`)
 POST   /api/upgrade/apply                         → Install new version, trigger supervisor self-replace
 GET    /api/project/:name/workspace               → Get saved workspace layout + metadata
 PUT    /api/project/:name/workspace               → Save workspace layout (layout JSON)
