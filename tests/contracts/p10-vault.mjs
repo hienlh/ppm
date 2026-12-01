@@ -1,7 +1,7 @@
 // Paired contract fixture for /api/vault (18 routes).
 // Uses synthetic secrets only; never logs or prints any secret value.
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, utimesSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -263,8 +263,8 @@ async function runLiveCardFlow(side) {
   assert.equal(sess.status, 201);
   const sid = sess.body.data.id;
 
-  const runTurn = (content, onCard) => new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${PORTS[side]}/ws/project/vaultdemo/chat/${sid}?providerId=claude&token=${encodeURIComponent(tokens[side])}`);
+  const runTurn = (targetSid, content, onCard) => new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORTS[side]}/ws/project/vaultdemo/chat/${targetSid}?providerId=claude&token=${encodeURIComponent(tokens[side])}`);
     const out = { cards: [], toolResults: [], cancelled: false };
     let started = false;
     let cardPromise = Promise.resolve();
@@ -303,6 +303,7 @@ async function runLiveCardFlow(side) {
   // A: propose -> prefill -> wrong password (403) -> approve (200) -> second answer (404) -> prefill after (404)
   let proposeChecks = null;
   const t1 = await runTurn(
+    sid,
     `VAULTTOOL: ${JSON.stringify({ name: "vault_propose", input: { name: "Card Secret", kind: "other", tier: "secure", value: SECRET_PREFILL } })}`,
     async (card) => {
       assert.ok(!JSON.stringify(card).includes(SECRET_PREFILL), `${side}: prefill leaked in WS card`);
@@ -334,6 +335,7 @@ async function runLiveCardFlow(side) {
   // B: vault_read -> decline -> second answer 404
   let declineChecks = null;
   const t2 = await runTurn(
+    sid,
     `VAULTTOOL: ${JSON.stringify({ name: "vault_read", input: { items: [cardItem.id], purpose: "Verify decline path" } })}`,
     async (card) => {
       const dec = await call(side, `/api/vault/cards/${card.requestId}`, "POST", { approved: false });
@@ -351,6 +353,7 @@ async function runLiveCardFlow(side) {
   // C: propose -> prefill -> WS cancel -> card cancelled (prefill 404, answer 404)
   let cancelChecks = null;
   await runTurn(
+    sid,
     `VAULTTOOL: ${JSON.stringify({ name: "vault_propose", input: { name: "Cancelled Secret", kind: "other", tier: "secure", value: SECRET_CANCEL } })}`,
     async (card, ws, out) => {
       const preBefore = await call(side, `/api/vault/cards/${card.requestId}/prefill`, "GET");
@@ -373,6 +376,56 @@ async function runLiveCardFlow(side) {
     },
   );
 
+  // D: vault_read with 5-minute window grant -> single session delete immediately revokes grant
+  await call(side, "/api/vault/lock", "POST", {});
+  let windowApproveStatus = 0;
+  const t4 = await runTurn(
+    sid,
+    `VAULTTOOL: ${JSON.stringify({ name: "vault_read", input: { items: [cardItem.id], purpose: "Verify window grant revoked on delete" } })}`,
+    async (card) => {
+      const okWin = await call(side, `/api/vault/cards/${card.requestId}`, "POST", {
+        approved: true,
+        itemIds: [cardItem.id],
+        mode: "window",
+        minutes: 5,
+        password: PW_SECURE_2,
+      });
+      windowApproveStatus = okWin.status;
+    },
+  );
+  const statusWithGrant = normStatus(await call(side, "/api/vault/status", "GET"));
+  const delSingle = await call(side, `/api/project/vaultdemo/chat/sessions/${sid}`, "DELETE");
+  const statusAfterSingleDel = normStatus(await call(side, "/api/vault/status", "GET"));
+
+  // E: second session with 5-minute window grant -> bulk old-session delete immediately revokes grant
+  const sess2 = await call(side, "/api/project/vaultdemo/chat/sessions", "POST", { providerId: "claude", title: "Old window session" });
+  assert.equal(sess2.status, 201);
+  const sid2 = sess2.body.data.id;
+  let bulkApproveStatus = 0;
+  const t5 = await runTurn(
+    sid2,
+    `VAULTTOOL: ${JSON.stringify({ name: "vault_read", input: { items: [cardItem.id], purpose: "Verify window grant revoked on bulk delete" } })}`,
+    async (card) => {
+      const okWin = await call(side, `/api/vault/cards/${card.requestId}`, "POST", {
+        approved: true,
+        itemIds: [cardItem.id],
+        mode: "window",
+        minutes: 5,
+        password: PW_SECURE_2,
+      });
+      bulkApproveStatus = okWin.status;
+    },
+  );
+  const statusWithBulkGrant = normStatus(await call(side, "/api/vault/status", "GET"));
+  await Bun.sleep(1500); // let CLI finish flushing transcript
+  const slug = dir.replace(/[^a-zA-Z0-9]/g, "-");
+  const transcriptPath = `/scratch/home/.claude/projects/${slug}/${sid2}.jsonl`;
+  assert.ok(existsSync(transcriptPath), `${side}: expected transcript at ${transcriptPath}`);
+  const oldWhen = new Date(Date.now() - 40 * 86400_000);
+  utimesSync(transcriptPath, oldWhen, oldWhen);
+  const delBulk = await call(side, "/api/project/vaultdemo/chat/sessions?providerId=claude&olderThanDays=30", "DELETE");
+  const statusAfterBulkDel = normStatus(await call(side, "/api/vault/status", "GET"));
+
   return {
     proposeCard: t1.cards[0],
     proposeChecks,
@@ -380,12 +433,42 @@ async function runLiveCardFlow(side) {
     declineChecks,
     declineResult: t2.toolResults,
     cancelChecks,
+    windowSingleDelete: {
+      approveStatus: windowApproveStatus,
+      gotSecret: t4.toolResults.some((s) => s.includes(SECRET_PREFILL)),
+      grantsBefore: statusWithGrant.body.data.grants,
+      deleteStatus: delSingle.status,
+      grantsAfter: statusAfterSingleDel.body.data.grants,
+    },
+    windowBulkDelete: {
+      approveStatus: bulkApproveStatus,
+      gotSecret: t5.toolResults.some((s) => s.includes(SECRET_PREFILL)),
+      grantsBefore: statusWithBulkGrant.body.data.grants,
+      deleteStatus: delBulk.status,
+      deleteBody: delBulk.body,
+      grantsAfter: statusAfterBulkDel.body.data.grants,
+    },
   };
 }
 
 const [liveTs, liveRs] = [await runLiveCardFlow("ts"), await runLiveCardFlow("rs")];
 assert.deepEqual(liveRs, liveTs);
 check("live card flow (propose, prefill, approve, second answer, decline, cancel) TS==Rust", true, "matched");
+check(
+  "session delete revokes chat window grant TS==Rust",
+  liveRs.windowSingleDelete.grantsBefore.length === 1
+    && liveRs.windowSingleDelete.grantsBefore[0].settings === false
+    && liveRs.windowSingleDelete.grantsAfter.length === 0,
+  "single delete",
+);
+check(
+  "bulk session delete revokes chat window grant TS==Rust",
+  liveRs.windowBulkDelete.deleteBody?.data?.deleted === 1
+    && liveRs.windowBulkDelete.grantsBefore.length === 1
+    && liveRs.windowBulkDelete.grantsBefore[0].settings === false
+    && liveRs.windowBulkDelete.grantsAfter.length === 0,
+  "bulk delete",
+);
 
 // Snapshot TS-created encrypted secure item + attachment BEFORE section 10 deletes secure tier (for section 13 interop)
 const SECRET_INTEROP = "SYNTH-INTEROP-CANARY-6633";
