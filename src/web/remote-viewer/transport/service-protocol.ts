@@ -257,7 +257,7 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
   const o = msg;
   switch (o.t) {
     case "hello":
-      return onlyKeys(o, ["v", "path", "clientEph"]) && o.v === 1 && (o.path === "direct" || o.path === "relay") && b64u(o.clientEph);
+      return onlyKeys(o, ["v", "path", "clientEph"]) && o.v === 1 && (o.path === "direct" || o.path === "relay" || o.path === "tunnel") && b64u(o.clientEph);
     case "auth":
       return onlyKeys(o, ["credId", "authenticatorData", "clientDataJSON", "signature"])
         && b64u(o.credId) && b64u(o.authenticatorData) && b64u(o.clientDataJSON) && b64u(o.signature);
@@ -321,7 +321,7 @@ export function isServiceMessage(msg: unknown): msg is ServiceMsg | ConfirmChall
         && Array.isArray(o.algs) && num(o.timeoutMs);
     case "enrolled": return b64u(o.credId);
     case "session":
-      return (o.path === "direct" || o.path === "relay") && bool(o.capped) && bool(o.control)
+      return (o.path === "direct" || o.path === "relay" || o.path === "tunnel") && bool(o.capped) && bool(o.control)
         && Array.isArray(o.displays) && int(o.display) && isObj(o.caps) && isObj(o.quality) && num(o.expiresAt);
     case "displays": return Array.isArray(o.displays) && int(o.display);
     case "surface": return typeof o.kind === "string";

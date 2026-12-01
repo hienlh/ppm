@@ -74,6 +74,8 @@ export interface ServiceTransportEvents {
   onMessage?: (msg: ServiceMsg) => void;
   onVideo?: (header: VideoHeader, data: Bytes) => void;
   onAudio?: (header: AudioHeader, data: Bytes) => void;
+  /** The latest ping round trip, in ms. */
+  onRtt?: (ms: number) => void;
   /** The connection ended; `reason` is the service's `bye` reason when it sent one. */
   onClose?: (reason: string) => void;
 }
@@ -94,6 +96,7 @@ export class ServiceTransport {
   private ticket: ResumeTicket | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pingN = 0;
+  private readonly pingSentAt = new Map<number, number>();
   private pendingEnroll: { code: string; resolve: () => void; reject: (e: Error) => void; name?: string } | null = null;
   /** Serialises sealed sends, so counters go out in the order frames are written. */
   private sendChain: Promise<void> = Promise.resolve();
@@ -217,7 +220,8 @@ export class ServiceTransport {
     const pin = this.opts.pins.get(this.opts.path, this.pinScope);
     const challenge = this.challenge;
     const before = this.state;
-    const rpId = pin?.rpId ?? (this.opts.path === "direct" ? challenge.rpId : null) ?? new URL(this.opts.pageOrigin).hostname;
+    // The service names its own RP on the direct and tunnel doors; the relay page is PPM's own.
+    const rpId = pin?.rpId ?? (this.opts.path !== "relay" ? challenge.rpId : null) ?? new URL(this.opts.pageOrigin).hostname;
     this.setState("authenticating");
     const signer = this.opts.signer ?? signChallenge;
     let a: PasskeyAssertion;
@@ -235,7 +239,7 @@ export class ServiceTransport {
       }
       this.opts.pins.set(this.opts.path, this.pinScope, {
         serviceStatic: challenge.serviceStatic, rpId,
-        origin: this.opts.path === "direct" ? challenge.origin ?? this.opts.pageOrigin : this.opts.pageOrigin,
+        origin: this.opts.path !== "relay" ? challenge.origin ?? this.opts.pageOrigin : this.opts.pageOrigin,
         enrolledAt: this.now(),
       });
     }
@@ -299,7 +303,7 @@ export class ServiceTransport {
     }
     this.opts.pins.set(this.opts.path, this.pinScope, {
       serviceStatic: this.challenge.serviceStatic, rpId: msg.rpId,
-      origin: this.opts.path === "direct" ? this.challenge.origin ?? this.opts.pageOrigin : this.opts.pageOrigin,
+      origin: this.opts.path !== "relay" ? this.challenge.origin ?? this.opts.pageOrigin : this.opts.pageOrigin,
       enrolledAt: this.now(),
     });
     // The passkey just created opens this session: confirmations must come from it.
@@ -320,13 +324,24 @@ export class ServiceTransport {
         this.sessionId = msg.sessionId;
         this.setState("session");
         if (this.pendingEnroll) { this.pendingEnroll.resolve(); this.pendingEnroll = null; }
-        this.pingTimer = setInterval(() => void this.send({ t: "ping", n: ++this.pingN }), PING_MS);
+        this.pingTimer = setInterval(() => {
+          const n = ++this.pingN;
+          this.pingSentAt.set(n, performance.now());
+          void this.send({ t: "ping", n });
+        }, PING_MS);
         this.events.onSession?.(msg);
         return;
       }
       case "resume-ticket":
         this.ticket = { ticketId: msg.ticketId, secret: msg.secret, expiresAt: this.now() + Math.min(msg.expiresInMs, 60_000) };
         return;
+      case "pong": {
+        // Round trip through every hop (and PPM on the relay): the latency the viewer can measure.
+        const sent = this.pingSentAt.get(msg.n);
+        this.pingSentAt.clear();
+        if (sent !== undefined) this.events.onRtt?.(Math.round(performance.now() - sent));
+        return;
+      }
       default: {
         if (this.state !== "session") return this.fail("protocol");
         const m = msg as ServiceMsg | ConfirmChallengeMsg | ConfirmedMsg;

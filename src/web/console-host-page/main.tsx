@@ -6,7 +6,9 @@
  * - **embedded** (`/embed`): inside PPM's Remote Desktop box. It tells the parent it is `ready`,
  *   accepts nothing from it but `fit`, hands files to it, and turns on the click guard.
  *
- * The page connects to its own origin (`wss://<host>:8444/ws`): the direct path.
+ * The page connects to its own origin's `/ws`. Which door that is, the service's own address over
+ * Tailscale (`direct`, `:8444`) or the owner's Cloudflare hostname (`tunnel`), the service writes
+ * into the page; `console-door.ts` reads it.
  */
 import { createRoot } from "react-dom/client";
 import { useEffect } from "react";
@@ -18,7 +20,9 @@ import { useLocalViewerSettings } from "@/remote-viewer/console-host/use-local-v
 import {
   CONSOLE_HOST_MESSAGE_TYPE, FILE_DROP_MESSAGE_TYPE, FILE_PULL_MESSAGE_TYPE, parseParentMessage, postToParent,
 } from "./embed-messages";
+import { readConsoleDoor } from "./console-door";
 
+const door = readConsoleDoor(document);
 const embedded = location.pathname.replace(/\/+$/, "").endsWith("/embed") && window.parent !== window;
 
 function ConsoleHostPage() {
@@ -38,7 +42,7 @@ function ConsoleHostPage() {
     <ConsoleHostViewer
       // Always wss on the service, which serves only HTTPS; plain ws only on a loopback test server.
       url={`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`}
-      path="direct"
+      path={door}
       settings={settings}
       embedded={embedded}
       onClose={() => { if (!embedded) window.close(); }}

@@ -22,12 +22,19 @@ export const SURFACE_LABEL: Record<SurfaceKind, string> = {
   unknown: "Unknown screen",
 };
 
-export function blockedText(b: ConsoleBlocked): string {
+export function blockedText(b: ConsoleBlocked, path: Path = "direct"): string {
   switch (b.reason) {
-    // Through PPM the sign-in, lock, UAC, secure and administrator surfaces can be watched but not
-    // used: only an address of the machine's own (Tailscale, its Cloudflare name, PPM Cloud) can.
-    case "needs-direct":
-      return "Through PPM you can only watch this screen. To click it, open Remote Desktop over Tailscale or the machine's own address.";
+    // A capped session (PPM's relay, or the machine's own Cloudflare name with ordinary rights)
+    // can watch the sign-in, lock, UAC, secure and administrator surfaces but not use them, and
+    // cannot turn on privacy mode on the desktop either.
+    case "needs-direct": {
+      const via = path === "tunnel" ? "Through this address" : "Through PPM";
+      const elsewhere = path === "tunnel" ? "over Tailscale" : "over Tailscale or the machine's own address";
+      return b.surface === "desktop"
+        ? `${via} this needs the machine's full rights. Open Remote Desktop ${elsewhere}.`
+        : `${via} you can only watch this screen. To click it, open Remote Desktop ${elsewhere}.`;
+    }
+    case "unsupported": return "The machine does not offer that right now.";
     case "view-only": return "View only. Turn on Control to click and type.";
     case "rate-limited": return "Too much input at once; some of it was dropped.";
     case "not-desktop": return "That only works on the normal desktop.";
@@ -85,7 +92,7 @@ export function ConsoleHostSessionBar({
           data-testid="console-host-surface"
           data-surface={surface}
         >
-          {SURFACE_LABEL[surface]} · {path === "direct" ? "Tailscale" : "Through PPM"}
+          {SURFACE_LABEL[surface]} · {path === "direct" ? "Tailscale" : path === "tunnel" ? "Own address" : "Through PPM"}
         </span>
         <Button
           variant={controlEnabled ? "default" : "secondary"}
@@ -132,7 +139,7 @@ export function ConsoleHostSessionBar({
       )}
       {showBlocked && (
         <div className="pointer-events-auto max-w-md rounded-lg bg-black/85 px-3 py-2 text-xs text-white" role="status" data-testid="console-host-blocked" data-reason={showBlocked.reason}>
-          {blockedText(showBlocked)}
+          {blockedText(showBlocked, path)}
         </div>
       )}
     </div>

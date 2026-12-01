@@ -38,6 +38,13 @@ export interface MockConsoleHostOptions {
   /** Direct path names: the MagicDNS name and `https://<name>:8444`. */
   directRpId: string;
   directOrigin: string;
+  /** Tunnel door names: the owner's Cloudflare hostname and `https://<hostname>`. */
+  tunnelRpId?: string;
+  tunnelOrigin?: string;
+  /** An administrator gave the tunnel door full rights; by default it acts as the signed-in user. */
+  tunnelFull?: boolean;
+  /** The machine has sound to send (`caps.audio`); false answers `audio{on}` with `blocked{unsupported}`. */
+  audio?: boolean;
   /** Codes accepted for each path, as the installer would have printed them. */
   enrollCodes: Partial<Record<Path, string>>;
   /** Pictures sent in a loop once a session is open. */
@@ -178,10 +185,10 @@ class Connection {
     const challengeFields = { serviceEph: toBase64Url(eph.publicRaw), serviceStatic: this.host.serviceStatic, nonce: toBase64Url(nonce) };
     const th = await transcriptHash(this.path, clientEph, challengeFields);
     const sig = new Uint8Array(await this.host.signStatic(th));
-    const direct = this.path === "direct";
+    const rp = this.ownRp;
     this.socket.send(plainFrame({
       t: "challenge", v: 1, ...challengeFields, staticSig: toBase64Url(sig),
-      rpId: direct ? this.host.opts.directRpId : null, origin: direct ? this.host.opts.directOrigin : null,
+      rpId: rp?.rpId ?? null, origin: rp?.origin ?? null,
       active: false, coreVersion: "0.0.0-mock",
     }));
     const keys = await deriveDirectionKeys(await ecdhShared(eph.privateKey, clientEph), th);
@@ -209,9 +216,8 @@ class Connection {
         if (!code) throw new Error("no enrolment code for this path");
         const proofs = await enrollProofs(code, th);
         if (!proofsEqual(msg.codeProof as string, proofs.client)) throw new Error("wrong code");
-        const rp = this.path === "direct"
-          ? { rpId: this.host.opts.directRpId, origin: this.host.opts.directOrigin }
-          : { rpId: msg.rpId as string, origin: msg.origin as string };
+        // The direct and tunnel doors name their own RP; only the relay page states one.
+        const rp = this.ownRp ?? { rpId: msg.rpId as string, origin: msg.origin as string };
         if (!rp.rpId || !rp.origin) throw new Error("relay enrolment needs its own names");
         this.enrollCode = code;
         this.enrollRp = rp;
@@ -248,14 +254,29 @@ class Connection {
     }
   }
 
-  /** Both paths have the same rights: the relay is not limited to the user's own windows. */
-  private get capped(): boolean { return false; }
+  /** The relay (unless it confirms each action) and the tunnel door by default act with the
+   *  signed-in user's rights: sensitive surfaces, Ctrl+Alt+Del and privacy mode are refused. */
+  private get capped(): boolean {
+    if (this.path === "relay") return this.host.opts.relayConfirm !== true;
+    if (this.path === "tunnel") return this.host.opts.tunnelFull !== true;
+    return false;
+  }
+
+  /** The RP the service names itself on this door; null on the relay. */
+  private get ownRp(): { rpId: string; origin: string } | null {
+    const o = this.host.opts;
+    if (this.path === "direct") return { rpId: o.directRpId, origin: o.directOrigin };
+    if (this.path === "tunnel") return { rpId: o.tunnelRpId ?? "tunnel.example.test", origin: o.tunnelOrigin ?? "https://tunnel.example.test" };
+    return null;
+  }
+
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
 
   private async openSession(): Promise<void> {
     this.inSession = true;
     this.host.register(this);
     const caps = {
-      codecs: ["h264", "jpeg"], audio: true, clipboard: true, privacy: true, sas: true, enrollCode: this.path === "direct",
+      codecs: ["h264", "jpeg"], audio: this.host.opts.audio !== false, clipboard: true, privacy: true, sas: true, enrollCode: this.path !== "relay",
       confirm: this.path === "relay" && this.host.opts.relayConfirm === true,
       cursor: this.host.opts.cursor === true,
     } as ConsoleCaps & { confirm: boolean; cursor: boolean };
@@ -278,6 +299,10 @@ class Connection {
     };
     sendNext();
     this.timer = setInterval(sendNext, 1000 / (this.host.opts.fps ?? 15));
+    this.statsTimer = setInterval(() => void this.sendControl({
+      t: "stats", fps: this.host.opts.fps ?? 15, kbps: 420, encoder: "mock", width: this.host.opts.width,
+      height: this.host.opts.height, queueMs: 3, dropped: 0,
+    } as ServiceMsg), 1000);
   }
 
   surfaceChanged(): void {
@@ -288,11 +313,11 @@ class Connection {
   /** Whether input may reach the console now, and why not. */
   private inputVerdict(): string | null {
     if (!this.control) return "view-only";
-    if (this.path === "relay" && SENSITIVE_SURFACES.has(this.host.surface)) {
-      if (!this.host.opts.relayConfirm) return "needs-direct";
+    if (this.path === "relay" && this.host.opts.relayConfirm && SENSITIVE_SURFACES.has(this.host.surface)) {
       const w = this.confirmWindow;
       if (!w || w.surface !== this.host.surface || w.until < Date.now()) return "needs-confirm";
     }
+    if (this.capped && SENSITIVE_SURFACES.has(this.host.surface)) return "needs-direct";
     return null;
   }
 
@@ -310,7 +335,7 @@ class Connection {
         return;
       }
       case "sas": {
-        const why = this.inputVerdict();
+        const why = this.capped ? "needs-direct" : this.inputVerdict();
         if (why) {
           this.host.log(this.path, "sas-dropped", why);
           return this.sendControl({ t: "blocked", reason: why as never, surface: this.host.surface });
@@ -350,16 +375,29 @@ class Connection {
         this.host.log(this.path, "quality", msg);
         return this.sendControl({ t: "quality", ...(msg.tier ? { tier: msg.tier } : { percent: msg.percent }), fps: (msg.fps as number) ?? 30 } as ServiceMsg);
       case "audio":
+        if (msg.on === true && this.host.opts.audio === false) return this.blocked("unsupported");
         return this.sendControl({ t: "audio", on: msg.on === true });
       case "cursor":
         if (!this.host.opts.cursor) return this.sendControl({ t: "blocked", reason: "unsupported", surface: this.host.surface });
         this.host.log(this.path, "cursor", msg.on);
         return this.sendControl({ t: "cursor", on: msg.on === true } as ServiceMsg);
-      case "privacy":
+      case "privacy": {
+        if (msg.on === true) {
+          const why = this.capped ? "needs-direct" : !this.control ? "view-only" : this.host.surface !== "desktop" ? "not-desktop" : null;
+          if (why) { this.host.log(this.path, "privacy-refused", why); return this.blocked(why); }
+        }
+        this.host.log(this.path, "privacy", msg.on === true);
         return this.sendControl({ t: "privacy", on: msg.on === true });
-      case "clipboard":
+      }
+      case "clipboard": {
+        const s = this.host.surface;
+        const why = !this.control ? "view-only"
+          : s === "elevated" ? (this.capped ? "needs-direct" : null)
+          : s !== "desktop" ? "not-desktop" : null;
+        if (why) { this.host.log(this.path, "clipboard-refused", why); return this.blocked(why); }
         this.host.log(this.path, "clipboard", (msg.text as string).length);
         return;
+      }
       case "clipboard-pull":
         return this.sendControl({ t: "clipboard", text: "copied on the mock host" });
       case "ping":
@@ -371,6 +409,10 @@ class Connection {
       default:
         throw new Error(`unexpected ${msg.t}`);
     }
+  }
+
+  private blocked(reason: string): Promise<void> {
+    return this.sendControl({ t: "blocked", reason: reason as never, surface: this.host.surface });
   }
 
   private sendControl(msg: ServiceMsg): Promise<void> {
@@ -414,6 +456,7 @@ class Connection {
     const done = () => {
       this.closed = true;
       if (this.timer) clearInterval(this.timer);
+      if (this.statsTimer) clearInterval(this.statsTimer);
       this.host.unregister(this);
       try { this.socket.close(); } catch { /* already closed */ }
     };
@@ -429,6 +472,7 @@ class Connection {
   dropped(): void {
     this.closed = true;
     if (this.timer) clearInterval(this.timer);
+    if (this.statsTimer) clearInterval(this.statsTimer);
     this.host.unregister(this);
   }
 }

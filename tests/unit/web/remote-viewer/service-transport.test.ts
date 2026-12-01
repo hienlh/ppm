@@ -12,6 +12,7 @@ import { SoftwareAuthenticator } from "../../../e2e/fixtures/console-host-viewer
 
 const DIRECT_ORIGIN = "https://mock-pc.tail0000.ts.net:8444";
 const RELAY_ORIGIN = "https://ppm.example.com";
+const TUNNEL_ORIGIN = "https://pc.owner.example";
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
 async function until(cond: () => boolean, ms = 3000): Promise<void> {
@@ -47,14 +48,15 @@ function wire(host: MockConsoleHost, path: Path) {
 let transports: ServiceTransport[] = [];
 afterEach(() => { for (const t of transports) t.close(); transports = []; });
 
-async function setup(path: Path, opts: { code?: string; relayConfirm?: boolean; cursor?: boolean } = {}) {
+async function setup(path: Path, opts: { code?: string; relayConfirm?: boolean; cursor?: boolean; tunnelFull?: boolean; audio?: boolean } = {}) {
   const host = await new MockConsoleHost({
     directRpId: "mock-pc.tail0000.ts.net", directOrigin: DIRECT_ORIGIN,
     enrollCodes: { [path]: opts.code ?? "7K3M-9QXR-2ABP" },
     pictures: [{ codec: "jpeg", key: true, data: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) }],
     width: 640, height: 360, fps: 50, relayConfirm: opts.relayConfirm, cursor: opts.cursor,
+    tunnelRpId: new URL(TUNNEL_ORIGIN).hostname, tunnelOrigin: TUNNEL_ORIGIN, tunnelFull: opts.tunnelFull, audio: opts.audio,
   }).init();
-  const pageOrigin = path === "direct" ? DIRECT_ORIGIN : RELAY_ORIGIN;
+  const pageOrigin = path === "direct" ? DIRECT_ORIGIN : path === "tunnel" ? TUNNEL_ORIGIN : RELAY_ORIGIN;
   const auth = await new SoftwareAuthenticator(pageOrigin).init();
   const pins = memoryPinStore();
   const states: TransportState[] = [];
@@ -62,23 +64,24 @@ async function setup(path: Path, opts: { code?: string; relayConfirm?: boolean; 
   let session: SessionMsg | null = null;
   let videos = 0;
   let closedWith: string | null = null;
+  const rtts: number[] = [];
   const { factory } = wire(host, path);
   const make = () => {
     const t = new ServiceTransport(
       { url: "mock://", path, pageOrigin, pins, socketFactory: factory, signer: auth.sign, creator: auth.create },
       {
         onState: (s) => states.push(s), onSession: (s) => { session = s; }, onMessage: (m) => messages.push(m),
-        onVideo: () => { videos++; }, onClose: (r) => { closedWith = r; },
+        onVideo: () => { videos++; }, onClose: (r) => { closedWith = r; }, onRtt: (ms) => rtts.push(ms),
       },
     );
     transports.push(t);
     return t;
   };
-  return { host, auth, pins, states, messages, make, session: () => session, videos: () => videos, closedWith: () => closedWith };
+  return { host, auth, pins, states, messages, rtts, make, session: () => session, videos: () => videos, closedWith: () => closedWith };
 }
 
 describe("service transport against the mock console host", () => {
-  for (const path of ["direct", "relay"] as const) {
+  for (const path of ["direct", "relay", "tunnel"] as const) {
     test(`${path}: enrol with a code, then a later connection opens with a scan`, async () => {
       const s = await setup(path);
       const t = s.make();
@@ -87,7 +90,8 @@ describe("service transport against the mock console host", () => {
       await t.enroll("7k3m 9qxr 2abp", "Test phone");
       expect(t.currentState).toBe("session");
       expect(s.session()!.path).toBe(path);
-      expect(s.session()!.capped).toBe(false);
+      // Only an address of the machine's own with full rights is uncapped by default.
+      expect(s.session()!.capped).toBe(path !== "direct");
       expect(s.host.events.some((e) => e.kind === "enrolled")).toBe(true);
       await until(() => s.videos() > 2);
       t.close();
@@ -212,9 +216,12 @@ describe("service transport against the mock console host", () => {
     await t.send({ t: "control", enabled: true });
     await until(() => s.messages.some((m) => m.t === "control" && m.enabled));
     await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
-    await t.send({ t: "sas" });
-    await until(() => s.host.events.some((e) => e.kind === "input") && s.host.events.some((e) => e.kind === "sas"));
+    await until(() => s.host.events.some((e) => e.kind === "input"));
     expect(s.messages.some((m) => m.t === "blocked")).toBe(false);
+    // Ctrl+Alt+Del takes the machine's full rights, which the relay does not have.
+    await t.send({ t: "sas" });
+    await until(() => s.messages.some((m) => m.t === "blocked" && m.reason === "needs-direct"));
+    expect(s.host.events.some((e) => e.kind === "sas")).toBe(false);
   });
 
   test("a dropped connection resumes with its ticket, without a scan", async () => {
@@ -335,4 +342,68 @@ describe("service transport against the mock console host", () => {
     expect(s.host.events.some((e) => e.kind === "auth")).toBe(false);
     expect(s.pins.get("direct", DIRECT_ORIGIN)).toBeNull();
   });
+
+  test("tunnel: the passkey is made for the owner's hostname, which the service names itself", async () => {
+    const s = await setup("tunnel");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    expect(s.host.credentials[0]!.rpId).toBe(new URL(TUNNEL_ORIGIN).hostname);
+  });
+
+  test("tunnel with user rights: privacy mode and Ctrl+Alt+Del need the machine's full rights", async () => {
+    const s = await setup("tunnel");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    await t.send({ t: "control", enabled: true });
+    await until(() => s.messages.some((m) => m.t === "control" && m.enabled));
+    await t.send({ t: "privacy", on: true });
+    await t.send({ t: "sas" });
+    await until(() => s.messages.filter((m) => m.t === "blocked" && m.reason === "needs-direct").length === 2);
+    expect(s.messages.some((m) => m.t === "privacy" && m.on)).toBe(false);
+  });
+
+  test("tunnel given full rights by an administrator acts like the direct path", async () => {
+    const s = await setup("tunnel", { tunnelFull: true });
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    expect(s.session()!.capped).toBe(false);
+    await t.send({ t: "control", enabled: true });
+    await t.send({ t: "privacy", on: true });
+    await until(() => s.messages.some((m) => m.t === "privacy" && m.on));
+  });
+
+  test("sound, privacy and clipboard refusals come back as blocked with their reason", async () => {
+    const s = await setup("direct", { audio: false });
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    await t.send({ t: "audio", on: true });
+    await until(() => s.messages.some((m) => m.t === "blocked" && m.reason === "unsupported"));
+    await t.send({ t: "clipboard", text: "x" });
+    await until(() => s.messages.some((m) => m.t === "blocked" && m.reason === "view-only"));
+    await t.send({ t: "control", enabled: true });
+    s.host.setSurface("lock");
+    await t.send({ t: "clipboard", text: "x" });
+    await t.send({ t: "privacy", on: true });
+    await until(() => s.messages.filter((m) => m.t === "blocked" && m.reason === "not-desktop").length === 2);
+  });
+
+  test("the service's stats arrive as messages and the round trip is measured from ping/pong", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    await until(() => s.messages.some((m) => m.t === "stats"), 3_000);
+    expect(s.messages.find((m) => m.t === "stats")).toMatchObject({ fps: 50, queueMs: 3, dropped: 0 });
+    await until(() => s.rtts.length > 0, 7_000);
+    expect(s.rtts[0]!).toBeGreaterThanOrEqual(0);
+  }, 10_000);
 });

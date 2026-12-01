@@ -22,6 +22,18 @@ import { codecFromAccessUnit } from "./h264-codec-from-access-unit";
 import { toConsoleMessages } from "./console-input-mapper";
 import { nextDisplayId, toViewerDisplays } from "./console-host-displays";
 
+/** The service's `stats`, about once a second. */
+export interface ConsoleServiceStats {
+  encoder: string;
+  fps: number;
+  kbps: number;
+  /** How long a picture waited in the service's send queue. */
+  queueMs: number;
+  dropped: number;
+  width: number;
+  height: number;
+}
+
 export interface ConsoleBlocked { reason: string; surface: SurfaceKind; at: number }
 
 /** The last kind of action sent, so a confirmation can say what it approves. */
@@ -54,7 +66,9 @@ export interface ConsoleHostState {
   /** The codec of the pictures arriving, and whether the first one was a key frame. */
   video: { codec: "h264" | "jpeg"; firstKey: boolean } | null;
   /** The service's own `stats`: its encoder, frame rate and bitrate. */
-  stats: { encoder: string; fps: number; kbps: number } | null;
+  stats: ConsoleServiceStats | null;
+  /** The latest ping round trip, ms. */
+  rttMs: number | null;
   /** Per-action fingerprint confirmation (relay): the service asks for it with `caps.confirm`. */
   confirm: ConsoleConfirmState;
   requestConfirm: (kind: ConsoleActionKind) => void;
@@ -83,13 +97,17 @@ export function useConsoleHostConnection(
   const [quality, setQualityState] = useState<{ preset: QualityPresetId; held: number }>({ preset: "balanced", held: 1 });
   const [audioOn, setAudioOnState] = useState(false);
   const [privacyOn, setPrivacyOnState] = useState(false);
+  const [privacyError, setPrivacyError] = useState<string | null>(null);
+  // The switch the user last flipped, so a refusal can be pinned on it.
+  const awaitingRef = useRef<"audio" | "privacy" | null>(null);
   /** The pointer drawn into the pictures, as the service reports it. Every session starts with it on. */
   const [cursorOn, setCursorOn] = useState(true);
   const [pendingHostClipboard, setPendingHostClipboard] = useState<string | null>(null);
   const [displayIndex, setDisplayIndex] = useState(0);
   const [videoInfo, setVideoInfo] = useState<{ codec: "h264" | "jpeg"; firstKey: boolean } | null>(null);
   const videoCodecRef = useRef<string | null>(null);
-  const [serviceStats, setServiceStats] = useState<{ encoder: string; fps: number; kbps: number } | null>(null);
+  const [serviceStats, setServiceStats] = useState<ConsoleServiceStats | null>(null);
+  const [rttMs, setRttMs] = useState<number | null>(null);
   const [confirmState, setConfirmState] = useState<ConsoleConfirmState>({ needed: null, open: null, challenge: null });
   const challengeRef = useRef<ConfirmChallengeMsg | null>(null);
   const lastActionKind = useRef<ConsoleActionKind>("click");
@@ -169,17 +187,35 @@ export function useConsoleHostConnection(
           setConfirmState((c) => ({ ...c, needed: { surface: msg.surface, kind: lastActionKind.current } }));
           return;
         }
+        if (awaitingRef.current === "audio" && msg.reason === "unsupported") {
+          // The machine has no sound to send: the switch goes back off.
+          awaitingRef.current = null;
+          setAudioOnState(false);
+          audioRef.current.reset();
+        } else if (awaitingRef.current === "privacy") {
+          awaitingRef.current = null;
+          setPrivacyError(msg.reason === "needs-direct"
+            ? "Privacy mode needs the machine's full rights, which this address does not have."
+            : "The machine did not turn on privacy mode.");
+        }
         setLastBlocked({ reason: msg.reason, surface: msg.surface, at: Date.now() });
         return;
       case "control": setControlState(msg.enabled); return;
       case "quality": if (msg.tier) setQualityState({ preset: msg.tier, held: 1 }); return;
       case "audio":
+        if (awaitingRef.current === "audio") awaitingRef.current = null;
         setAudioOnState(msg.on);
         if (msg.on) void audioRef.current.configure(2, 48_000); else audioRef.current.reset();
         return;
-      case "privacy": setPrivacyOnState(msg.on); return;
+      case "privacy":
+        if (awaitingRef.current === "privacy") awaitingRef.current = null;
+        setPrivacyError(null);
+        setPrivacyOnState(msg.on);
+        return;
       case "cursor": setCursorOn(msg.on); return;
-      case "stats": setServiceStats({ encoder: msg.encoder, fps: msg.fps, kbps: msg.kbps }); return;
+      case "stats":
+        setServiceStats({ encoder: msg.encoder, fps: msg.fps, kbps: msg.kbps, queueMs: msg.queueMs, dropped: msg.dropped, width: msg.width, height: msg.height });
+        return;
       case "displays": setSession((s) => (s ? { ...s, displays: msg.displays, display: msg.display } : s)); setDisplayIndex(msg.display); return;
       case "clipboard": {
         if (!optsRef.current.clipboardSync) return;
@@ -201,6 +237,12 @@ export function useConsoleHostConnection(
         onSession: (s) => {
           setSession(s);
           setCursorOn(true);
+          // Audio and privacy are off at the start of every session, a resume included.
+          setAudioOnState(false);
+          audioRef.current.reset();
+          setPrivacyOnState(false);
+          setPrivacyError(null);
+          awaitingRef.current = null;
           setControlState(s.control);
           setDisplayIndex(s.display);
           if (s.quality.tier) setQualityState({ preset: s.quality.tier, held: 1 });
@@ -213,6 +255,7 @@ export function useConsoleHostConnection(
         onMessage,
         onVideo,
         onAudio: (_h, data) => audioRef.current.decodePacket(data),
+        onRtt: (ms) => setRttMs(ms),
         onClose: () => { audioRef.current.reset(); },
       },
     );
@@ -298,14 +341,16 @@ export function useConsoleHostConnection(
     audioOn,
     setAudioOn: (on: boolean) => {
       setAudioOnState(on);
+      awaitingRef.current = "audio";
       // Created inside the click so the browser lets it play.
       if (on) void audio.configure(2, 48_000); else audio.reset();
       send({ t: "audio", on });
     },
     getAudioTracks: audio.getTracks,
     privacyOn,
-    privacyError: null,
-    setPrivacyOn: (on: boolean) => send({ t: "privacy", on }),
+    privacyError,
+    // Not optimistic: the service answers privacy{on} with the state it applies.
+    setPrivacyOn: (on: boolean) => { awaitingRef.current = "privacy"; setPrivacyError(null); send({ t: "privacy", on }); },
     hostModeId: null,
     hostOriginalModeId: null,
     resolutionError: null,
@@ -365,6 +410,7 @@ export function useConsoleHostConnection(
     display,
     video: videoInfo,
     stats: serviceStats,
+    rttMs,
   };
 
   return { connection, console: consoleState };

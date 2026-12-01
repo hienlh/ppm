@@ -60,6 +60,39 @@ describe("handshake vectors", () => {
   }
 });
 
+describe("the tunnel door", () => {
+  // The service's vectors carry the direct and relay doors. The tunnel door differs only in its
+  // path byte (0x03) and the hello's `path`; both are computed here from the spec's own layout,
+  // independently of the viewer's code, and checked against what the viewer sends and hashes.
+  const c = load("handshake.json").cases.find((x: { path: string }) => x.path === "direct");
+  const label = new TextEncoder().encode("ppm-console-host/1 transcript");
+
+  test("hello carries path tunnel, byte for byte like the direct hello", () => {
+    const tunnelHello = c.helloFrame.replace(toHex(new TextEncoder().encode('"direct"')), toHex(new TextEncoder().encode('"tunnel"')));
+    expect(toHex(encodeHelloFrame("tunnel", fromBase64Url(c.clientEph)))).toBe(tunnelHello);
+  });
+
+  test("the transcript binds PATH_BYTE.tunnel, so no other door's signature verifies on it", async () => {
+    const parts = [label, new Uint8Array([0x00, 0x03]), fromBase64Url(c.clientEph), fromBase64Url(c.serviceEph), fromBase64Url(c.serviceStatic), fromBase64Url(c.nonce)];
+    const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let o = 0;
+    for (const p of parts) { all.set(p, o); o += p.length; }
+    const expected = new Uint8Array(await crypto.subtle.digest("SHA-256", all));
+    const th = await transcriptHash("tunnel", fromBase64Url(c.clientEph), c);
+    expect(toHex(th)).toBe(toHex(expected));
+    expect(toHex(th)).not.toBe(c.transcriptHash);
+    expect(await verifyStaticSignature(c.serviceStatic, c.staticSig, th)).toBe(false);
+  });
+
+  test("the same layout reproduces the service's own direct transcript", async () => {
+    const parts = [label, new Uint8Array([0x00, 0x01]), fromBase64Url(c.clientEph), fromBase64Url(c.serviceEph), fromBase64Url(c.serviceStatic), fromBase64Url(c.nonce)];
+    const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let o = 0;
+    for (const p of parts) { all.set(p, o); o += p.length; }
+    expect(toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", all)))).toBe(c.transcriptHash);
+  });
+});
+
 describe("sealed frame vectors", () => {
   const v = load("frames.json");
   const raw = { c2s: hex(v.keyClientToService), s2c: hex(v.keyServiceToClient) };
