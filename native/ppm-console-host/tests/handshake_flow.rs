@@ -71,7 +71,7 @@ fn opened(o: Outcome) -> Opened {
 
 fn rejected(o: Outcome) -> (ByeReason, bool, String) {
     match o {
-        Outcome::Rejected { reason, count, detail } => (reason, count, detail),
+        Outcome::Rejected { reason, count, detail, .. } => (reason, count, detail),
         _ => panic!("expected a refusal"),
     }
 }

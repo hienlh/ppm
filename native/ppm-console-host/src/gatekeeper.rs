@@ -13,7 +13,7 @@ use crate::service_messages::BlockedReason;
 use crate::session_policy::CONFIRM_WINDOW_MS;
 use crate::webauthn_verify::verify_assertion;
 use crate::path_lockout::{Gate, Lockouts};
-use crate::sealed_frame::{plain_frame, Opener, Sealer, MAX_PRE_AUTH_FRAME};
+use crate::sealed_frame::{plain_frame, Opener, Sealer, MAX_PRE_AUTH_FRAME, MAX_VIEWER_FRAME};
 use crate::service_messages::{ByeReason, ServiceMsg};
 use crate::session_policy::{Decision, SessionPolicy};
 use crate::surface::SurfaceKind;
@@ -162,6 +162,14 @@ impl Gatekeeper {
         self.lock().codes.issue(code, path, now_ms)
     }
 
+    /// Clear a path's lockout, a turned-off path included (the admin pipe's `reopen`).
+    pub fn reopen(&self, path: Path, log: &dyn Fn(&str)) {
+        let mut st = self.lock();
+        *st.lockouts.path(path) = Default::default();
+        self.save(&st, log);
+        log(&format!("{path:?} path reopened by an administrator"));
+    }
+
     /// Run the handshake on `link`. Returns the session it opened, or `None` after sending a `bye`.
     pub fn admit(&self, link: &mut dyn FrameLink, path: Path, node_id: Option<&str>, clock: &Clock, log: &dyn Fn(&str)) -> Option<Grant> {
         let slot = &self.pending[(path.byte() - 1) as usize];
@@ -170,8 +178,12 @@ impl Gatekeeper {
             let _ = link.send(&plain_frame(&ServiceMsg::Bye { reason: ByeReason::Busy }.to_json()).expect("fits"));
             return None;
         }
+        link.set_limit(MAX_PRE_AUTH_FRAME);
         let grant = self.admit_inner(link, path, node_id, clock, log);
         slot.fetch_sub(1, Ordering::SeqCst);
+        if grant.is_some() {
+            link.set_limit(MAX_VIEWER_FRAME);
+        }
         grant
     }
 
@@ -214,11 +226,12 @@ impl Gatekeeper {
             match outcome {
                 Outcome::Continue => continue,
                 Outcome::Opened(o) => break o,
-                Outcome::Rejected { reason, count, detail } => {
+                Outcome::Rejected { reason, count, detail, short } => {
                     self.log_refusal(now, log, &format!("{path:?} viewer refused ({reason:?}): {}", clip(&detail)));
                     if count {
                         let mut st = self.lock();
-                        let after = st.lockouts.path(path).record_failure(now / 1000);
+                        let lock = st.lockouts.path(path);
+                        let after = if short { lock.record_short_failure(now / 1000) } else { lock.record_failure(now / 1000) };
                         if after != Gate::Open {
                             log(&format!("{path:?} path is now locked ({after:?})"));
                         }

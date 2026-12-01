@@ -37,6 +37,8 @@ struct State {
     surface: SurfaceKind,
     /// Which appearance of the surface (consent.exe for one UAC prompt, the admin process in front).
     instance: u64,
+    /// Counts surface changes; the instance of surfaces with no owning process of their own.
+    appearances: u64,
     detail: Option<String>,
     last_frame: Vec<u8>,
     last_rect: (i32, i32, u32, u32),
@@ -91,6 +93,7 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         dup: None,
         surface: SurfaceKind::Unknown,
         instance: 0,
+        appearances: 0,
         detail: None,
         last_frame: Vec::new(),
         last_rect: (0, 0, 0, 0),
@@ -123,6 +126,9 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         }
     }
 }
+
+/// Marks an instance taken from the appearance counter, so it can never equal a process id.
+const APPEARANCE_TAG: u64 = 1 << 40;
 
 impl State {
     fn send_report(&mut self, report: &WorkerReport) {
@@ -177,10 +183,16 @@ impl State {
             }
             _ => {}
         }
+        // A bare pointer move clicks nothing: it is checked against the classification already
+        // held (fresh after any desktop switch) and the window it lands on, and a refused one is
+        // dropped without a word. Clicks, keys and the wheel get a full classification each.
+        let is_move = matches!(ev, InputEvent::Pointer { button: None, .. });
         if self.follower.refresh() {
             self.on_desktop_switch();
+            self.classify_now();
+        } else if !is_move {
+            self.classify_now();
         }
-        self.classify_now();
         let on_default = self.follower.name().map(|d| d.eq_ignore_ascii_case("Default")).unwrap_or(false);
         let target = if on_default {
             match &ev {
@@ -192,15 +204,20 @@ impl State {
                 _ => self.follower.foreground_owner(),
             }
             .filter(|o| o.may_be_elevated())
-            .map(|o| o.pid as u64)
         } else {
             None
         };
-        let seen = Seen { kind: self.surface, instance: self.instance, elevated_target: target };
+        let seen = Seen { kind: self.surface, instance: self.instance, elevated_target: target.as_ref().map(|o| o.pid as u64) };
         if allowed(&approval, &seen) {
             self.inject(ev);
-        } else {
-            self.send_report(&WorkerReport::Refused { target: target.unwrap_or(0) });
+        } else if !is_move {
+            // Only a click names its target: that is what a confirmation on the desktop is for.
+            let click = matches!(ev, InputEvent::Pointer { button: Some(_), down: Some(true), .. });
+            let (t, image) = match (click, target) {
+                (true, Some(o)) => (o.pid as u64, o.image),
+                _ => (0, String::new()),
+            };
+            self.send_report(&WorkerReport::Refused { target: t, image });
         }
     }
 
@@ -337,11 +354,19 @@ impl State {
         let instance = match kind {
             SurfaceKind::Uac => pid_of("consent.exe"),
             SurfaceKind::Login => pid_of("logonui.exe"),
-            SurfaceKind::Lock if on_default => front_pid.filter(|_| front.as_ref().is_some_and(|w| w.image == LOCK_CURTAIN_IMAGE)).unwrap_or(0),
+            SurfaceKind::Lock if on_default => match front_pid.filter(|_| front.as_ref().is_some_and(|w| w.image == LOCK_CURTAIN_IMAGE)) {
+                Some(pid) => pid,
+                None => APPEARANCE_TAG | (self.appearances + u64::from(kind != self.surface)),
+            },
             SurfaceKind::Lock => pid_of("logonui.exe"),
             SurfaceKind::Elevated => front.as_ref().filter(|w| w.is_elevated()).or(under.as_ref().filter(|w| w.is_elevated())).map(|w| w.pid as u64).unwrap_or(0),
+            // No process owns these: each time the console arrives here is a new appearance.
+            SurfaceKind::Secure => APPEARANCE_TAG | (self.appearances + u64::from(kind != self.surface)),
             _ => 0,
         };
+        if kind != self.surface {
+            self.appearances += 1;
+        }
         if kind != self.surface || instance != self.instance || detail != self.detail || !self.reported_once {
             if kind != self.surface {
                 self.release_pressed();

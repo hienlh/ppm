@@ -160,7 +160,16 @@
     {
       "n": 1,
       "nonce": "bm9uY2U",
+      "process": null,
       "surface": "uac",
+      "t": "confirm-challenge",
+      "windowMs": 10000
+    },
+    {
+      "n": 2,
+      "nonce": "bm9uY2U",
+      "process": "taskmgr.exe",
+      "surface": "elevated",
       "t": "confirm-challenge",
       "windowMs": 10000
     },

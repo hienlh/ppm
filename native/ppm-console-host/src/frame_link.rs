@@ -8,6 +8,9 @@ pub trait FrameLink {
     fn send(&mut self, frame: &[u8]) -> std::io::Result<()>;
     /// The next frame, `Ok(None)` if none arrived within `wait`; an error when the connection is over.
     fn recv(&mut self, wait: Duration) -> std::io::Result<Option<Vec<u8>>>;
+    /// The largest frame accepted from now on: small before the viewer has signed in, so an
+    /// unauthenticated peer cannot make the service take in a megabyte.
+    fn set_limit(&mut self, _bytes: usize) {}
 }
 
 /// Two ends of an in-memory connection, for tests.

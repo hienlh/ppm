@@ -85,7 +85,8 @@ pub fn service_examples() -> Vec<ServiceMsg> {
         ServiceMsg::ResumeTicket { ticket_id: "dGlk".into(), secret: "c2VjcmV0".into(), expires_in_ms: 60_000 },
         ServiceMsg::EnrollCode { code: "7K3M-9QXR-2ABP".into(), path: Path::Relay, expires_at: 1_764_547_800_000 },
         ServiceMsg::Pong { n: 7 },
-        ServiceMsg::ConfirmChallenge { n: 1, nonce: "bm9uY2U".into(), surface: Surface::Uac, window_ms: 10_000 },
+        ServiceMsg::ConfirmChallenge { n: 1, nonce: "bm9uY2U".into(), surface: Surface::Uac, window_ms: 10_000, process: None },
+        ServiceMsg::ConfirmChallenge { n: 2, nonce: "bm9uY2U".into(), surface: Surface::Elevated, window_ms: 10_000, process: Some("taskmgr.exe".into()) },
         ServiceMsg::Confirmed { n: 1, surface: Surface::Uac, until_ms: 1_764_547_810_000 },
         ServiceMsg::Blocked { reason: BlockedReason::NeedsConfirm, surface: Surface::Lock },
     ]

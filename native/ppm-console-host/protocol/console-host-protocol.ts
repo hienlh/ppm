@@ -179,7 +179,7 @@ export type ServiceMsg =
   | { t: "resume-ticket"; ticketId: B64u; secret: B64u; expiresInMs: number }
   | { t: "enroll-code"; code: string; path: Path; expiresAt: number }
   | { t: "pong"; n: number }
-  | { t: "confirm-challenge"; n: number; nonce: B64u; surface: SurfaceKind; windowMs: number }
+  | { t: "confirm-challenge"; n: number; nonce: B64u; surface: SurfaceKind; windowMs: number; process: string | null }
   | { t: "confirmed"; n: number; surface: SurfaceKind; untilMs: number };
 
 // ---- Binary media headers (big-endian) -----------------------------------------------------

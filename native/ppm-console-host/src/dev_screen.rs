@@ -89,7 +89,7 @@ impl Screen for DevScreen {
             }
         }
         let desktop = if matches!(st.surface, SurfaceKind::None | SurfaceKind::Elevated) { "Default" } else { "Winlogon" };
-        ScreenView { surface: st.surface, desktop: Some(desktop.into()), surface_version: st.surface_version, frame: st.frame.clone(), frame_seq: st.frame_seq, width: st.size.0, height: st.size.1, instance: st.surface_version, refused: 0, refused_target: 0 }
+        ScreenView { surface: st.surface, desktop: Some(desktop.into()), surface_version: st.surface_version, frame: st.frame.clone(), frame_seq: st.frame_seq, width: st.size.0, height: st.size.1, instance: st.surface_version, refused: 0, refused_target: 0, refused_image: String::new() }
     }
 
     fn input(&self, ev: InputEvent, approval: Option<Approval>) {

@@ -56,7 +56,8 @@ viewer                                                 service
 
 1. **`hello`** must be the first frame, within 5 s of connecting. `path` is `"direct"` on `:8444` and
    `"relay"` through PPM; the service refuses a `path` that does not match the door it arrived at.
-   `v ≠ 1` → `bye{reason:"version"}`.
+   `v ≠ 1` → `bye{reason:"version"}`. **A viewer that receives it must not reconnect by itself**: it is out
+   of date, and every retry counts toward the path's short lockout.
 2. **`challenge`**: `nonce` is 32 random bytes, single use, valid 60 s. `serviceStatic` is the service's
    long-term P-256 key (made at install, admin-only file). Direct: `rpId` = MagicDNS name, `origin` =
    `https://<rpId>:8444`. Relay: both `null`; each relay passkey keeps the origin it was enrolled on.
@@ -131,6 +132,9 @@ Any failure → `bye{reason:"auth-failed"}` (sealed if keys exist) and close; th
 log, never on the wire. Failures are counted **per path**: after 5, the path is closed 15 minutes, doubling
 each time; 20 in a day turns that path off until an admin turns it back on. The other path is not affected.
 Whole handshake budget: 120 s. At most 4 handshakes in flight per path; more → plain `bye{reason:"busy"}`.
+A wrong `version` counts toward the short block only, never toward turning the path off for the day. Before
+sign-in, frames over 16 KiB are refused (on the relay pipe, from the record header, before the body is read).
+An administrator clears a lockout with `ppm-console-host-spike.exe reopen <direct|relay>` (admin pipe).
 
 ## 3. Session
 
@@ -154,8 +158,11 @@ that surface is open. Releases always pass. The direct path never asks.
    front or under the pointer (or a key while one is in front) is refused and reported as
    `blocked{reason:"needs-confirm", surface:"elevated"}`. A confirmation for `elevated` holds across the
    normal desktop with or without an admin window in front.
-2. Service → `confirm-challenge{n, nonce, surface, windowMs}`. `n` counts confirmations in this session
-   from 1; `nonce` is 32 random bytes, valid 60 s, one use.
+2. Service → `confirm-challenge{n, nonce, surface, windowMs, process}`. `n` counts confirmations in this
+   session from 1; `nonce` is 32 random bytes, valid 60 s, one use. `process` is, on the normal desktop, the
+   admin program the refused click aimed at (`taskmgr.exe`), to be shown before the fingerprint; `null`
+   otherwise. Only a refused **click** names a target, only once, and for at most 15 s; a mouse move over
+   an admin window is dropped silently and names nothing.
 3. Viewer computes `challenge = SHA-256("ppm-console-host/1 confirm" || 0x00 || th || sessionId || surfaceByte || n (u32 BE) || nonce)`,
    where `th` is **this connection's** transcript hash, `sessionId` is `session.sessionId` base64url-decoded
    (16 bytes) and `surfaceByte` is desktop 0, login 1, lock 2, uac 3, cad 4, elevated 5, secure 6, unknown 7
@@ -203,7 +210,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `resume-ticket{ticketId, secret, expiresInMs}` | Section 2.3 |
 | `enroll-code{code, path, expiresAt}` | Answer to `enroll-code-request` |
 | `pong{n}` | |
-| `confirm-challenge{n, nonce, surface, windowMs}` | Section 3.1 |
+| `confirm-challenge{n, nonce, surface, windowMs, process}` | Section 3.1 |
 | `confirmed{n, surface, untilMs}` | Section 3.1 |
 | `bye{reason}` | Then close. `reason` ∈ closed, replaced, expired, off, service-stopping, protocol, auth-failed, locked-out, busy, version, timeout, relay-disabled, wrong-user |
 
@@ -248,7 +255,8 @@ Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now
 without changing them.
 
 **Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,
-`{"cmd":"enroll-code","path":"direct|relay"}`, answered `{"ok":true,"path","code","expiresAt"}` only when the
+`{"cmd":"enroll-code","path":"direct|relay"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
+`{"cmd":"reopen","path":"direct|relay"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`), only when the
 caller is an elevated administrator (the DACL admits SYSTEM and Administrators; the service also impersonates the
 caller and checks). Used by the installer and `ppm-console-host-spike.exe enroll-code <direct|relay>`. PPM has no
 reason to open it.

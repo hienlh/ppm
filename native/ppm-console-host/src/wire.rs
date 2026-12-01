@@ -35,6 +35,9 @@ pub enum WorkerReport {
     Refused {
         #[serde(default)]
         target: u64,
+        /// Image name of that process (`taskmgr.exe`), shown to the owner before a fingerprint.
+        #[serde(default)]
+        image: String,
     },
 }
 

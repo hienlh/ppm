@@ -9,7 +9,7 @@ use crate::frame_link::FrameLink;
 use crate::gatekeeper::{Clock, Gatekeeper};
 use crate::handshake::Path;
 use crate::relay_framing::write_record;
-use crate::sealed_frame::{plain_frame, MAX_VIEWER_FRAME};
+use crate::sealed_frame::{plain_frame, MAX_PRE_AUTH_FRAME, MAX_VIEWER_FRAME};
 use crate::service_messages::{ByeReason, ServiceMsg};
 use crate::session_loop::{self, Screen};
 use std::fs::File;
@@ -55,6 +55,8 @@ pub struct PipeLink {
     /// A record already read (the first one, read so the client could be impersonated) and not yet
     /// handed to the handshake.
     held: Option<Vec<u8>>,
+    /// Largest record accepted: refused from its header, before its body is read.
+    limit: usize,
 }
 
 impl PipeLink {
@@ -76,6 +78,10 @@ impl FrameLink for PipeLink {
         write_record(&mut self.pipe, frame)
     }
 
+    fn set_limit(&mut self, bytes: usize) {
+        self.limit = bytes;
+    }
+
     fn recv(&mut self, wait: Duration) -> std::io::Result<Option<Vec<u8>>> {
         if let Some(record) = self.held.take() {
             return Ok(Some(record));
@@ -85,7 +91,7 @@ impl FrameLink for PipeLink {
             let mut header = [0u8; 4];
             if self.available(Some(&mut header))? >= 4 {
                 let len = u32::from_be_bytes(header) as usize;
-                if len == 0 || len > MAX_VIEWER_FRAME {
+                if len == 0 || len > self.limit.min(MAX_VIEWER_FRAME) {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("relay record of {len} bytes")));
                 }
                 if self.available(None)? as usize >= 4 + len {
@@ -180,7 +186,7 @@ pub fn serve(cfg: RelayPipeConfig, gate: Arc<Gatekeeper>, screen: Arc<dyn Screen
         }
         let (gate, screen, clock, stopping, log, check) = (gate.clone(), screen.clone(), clock.clone(), stopping.clone(), log.clone(), cfg.check);
         std::thread::spawn(move || {
-            let mut link = PipeLink { pipe, held: None };
+            let mut link = PipeLink { pipe, held: None, limit: MAX_PRE_AUTH_FRAME };
             // The first record (the viewer's hello) has to be read before Windows lets the service
             // impersonate the client; it is kept and handed to the handshake untouched.
             match link.recv(Duration::from_secs(5)) {
@@ -269,7 +275,7 @@ mod tests {
         let server = create_server_sized(&name, SDDL_DEV_RELAY, Direction::Duplex, true, MAX_INSTANCES, PIPE_BUFFER).unwrap();
         let mut client = open_client(&name).unwrap();
         wait_for_client(&server).unwrap();
-        let mut link = PipeLink { pipe: server, held: None };
+        let mut link = PipeLink { pipe: server, held: None, limit: MAX_VIEWER_FRAME };
         assert!(client_is_expected_user(&link.pipe, ClientCheck::SameUserAsService).is_err(), "no impersonation before the first read");
         assert_eq!(link.recv(Duration::from_millis(50)).unwrap(), None, "nothing sent yet");
         write_record(&mut client, b"\x01{\"t\":\"hello\"}").unwrap();
@@ -284,5 +290,8 @@ mod tests {
         assert_eq!(read_record(&mut client, 1024).unwrap(), b"\x10reply");
         write_record(&mut client, &vec![0x10; 1024 * 1024]).unwrap();
         assert_eq!(link.recv(Duration::from_secs(5)).unwrap().map(|r| r.len()), Some(1024 * 1024), "a 1 MB clipboard frame arrives whole");
+        link.set_limit(MAX_PRE_AUTH_FRAME);
+        write_record(&mut client, &vec![0x10; MAX_PRE_AUTH_FRAME + 1]).unwrap();
+        assert!(link.recv(Duration::from_secs(2)).is_err(), "before sign-in a big record is refused from its header");
     }
 }

@@ -1,4 +1,5 @@
-//! The admin door: issues enrollment codes, and nothing a normal user may ask for. Kept apart from
+//! The admin door: issues enrollment codes and reopens a locked path, nothing a normal user may
+//! ask for. Kept apart from
 //! the control pipe (which every signed-in user may open to turn the service off) so that pipe's
 //! narrow list stays narrow.
 //!
@@ -98,21 +99,30 @@ fn read_request(pipe: &mut File) -> Option<String> {
 /// What one request gets back. `None` from the check means it could not be made: refused too.
 pub fn answer(request: &str, caller_ok: Result<bool, String>, gate: &Gatekeeper, log: &dyn Fn(&str)) -> String {
     let refuse = |why: &str| serde_json::json!({"ok": false, "error": why}).to_string();
-    let path = match serde_json::from_str::<serde_json::Value>(request) {
-        Ok(v) if v["cmd"] == "enroll-code" && v["path"] == "direct" => Path::Direct,
-        Ok(v) if v["cmd"] == "enroll-code" && v["path"] == "relay" => Path::Relay,
-        _ => return refuse("the admin pipe takes only {\"cmd\":\"enroll-code\",\"path\":\"direct|relay\"}"),
+    let parsed = serde_json::from_str::<serde_json::Value>(request).ok();
+    let path = match parsed.as_ref().map(|v| &v["path"]) {
+        Some(p) if p == "direct" => Path::Direct,
+        Some(p) if p == "relay" => Path::Relay,
+        _ => return refuse("commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay\"}"),
     };
+    let cmd = parsed.as_ref().and_then(|v| v["cmd"].as_str()).unwrap_or("").to_string();
+    if cmd != "enroll-code" && cmd != "reopen" {
+        return refuse("commands: {\"cmd\":\"enroll-code\"|\"reopen\",\"path\":\"direct|relay\"}");
+    }
     match caller_ok {
         Ok(true) => {}
         Ok(false) => {
-            log("admin pipe: refused an enrollment code to a caller that is not an elevated administrator");
-            return refuse("only an elevated administrator may issue enrollment codes");
+            log("admin pipe: refused a caller that is not an elevated administrator");
+            return refuse("only an elevated administrator may use the admin pipe");
         }
         Err(e) => {
             log(&format!("admin pipe: could not check the caller: {e}"));
             return refuse("could not check the caller");
         }
+    }
+    if cmd == "reopen" {
+        gate.reopen(path, log);
+        return serde_json::json!({"ok": true, "path": path, "reopened": true}).to_string();
     }
     let code = gate.issue_code(path, unix_now_ms());
     log(&format!("admin pipe: issued a {path:?} enrollment code"));
@@ -152,10 +162,10 @@ pub fn serve(name: &str, sddl: &str, gate: Arc<Gatekeeper>, log: Arc<dyn Fn(&str
     }
 }
 
-/// Client side, for `ppm-console-host-spike.exe enroll-code <direct|relay>` in an elevated shell.
-pub fn request_code(name: &str, path: &str) -> Result<String, String> {
+/// Client side, for `ppm-console-host-spike.exe enroll-code|reopen <direct|relay>` in an elevated shell.
+pub fn request(name: &str, cmd: &str, path: &str) -> Result<String, String> {
     let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(name).map_err(|e| format!("open the admin pipe (elevated shell? service running?): {e}"))?;
-    pipe.write_all(format!("{}\n", serde_json::json!({"cmd": "enroll-code", "path": path})).as_bytes()).map_err(|e| e.to_string())?;
+    pipe.write_all(format!("{}\n", serde_json::json!({"cmd": cmd, "path": path})).as_bytes()).map_err(|e| e.to_string())?;
     let mut reply = String::new();
     let mut buf = [0u8; 512];
     while !reply.contains('\n') {
@@ -223,7 +233,7 @@ mod tests {
             handle(first, &g2, &|_| {});
         });
         std::thread::sleep(Duration::from_millis(100));
-        let reply: serde_json::Value = serde_json::from_str(&request_code(&name, "relay").unwrap()).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&request(&name, "enroll-code", "relay").unwrap()).unwrap();
         assert_eq!(reply["ok"], false, "{reply}");
         assert!(reply.get("code").is_none());
     }
@@ -238,7 +248,11 @@ mod tests {
         assert_eq!(no["ok"], false);
         let broken: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"enroll-code","path":"relay"}"#, Err("x".into()), &g, &|_| {})).unwrap();
         assert_eq!(broken["ok"], false);
-        let other: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"off"}"#, Ok(true), &g, &|_| {})).unwrap();
+        let other: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"off","path":"relay"}"#, Ok(true), &g, &|_| {})).unwrap();
         assert_eq!(other["ok"], false);
+        let reopen: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"reopen","path":"direct"}"#, Ok(true), &g, &|_| {})).unwrap();
+        assert_eq!(reopen["reopened"], true);
+        let reopen_no: serde_json::Value = serde_json::from_str(&answer(r#"{"cmd":"reopen","path":"direct"}"#, Ok(false), &g, &|_| {})).unwrap();
+        assert_eq!(reopen_no["ok"], false, "reopening needs an elevated administrator too");
     }
 }

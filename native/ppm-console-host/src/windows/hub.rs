@@ -23,6 +23,7 @@ pub struct Snapshot {
     /// Bound inputs the worker refused so far, and the elevated process the last one aimed at.
     pub refused: u64,
     pub refused_target: u64,
+    pub refused_image: String,
 }
 
 struct Inner {
@@ -53,6 +54,7 @@ impl Hub {
             surface_instance: 0,
             refused: 0,
             refused_target: 0,
+            refused_image: String::new(),
         };
         let inner = Inner { snap, down: None, streaming: false, method, generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
@@ -153,13 +155,14 @@ impl Hub {
         self.changed();
     }
 
-    pub fn note_refused(&self, generation: u64, target: u64) {
+    pub fn note_refused(&self, generation: u64, target: u64, image: String) {
         let mut inner = self.lock();
         if inner.generation == generation {
             inner.snap.refused += 1;
-            if target != 0 {
-                inner.snap.refused_target = target;
-            }
+            // Every refusal overwrites, a click with no target included: an old target must never
+            // be what a later confirmation is for.
+            inner.snap.refused_target = target;
+            inner.snap.refused_image = image;
         }
     }
 

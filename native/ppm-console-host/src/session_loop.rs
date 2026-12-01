@@ -43,11 +43,14 @@ pub struct ScreenView {
     /// last one aimed at.
     pub refused: u64,
     pub refused_target: u64,
+    pub refused_image: String,
 }
 
 const POLL: Duration = Duration::from_millis(15);
 /// The same `blocked` reason is not repeated more often than this.
 const BLOCKED_EVERY_MS: u64 = 2_000;
+/// A refused click names what `confirm-begin` on the desktop confirms, for this long and once.
+const REFUSED_TARGET_FOR_MS: u64 = 15_000;
 
 /// The test build streams the whole virtual screen as one picture; one entry stands for it.
 fn displays(v: &ScreenView) -> Vec<Display> {
@@ -125,6 +128,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     let mut last_blocked: Option<(BlockedReason, SurfaceKind, u64)> = None;
     let mut last_kind = (view.surface, view.instance);
     let mut seen_refused = view.refused;
+    let mut refused_click: Option<(u64, String, u64)> = None;
     loop {
         let now = clock();
         if stopping() {
@@ -138,8 +142,14 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         let v = screen.view();
         if v.refused != seen_refused {
             seen_refused = v.refused;
-            // A click aimed at an admin window from the relay: it needs a confirmation of its own.
-            out.msg(&ServiceMsg::Blocked { reason: BlockedReason::NeedsConfirm, surface: SurfaceKind::Elevated.to_wire() });
+            refused_click = (v.refused_target != 0).then(|| (v.refused_target, v.refused_image.clone(), now));
+            // Input aimed at an admin window from the relay: it needs a confirmation of its own. Told
+            // once per BLOCKED_EVERY_MS, like every other blocked reason.
+            let repeat = last_blocked.is_some_and(|(r, k, t)| r == BlockedReason::NeedsConfirm && k == SurfaceKind::Elevated && now.saturating_sub(t) < BLOCKED_EVERY_MS);
+            if !repeat {
+                last_blocked = Some((BlockedReason::NeedsConfirm, SurfaceKind::Elevated, now));
+                out.msg(&ServiceMsg::Blocked { reason: BlockedReason::NeedsConfirm, surface: SurfaceKind::Elevated.to_wire() });
+            }
         }
         if (v.surface, v.instance) != last_kind {
             last_kind = (v.surface, v.instance);
@@ -245,12 +255,17 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             ViewerMsg::Quality { .. } | ViewerMsg::Display { .. } | ViewerMsg::Audio { .. } | ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} | ViewerMsg::Privacy { .. } => {
                 blocked(&mut out, BlockedReason::Unsupported)
             }
-            ViewerMsg::ConfirmBegin {} => match gate.confirm_begin(out.g, surface, instance, now_view.refused_target, now) {
-                Ok((n, nonce, target)) => {
-                    out.msg(&ServiceMsg::ConfirmChallenge { n, nonce: b64(&nonce), surface: target.to_wire(), window_ms: crate::session_policy::CONFIRM_WINDOW_MS as u32 });
+            ViewerMsg::ConfirmBegin {} => {
+                let fresh = refused_click.take().filter(|(_, _, t)| now.saturating_sub(*t) <= REFUSED_TARGET_FOR_MS);
+                let (target_pid, target_image) = fresh.map(|(p, i, _)| (p, Some(i))).unwrap_or((0, None));
+                match gate.confirm_begin(out.g, surface, instance, target_pid, now) {
+                    Ok((n, nonce, target)) => {
+                        let process = if surface.is_sensitive() { None } else { target_image };
+                        out.msg(&ServiceMsg::ConfirmChallenge { n, nonce: b64(&nonce), surface: target.to_wire(), window_ms: crate::session_policy::CONFIRM_WINDOW_MS as u32, process });
+                    }
+                    Err(reason) => blocked(&mut out, reason),
                 }
-                Err(reason) => blocked(&mut out, reason),
-            },
+            }
             ViewerMsg::Confirm { n, cred_id, authenticator_data, client_data_json, signature } => {
                 let checked = (|| {
                     let (ad, cd, sig) = (unb64(authenticator_data)?, unb64(client_data_json)?, unb64(signature)?);

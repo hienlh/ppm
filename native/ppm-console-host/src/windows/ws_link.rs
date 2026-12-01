@@ -38,6 +38,10 @@ impl<S: TimedStream> WsLink<S> {
         Self { ws: WebSocket::from_raw_socket(stream, Role::Server, Some(config)) }
     }
 
+    fn limit_to(&mut self, bytes: usize) {
+        self.ws.set_config(|c| *c = c.max_message_size(Some(bytes)).max_frame_size(Some(bytes)));
+    }
+
     pub fn close(&mut self) {
         let _ = self.ws.close(None);
         let _ = self.ws.flush();
@@ -49,6 +53,10 @@ fn gone(why: &str) -> std::io::Error {
 }
 
 impl<S: TimedStream> FrameLink for WsLink<S> {
+    fn set_limit(&mut self, bytes: usize) {
+        self.limit_to(bytes);
+    }
+
     fn send(&mut self, frame: &[u8]) -> std::io::Result<()> {
         self.ws.send(Message::binary(frame.to_vec())).map_err(|e| gone(&e.to_string()))
     }

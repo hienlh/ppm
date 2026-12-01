@@ -168,7 +168,15 @@ pub enum ServiceMsg {
     Pong { n: u32 },
     /// The challenge for one confirmation: sign `confirm_challenge(th, sessionId, surface, n, nonce)`.
     #[serde(rename_all = "camelCase")]
-    ConfirmChallenge { n: u32, nonce: String, surface: Surface, window_ms: u32 },
+    ConfirmChallenge {
+        n: u32,
+        nonce: String,
+        surface: Surface,
+        window_ms: u32,
+        /// On the normal desktop: the admin program the refused click aimed at (`taskmgr.exe`),
+        /// for the viewer to show before the fingerprint. Null otherwise.
+        process: Option<String>,
+    },
     /// Input on `surface` is accepted until `untilMs` (Unix ms) or until the surface changes.
     #[serde(rename_all = "camelCase")]
     Confirmed { n: u32, surface: Surface, until_ms: u64 },

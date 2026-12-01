@@ -26,6 +26,7 @@ impl Screen for Hub {
             instance: snap.surface_instance,
             refused: snap.refused,
             refused_target: snap.refused_target,
+            refused_image: snap.refused_image,
         }
     }
 

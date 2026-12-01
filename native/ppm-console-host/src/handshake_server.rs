@@ -48,7 +48,7 @@ pub enum Outcome {
     Continue,
     /// Close after sending what was returned. `count` says whether this is a failed sign-in for
     /// the path's lockout (a wrong passkey, code or proof) rather than, say, an old viewer.
-    Rejected { reason: ByeReason, count: bool, detail: String },
+    Rejected { reason: ByeReason, count: bool, detail: String, short: bool },
     Opened(Opened),
 }
 
@@ -81,7 +81,12 @@ pub struct Handshake {
 type Step = (Vec<Vec<u8>>, Outcome);
 
 fn reject(reason: ByeReason, count: bool, detail: impl Into<String>) -> Outcome {
-    Outcome::Rejected { reason, count, detail: detail.into() }
+    Outcome::Rejected { reason, count, detail: detail.into(), short: false }
+}
+
+/// Counted toward a short block only, never toward turning the path off for the day.
+fn reject_short(reason: ByeReason, detail: impl Into<String>) -> Outcome {
+    Outcome::Rejected { reason, count: true, detail: detail.into(), short: true }
 }
 
 fn plain_bye(reason: ByeReason) -> Vec<u8> {
@@ -220,7 +225,7 @@ impl Handshake {
         };
         if v != PROTOCOL_VERSION {
             // Counted: an endless stream of wrong-version hellos is probing, and must not cost nothing.
-            return (vec![plain_bye(ByeReason::Version)], reject(ByeReason::Version, true, format!("viewer speaks v{v}")));
+            return (vec![plain_bye(ByeReason::Version)], reject_short(ByeReason::Version, format!("viewer speaks v{v}")));
         }
         if path != self.path {
             return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, true, "hello names the other path"));

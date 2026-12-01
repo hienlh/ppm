@@ -58,11 +58,24 @@ impl PathLockout {
 
     /// Record one failed sign-in and return the gate it leaves behind.
     pub fn record_failure(&mut self, now: u64) -> Gate {
+        self.strike(now, true)
+    }
+
+    /// A failure that may block the path for a while but never turns it off for the day: an old
+    /// viewer left running after a protocol change knocks on the door forever, and turning the
+    /// direct path off for that would leave only RDP or TeamViewer.
+    pub fn record_short_failure(&mut self, now: u64) -> Gate {
+        self.strike(now, false)
+    }
+
+    fn strike(&mut self, now: u64, daily: bool) -> Gate {
         self.forget_old(now);
-        self.failures.push(now);
-        if self.failures.len() >= DAY_FAILURE_LIMIT {
-            self.disabled = true;
-            return Gate::Disabled;
+        if daily {
+            self.failures.push(now);
+            if self.failures.len() >= DAY_FAILURE_LIMIT {
+                self.disabled = true;
+                return Gate::Disabled;
+            }
         }
         self.consecutive += 1;
         if self.consecutive >= FAILURES_PER_BLOCK {
@@ -179,6 +192,21 @@ mod tests {
         l.record_success();
         assert_eq!(fail(&mut l, 0, 4), Gate::Open, "the run of failures started over");
         assert_eq!(l.failures.len(), 8);
+    }
+
+    #[test]
+    fn short_failures_block_for_a_while_but_never_turn_the_path_off() {
+        let mut l = PathLockout::default();
+        let mut now = 0;
+        for _ in 0..10 {
+            assert!(matches!(l.record_short_failure(now), Gate::Open | Gate::Blocked { .. }));
+            now += 3_600;
+        }
+        for _ in 0..40 {
+            l.record_short_failure(now);
+        }
+        assert_ne!(l.gate(now + 30 * DAY_SECS), Gate::Disabled, "never disabled by short failures");
+        assert!(matches!(l.gate(now), Gate::Blocked { .. }), "but still blocked for a while");
     }
 
     #[test]

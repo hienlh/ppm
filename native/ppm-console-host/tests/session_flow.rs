@@ -35,12 +35,13 @@ struct FakeScreen {
     guarded: Mutex<Vec<bool>>,
     instance: Mutex<u64>,
     refused_target: Mutex<u64>,
+    refused: Mutex<u64>,
 }
 
 impl Screen for FakeScreen {
     fn view(&self) -> ScreenView {
         let surface = *self.surface.lock().unwrap();
-        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, frame: Some(Arc::new(vec![0xFF, 0xD8])), frame_seq: 1, width: 1920, height: 1080, instance: *self.instance.lock().unwrap(), refused: 0, refused_target: *self.refused_target.lock().unwrap() }
+        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, frame: Some(Arc::new(vec![0xFF, 0xD8])), frame_seq: 1, width: 1920, height: 1080, instance: *self.instance.lock().unwrap(), refused: *self.refused.lock().unwrap(), refused_target: *self.refused_target.lock().unwrap(), refused_image: "taskmgr.exe".into() }
     }
     fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>) {
         if !matches!(ev, protocol::InputEvent::ReleaseAll) {
@@ -71,7 +72,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
 
     fn now(&self) -> u64 {
@@ -236,7 +237,10 @@ fn on_the_normal_desktop_the_relay_confirms_elevated_and_then_stops_guarding() {
     link.send(&v.seal(&json!({"t":"confirm-begin"}))).unwrap();
     assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "unsupported", "nothing was refused yet, nothing to confirm");
     *w.screen.refused_target.lock().unwrap() = 4242;
-    assert_eq!(confirm(&mut link, &mut v, &mut auth, &session)["surface"], "elevated");
+    *w.screen.refused.lock().unwrap() += 1;
+    assert_eq!(next(&mut link, &mut v, "blocked")["surface"], "elevated", "the refused click is told");
+    let ok = confirm(&mut link, &mut v, &mut auth, &session);
+    assert_eq!(ok["surface"], "elevated");
     link.send(&v.seal(&press())).unwrap();
     *w.screen.instance.lock().unwrap() = 4242;
     *w.screen.surface.lock().unwrap() = SurfaceKind::Elevated;

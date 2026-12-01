@@ -6,6 +6,7 @@
 //! - `check`: read-only report for an admin shell: Tailscale state, certificate, config, expiry.
 //! - `dev --state <dir> ...`: the protocol on a developer PC for end-to-end tests (no service, no SYSTEM).
 //! - `enroll-code <direct|relay>`: from an elevated shell, ask the running service for one code.
+//! - `reopen <direct|relay>`: from an elevated shell, clear a path's lockout.
 
 #[cfg(windows)]
 fn main() {
@@ -24,8 +25,10 @@ fn main() {
         },
         Some("worker") if args.len() == 4 => worker::run(&args[2], &args[3]),
         // From an elevated shell: one enrollment code, printed once, never stored.
-        Some("enroll-code") if matches!(args.get(2).map(String::as_str), Some("direct" | "relay")) => {
-            match admin_pipe::request_code(admin_pipe::ADMIN_PIPE, &args[2]) {
+        // From an elevated shell: `enroll-code` prints one code (never stored); `reopen` clears a
+        // path's lockout, a path turned off for the day included.
+        Some(cmd @ ("enroll-code" | "reopen")) if matches!(args.get(2).map(String::as_str), Some("direct" | "relay")) => {
+            match admin_pipe::request(admin_pipe::ADMIN_PIPE, cmd, &args[2]) {
                 Ok(reply) => {
                     println!("{reply}");
                     if reply.contains("\"ok\":true") { 0 } else { 1 }
@@ -70,7 +73,7 @@ fn main() {
             0
         }
         _ => {
-            eprintln!("usage: ppm-console-host-spike <service|off|check|dev|enroll-code>");
+            eprintln!("usage: ppm-console-host-spike <service|off|check|dev|enroll-code|reopen>");
             2
         }
     };
