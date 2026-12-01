@@ -911,7 +911,11 @@ impl HeaderIndex {
     }
 
     pub(crate) fn lookup(&self, roots: &[PathBuf], project_path: &str, thread_id: &str, budget: usize) -> Option<PathBuf> {
-        let began = std::time::Instant::now();
+        self.lookup_since(std::time::Instant::now(), roots, project_path, thread_id, budget)
+    }
+
+    /// `lookup` for a call that began at `began`: a walk that finished after it is as good as one the call started itself.
+    fn lookup_since(&self, began: std::time::Instant, roots: &[PathBuf], project_path: &str, thread_id: &str, budget: usize) -> Option<PathBuf> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut spent = 0usize;
         let recent = began.checked_sub(LISTING_TTL).unwrap_or(began);
@@ -1128,20 +1132,28 @@ mod tests {
         let root = scratch("concurrent");
         filler(&root, 30);
         let index = std::sync::Arc::new(HeaderIndex::default());
-        // Every caller has begun before the first walk can start (the lock is held until they have), so one walk is enough for all of them;
-        // a caller that begins after a walk finished must walk again, and that is not what is measured here.
-        let held = index.inner.lock().unwrap();
+        // All eight calls began at the same moment, before any walk: whichever walks first serves the rest, however late the others run.
+        let began = std::time::Instant::now();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let (index, root) = (index.clone(), root.clone());
-                std::thread::spawn(move || index.lookup(&[root], "/proj/app", THREAD, 5_000))
+                std::thread::spawn(move || index.lookup_since(began, &[root], "/proj/app", THREAD, 5_000))
             })
             .collect();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        drop(held);
         assert!(handles.into_iter().all(|h| h.join().unwrap().is_none()));
         assert_eq!(reads(&index), 30, "eight callers, one set of reads");
         assert_eq!(index.walks.load(std::sync::atomic::Ordering::Relaxed), 1, "and one walk");
+    }
+
+    #[test]
+    fn a_call_that_begins_after_a_walk_finished_walks_again() {
+        let root = scratch("later");
+        filler(&root, 3);
+        let index = HeaderIndex::default();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), None);
+        assert_eq!(index.walks.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), None);
+        assert_eq!(index.walks.load(std::sync::atomic::Ordering::Relaxed), 2, "a rollout created since could be missed otherwise");
     }
 
     #[test]
