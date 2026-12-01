@@ -134,6 +134,78 @@ await runPaired("AI tab tools",async kit=>{
   const live=await mcp(secret,list);
   rec("codex: the token before the chat is deleted",{status:live[0],tools:JSON.parse(live[1]).result.tools.map(t=>t.name).filter(n=>SERVED.includes(n))});
   rec("codex: a browser origin, no token, a wrong token",[await mcp(secret,list,{Origin:"http://example.test"}),await mcp("",list),await mcp(secret+"x",list)]);
+  // The memory tools, called through the Codex chat's token (project `app`): a chat's own memories, the global store, the
+  // revision rule, redaction, archive, and every refusal. Ids and revisions are generated, so each is shown as a placeholder.
+  assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{open_file:true,open_preview:true,memory_search:true,memory_read:true,memory_write:true,memory_forget:true}}))[0],200);
+  let rpcId=10;
+  const tool=async(name,args)=>{
+    const [status,text]=await mcp(secret,{jsonrpc:"2.0",id:++rpcId,method:"tools/call",params:{name,arguments:args}});
+    const body=JSON.parse(text);
+    return {status,error:body.error,isError:body.result?.isError===true,text:body.result?.content?.map(b=>b.text).join("\n")};
+  };
+  const shown=r=>({...r,text:r.text?.replace(/\bm-[0-9a-f]{8}\b/g,"MID").replace(/\b[0-9a-f]{12}\b/g,"REV")});
+  const memory=async(label,name,args)=>{const r=await tool(name,args);rec("memory: "+label,shown(r));return r;};
+  const idOf=r=>r.text.match(/memory (m-[0-9a-f]{8})/)[1];
+  const revOf=r=>r.text.match(/revision: ([0-9a-f]{12})/)?.[1]??r.text.match(/at revision ([0-9a-f]{12})/)[1];
+  const listed=(await mcp(secret,list))[1];
+  assert.ok(JSON.parse(listed).result,listed);
+  rec("memory: tools offered",JSON.parse(listed).result.tools.map(t=>t.name).filter(n=>n.startsWith("memory_")));
+  const made=await memory("create a project memory","memory_write",{name:"Deploy restart",description:"how to restart\nthe live PPM",type:"feedback",body:"Never restart ppm.service from inside a chat. api_key = abcdefgh12345678"});
+  const shared=await memory("create a global memory","memory_write",{scope:"global",name:"Reply language",description:"the user's language",type:"user",body:"Answer in Vietnamese."});
+  await memory("search finds by words","memory_search",{query:"restart deploy"});
+  await memory("search in the global store only","memory_search",{query:"vietnamese language",scope:"global"});
+  await memory("search with no clear match","memory_search",{query:"zzzz qqqq"});
+  await memory("search that holds one word only","memory_search",{query:"restart gizmo widget sprocket"});
+  const read1=await memory("read","memory_read",{id:idOf(made)});
+  await memory("read the other store by scope","memory_read",{id:idOf(shared),scope:"global"});
+  await memory("read an id from the wrong store","memory_read",{id:idOf(shared),scope:"project"});
+  await memory("read past the end","memory_read",{id:idOf(made),offset:5000});
+  const updated=await memory("update at the revision read","memory_write",{id:idOf(made),revision:revOf(read1),name:"Deploy restart",description:"how to restart the live PPM",type:"feedback",body:"Restart only when asked."});
+  await memory("update at a stale revision","memory_write",{id:idOf(made),revision:revOf(read1),name:"x",description:"d",type:"user",body:"b"});
+  await memory("update with no revision","memory_write",{id:idOf(made),name:"x",description:"d",type:"user",body:"b"});
+  await memory("update a memory that does not exist","memory_write",{id:"m-00000000",revision:"aaaaaaaaaaaa",name:"x",description:"d",type:"user",body:"b"});
+  for(const [label,args] of [["a name that is empty",{name:" ",description:"d",type:"user",body:"b"}],["a description that is not text",{name:"n",description:5,type:"user",body:"b"}],["a type that is not one",{name:"n",description:"d",type:"idea",body:"b"}],["an empty body",{name:"n",description:"d",type:"user",body:"  "}],["a revision that is not text",{name:"n",description:"d",type:"user",body:"b",revision:1}],["a scope that is not one",{scope:"all",name:"n",description:"d",type:"user",body:"b"}]]){
+    await memory("write refused: "+label,"memory_write",args);
+  }
+  for(const [label,args] of [["an empty query",{query:" "}],["a query too long",{query:"x".repeat(501)}],["a limit of zero",{query:"x",limit:0}],["a limit too big",{query:"x",limit:26}],["a limit that is not whole",{query:"x",limit:1.5}],["a scope that is not one",{query:"x",scope:"some"}]]){
+    await memory("search refused: "+label,"memory_search",args);
+  }
+  await memory("read with no id","memory_read",{});
+  await memory("read with an id that leaves the folder","memory_read",{id:"../x"});
+  await memory("read an offset that is negative","memory_read",{id:idOf(made),offset:-1});
+  // Vietnamese: `đ` meets `d`; several hits ranked and cut by the limit; a memory another provider copied here is read-only.
+  await memory("create a Vietnamese memory","memory_write",{scope:"global",name:"đồng bộ dữ liệu",description:"Cách đồng bộ",type:"reference",body:"Chạy đồng bộ mỗi đêm."});
+  await memory("search without the diacritic","memory_search",{query:"dong bo"});
+  await memory("search with them","memory_search",{query:"đồng bộ"});
+  await memory("search two memories, limit one","memory_search",{query:"restart language",limit:1});
+  const {mkdirSync:mk,writeFileSync:wf}=await import("node:fs");
+  mk(home+"/memory/global",{recursive:true});
+  wf(home+"/memory/global/claude-1.md","---\nname: Copied note\ndescription: copied from Claude\ntype: user\nsource: claude\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\norigin: claude:abc\n---\nCopied body.\n");
+  // The pinned build indexes a file placed by hand only when a provider sync moves; ppm-rs indexes it on the next search (deviation).
+  if(label==="rust")assert.match((await tool("memory_search",{query:"copied claude",scope:"global"})).text,/claude-1 · global · claude/);
+  const copied=await memory("read a copied memory","memory_read",{id:"claude-1",scope:"global"});
+  await memory("a copied memory cannot be rewritten","memory_write",{id:"claude-1",revision:revOf(copied),scope:"global",name:"x",description:"d",type:"user",body:"b"});
+  await memory("a copied memory cannot be forgotten","memory_forget",{id:"claude-1"});
+  // A sparse memory file over 50 MiB (the pinned build reads whatever the path names; ppm-rs refuses it by its size, deviation): read,
+  // update and forget each answer a controlled error, the file stays as it was, and the store is still usable afterwards.
+  if(label==="rust"){
+    const {openSync,ftruncateSync,closeSync,statSync}=await import("node:fs");
+    const big=home+"/memory/global/big.md";
+    const fd=openSync(big,"w");ftruncateSync(fd,50*1024*1024+1);closeSync(fd);
+    for(const [name,args] of [["memory_read",{id:"big",scope:"global"}],["memory_write",{id:"big",scope:"global",revision:"aaaaaaaaaaaa",name:"x",description:"d",type:"user",body:"b"}],["memory_forget",{id:"big",scope:"global"}]]){
+      const r=await tool(name,args);
+      assert.equal(r.isError,true,name);assert.match(r.text,/exceeds 50 MiB/,name);
+    }
+    assert.equal(statSync(big).size,50*1024*1024+1);
+    assert.match((await tool("memory_write",{scope:"global",name:"After the big one",description:"d",type:"user",body:"still writable"})).text,/^Created memory/);
+    // The giant is left out of the index: search still answers, and does not list it.
+    assert.match((await tool("memory_search",{query:"still writable",scope:"global"})).text,/After the big one/);
+  }
+  await memory("forget","memory_forget",{id:idOf(made)});
+  await memory("forget one that is gone from lists","memory_forget",{id:"m-00000000"});
+  await memory("search no longer finds the archived one","memory_search",{query:"restart"});
+  await memory("read still shows an archived one","memory_read",{id:idOf(made)});
+  await memory("an archived memory cannot be rewritten into life","memory_write",{id:idOf(made),revision:revOf(updated),name:"x",description:"d",type:"user",body:"b"});
   assert.equal((await call("DELETE","/api/project/app/chat/sessions/"+first.migrated))[0],200);
   // The pinned build revokes the token under the id the chat was deleted by (the thread id), but Codex minted it under the id the
   // chat started with, so it keeps answering. ppm-rs revokes it (docs/deviations.md, "a Codex chat's tab-tools token"): the step

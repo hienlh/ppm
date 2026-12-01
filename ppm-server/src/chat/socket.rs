@@ -33,6 +33,10 @@ fn assistant_tool_allowed(name: &Value) -> bool {
         | "mcp__ppm-assistant__git_branch" | "mcp__ppm-assistant__git_stash" | "mcp__ppm-assistant__git_history"))
 }
 
+/// Lock order, outermost first: the chat map, then a handle's `state`, then its `preview` or `cards` (the last two are never held
+/// together). Take them in that order or one at a time, never the reverse: `collab_status`, `session_live`, `try_offer_card` and
+/// `emit` hold `state` while they wait for `preview` or `cards`, so a path that holds `preview` and waits for `state` can deadlock
+/// against them. Copy a handle out of the map before taking its locks when the map need not stay held (`canonical_of`).
 #[derive(Clone, Default)]
 pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>);
 
