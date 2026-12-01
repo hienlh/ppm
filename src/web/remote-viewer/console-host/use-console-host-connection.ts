@@ -17,7 +17,7 @@ import { useOpusAudioPlayer } from "../use-opus-audio-player";
 import { CLIPBOARD_READ_DELAY_MS, writeClientClipboard } from "../remote-desktop-clipboard-client";
 import { ServiceTransport, type ServiceTransportOptions, type TransportState } from "../transport/service-transport";
 import { VideoCodec, type Bytes, type ServiceMsg, type SessionMsg, type SurfaceKind, type VideoHeader } from "../transport/sealed-channel-format";
-import { isDecoderReset, isKeyFrame } from "../transport/service-protocol";
+import { isDecoderReset, isKeyFrame, type ConfirmChallengeMsg } from "../transport/service-protocol";
 import { codecFromAccessUnit } from "./h264-codec-from-access-unit";
 import { toConsoleMessages } from "./console-input-mapper";
 
@@ -31,6 +31,9 @@ export interface ConsoleConfirmState {
   needed: { surface: SurfaceKind; kind: ConsoleActionKind } | null;
   /** The surface a confirmation is open for, and until when. */
   open: { surface: SurfaceKind; untilMs: number } | null;
+  /** What the service will confirm, fetched as soon as the prompt opens so it can be shown before
+   *  the fingerprint: the surface it sees and, on the desktop, the admin program aimed at. */
+  challenge: { surface: SurfaceKind; process: string | null; at: number } | null;
 }
 
 export interface ConsoleHostState {
@@ -77,7 +80,8 @@ export function useConsoleHostConnection(
   const [privacyOn, setPrivacyOnState] = useState(false);
   const [pendingHostClipboard, setPendingHostClipboard] = useState<string | null>(null);
   const [displayIndex, setDisplayIndex] = useState(0);
-  const [confirmState, setConfirmState] = useState<ConsoleConfirmState>({ needed: null, open: null });
+  const [confirmState, setConfirmState] = useState<ConsoleConfirmState>({ needed: null, open: null, challenge: null });
+  const challengeRef = useRef<ConfirmChallengeMsg | null>(null);
   const lastActionKind = useRef<ConsoleActionKind>("click");
   const surfaceRef = useRef<SurfaceKind>("unknown");
   const [jpegSize, setJpegSize] = useState({ width: 0, height: 0 });
@@ -141,7 +145,8 @@ export function useConsoleHostConnection(
         setSurface(msg.kind);
         surfaceRef.current = msg.kind;
         // A confirmation is for the surface it was given on; a new surface needs its own.
-        setConfirmState((c) => ({ needed: null, open: c.open && c.open.surface === msg.kind ? c.open : null }));
+        challengeRef.current = null;
+        setConfirmState((c) => ({ needed: null, challenge: null, open: c.open && c.open.surface === msg.kind ? c.open : null }));
         return;
       case "blocked":
         if ((msg.reason as string) === "needs-confirm") {
@@ -197,7 +202,9 @@ export function useConsoleHostConnection(
     void t.connect();
     // A tab coming back from the background may find its socket gone: reconnect once, which
     // resumes with the ticket when it is still fresh and asks for a scan otherwise.
-    const onVisible = () => { if (!document.hidden && t.currentState === "closed") void t.connect(); };
+    // Never after `bye{version}`: this page is out of date, and every retry would count toward the
+    // service locking the path.
+    const onVisible = () => { if (!document.hidden && t.currentState === "closed" && !t.outdated) void t.connect(); };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
@@ -209,6 +216,21 @@ export function useConsoleHostConnection(
   }, [generation, opts.url, opts.path, onMessage, onVideo]);
 
   useEffect(() => () => { if (clipboardTimer.current) clearTimeout(clipboardTimer.current); }, []);
+
+  // As soon as a confirmation is needed, ask the service what it would confirm, so the prompt can
+  // name the admin program before the user touches the fingerprint reader.
+  const needed = confirmState.needed;
+  useEffect(() => {
+    const t = transportRef.current;
+    if (!needed || !t || challengeRef.current) return;
+    let live = true;
+    t.beginConfirm().then((c) => {
+      if (!live) return;
+      challengeRef.current = c;
+      setConfirmState((s) => (s.needed ? { ...s, challenge: { surface: c.surface, process: c.process ?? null, at: Date.now() } } : s));
+    }).catch(() => { /* the Approve tap asks again */ });
+    return () => { live = false; };
+  }, [needed]);
 
   const send = useCallback((msg: Parameters<ServiceTransport["send"]>[0]) => { void transportRef.current?.send(msg); }, []);
   const sendMessage = useCallback((msg: Record<string, unknown>) => {
@@ -300,14 +322,23 @@ export function useConsoleHostConnection(
     sas: () => { lastActionKind.current = "sas"; send({ t: "sas" }); },
     confirm: confirmState,
     requestConfirm: (kind) => setConfirmState((c) => ({ ...c, needed: { surface: surfaceRef.current, kind } })),
-    dismissConfirm: () => setConfirmState((c) => ({ ...c, needed: null })),
+    dismissConfirm: () => { challengeRef.current = null; setConfirmState((c) => ({ ...c, needed: null, challenge: null })); },
     approveConfirm: async () => {
       const t = transportRef.current;
       if (!t) throw new Error("Not connected.");
-      const ok = await t.confirm();
+      let challenge = challengeRef.current;
+      // The service keeps a nonce 60 s; past that, ask again (the prompt then shows the fresh one).
+      if (!challenge || Date.now() - (confirmState.challenge?.at ?? 0) > 50_000) {
+        challengeRef.current = null;
+        challenge = await t.beginConfirm();
+        challengeRef.current = challenge;
+        setConfirmState((c) => ({ ...c, challenge: { surface: challenge!.surface, process: challenge!.process ?? null, at: Date.now() } }));
+      }
+      challengeRef.current = null;
+      const ok = await t.finishConfirm(challenge);
       // The window is the service's: until its deadline or the next surface change.
       const untilMs = Date.now() + Math.max(0, ok.untilMs - Date.now());
-      setConfirmState({ needed: null, open: { surface: ok.surface, untilMs } });
+      setConfirmState({ needed: null, challenge: null, open: { surface: ok.surface, untilMs } });
     },
     reconnect: () => setGeneration((g) => g + 1),
     display,

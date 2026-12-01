@@ -142,6 +142,20 @@ describe("service transport against the mock console host", () => {
     expect(s.host.events.filter((e) => e.kind === "input").length).toBe(inputs);
   });
 
+  test("the challenge names the admin program before the fingerprint", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    s.host.setSurface("elevated");
+    await until(() => s.messages.some((m) => m.t === "surface" && m.kind === "elevated"));
+    const challenge = await t.beginConfirm();
+    expect(challenge.process).toBe("taskmgr.exe");
+    const ok = await t.finishConfirm(challenge);
+    expect(ok.surface).toBe("elevated");
+  });
+
   test("the direct path never asks for a confirmation", async () => {
     const s = await setup("direct");
     const t = s.make();
@@ -225,6 +239,32 @@ describe("service transport against the mock console host", () => {
     await t2.scan();
     await until(() => t2.currentState === "closed");
     expect(s.closedWith()).toBe("auth-failed");
+  });
+
+  test("bye{version} marks the viewer out of date, so nothing reconnects by itself", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    // A service that refuses this viewer's version answers hello with a plain bye.
+    const socket: SocketLike = {
+      binaryType: "arraybuffer", readyState: 0, onopen: null, onmessage: null, onclose: null, onerror: null,
+      send: () => {
+        const bye = new TextEncoder().encode(JSON.stringify({ t: "bye", reason: "version" }));
+        const frame = new Uint8Array(bye.length + 1);
+        frame[0] = 0x01;
+        frame.set(bye, 1);
+        queueMicrotask(() => socket.onmessage?.({ data: frame.buffer }));
+      },
+      close: () => { socket.readyState = 3; },
+    };
+    const outdated = new ServiceTransport(
+      { url: "mock://", path: "direct", pageOrigin: DIRECT_ORIGIN, pins: s.pins, socketFactory: () => { queueMicrotask(() => { socket.readyState = 1; socket.onopen?.({}); }); return socket; } },
+      {},
+    );
+    transports.push(outdated);
+    await outdated.connect();
+    await until(() => outdated.currentState === "closed");
+    expect(outdated.outdated).toBe(true);
+    expect(t.outdated).toBe(false);
   });
 
   test("a page with no pin of its own scans with a passkey enrolled elsewhere", async () => {

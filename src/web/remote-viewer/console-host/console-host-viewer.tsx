@@ -139,7 +139,7 @@ export function ConsoleHostViewer({
       {bar}
       {needed && (
         <ConsoleHostActionConfirm
-          label={sensitiveActionLabel(needed.surface, needed.kind)}
+          label={sensitiveActionLabel(ch.confirm.challenge?.surface ?? needed.surface, needed.kind, ch.confirm.challenge?.process)}
           onApprove={ch.approveConfirm}
           onCancel={ch.dismissConfirm}
           compact={mobile}

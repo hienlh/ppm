@@ -21,6 +21,12 @@ describe("which actions through PPM need their own fingerprint", () => {
     expect(needsActionConfirm("relay", "desktop", "sas")).toBe(false);
   });
 
+  test("the prompt names the admin program the service reports", () => {
+    expect(sensitiveActionLabel("elevated", "click", "taskmgr.exe")).toBe("Click the administrator window (Task Manager)");
+    expect(sensitiveActionLabel("elevated", "click", "C:\\Tools\\foo.exe")).toBe("Click the administrator window (foo.exe)");
+    expect(sensitiveActionLabel("uac", "click", null)).toBe("Click the administrator prompt (UAC)");
+  });
+
   test("the prompt names the action in plain words", () => {
     expect(sensitiveActionLabel("uac", "click")).toBe("Click the administrator prompt (UAC)");
     expect(sensitiveActionLabel("lock", "type")).toBe("Type into the lock screen");

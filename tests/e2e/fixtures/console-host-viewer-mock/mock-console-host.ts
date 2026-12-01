@@ -315,7 +315,8 @@ class Connection {
         if (this.path !== "relay") throw new Error("confirmations are for the relay");
         const nonce = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
         this.pendingConfirm = { n: ++this.confirmN, nonce, surface: this.host.surface, at: Date.now() };
-        return this.sendControl({ t: "confirm-challenge", n: this.confirmN, nonce, surface: this.host.surface, windowMs: 10_000 } as never);
+        const process = this.host.surface === "elevated" ? "taskmgr.exe" : null;
+        return this.sendControl({ t: "confirm-challenge", n: this.confirmN, nonce, surface: this.host.surface, windowMs: 10_000, process } as never);
       }
       case "confirm": {
         const p = this.pendingConfirm;

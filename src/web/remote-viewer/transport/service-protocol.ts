@@ -334,7 +334,9 @@ export function isServiceMessage(msg: unknown): msg is ServiceMsg | ConfirmChall
     case "resume-ticket": return b64u(o.ticketId) && b64u(o.secret) && num(o.expiresInMs);
     case "enroll-code": return typeof o.code === "string";
     case "pong": return int(o.n);
-    case "confirm-challenge": return int(o.n) && b64u(o.nonce) && typeof o.surface === "string" && num(o.windowMs);
+    case "confirm-challenge":
+      return int(o.n) && b64u(o.nonce) && typeof o.surface === "string" && num(o.windowMs)
+        && (o.process === undefined || o.process === null || typeof o.process === "string");
     case "confirmed": return int(o.n) && typeof o.surface === "string" && num(o.untilMs);
     default: return false;
   }

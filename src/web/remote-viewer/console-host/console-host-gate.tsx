@@ -24,7 +24,7 @@ const BYE_TEXT: Record<string, string> = {
   "auth-failed": "The machine did not accept that. Scan or enrol again.",
   "locked-out": "Too many failed attempts on this path. It is locked for now; the other path still works.",
   busy: "The machine is busy with other connection attempts. Try again in a moment.",
-  version: "This viewer and the machine's console host are different versions.",
+  version: "This page is out of date. Reload the page.",
   timeout: "The connection took too long to sign in.",
   "relay-disabled": "Remote Desktop through PPM is turned off on this machine. Use Tailscale.",
   "wrong-user": "This PPM runs as a different user than the one signed in at the machine.",
@@ -134,9 +134,17 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
         {state === "closed" && (
           <>
             <Status icon={<MonitorX className="size-5" />} title={byeText(detail)} />
-            <Button variant="secondary" className={cn(TEXT_BUTTON, "self-start")} onClick={onReconnect} data-testid="console-host-reconnect">
-              <RotateCw className="size-3.5" /> Try again
-            </Button>
+            {detail === "version" ? (
+              // Reloading is the only fix: retrying with this copy of the page would only add to the
+              // service's count of failed attempts on this path.
+              <Button className={cn(TEXT_BUTTON, "self-start")} onClick={() => location.reload()} data-testid="console-host-reload">
+                <RotateCw className="size-3.5" /> Reload page
+              </Button>
+            ) : (
+              <Button variant="secondary" className={cn(TEXT_BUTTON, "self-start")} onClick={onReconnect} data-testid="console-host-reconnect">
+                <RotateCw className="size-3.5" /> Try again
+              </Button>
+            )}
           </>
         )}
         {(error || ((state === "ready-to-scan" || state === "needs-enroll") && detail)) && (

@@ -56,7 +56,8 @@ viewer                                                 service
 
 1. **`hello`** must be the first frame, within 5 s of connecting. `path` is `"direct"` on `:8444` and
    `"relay"` through PPM; the service refuses a `path` that does not match the door it arrived at.
-   `v ≠ 1` → `bye{reason:"version"}`.
+   `v ≠ 1` → `bye{reason:"version"}`. **A viewer that receives it must not reconnect by itself**: it is out
+   of date, and every retry counts toward the path's short lockout.
 2. **`challenge`**: `nonce` is 32 random bytes, single use, valid 60 s. `serviceStatic` is the service's
    long-term P-256 key (made at install, admin-only file). Direct: `rpId` = MagicDNS name, `origin` =
    `https://<rpId>:8444`. Relay: both `null`; each relay passkey keeps the origin it was enrolled on.
@@ -82,7 +83,8 @@ All labels are ASCII. `vectors/handshake.json` has both paths with fixed private
 four fields of the assertion. The service checks, in this order (`vectors/passkeys.json`):
 - the credential exists and was enrolled for **this path** (a direct passkey never opens the relay, nor the reverse);
 - `clientDataJSON.type == "webauthn.get"`, `challenge` matches, `origin` equals the enrolled origin
-  (`crossOrigin` is allowed: the direct viewer runs in a frame inside PPM);
+  (`crossOrigin: true` is allowed on the direct path only, where the viewer runs framed inside PPM; on the relay it is
+  refused);
 - `authenticatorData`: rpIdHash = SHA-256(enrolled rpId), flags UP **and** UV;
 - signature counter goes up when either side is non-zero (otherwise refused);
 - signature over `authenticatorData || SHA-256(clientDataJSON)`: ES256 (DER, either `s` form) or EdDSA.
@@ -92,7 +94,8 @@ four fields of the assertion. The service checks, in this order (`vectors/passke
 A one-time code, 12 characters of Crockford base32 (`0-9 A-Z` without `I L O U`), shown `XXXX-XXXX-XXXX`,
 valid 10 minutes. The viewer normalizes what was typed: upper-case, drop `-` and spaces, `O`→`0`,
 `I`/`L`→`1`; anything else is invalid (`vectors/codes.json`). Codes come from the installer, the admin
-command `enroll-code`, or a **direct** session (`enroll-code-request`, gives a relay code). PPM never issues one.
+command `enroll-code` (both through the admin pipe, section 5: elevated administrators only), or a **direct**
+session (`enroll-code-request`, gives a relay code). PPM never issues one. Codes live only in the service's memory.
 
 - `codeKey = HKDF-SHA-256(ikm = normalized code (ASCII), salt = th, info = "ppm-console-host/1 enroll-code")`, 32 bytes;
 - `codeProof = HMAC-SHA-256(codeKey, "ppm-console-host/1 enroll-client" || 0x00 || th)`;
@@ -129,6 +132,9 @@ Any failure → `bye{reason:"auth-failed"}` (sealed if keys exist) and close; th
 log, never on the wire. Failures are counted **per path**: after 5, the path is closed 15 minutes, doubling
 each time; 20 in a day turns that path off until an admin turns it back on. The other path is not affected.
 Whole handshake budget: 120 s. At most 4 handshakes in flight per path; more → plain `bye{reason:"busy"}`.
+A wrong `version` counts toward the short block only, never toward turning the path off for the day. Before
+sign-in, frames over 16 KiB are refused (on the relay pipe, from the record header, before the body is read).
+An administrator clears a lockout with `ppm-console-host-spike.exe reopen <direct|relay>` (admin pipe).
 
 ## 3. Session
 
@@ -146,9 +152,17 @@ On the relay (`caps.confirm: true`), input and `sas` on a **sensitive** surface 
 `secure`, `elevated`) are dropped with `blocked{reason:"needs-confirm", surface}` unless a confirmation for
 that surface is open. Releases always pass. The direct path never asks.
 
-1. Viewer → `confirm-begin` (no fields: the service confirms the surface it sees, not one the viewer names).
-2. Service → `confirm-challenge{n, nonce, surface, windowMs}`. `n` counts confirmations in this session
-   from 1; `nonce` is 32 random bytes, valid 60 s, one use.
+1. Viewer → `confirm-begin` (no fields: the service picks what is confirmed, never the viewer). On a
+   sensitive surface it confirms that surface. On the normal desktop it confirms `elevated`: there,
+   relay input is checked where it is injected, and a click aimed at an admin window that is not in
+   front or under the pointer (or a key while one is in front) is refused and reported as
+   `blocked{reason:"needs-confirm", surface:"elevated"}`. A confirmation for `elevated` holds across the
+   normal desktop with or without an admin window in front.
+2. Service → `confirm-challenge{n, nonce, surface, windowMs, process}`. `n` counts confirmations in this
+   session from 1; `nonce` is 32 random bytes, valid 60 s, one use. `process` is, on the normal desktop, the
+   admin program the refused click aimed at (`taskmgr.exe`), to be shown before the fingerprint; `null`
+   otherwise. Only a refused **click** names a target, only once, and for at most 15 s; a mouse move over
+   an admin window is dropped silently and names nothing.
 3. Viewer computes `challenge = SHA-256("ppm-console-host/1 confirm" || 0x00 || th || sessionId || surfaceByte || n (u32 BE) || nonce)`,
    where `th` is **this connection's** transcript hash, `sessionId` is `session.sessionId` base64url-decoded
    (16 bytes) and `surfaceByte` is desktop 0, login 1, lock 2, uac 3, cad 4, elevated 5, secure 6, unknown 7
@@ -157,7 +171,9 @@ that surface is open. Releases always pass. The direct path never asks.
 4. Viewer → `confirm{n, credId, authenticatorData, clientDataJSON, signature}`.
 5. Service checks it like `auth` (section 2.1) against that challenge, then answers
    `confirmed{n, surface, untilMs}`: input on `surface` is accepted until `untilMs` (10 s) **or until the
-   surface changes**, whichever comes first. A wrong confirmation is `bye{reason:"auth-failed"}` and counts
+   surface changes**, whichever comes first. It covers **one appearance** of the surface: one UAC prompt, one lock or
+   sign-in screen, one admin process. A second prompt or another admin window needs a new confirmation, and a
+   resume drops any open one. A wrong confirmation is `bye{reason:"auth-failed"}` and counts
    as a failed sign-in on the relay.
 
 ### Viewer → service (sealed control)
@@ -194,7 +210,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `resume-ticket{ticketId, secret, expiresInMs}` | Section 2.3 |
 | `enroll-code{code, path, expiresAt}` | Answer to `enroll-code-request` |
 | `pong{n}` | |
-| `confirm-challenge{n, nonce, surface, windowMs}` | Section 3.1 |
+| `confirm-challenge{n, nonce, surface, windowMs, process}` | Section 3.1 |
 | `confirmed{n, surface, untilMs}` | Section 3.1 |
 | `bye{reason}` | Then close. `reason` ∈ closed, replaced, expired, off, service-stopping, protocol, auth-failed, locked-out, busy, version, timeout, relay-disabled, wrong-user |
 
@@ -238,6 +254,53 @@ Any signed-in user may connect; only these five commands exist.
 Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now; `stage-*` will be added
 without changing them.
 
+**Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,
+`{"cmd":"enroll-code","path":"direct|relay"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
+`{"cmd":"reopen","path":"direct|relay"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`), only when the
+caller is an elevated administrator (the DACL admits SYSTEM and Administrators; the service also impersonates the
+caller and checks). Used by the installer and `ppm-console-host-spike.exe enroll-code <direct|relay>`. PPM has no
+reason to open it.
+
+## 7. Developer mode (for the viewer's and PPM's end-to-end tests)
+
+The same binary runs the whole protocol on a developer PC, **as a normal user**: no service, no SYSTEM,
+no Tailscale, nothing installed. Input is **printed, never injected** into the desktop.
+
+```
+cargo build --release          (in native/ppm-console-host)
+target\release\ppm-console-host-spike.exe dev --state <empty temp folder> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--state <dir>` | required | Test passkeys, static key, codes, lockouts. Use a fresh temp folder per run |
+| `--port <n>` | 9444 | Direct port, on `127.0.0.1` only. Never 8081 |
+| `--ui <dir>` | none | Serve the viewer package: `/` = `index.html`, `/embed` = `embed.html` (else `index.html`), other paths as files |
+| `--pipe <name>` | `\\.\pipe\ppm-console-host-relay-dev` | Relay pipe. Not ProtectedPrefix (a normal user cannot create those); the client must be the same Windows user |
+| `--cert <pem> --key <pem>` | none | TLS instead of plain HTTP |
+| `--screen synthetic\|desktop` | synthetic | 640x360 test pattern (a coloured band per surface, a moving block), or your own desktop by GDI |
+| `--surface <kind>` | desktop | Starting surface: desktop, login, lock, uac, elevated, secure |
+
+- **Origin and passkeys.** Without TLS the page is `http://localhost:<port>`. `localhost` is a secure
+  context, so WebAuthn (with Chromium's virtual authenticator) and WebCrypto work, with **rpId
+  `localhost`**. Use `localhost`, not `127.0.0.1`: an IP address cannot be an rpId. The WebSocket is
+  `ws://localhost:<port>/ws`, and its `Origin` must be exactly the page's origin. With `--cert/--key` it
+  is `https://localhost:<port>` and `wss://`.
+- **Relay passkeys** may be enrolled on `http://localhost:<port>` (rpId `localhost`) in developer mode
+  only; the installed service accepts HTTPS stable names only (section 2.2).
+- **stdout**: one JSON object per line.
+  - `{"event":"ready","origin","rpId","port","pipe","directCode","relayCode","codeExpiresAt"}` first. Two
+    fresh enrollment codes, valid 10 minutes.
+  - `{"event":"code","path","code","expiresAt"}`, after a `code` command.
+  - `{"event":"input","kind":"button|move|wheel|key|text|release-all","surface":"<protocol name>"}`: what
+    would have reached the console.
+  - `{"event":"sas"}`, `{"event":"log","line"}`, `{"event":"error","line"}`.
+- **stdin**: `surface <kind>` (switch, e.g. to `uac` to test `needs-confirm`), `code direct|relay`,
+  `quit`. Closing stdin also stops it.
+- Proven by `cargo test --test dev_mode_smoke -- --ignored`. That test runs the binary and drives both
+  doors from outside:
+  - the direct path over a WebSocket (enroll, control, click);
+  - the relay over the pipe (enroll on localhost, `needs-confirm` on UAC, confirm, click).
 ## 6. Changing this protocol
 
 Change `PROTOCOL.md`, the Rust code and `console-host-protocol.ts` together, regenerate the vectors with

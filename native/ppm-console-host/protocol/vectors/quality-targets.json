@@ -1,0 +1,276 @@
+{
+  "about": "Targets computed from protocol/quality.json: base bitrate per size (nearest-pixel-count row scaled by the pixel ratio, never below 1), named tiers at the default 30 fps, and custom percent/fps (ratio = percent x 2 / 100, clamped; percent and fps clamped to the dialog's limits).",
+  "base": [
+    {
+      "baseKbps": 1,
+      "height": 0,
+      "width": 0
+    },
+    {
+      "baseKbps": 400,
+      "height": 480,
+      "width": 640
+    },
+    {
+      "baseKbps": 1000,
+      "height": 720,
+      "width": 1280
+    },
+    {
+      "baseKbps": 1100,
+      "height": 768,
+      "width": 1366
+    },
+    {
+      "baseKbps": 2073,
+      "height": 1080,
+      "width": 1920
+    },
+    {
+      "baseKbps": 3000,
+      "height": 1440,
+      "width": 2560
+    },
+    {
+      "baseKbps": 4000,
+      "height": 1440,
+      "width": 3440
+    },
+    {
+      "baseKbps": 5000,
+      "height": 2160,
+      "width": 3840
+    },
+    {
+      "baseKbps": 2578,
+      "height": 2400,
+      "width": 1080
+    }
+  ],
+  "custom": [
+    {
+      "fps": 30,
+      "fpsUsed": 30,
+      "height": 1080,
+      "kbps": 415,
+      "percent": 10,
+      "ratio": 0.2,
+      "width": 1920
+    },
+    {
+      "fps": 30,
+      "fpsUsed": 30,
+      "height": 1080,
+      "kbps": 2073,
+      "percent": 50,
+      "ratio": 1.0,
+      "width": 1920
+    },
+    {
+      "fps": 60,
+      "fpsUsed": 60,
+      "height": 1080,
+      "kbps": 4146,
+      "percent": 100,
+      "ratio": 2.0,
+      "width": 1920
+    },
+    {
+      "fps": 120,
+      "fpsUsed": 120,
+      "height": 1080,
+      "kbps": 82920,
+      "percent": 2000,
+      "ratio": 40.0,
+      "width": 1920
+    },
+    {
+      "fps": 1,
+      "fpsUsed": 5,
+      "height": 1080,
+      "kbps": 415,
+      "percent": 5,
+      "ratio": 0.2,
+      "width": 1920
+    },
+    {
+      "fps": 500,
+      "fpsUsed": 120,
+      "height": 1080,
+      "kbps": 4146,
+      "percent": 100,
+      "ratio": 2.0,
+      "width": 1920
+    }
+  ],
+  "tiers": [
+    {
+      "fps": 30,
+      "height": 480,
+      "kbps": 600,
+      "tier": "best",
+      "width": 640
+    },
+    {
+      "fps": 30,
+      "height": 720,
+      "kbps": 1500,
+      "tier": "best",
+      "width": 1280
+    },
+    {
+      "fps": 30,
+      "height": 768,
+      "kbps": 1650,
+      "tier": "best",
+      "width": 1366
+    },
+    {
+      "fps": 30,
+      "height": 1080,
+      "kbps": 3110,
+      "tier": "best",
+      "width": 1920
+    },
+    {
+      "fps": 30,
+      "height": 1440,
+      "kbps": 4500,
+      "tier": "best",
+      "width": 2560
+    },
+    {
+      "fps": 30,
+      "height": 1440,
+      "kbps": 6000,
+      "tier": "best",
+      "width": 3440
+    },
+    {
+      "fps": 30,
+      "height": 2160,
+      "kbps": 7500,
+      "tier": "best",
+      "width": 3840
+    },
+    {
+      "fps": 30,
+      "height": 2400,
+      "kbps": 3867,
+      "tier": "best",
+      "width": 1080
+    },
+    {
+      "fps": 30,
+      "height": 480,
+      "kbps": 268,
+      "tier": "balanced",
+      "width": 640
+    },
+    {
+      "fps": 30,
+      "height": 720,
+      "kbps": 670,
+      "tier": "balanced",
+      "width": 1280
+    },
+    {
+      "fps": 30,
+      "height": 768,
+      "kbps": 737,
+      "tier": "balanced",
+      "width": 1366
+    },
+    {
+      "fps": 30,
+      "height": 1080,
+      "kbps": 1389,
+      "tier": "balanced",
+      "width": 1920
+    },
+    {
+      "fps": 30,
+      "height": 1440,
+      "kbps": 2010,
+      "tier": "balanced",
+      "width": 2560
+    },
+    {
+      "fps": 30,
+      "height": 1440,
+      "kbps": 2680,
+      "tier": "balanced",
+      "width": 3440
+    },
+    {
+      "fps": 30,
+      "height": 2160,
+      "kbps": 3350,
+      "tier": "balanced",
+      "width": 3840
+    },
+    {
+      "fps": 30,
+      "height": 2400,
+      "kbps": 1727,
+      "tier": "balanced",
+      "width": 1080
+    },
+    {
+      "fps": 30,
+      "height": 480,
+      "kbps": 200,
+      "tier": "low",
+      "width": 640
+    },
+    {
+      "fps": 30,
+      "height": 720,
+      "kbps": 500,
+      "tier": "low",
+      "width": 1280
+    },
+    {
+      "fps": 30,
+      "height": 768,
+      "kbps": 550,
+      "tier": "low",
+      "width": 1366
+    },
+    {
+      "fps": 30,
+      "height": 1080,
+      "kbps": 1037,
+      "tier": "low",
+      "width": 1920
+    },
+    {
+      "fps": 30,
+      "height": 1440,
+      "kbps": 1500,
+      "tier": "low",
+      "width": 2560
+    },
+    {
+      "fps": 30,
+      "height": 1440,
+      "kbps": 2000,
+      "tier": "low",
+      "width": 3440
+    },
+    {
+      "fps": 30,
+      "height": 2160,
+      "kbps": 2500,
+      "tier": "low",
+      "width": 3840
+    },
+    {
+      "fps": 30,
+      "height": 2400,
+      "kbps": 1289,
+      "tier": "low",
+      "width": 1080
+    }
+  ]
+}

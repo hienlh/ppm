@@ -35,10 +35,32 @@ const TARGET: Record<SurfaceKind, string> = {
   unknown: "the screen",
 };
 
-/** What the prompt says is being approved, e.g. "Click the administrator prompt (UAC)". */
-export function sensitiveActionLabel(surface: SurfaceKind, kind: SensitiveActionKind): string {
+/** Friendly names for the admin programs people meet most; anything else shows its file name. */
+const PROGRAM_NAMES: Record<string, string> = {
+  "taskmgr.exe": "Task Manager",
+  "regedit.exe": "Registry Editor",
+  "mmc.exe": "Microsoft Management Console",
+  "cmd.exe": "Command Prompt",
+  "powershell.exe": "Windows PowerShell",
+  "pwsh.exe": "PowerShell",
+  "windowsterminal.exe": "Windows Terminal",
+  "explorer.exe": "File Explorer",
+  "msiexec.exe": "Windows Installer",
+  "services.exe": "Services",
+};
+
+export function programLabel(process: string): string {
+  const file = process.split(/[\\/]/).pop() ?? process;
+  return PROGRAM_NAMES[file.toLowerCase()] ?? file;
+}
+
+/** What the prompt says is being approved, e.g. "Click the administrator prompt (UAC)", or with
+ *  the program the service named, "Click the administrator window (Task Manager)". */
+export function sensitiveActionLabel(surface: SurfaceKind, kind: SensitiveActionKind, process?: string | null): string {
   if (kind === "sas") return "Press Ctrl+Alt+Del";
-  return `${kind === "click" ? "Click" : "Type into"} ${TARGET[surface]}`;
+  const verb = kind === "click" ? "Click" : "Type into";
+  if (process) return `${verb} the administrator window (${programLabel(process)})`;
+  return `${verb} ${TARGET[surface]}`;
 }
 
 export interface ConsoleHostActionConfirmProps {

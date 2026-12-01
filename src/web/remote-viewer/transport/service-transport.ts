@@ -352,12 +352,25 @@ export class ServiceTransport {
    * Call from a real tap. Resolves when the service has opened the confirmation window.
    */
   async confirm(): Promise<ConfirmedMsg> {
-    if (this.state !== "session" || !this.th || !this.sessionId) throw new Error("No session to confirm in.");
-    if (this.pendingConfirm || this.pendingConfirmed) throw new Error("A confirmation is already in progress.");
-    const challengeMsg = await new Promise<ConfirmChallengeMsg>((resolve, reject) => {
+    return this.finishConfirm(await this.beginConfirm());
+  }
+
+  /** Asks the service what it would confirm now: its surface and, on the desktop, the admin
+   *  program the refused click aimed at — shown to the user *before* the fingerprint. */
+  beginConfirm(): Promise<ConfirmChallengeMsg> {
+    if (this.state !== "session" || !this.th || !this.sessionId) return Promise.reject(new Error("No session to confirm in."));
+    if (this.pendingConfirm || this.pendingConfirmed) return Promise.reject(new Error("A confirmation is already in progress."));
+    return new Promise<ConfirmChallengeMsg>((resolve, reject) => {
       this.pendingConfirm = { resolve, reject };
       void this.sendConfirm({ t: "confirm-begin" });
     });
+  }
+
+  /** Signs a challenge from `beginConfirm` with the passkey that opened the session. Call from a
+   *  real tap: browsers give WebAuthn a user gesture only then. */
+  async finishConfirm(challengeMsg: ConfirmChallengeMsg): Promise<ConfirmedMsg> {
+    if (this.state !== "session" || !this.th || !this.sessionId) throw new Error("No session to confirm in.");
+    if (this.pendingConfirmed) throw new Error("A confirmation is already in progress.");
     const signer = this.opts.signer ?? signChallenge;
     const rpId = this.sessionRpId ?? this.opts.pins.get(this.opts.path, this.pinScope)?.rpId ?? new URL(this.opts.pageOrigin).hostname;
     const a = await signer({
@@ -405,6 +418,12 @@ export class ServiceTransport {
     return this.sendChain;
   }
 
+  /** The service said this viewer is out of date (`bye{version}`). Nothing reconnects by itself
+   *  after that: every attempt would count toward the service locking this path. */
+  get outdated(): boolean {
+    return this.lastByeReason === "version";
+  }
+
   /** Whether a resume ticket is still good, so a dropped connection can come back without a scan. */
   get canResume(): boolean {
     return !!this.ticket && this.ticket.expiresAt > this.now();
@@ -414,8 +433,11 @@ export class ServiceTransport {
     this.finish(reason);
   }
 
+  private lastByeReason: string | null = null;
+
   private finish(reason: string): void {
     if (this.state === "closed" && !this.socket) return;
+    this.lastByeReason = reason;
     this.teardown();
     const closed = new Error(`The machine closed the connection (${reason}).`);
     this.pendingConfirm?.reject(closed);
