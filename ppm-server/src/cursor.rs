@@ -254,12 +254,19 @@ fn decode_hex_utf8(hex: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn strip_shared_context(text: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"(?s)<ppm-shared-context>.*?</ppm-shared-context>\s*").unwrap()
-    });
-    re.replace_all(text, "").trim().to_owned()
+const SHARED_CONTEXT_START: &str = "<ppm-shared-context>\n";
+const SHARED_CONTEXT_END: &str = "</ppm-shared-context>\n\n";
+
+/// Strip PPM's leading shared-context block, matching `src/shared/provider-context.ts` verbatim.
+/// Literal inline markers and ordinary whitespace are preserved unchanged.
+fn strip_shared_context(message: &str) -> String {
+    if !message.starts_with(SHARED_CONTEXT_START) {
+        return message.to_owned();
+    }
+    match message.find(SHARED_CONTEXT_END) {
+        Some(end) => message[end + SHARED_CONTEXT_END.len()..].to_owned(),
+        None => String::new(),
+    }
 }
 
 fn strip_user_query(text: &str) -> String {
@@ -331,7 +338,38 @@ pub fn list_disk_sessions() -> Vec<(String, String, String)> {
     let Some(dir) = cursor_chats_dir() else {
         return Vec::new();
     };
-    let Ok(cwd_dirs) = std::fs::read_dir(&dir) else {
+    list_disk_sessions_in(&dir)
+}
+
+fn read_bounded_meta_hex(conn: &Connection) -> Option<String> {
+    // Check byte length inside SQLite before materializing the column value.
+    let (rowid, byte_len): (i64, Option<i64>) = conn
+        .query_row("SELECT rowid, octet_length(value) FROM meta LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .ok()
+        .flatten()?;
+    let len = byte_len?;
+    if len < 0 || (len as usize) > MAX_META_VALUE_BYTES {
+        return None;
+    }
+    let raw: rusqlite::types::Value = conn
+        .query_row("SELECT value FROM meta WHERE rowid = ?1", [rowid], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()?;
+    match raw {
+        rusqlite::types::Value::Text(s) if s.len() <= MAX_META_VALUE_BYTES => Some(s),
+        rusqlite::types::Value::Blob(b) if b.len() <= MAX_META_VALUE_BYTES => {
+            String::from_utf8(b).ok()
+        }
+        _ => None,
+    }
+}
+
+fn list_disk_sessions_in(dir: &Path) -> Vec<(String, String, String)> {
+    let Ok(cwd_dirs) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut sessions = Vec::new();
@@ -364,37 +402,24 @@ pub fn list_disk_sessions() -> Vec<(String, String, String)> {
 
             if let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             {
-                let val: Option<rusqlite::types::Value> = conn
-                    .query_row("SELECT value FROM meta LIMIT 1", [], |r| r.get(0))
-                    .optional()
-                    .ok()
-                    .flatten();
-                if let Some(raw) = val {
-                    let hex_str = match raw {
-                        rusqlite::types::Value::Text(s) if s.len() <= MAX_META_VALUE_BYTES => Some(s),
-                        rusqlite::types::Value::Blob(b) if b.len() <= MAX_META_VALUE_BYTES => {
-                            String::from_utf8(b).ok()
+                if let Some(json_str) = read_bounded_meta_hex(&conn).and_then(|h| decode_hex_utf8(&h))
+                {
+                    if let Ok(meta) = serde_json::from_str::<Value>(&json_str) {
+                        if let Some(name) = meta.get("name").and_then(Value::as_str) {
+                            let cleaned = strip_shared_context(name);
+                            let first_line: String = cleaned
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(80)
+                                .collect();
+                            if !first_line.is_empty() {
+                                title = first_line;
+                            }
                         }
-                        _ => None,
-                    };
-                    if let Some(json_str) = hex_str.and_then(|h| decode_hex_utf8(&h)) {
-                        if let Ok(meta) = serde_json::from_str::<Value>(&json_str) {
-                            if let Some(name) = meta.get("name").and_then(Value::as_str) {
-                                let cleaned = strip_shared_context(name);
-                                let first_line: String = cleaned
-                                    .lines()
-                                    .next()
-                                    .unwrap_or("")
-                                    .chars()
-                                    .take(80)
-                                    .collect();
-                                if !first_line.is_empty() {
-                                    title = first_line;
-                                }
-                            }
-                            if let Some(iso) = meta.get("createdAt").and_then(iso_from_meta_ts) {
-                                created_at = iso;
-                            }
+                        if let Some(iso) = meta.get("createdAt").and_then(iso_from_meta_ts) {
+                            created_at = iso;
                         }
                     }
                 }
@@ -418,84 +443,88 @@ fn extract_text_content(data: &[u8]) -> Option<Value> {
     serde_json::from_str(text).ok()
 }
 
-fn parse_dag_blobs(blobs: &[(String, Vec<u8>)]) -> Vec<Value> {
-    let mut messages = Vec::new();
-    let now_iso = chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string();
-
-    for (id, data) in blobs {
-        let Some(parsed) = extract_text_content(data) else {
-            continue;
+fn parse_dag_blob(id: &str, data: &[u8], now_iso: &str, messages: &mut Vec<Value>) {
+    let Some(parsed) = extract_text_content(data) else {
+        return;
+    };
+    if let Some(obj) = parsed.as_object() {
+        let Some(role) = obj.get("role").and_then(Value::as_str) else {
+            return;
         };
-        if let Some(obj) = parsed.as_object() {
-            let Some(role) = obj.get("role").and_then(Value::as_str) else {
-                continue;
-            };
-            if role == "system" {
-                continue;
+        if role == "system" {
+            return;
+        }
+        let Some(raw_content) = obj.get("content") else {
+            return;
+        };
+        if raw_content.is_null() {
+            return;
+        }
+        let mut content = if let Some(s) = raw_content.as_str() {
+            if s.is_empty() {
+                return;
             }
-            let Some(raw_content) = obj.get("content") else {
-                continue;
-            };
-            if raw_content.is_null() {
-                continue;
-            }
-            let mut content = if let Some(s) = raw_content.as_str() {
-                if s.is_empty() {
-                    continue;
-                }
-                s.to_owned()
-            } else if let Some(arr) = raw_content.as_array() {
-                let parts: Vec<&str> = arr
-                    .iter()
-                    .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
-                    .filter_map(|p| p.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()))
-                    .collect();
-                if !parts.is_empty() {
-                    parts.join("\n")
-                } else {
-                    raw_content.to_string()
-                }
-            } else {
-                raw_content.to_string()
-            };
-
-            if role == "user" && is_user_info_context(&content) {
-                continue;
-            }
-            if role == "user" {
-                content = strip_shared_context(&strip_user_query(&content));
-            }
-            messages.push(json!({
-                "id": id,
-                "role": role,
-                "content": content,
-                "timestamp": now_iso,
-            }));
-        } else if let Some(arr) = parsed.as_array() {
+            s.to_owned()
+        } else if let Some(arr) = raw_content.as_array() {
             let parts: Vec<&str> = arr
                 .iter()
                 .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
                 .filter_map(|p| p.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()))
                 .collect();
             if !parts.is_empty() {
-                let text = parts.join("\n");
-                let is_user = messages.len() % 2 == 0;
-                let role = if is_user { "user" } else { "assistant" };
-                let content = if is_user {
-                    strip_shared_context(&text)
-                } else {
-                    text
-                };
-                messages.push(json!({
-                    "id": id,
-                    "role": role,
-                    "content": content,
-                    "timestamp": now_iso,
-                }));
+                parts.join("\n")
+            } else {
+                raw_content.to_string()
             }
+        } else {
+            raw_content.to_string()
+        };
+
+        if role == "user" && is_user_info_context(&content) {
+            return;
         }
+        if role == "user" {
+            content = strip_shared_context(&strip_user_query(&content));
+        }
+        messages.push(json!({
+            "id": id,
+            "role": role,
+            "content": content,
+            "timestamp": now_iso,
+        }));
+    } else if let Some(arr) = parsed.as_array() {
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|p| p.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .collect();
+        if !parts.is_empty() {
+            let text = parts.join("\n");
+            let is_user = messages.len() % 2 == 0;
+            let role = if is_user { "user" } else { "assistant" };
+            let content = if is_user {
+                strip_shared_context(&text)
+            } else {
+                text
+            };
+            messages.push(json!({
+                "id": id,
+                "role": role,
+                "content": content,
+                "timestamp": now_iso,
+            }));
+        }
+    }
+}
+
+#[cfg(test)]
+fn parse_dag_blobs(blobs: &[(String, Vec<u8>)]) -> Vec<Value> {
+    let mut messages = Vec::new();
+    let now_iso = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    for (id, data) in blobs {
+        parse_dag_blob(id, data, &now_iso, &mut messages);
     }
     messages
 }
@@ -508,6 +537,16 @@ pub fn load_history(session_id: &str, project_path: Option<&str>) -> Result<Vec<
     load_history_from_db(&db_path)
 }
 
+fn wal_sidecar_len(db_path: &Path) -> u64 {
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    std::fs::symlink_metadata(Path::new(&wal))
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
 fn load_history_from_db(db_path: &Path) -> Result<Vec<Value>, api::Failure> {
     let Ok(meta) = std::fs::symlink_metadata(db_path) else {
         return Ok(Vec::new());
@@ -515,7 +554,8 @@ fn load_history_from_db(db_path: &Path) -> Result<Vec<Value>, api::Failure> {
     if !meta.is_file() {
         return Ok(Vec::new());
     }
-    if meta.len() > MAX_STORE_DB_BYTES {
+    let total_disk_bytes = meta.len().saturating_add(wal_sidecar_len(db_path));
+    if total_disk_bytes > MAX_STORE_DB_BYTES {
         return Err(api::Failure(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Transcript exceeds 50 MiB".into(),
@@ -524,19 +564,40 @@ fn load_history_from_db(db_path: &Path) -> Result<Vec<Value>, api::Failure> {
     let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return Ok(Vec::new());
     };
-    let Ok(mut stmt) = conn.prepare("SELECT id, data FROM blobs ORDER BY rowid") else {
+    // Check each blob's byte length inside SQLite before materializing its payload.
+    let Ok(mut meta_stmt) = conn.prepare("SELECT rowid, id, octet_length(data) FROM blobs ORDER BY rowid")
+    else {
         return Ok(Vec::new());
     };
-    let Ok(mut rows) = stmt.query([]) else {
+    let Ok(mut fetch_stmt) = conn.prepare("SELECT data FROM blobs WHERE rowid = ?1") else {
         return Ok(Vec::new());
     };
-    let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    let Ok(mut rows) = meta_stmt.query([]) else {
+        return Ok(Vec::new());
+    };
+    let now_iso = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let mut messages: Vec<Value> = Vec::new();
     let mut budget = MAX_STORE_DB_BYTES as usize;
     while let Ok(Some(r)) = rows.next() {
-        let Ok(id) = r.get::<_, String>(0) else {
+        let Ok(rowid) = r.get::<_, i64>(0) else {
             continue;
         };
-        let Ok(raw) = r.get::<_, rusqlite::types::Value>(1) else {
+        let Ok(id) = r.get::<_, String>(1) else {
+            continue;
+        };
+        let Ok(Some(byte_len)) = r.get::<_, Option<i64>>(2) else {
+            continue;
+        };
+        if byte_len < 0 || (byte_len as usize) > budget {
+            return Err(api::Failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Transcript exceeds 50 MiB".into(),
+            ));
+        }
+        let Ok(raw) = fetch_stmt.query_row([rowid], |fr| fr.get::<_, rusqlite::types::Value>(0))
+        else {
             continue;
         };
         let bytes = match raw {
@@ -551,9 +612,9 @@ fn load_history_from_db(db_path: &Path) -> Result<Vec<Value>, api::Failure> {
             ));
         }
         budget -= bytes.len();
-        blobs.push((id, bytes));
+        parse_dag_blob(&id, &bytes, &now_iso, &mut messages);
     }
-    Ok(parse_dag_blobs(&blobs))
+    Ok(messages)
 }
 
 #[cfg(test)]
@@ -607,7 +668,7 @@ mod tests {
             ("b0".into(), vec![0x01, 0x02, 0x03]),
             ("b1".into(), br#"{"role":"system","content":"big prompt"}"#.to_vec()),
             ("b2".into(), br#"{"role":"user","content":"<user_info>\nos: linux\n</user_info>"}"#.to_vec()),
-            ("b3".into(), br#"{"role":"user","content":"<user_query>\n<ppm-shared-context>\nctx\n</ppm-shared-context>\nhello cursor\n</user_query>"}"#.to_vec()),
+            ("b3".into(), br#"{"role":"user","content":"<user_query>\n<ppm-shared-context>\nctx\n</ppm-shared-context>\n\nhello cursor\n</user_query>"}"#.to_vec()),
             ("b4".into(), br#"{"role":"assistant","content":[{"type":"text","text":"reply 1"}]}"#.to_vec()),
         ];
         let msgs = parse_dag_blobs(&blobs);
@@ -616,6 +677,86 @@ mod tests {
         assert_eq!(msgs[0]["content"], "hello cursor");
         assert_eq!(msgs[1]["role"], "assistant");
         assert_eq!(msgs[1]["content"], "reply 1");
+    }
+
+    #[test]
+    fn strip_shared_context_matches_ts_semantics() {
+        // Literal inline markers and surrounding whitespace must be preserved verbatim.
+        let inline = "  HELLO literal <ppm-shared-context>example</ppm-shared-context> tag  ";
+        assert_eq!(strip_shared_context(inline), inline);
+
+        // Actual leading header + double-newline terminator stripped; remainder preserved verbatim.
+        let header = "<ppm-shared-context>\nrules\n</ppm-shared-context>\n\n  keep spaces  ";
+        assert_eq!(strip_shared_context(header), "  keep spaces  ");
+
+        // Incomplete leading header (no closing terminator) yields empty string.
+        assert_eq!(strip_shared_context("<ppm-shared-context>\nunterminated"), "");
+        assert_eq!(
+            strip_shared_context("<ppm-shared-context>\nrules\n</ppm-shared-context>\nsingle-newline"),
+            ""
+        );
+    }
+
+    #[test]
+    fn wal_oversized_meta_is_skipped_and_oversized_wal_history_returns_413() {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = "deadbeef-1111-2222-3333-444444444444";
+        let sess_dir = dir.path().join("00000000000000000000000000000000").join(sid);
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let db_path = sess_dir.join("store.db");
+
+        let _writer = {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE blobs (id TEXT, data BLOB);",
+            )
+            .unwrap();
+            let big_meta = "61".repeat(128 * 1024); // 256 KiB hex (> 64 KiB cap)
+            conn.execute("INSERT INTO meta(key, value) VALUES ('0', ?1)", [&big_meta])
+                .unwrap();
+            conn
+        };
+
+        let listed = list_disk_sessions_in(dir.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, sid);
+        assert_eq!(listed[0].1, "Cursor deadbeef");
+        drop(_writer);
+
+        // A 60 MiB zeroblob stored in a tiny 4 KiB SQLite file must be rejected via octet_length()
+        // before materializing the blob.
+        let zdb_path = dir.path().join("zeroblob-store.db");
+        {
+            let conn = Connection::open(&zdb_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE blobs (id TEXT, data BLOB);
+                 INSERT INTO meta(key, value) VALUES ('0', zeroblob(100000000));
+                 INSERT INTO blobs(id, data) VALUES ('z1', zeroblob(60000000));",
+            )
+            .unwrap();
+            assert!(read_bounded_meta_hex(&conn).is_none());
+        }
+        let zerr = load_history_from_db(&zdb_path)
+            .expect_err("60 MiB zeroblob must return 413 via octet_length check");
+        assert_eq!(zerr.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Also test a WAL sidecar pushing total size over 50 MiB -> 413 without opening SQLite.
+        let mut wal_path = db_path.as_os_str().to_os_string();
+        wal_path.push("-wal");
+        let wal_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(Path::new(&wal_path))
+            .unwrap();
+        wal_file.set_len(60 * 1024 * 1024).unwrap();
+        drop(wal_file);
+
+        let err = load_history_from_db(&db_path).expect_err("oversized WAL store must return 413");
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[test]

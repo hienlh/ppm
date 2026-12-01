@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Database } from "bun:sqlite";
 import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { call, compare, compareIds, finish, HOMES, maskPaths, PORTS, tokens } from "/contracts/basic-lib.mjs";
@@ -363,8 +364,97 @@ await compareIds(
   },
 );
 
-// 200 MiB scratch store.db -> Rust rejects with 413 without loading
+// 6. Shared-context stripping parity (TS == Rust): literal inline markers, real leading header, incomplete header
 {
+  const ctxSid = "dddddddd-1111-2222-3333-444444444444";
+  const ctxDir = join("/scratch/home/.cursor/chats/00000000000000000000000000000001", ctxSid);
+  mkdirSync(ctxDir, { recursive: true });
+  const ctxDbPath = join(ctxDir, "store.db");
+  const db = new Database(ctxDbPath);
+  db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE blobs (id TEXT, data BLOB);");
+  const metaHex = Buffer.from(JSON.stringify({ name: "Shared Context Cases", createdAt: 1764590400000 })).toString("hex");
+  db.query("INSERT INTO meta(key, value) VALUES ('0', ?)").run(metaHex);
+  const inlineMsg = "  HELLO literal <ppm-shared-context>example</ppm-shared-context> tag  ";
+  const realHeaderMsg = "<ppm-shared-context>\nproject rules\n</ppm-shared-context>\n\n  real message body  ";
+  const incompleteHeaderMsg = "<ppm-shared-context>\nincomplete header without closing tag";
+  db.query("INSERT INTO blobs(id, data) VALUES (?, ?)").run("m-inline", Buffer.from(JSON.stringify({ role: "user", content: inlineMsg })));
+  db.query("INSERT INTO blobs(id, data) VALUES (?, ?)").run("m-header", Buffer.from(JSON.stringify({ role: "user", content: realHeaderMsg })));
+  db.query("INSERT INTO blobs(id, data) VALUES (?, ?)").run("m-incomplete", Buffer.from(JSON.stringify({ role: "user", content: incompleteHeaderMsg })));
+  db.query("INSERT INTO blobs(id, data) VALUES (?, ?)").run("m-reply", Buffer.from(JSON.stringify({ role: "assistant", content: "ack" })));
+  db.close();
+  try {
+    await compare(
+      "cursor shared-context stripping matches TS == Rust (inline literal, leading header, incomplete header)",
+      `/api/project/cur-chat/chat/sessions/${ctxSid}/messages?providerId=cursor`,
+      "GET",
+      undefined,
+      {
+        expectStatus: 200,
+        normalize(res) {
+          const out = structuredClone(res);
+          const msgs = out.body?.data?.messages ?? [];
+          assert.equal(msgs.length, 4);
+          assert.equal(msgs[0].content, inlineMsg);
+          assert.equal(msgs[1].content, "  real message body  ");
+          assert.equal(msgs[2].content, "");
+          assert.equal(msgs[3].content, "ack");
+          for (const m of msgs) {
+            delete m.timestamp;
+            delete m.turnId;
+          }
+          return out;
+        },
+      },
+    );
+  } finally {
+    rmSync(ctxDir, { recursive: true, force: true });
+  }
+}
+
+// 7. WAL-backed scratch store with oversized metadata (> 64 KiB) + 200 MiB store.db / WAL 413 bounds on Rust
+{
+  const walMetaSid = "eeeeeeee-1111-2222-3333-444444444444";
+  const walMetaDir = join("/scratch/home/.cursor/chats/00000000000000000000000000000002", walMetaSid);
+  mkdirSync(walMetaDir, { recursive: true });
+  const walMetaDbPath = join(walMetaDir, "store.db");
+  const walWriter = new Database(walMetaDbPath);
+  walWriter.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE blobs (id TEXT, data BLOB);");
+  // Insert a 2 MiB metadata value (far above the 64 KiB cap) remaining uncheckpointed in store.db-wal.
+  walWriter.query("INSERT INTO meta(key, value) VALUES ('0', ?)").run("61".repeat(1024 * 1024));
+  try {
+    const res = await call("rs", "/api/project/cur-chat/chat/sessions?providerId=cursor", "GET");
+    assert.equal(res.status, 200);
+    const found = (res.body?.data?.sessions ?? []).find((s) => s.id === walMetaSid);
+    assert.ok(found, `rs failed to list WAL store with oversized metadata`);
+    assert.equal(found.title, "Cursor eeeeeeee", `oversized WAL metadata should fall back to default title`);
+    console.log(`PASS rs lists WAL-backed store with 2 MiB metadata safely without materializing it`);
+  } finally {
+    walWriter.close();
+    rmSync(walMetaDir, { recursive: true, force: true });
+  }
+
+  // Oversized WAL sidecar (tiny store.db + 60 MiB store.db-wal) -> Rust returns 413 without opening SQLite
+  const bigWalSid = "ffffffff-1111-2222-3333-444444444444";
+  const bigWalDir = join("/scratch/home/.cursor/chats/00000000000000000000000000000003", bigWalSid);
+  mkdirSync(bigWalDir, { recursive: true });
+  const bigWalDb = join(bigWalDir, "store.db");
+  const wdb = new Database(bigWalDb);
+  wdb.exec("PRAGMA journal_mode=WAL; CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE blobs (id TEXT, data BLOB);");
+  wdb.close();
+  const walPath = bigWalDb + "-wal";
+  writeFileSync(walPath, "");
+  const wfd = openSync(walPath, "r+");
+  ftruncateSync(wfd, 60 * 1024 * 1024);
+  closeSync(wfd);
+  try {
+    const res = await call("rs", `/api/project/cur-chat/chat/sessions/${bigWalSid}/messages?providerId=cursor`, "GET");
+    assert.equal(res.status, 413, `rs must return 413 for oversized WAL store, got ${res.status}`);
+    console.log(`PASS rs rejects oversized WAL-backed cursor store with 413`);
+  } finally {
+    rmSync(bigWalDir, { recursive: true, force: true });
+  }
+
+  // 200 MiB scratch store.db -> Rust rejects with 413 without loading
   const bigSid = "cccccccc-1111-2222-3333-444444444444";
   const bigDir = join("/scratch/home/.cursor/chats/00000000000000000000000000000000", bigSid);
   mkdirSync(bigDir, { recursive: true });
