@@ -167,7 +167,7 @@ fn text_of(n: &Handle) -> Option<String> {
         _ => None,
     }
 }
-fn tag_of(n: &Handle) -> Option<String> {
+pub(crate) fn tag_of(n: &Handle) -> Option<String> {
     match &n.data {
         NodeData::Element { name, .. } => Some(name.local.to_ascii_lowercase().to_string()),
         _ => None,

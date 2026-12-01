@@ -91,9 +91,13 @@ impl State {
         let bytes = self.text.as_bytes();
         let end = self.fed.0;
         let (le_b, le_u) = self.last_end;
-        for back in 0..=1usize {
-            let Some(start) = le_b.checked_sub(back) else { continue };
-            let unit = le_u - back;
+        // The LF of a CRLF is swallowed by the tokenizer without a token, so the previous token
+        // can end one character before the tag that follows it (`shift` +1) as well as after it.
+        for shift in [0isize, -1, 1] {
+            let (Some(start), Some(unit)) = (le_b.checked_add_signed(shift), le_u.checked_add_signed(shift)) else { continue };
+            if shift == 1 && !(bytes.get(le_b) == Some(&b'\n') && le_b > 0 && bytes.get(le_b - 1) == Some(&b'\r')) {
+                continue;
+            }
             let at = start + usize::from(kind == TagKind::EndTag) + 1;
             let ok = end > at
                 && bytes.get(start) == Some(&b'<')

@@ -46,7 +46,7 @@ pub struct Window {
 }
 
 impl Window {
-    fn new(rule: Rule) -> Self {
+    pub fn new(rule: Rule) -> Self {
         Self { rule, keys: HashMap::new(), order: VecDeque::new() }
     }
     fn live(&mut self, key: &str, now: i64) -> bool {
@@ -93,6 +93,16 @@ impl Window {
                 self.keys.remove(&old);
             }
         }
+    }
+    /// `check` then `record`; the refusal says whether the interval or the window was the reason.
+    pub fn take_why(&mut self, key: &str, now: i64) -> Option<&'static str> {
+        let wait = self.check(key, now);
+        if wait == 0 {
+            self.record(key, now);
+            return None;
+        }
+        let interval = self.rule.min_interval_ms > 0 && self.keys.get(key).is_some_and(|s| now - s.last < self.rule.min_interval_ms);
+        Some(if interval { "interval" } else { "window" })
     }
     pub fn take(&mut self, key: &str, now: i64) -> i64 {
         let wait = self.check(key, now);

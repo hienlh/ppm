@@ -33,7 +33,7 @@ pub(crate) fn root(s: &Server, project: &str, slug: &str) -> Result<Project, Fai
     .map(Project::confined)
 }
 #[derive(Default)]
-pub(super) struct Tree {
+pub(crate) struct Tree {
     files: Vec<(String, Vec<u8>)>,
     bytes: u64,
 }
@@ -90,7 +90,7 @@ impl Tree {
         }
         Ok(())
     }
-    pub(super) fn read(root: &Project) -> Result<Self, Failure> {
+    pub(crate) fn read(root: &Project) -> Result<Self, Failure> {
         let mut tree = Self::default();
         tree.walk(root, "", 0)?;
         Ok(tree)
@@ -195,7 +195,7 @@ pub(super) fn history(root: &Project) -> Result<Vec<Value>, Failure> {
     });
     Ok(out)
 }
-pub(super) fn take(
+pub(crate) fn take(
     db: &rusqlite::Connection,
     project: &str,
     slug: &str,
@@ -255,15 +255,14 @@ pub(super) fn take(
         .tempdir_in(&hist)
         .map_err(io)?;
     tree.write(&staging.path().join("files"))?;
-    let mut info = json!({"id":id,"createdAt":format!("{stamp:.3}"),"reason":reason,"fileCount":tree.files.len(),"bytes":tree.bytes,"treeHash":hash});
+    // Written the way TS prints it: this key order, two-space indent, a trailing newline.
+    let mut fields: Vec<(&str, Value)> = vec![("id", json!(id)), ("reason", json!(reason)), ("createdAt", json!(format!("{stamp:.3}")))];
     if let Some(target) = source {
-        info[if reason=="turn" {"sessionId"}else{"restoreOf"}] = json!(target);
+        fields.push((if reason == "turn" { "sessionId" } else { "restoreOf" }, json!(target)));
     }
-    fs::write(
-        staging.path().join("meta.json"),
-        serde_json::to_vec_pretty(&info)?,
-    )
-    .map_err(io)?;
+    fields.extend([("fileCount", json!(tree.files.len())), ("bytes", json!(tree.bytes)), ("treeHash", json!(hash))]);
+    let body: Vec<String> = fields.iter().map(|(k, v)| format!("  {}: {}", json!(k), v)).collect();
+    fs::write(staging.path().join("meta.json"), format!("{{\n{}\n}}\n", body.join(",\n"))).map_err(io)?;
     fs::rename(staging.path(), hist.join(&id)).map_err(io)?;
     super::links::schema(db)?;
     let mut stmt=db.prepare("SELECT DISTINCT snapshot_id FROM design_share_links WHERE project_path=? AND slug=? AND revoked_at IS NULL")?;

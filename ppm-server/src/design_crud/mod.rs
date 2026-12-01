@@ -6,7 +6,7 @@
 //! before any database transaction, and finishes an interrupted restore before it reads anything.
 pub(crate) mod json;
 mod jsdate;
-mod manifest;
+pub(crate) mod manifest;
 mod starter;
 mod store;
 mod system_writes;

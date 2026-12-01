@@ -31,6 +31,7 @@ mod storage;
 mod protected;
 mod design_comments;
 mod design_crud;
+mod design_edit;
 mod design_share;
 mod design_mcp;
 mod design_shots;
@@ -202,6 +203,7 @@ async fn run() -> storage::Result<()> {
         .merge(database::routes())
         .merge(design_comments::owner::routes())
         .merge(design_crud::routes())
+        .merge(design_edit::routes())
         .route("/api/design-shares/address",get(design_share::address::get))
         .route("/api/project/{name}/designs/{slug}/history",get(design_share::restore::list))
         .route("/api/project/{name}/designs/{slug}/history/{id}/restore",axum::routing::post(design_share::restore::apply))
