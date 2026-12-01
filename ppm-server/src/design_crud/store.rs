@@ -254,8 +254,17 @@ pub fn create(s: &Server, project: &str, body: &serde_json::Map<String, Value>) 
     Err(refuse(409, "EEXIST", "Too many designs share this title"))
 }
 
+/// A `design.json` that exists but cannot be read as a manifest: a symlink, a folder or a file over 256 KiB.
+fn unreadable_manifest(dir: &Path) -> Result<bool, Refusal> {
+    Ok(lstat(&dir.join(FILE))?.is_some_and(|m| !m.is_file() || m.len() > MAX_MANIFEST))
+}
+
 /// Changes the title only: the slug is fixed because design sessions carry it in their instructions.
 pub fn rename(dir: &Path, slug: &str, title: String) -> Result<Value, Refusal> {
+    // Deviation from TS, which reads such a file as "no manifest" and replaces it with defaults.
+    if unreadable_manifest(dir)? {
+        return Err(refuse(409, "EBADMANIFEST", format!("{FILE} is a symlink, a folder or larger than 256 KiB, so it cannot be rewritten")));
+    }
     let (m, valid, raw) = load(dir, slug)?;
     // Rewriting an unreadable manifest would replace whatever the agent put there with defaults.
     if raw.is_some() && !valid {

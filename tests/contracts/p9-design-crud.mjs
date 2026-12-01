@@ -4,7 +4,8 @@
 // tolerant manifest rules (dates, entry, variants, oversized or broken design.json), the rewrite of
 // design.json must be byte-identical, and delete must take the design's share links with it.
 import assert from "node:assert/strict";
-import {mkdirSync,writeFileSync,readFileSync,readdirSync,existsSync,symlinkSync,utimesSync,lstatSync,rmSync} from "node:fs";
+import {mkdirSync,writeFileSync,readFileSync,readdirSync,existsSync,symlinkSync,utimesSync,lstatSync,rmSync,readlinkSync} from "node:fs";
+import {createHash} from "node:crypto";
 import {Database} from "bun:sqlite";
 
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -87,6 +88,16 @@ function seedDesigns(side){
   put("broken/index.html",INDEX,old+20);writeFileSync(d+"/broken/design.json","not json {");
   put("arraymanifest/index.html",INDEX,old+30);writeFileSync(d+"/arraymanifest/design.json","[]");
   put("bigmanifest/index.html",INDEX,old+40);writeFileSync(d+"/bigmanifest/design.json",JSON.stringify({title:"Big",pad:"x".repeat(300*1024)}));
+  // A design.json the store cannot read as a manifest: TS replaces it with defaults on rename, Rust refuses.
+  mkdirSync(side.outside,{recursive:true});
+  writeFileSync(side.outside+"/manifest-target.json",'{"title":"Target","custom":1}');
+  put("symlinkmanifest/index.html",INDEX,old+41);symlinkSync(side.outside+"/manifest-target.json",d+"/symlinkmanifest/design.json");
+  put("localsymlink/index.html",INDEX,old+42);writeFileSync(d+"/localsymlink/real.json",'{"title":"Real","custom":2}');symlinkSync("real.json",d+"/localsymlink/design.json");
+  put("danglingmanifest/index.html",INDEX,old+43);symlinkSync("missing.json",d+"/danglingmanifest/design.json");
+  put("dirmanifest/index.html",INDEX,old+44);mkdirSync(d+"/dirmanifest/design.json");writeFileSync(d+"/dirmanifest/design.json/inner.txt","inner");
+  const sized=n=>{const base=JSON.stringify({title:"Sized",pad:""});return JSON.stringify({title:"Sized",pad:"x".repeat(n-base.length)});};
+  put("limitmanifest/index.html",INDEX,old+45);writeFileSync(d+"/limitmanifest/design.json",sized(256*1024));
+  put("overlimitmanifest/index.html",INDEX,old+46);writeFileSync(d+"/overlimitmanifest/design.json",sized(256*1024+1));
   put("dates/index.html",INDEX,old+50);
   writeFileSync(d+"/dates/design.json",JSON.stringify({title:"Dates",createdAt:"garbage",updatedAt:"2026-12-01T10:00:00+07:00"}));
   put("dates2/index.html",INDEX,old+60);
@@ -157,6 +168,18 @@ function tree(dir,rel=""){
     if(st.isSymbolicLink())out[rel+n]="->";
     else if(st.isDirectory())Object.assign(out,{[rel+n+"/"]:"dir"},tree(p,rel+n+"/"));
     else out[rel+n]=stamp(readFileSync(p,"utf8"));
+  }
+  return out;
+}
+
+// Every entry, with a content hash for files and the target for links, so "preserved" means byte for byte.
+function snap(dir,rel=""){
+  const out={};
+  for(const n of readdirSync(dir).sort()){
+    const p=dir+"/"+n,st=lstatSync(p);
+    if(st.isSymbolicLink())out[rel+n]="-> "+readlinkSync(p);
+    else if(st.isDirectory()){out[rel+n+"/"]="dir";Object.assign(out,snap(p,rel+n+"/"));}
+    else out[rel+n]=createHash("sha256").update(readFileSync(p)).digest("hex")+":"+st.size;
   }
   return out;
 }
@@ -266,7 +289,6 @@ async function run(side){
   step("rename: again",await call("PATCH",D+"/manual",{body:{title:"é".repeat(130)}}),tree(side.path+"/designs/manual"));
   step("rename: broken manifest is refused",await call("PATCH",D+"/broken",{body:{title:"x"}}),tree(side.path+"/designs/broken"));
   step("rename: array manifest is refused",await call("PATCH",D+"/arraymanifest",{body:{title:"x"}}),tree(side.path+"/designs/arraymanifest"));
-  step("rename: oversized manifest",await call("PATCH",D+"/bigmanifest",{body:{title:"x"}}),tree(side.path+"/designs/bigmanifest"));
   step("rename: no manifest",await call("PATCH",D+"/bare",{body:{title:"Bare renamed"}}),tree(side.path+"/designs/bare"));
   step("rename: dates",await call("PATCH",D+"/dates",{body:{title:"Dates renamed"}}),tree(side.path+"/designs/dates"));
   step("rename: variants keep their list",await call("PATCH",D+"/variants",{body:{title:"Variants renamed"}}),tree(side.path+"/designs/variants"));
@@ -274,6 +296,18 @@ async function run(side){
   assert.equal(readFileSync(side.path+"/designs/interrupted/index.html","utf8"),"RESTORED",side.name+": the interrupted restore was finished before the rename");
   assert(!existsSync(side.path+"/designs/interrupted/stale.html")&&!existsSync(side.path+"/designs/interrupted/.design/restore-journal.json"));
   assert.equal(JSON.parse(readFileSync(side.path+"/designs/interrupted/design.json","utf8")).title,"After restore");
+  // ---- deviation: a design.json that cannot be read as a manifest is never rewritten ----
+  side.deviations={};
+  for(const slug of ["bigmanifest","overlimitmanifest","symlinkmanifest","localsymlink","danglingmanifest","dirmanifest"]){
+    const dir=side.path+"/designs/"+slug,before=snap(dir),target=existsSync(side.outside+"/manifest-target.json")?readFileSync(side.outside+"/manifest-target.json","utf8"):null;
+    const res=await call("PATCH",D+"/"+slug,{body:{title:"Renamed "+slug}});
+    const after=snap(dir);
+    side.deviations[slug]={status:res.status,error:res.json?.error,preserved:JSON.stringify(before)===JSON.stringify(after),
+      outsideTarget:target===(existsSync(side.outside+"/manifest-target.json")?readFileSync(side.outside+"/manifest-target.json","utf8"):null),
+      stillListed:(await call("GET",D+"/"+slug)).status};
+  }
+  // The limit is inclusive: exactly 256 KiB is a manifest like any other, so this one stays paired.
+  step("rename: manifest of exactly 256 KiB",await call("PATCH",D+"/limitmanifest",{body:{title:"At the limit"}}));
   step("get: after rename",await call("GET",D+"/manual"));
   step("list: after renames",await call("GET",D));
 
@@ -366,5 +400,20 @@ for(let i=0;i<ts.length;i++){
 try{assert.deepEqual(evs[1],evs[0]);console.log("PASS design:list_changed events");}
 catch{failures++;console.log("FAIL design:list_changed events\n  ts:",JSON.stringify(evs[0]),"\n  rs:",JSON.stringify(evs[1]));}
 assert.deepEqual(evs[0].seen.map(([l,n])=>n),[0,1,1,2,2,2,3],"TS reference sends one event per accepted create, rename and delete");
+// Documented deviation (docs/deviations.md): TS replaces an unreadable design.json, Rust refuses and preserves it.
+const [tsDev,rsDev]=[sides[0].deviations,sides[1].deviations];
+for(const slug of Object.keys(rsDev)){
+  const t=tsDev[slug],r=rsDev[slug];
+  console.log("DEVIATION",slug,"ts:",JSON.stringify(t),"rs:",JSON.stringify(r));
+  try{
+    assert.equal(r.status,409,slug);
+    assert.equal(r.error,"design.json is a symlink, a folder or larger than 256 KiB, so it cannot be rewritten");
+    assert.equal(r.preserved,true,slug+": Rust left the folder untouched");
+    assert.equal(r.outsideTarget,true);
+    assert.equal(r.stillListed,200);
+    if(slug!=="dirmanifest"){assert.equal(t.status,200,slug+": TS rewrites it");assert.equal(t.preserved,false,slug+": TS replaced it");}
+    assert.equal(t.outsideTarget,true,"neither server writes through the link");
+  }catch(e){failures++;console.log("FAIL deviation",slug,e.message);}
+}
 if(failures){console.log(failures+" paired checks differ");process.exit(1);}
 console.log("all "+(ts.length+1)+" paired checks match");
