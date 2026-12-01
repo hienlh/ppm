@@ -29,6 +29,7 @@ mod git;
 mod import;
 mod storage;
 mod protected;
+mod design_share;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -237,6 +238,7 @@ async fn run() -> storage::Result<()> {
         .route("/api/assistant-mcp",axum::routing::any(assistant::mcp::handle))
         .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
+        .merge(design_share::routes())
         .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
