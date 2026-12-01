@@ -1,0 +1,2566 @@
+{
+  "engine": "mysql",
+  "suite": "connections",
+  "image": "mysql:8.4",
+  "steps": [
+    {
+      "label": "list is empty",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect main",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "  Main  ",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 0,
+          "color": "#3b82f6",
+          "groupName": "Fixtures"
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": "#3b82f6",
+            "default_database": "<db>",
+            "group_name": "Fixtures",
+            "id": 1,
+            "logged_in": false,
+            "name": "Main",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect plain",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Plain",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Plain",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "list",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": "#3b82f6",
+              "default_database": "<db>",
+              "group_name": "Fixtures",
+              "id": 1,
+              "logged_in": false,
+              "name": "Main",
+              "password_mode": "save",
+              "readonly": 0,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 2,
+              "logged_in": false,
+              "name": "Plain",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "get",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": "#3b82f6",
+            "default_database": "<db>",
+            "group_name": "Fixtures",
+            "id": 1,
+            "logged_in": false,
+            "name": "Main",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "get by unknown id",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/99999"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "config has no password",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/config"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "connectionString": "mysql://root@<host>/<db>",
+            "hasPassword": true,
+            "type": "mysql"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "duplicate name",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Main",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          }
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "error": "A connection named \"Main\" already exists",
+          "field": "name",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "empty name",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "   ",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Give the connection a name",
+          "field": "name",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "unknown type",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "oracle",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "type must be one of postgres, mysql, mariadb, sqlite",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "bad colour",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "color": "blue"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "color must be a valid hex color (e.g. #3b82f6)",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "missing config",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "type, name, and connectionConfig are required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "other engine url",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "postgres://u:p@h:1/d"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "This is a PostgreSQL URL, and the connection is MySQL.",
+          "field": "connectionString",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "sqlite file path as url",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "/tmp/x.db"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "This is a file path. Choose SQLite to open a database file.",
+          "field": "connectionString",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "no server",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": ""
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Enter the server, or a database URL",
+          "field": "connectionString",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "bad password mode",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "%URL%",
+            "passwordMode": "never"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Password mode must be one of save, askPassword, askUser",
+          "field": "passwordMode",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "bad isolation level",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "%URL%",
+            "isolationLevel": "CHAOS"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Isolation level must be one of READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, SERIALIZABLE",
+          "field": "isolationLevel",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "bad query timeout",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "%URL%",
+            "queryTimeoutSec": -1
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "The query timeout is a whole number of seconds from 1 to 86400, or empty for no limit",
+          "field": "queryTimeoutSec",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "with settings",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Settings",
+          "connectionConfig": {
+            "connectionString": "%URL%",
+            "isolationLevel": "read committed",
+            "queryTimeoutSec": 30,
+            "allowedDatabases": [
+              "%DB%",
+              " ",
+              "%DB%"
+            ],
+            "singleDatabase": false
+          },
+          "aiAccess": false
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 0,
+            "allowed_databases": [
+              "<db>"
+            ],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 3,
+            "logged_in": false,
+            "name": "Settings",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": false,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "list shows settings",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": "#3b82f6",
+              "default_database": "<db>",
+              "group_name": "Fixtures",
+              "id": 1,
+              "logged_in": false,
+              "name": "Main",
+              "password_mode": "save",
+              "readonly": 0,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 2,
+              "logged_in": false,
+              "name": "Plain",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [
+                "<db>"
+              ],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 3,
+              "logged_in": false,
+              "name": "Settings",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": false,
+              "type": "mysql",
+              "user": "root"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rename",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "name": "Main renamed",
+          "color": null,
+          "groupName": null
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Main renamed",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rename conflict",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "name": "Plain"
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "error": "A connection named \"Plain\" already exists",
+          "field": "name",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "rename empty",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "name": " "
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Give the connection a name",
+          "field": "name",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "edit bad colour",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "color": "nope"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "color must be a valid hex color (e.g. #3b82f6)",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "toggle readonly and ai access",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "readonly": true,
+          "aiAccess": false
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 0,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Main renamed",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "edit keeps password",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "connectionConfig": {
+            "connectionString": "%URLNOPW%",
+            "keepPassword": true
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 0,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Main renamed",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "password still works after keep",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/test"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ok": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "edit to another server drops secrets",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{plain}",
+        "body": {
+          "connectionConfig": {
+            "connectionString": "mysql://other:@127.0.0.1:1/zz",
+            "keepPassword": true
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "zz",
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Plain",
+            "password_mode": "save",
+            "readonly": 1,
+            "secretsCleared": [
+              "password"
+            ],
+            "server": "127.0.0.1:1",
+            "single_database": true,
+            "type": "mysql",
+            "user": "other"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "edit unknown",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/99999",
+        "body": {
+          "name": "Z"
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "duplicate",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/duplicate"
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 0,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 4,
+            "logged_in": false,
+            "name": "Main renamed (copy)",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "duplicate again",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/duplicate"
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 0,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 5,
+            "logged_in": false,
+            "name": "Main renamed (copy 2)",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "duplicate unknown",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/duplicate"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "folder rename",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/folder",
+        "body": {
+          "from": "Fixtures",
+          "to": "Moved"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "moved": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "folder missing from",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/folder",
+        "body": {
+          "to": "x"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "from is required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "folder blank to",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/folder",
+        "body": {
+          "from": "Moved",
+          "to": "  "
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Give the folder a name",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "folder too long",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/folder",
+        "body": {
+          "from": "Moved",
+          "to": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "A folder name is at most 100 characters",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "folder delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/folder",
+        "body": {
+          "from": "Moved",
+          "to": null
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "moved": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "list after edits",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 1,
+              "logged_in": false,
+              "name": "Main renamed",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "zz",
+              "group_name": null,
+              "id": 2,
+              "logged_in": false,
+              "name": "Plain",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "127.0.0.1:1",
+              "single_database": true,
+              "type": "mysql",
+              "user": "other"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [
+                "<db>"
+              ],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 3,
+              "logged_in": false,
+              "name": "Settings",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": false,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 4,
+              "logged_in": false,
+              "name": "Main renamed (copy)",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 5,
+              "logged_in": false,
+              "name": "Main renamed (copy 2)",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "export wrong password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "wrong"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Wrong PPM password",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "export without password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {}
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Wrong PPM password",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "export",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "%TOKEN%"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "connections": [
+              {
+                "ai_access": 0,
+                "color": null,
+                "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"mysql://root:<pw>@<host>/<db>\"}",
+                "group_name": null,
+                "name": "Main renamed",
+                "readonly": 1,
+                "type": "mysql"
+              },
+              {
+                "ai_access": 1,
+                "color": null,
+                "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"mysql://other@127.0.0.1:1/zz\"}",
+                "group_name": null,
+                "name": "Plain",
+                "readonly": 1,
+                "type": "mysql"
+              },
+              {
+                "ai_access": 0,
+                "color": null,
+                "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"mysql://root:<pw>@<host>/<db>\",\"singleDatabase\":false,\"allowedDatabases\":[\"<db>\"],\"isolationLevel\":\"READ COMMITTED\",\"queryTimeoutSec\":30}",
+                "group_name": null,
+                "name": "Settings",
+                "readonly": 1,
+                "type": "mysql"
+              },
+              {
+                "ai_access": 0,
+                "color": null,
+                "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"mysql://root:<pw>@<host>/<db>\"}",
+                "group_name": null,
+                "name": "Main renamed (copy)",
+                "readonly": 1,
+                "type": "mysql"
+              },
+              {
+                "ai_access": 0,
+                "color": null,
+                "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"mysql://root:<pw>@<host>/<db>\"}",
+                "group_name": null,
+                "name": "Main renamed (copy 2)",
+                "readonly": 1,
+                "type": "mysql"
+              }
+            ],
+            "version": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "import",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/import",
+        "body": {
+          "connections": [
+            {
+              "ai_access": 0,
+              "color": null,
+              "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"mysql://root:<pw>@<host>/<db>\"}",
+              "group_name": null,
+              "name": "Main renamed",
+              "readonly": 1,
+              "type": "mysql"
+            },
+            {
+              "ai_access": 1,
+              "color": null,
+              "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"mysql://other@127.0.0.1:1/zz\"}",
+              "group_name": null,
+              "name": "Plain",
+              "readonly": 1,
+              "type": "mysql"
+            },
+            {
+              "type": "nosuch",
+              "name": "Bad type",
+              "connection_config": "{}"
+            },
+            {
+              "type": "mysql",
+              "name": "Bad json",
+              "connection_config": "{"
+            },
+            {
+              "type": "mysql",
+              "name": "No config"
+            },
+            {
+              "type": "mysql",
+              "name": "Imported readonly off",
+              "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"%URL%\"}",
+              "readonly": 0,
+              "ai_access": 0
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "connections": [
+              {
+                "ai_access": 0,
+                "allowed_databases": [],
+                "allowed_databases_regex": null,
+                "color": null,
+                "default_database": "<db>",
+                "group_name": null,
+                "id": 6,
+                "logged_in": false,
+                "name": "Main renamed (2)",
+                "password_mode": "save",
+                "readonly": 1,
+                "server": "<host>",
+                "single_database": true,
+                "type": "mysql",
+                "user": "root"
+              },
+              {
+                "ai_access": 1,
+                "allowed_databases": [],
+                "allowed_databases_regex": null,
+                "color": null,
+                "default_database": "zz",
+                "group_name": null,
+                "id": 7,
+                "logged_in": false,
+                "name": "Plain (2)",
+                "password_mode": "save",
+                "readonly": 1,
+                "server": "127.0.0.1:1",
+                "single_database": true,
+                "type": "mysql",
+                "user": "other"
+              },
+              {
+                "ai_access": 0,
+                "allowed_databases": [],
+                "allowed_databases_regex": null,
+                "color": null,
+                "default_database": "<db>",
+                "group_name": null,
+                "id": 8,
+                "logged_in": false,
+                "name": "Imported readonly off",
+                "password_mode": "save",
+                "readonly": 0,
+                "server": "<host>",
+                "single_database": true,
+                "type": "mysql",
+                "user": "root"
+              }
+            ],
+            "errors": [
+              "Skipped \"Bad type\": invalid type \"nosuch\"",
+              "Skipped \"Bad json\": invalid connection_config JSON",
+              "Skipped: missing type/name/connection_config"
+            ],
+            "imported": 3,
+            "skipped": 3
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "import not a list",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/import",
+        "body": {
+          "connections": "no"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "connections array is required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "list after import",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 1,
+              "logged_in": false,
+              "name": "Main renamed",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "zz",
+              "group_name": null,
+              "id": 2,
+              "logged_in": false,
+              "name": "Plain",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "127.0.0.1:1",
+              "single_database": true,
+              "type": "mysql",
+              "user": "other"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [
+                "<db>"
+              ],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 3,
+              "logged_in": false,
+              "name": "Settings",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": false,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 4,
+              "logged_in": false,
+              "name": "Main renamed (copy)",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 5,
+              "logged_in": false,
+              "name": "Main renamed (copy 2)",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 6,
+              "logged_in": false,
+              "name": "Main renamed (2)",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "zz",
+              "group_name": null,
+              "id": 7,
+              "logged_in": false,
+              "name": "Plain (2)",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "127.0.0.1:1",
+              "single_database": true,
+              "type": "mysql",
+              "user": "other"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 8,
+              "logged_in": false,
+              "name": "Imported readonly off",
+              "password_mode": "save",
+              "readonly": 0,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "test unsaved good config",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "target": "<host>",
+            "tls": null,
+            "version": "MySQL 8.4.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "test unsaved wrong password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "mysql://root:wrong@127.0.0.1:15432/%DB%"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "ER_ACCESS_DENIED_ERROR · errno 1045 · SQLSTATE 28000\nServer: <host> (MySQL)\nUser: root\nSSL: not set in the URL\nChecked from the PPM host (<hostname>).",
+            "error": "Access denied for user 'root'@'<docker-gateway>' (using password: YES)",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "test unsaved unreachable",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "mysql://root:x@127.0.0.1:1/x"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Code: ECONNREFUSED\nServer: 127.0.0.1:1 (MySQL)\nUser: root\nSSL: not set in the URL\nChecked from the PPM host (<hostname>).",
+            "error": "connect ECONNREFUSED 127.0.0.1:1",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "test unsaved without config",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "type and connectionConfig required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "test unsaved unknown type",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "oracle",
+          "connectionConfig": {}
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "type must be one of postgres, mysql, mariadb, sqlite",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "test unsaved reusing saved password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionId": "{main}",
+          "connectionConfig": {
+            "connectionString": "%URLNOPW%",
+            "keepPassword": true
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "target": "<host>",
+            "tls": null,
+            "version": "MySQL 8.4.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "test unsaved type mismatch",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionId": "{main}",
+          "connectionConfig": {
+            "connectionString": "postgres://u@h/d"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "A saved connection keeps its type",
+          "field": "type",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "test saved",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/test"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ok": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "test saved unknown",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/test"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "connect asks",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Asks",
+          "connectionConfig": {
+            "connectionString": "%URLNOUSER%",
+            "passwordMode": "askUser"
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 9,
+            "logged_in": false,
+            "name": "Asks",
+            "password_mode": "askUser",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: get shows password_mode",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 9,
+            "logged_in": false,
+            "name": "Asks",
+            "password_mode": "askUser",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: test without a login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/test"
+      },
+      "response": {
+        "status": 428,
+        "type": "application/json",
+        "body": {
+          "code": "DB_LOGIN_REQUIRED",
+          "error": "Log in to Asks to open it",
+          "login": {
+            "askUser": true,
+            "connectionId": 9,
+            "name": "Asks",
+            "type": "mysql",
+            "user": ""
+          },
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "asks: unsaved test needs a login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "%URLNOUSER%",
+            "passwordMode": "askUser"
+          }
+        }
+      },
+      "response": {
+        "status": 428,
+        "type": "application/json",
+        "body": {
+          "code": "DB_LOGIN_REQUIRED",
+          "error": "Log in to this connection to open it",
+          "login": {
+            "askUser": true,
+            "connectionId": null,
+            "name": "",
+            "type": "mysql",
+            "user": ""
+          },
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "asks: unsaved test with login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "%URLNOUSER%",
+            "passwordMode": "askUser"
+          },
+          "login": {
+            "user": "root",
+            "password": "%PW%"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "target": "<host>",
+            "tls": null,
+            "version": "MySQL 8.4.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: login needs a user",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/login",
+        "body": {
+          "password": "%PW%"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Enter the user name",
+          "field": "user",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "asks: login not text",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/login",
+        "body": {
+          "user": 5,
+          "password": 6
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "user and password must be text",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "asks: wrong login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/login",
+        "body": {
+          "user": "root",
+          "password": "nope"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "ER_ACCESS_DENIED_ERROR · errno 1045 · SQLSTATE 28000\nServer: <host> (MySQL)\nUser: root\nSSL: not set in the URL\nChecked from the PPM host (<hostname>).",
+            "error": "Access denied for user 'root'@'<docker-gateway>' (using password: YES)",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: still logged out",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 9,
+            "logged_in": false,
+            "name": "Asks",
+            "password_mode": "askUser",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/login",
+        "body": {
+          "user": "root",
+          "password": "%PW%"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "target": "<host>",
+            "tls": null,
+            "version": "MySQL 8.4.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: logged in",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 9,
+            "logged_in": true,
+            "name": "Asks",
+            "password_mode": "askUser",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: tables with the held login",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}/tables"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "authors",
+              "rowCount": 3,
+              "schema": "<db>"
+            },
+            {
+              "name": "book_tags",
+              "rowCount": 3,
+              "schema": "<db>"
+            },
+            {
+              "name": "books",
+              "rowCount": 4,
+              "schema": "<db>"
+            },
+            {
+              "name": "no_key",
+              "rowCount": 3,
+              "schema": "<db>"
+            },
+            {
+              "name": "numbers",
+              "rowCount": 1500,
+              "schema": "<db>"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: reconnect keeps login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/disconnect",
+        "body": {
+          "keepLogin": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "disconnected": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: still logged in",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 9,
+            "logged_in": true,
+            "name": "Asks",
+            "password_mode": "askUser",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: disconnect forgets login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/disconnect",
+        "body": {}
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "disconnected": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "asks: logged out again",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 9,
+            "logged_in": false,
+            "name": "Asks",
+            "password_mode": "askUser",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "login on a saved password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/login",
+        "body": {
+          "user": "root",
+          "password": "x"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "This connection saves its password: there is no login to give it",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "disconnect unknown",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/disconnect",
+        "body": {}
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "drivers",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/drivers"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "displayName": "MySQL / MariaDB",
+              "engines": [
+                "mysql",
+                "mariadb"
+              ],
+              "homepage": "https://sidorares.github.io/node-mysql2/docs",
+              "id": "mysql",
+              "installed": {
+                "bytes": 1336581,
+                "sha256": "60705050e927a646eda7c5438736ed0c5b02130f4ad5a83b1173c0fee68b1fef",
+                "version": "3.24.4"
+              },
+              "installing": false,
+              "license": "MIT",
+              "package": "mysql2",
+              "removing": false,
+              "state": "installed",
+              "usedFor": "MySQL and MariaDB connections",
+              "version": "3.24.4"
+            },
+            {
+              "displayName": "SSH tunnel",
+              "engines": [],
+              "homepage": "https://github.com/mscdex/ssh2",
+              "id": "ssh",
+              "installed": null,
+              "installing": false,
+              "license": "MIT",
+              "package": "ssh2",
+              "removing": false,
+              "state": "missing",
+              "usedFor": "connections through an SSH tunnel",
+              "version": "1.17.0"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "uninstall mysql driver",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/drivers/mysql"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "displayName": "MySQL / MariaDB",
+            "engines": [
+              "mysql",
+              "mariadb"
+            ],
+            "homepage": "https://sidorares.github.io/node-mysql2/docs",
+            "id": "mysql",
+            "installed": null,
+            "installing": false,
+            "license": "MIT",
+            "package": "mysql2",
+            "removing": false,
+            "state": "missing",
+            "usedFor": "MySQL and MariaDB connections",
+            "version": "3.24.4"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "drivers after uninstall",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/drivers"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "displayName": "MySQL / MariaDB",
+              "engines": [
+                "mysql",
+                "mariadb"
+              ],
+              "homepage": "https://sidorares.github.io/node-mysql2/docs",
+              "id": "mysql",
+              "installed": null,
+              "installing": false,
+              "license": "MIT",
+              "package": "mysql2",
+              "removing": false,
+              "state": "missing",
+              "usedFor": "MySQL and MariaDB connections",
+              "version": "3.24.4"
+            },
+            {
+              "displayName": "SSH tunnel",
+              "engines": [],
+              "homepage": "https://github.com/mscdex/ssh2",
+              "id": "ssh",
+              "installed": null,
+              "installing": false,
+              "license": "MIT",
+              "package": "ssh2",
+              "removing": false,
+              "state": "missing",
+              "usedFor": "connections through an SSH tunnel",
+              "version": "1.17.0"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "test needs the driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/test"
+      },
+      "response": {
+        "status": 424,
+        "type": "application/json",
+        "body": {
+          "code": "DB_DRIVER_MISSING",
+          "driver": {
+            "displayName": "MySQL / MariaDB",
+            "id": "mysql"
+          },
+          "error": "The MySQL / MariaDB driver is not installed. Install it in Settings → Database Drivers, or run: ppm db driver install mysql",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "unsaved test needs the driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          }
+        }
+      },
+      "response": {
+        "status": 424,
+        "type": "application/json",
+        "body": {
+          "code": "DB_DRIVER_MISSING",
+          "driver": {
+            "displayName": "MySQL / MariaDB",
+            "id": "mysql"
+          },
+          "error": "The MySQL / MariaDB driver is not installed. Install it in Settings → Database Drivers, or run: ppm db driver install mysql",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "tables need the driver",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/tables"
+      },
+      "response": {
+        "status": 424,
+        "type": "application/json",
+        "body": {
+          "code": "DB_DRIVER_MISSING",
+          "driver": {
+            "displayName": "MySQL / MariaDB",
+            "id": "mysql"
+          },
+          "error": "The MySQL / MariaDB driver is not installed. Install it in Settings → Database Drivers, or run: ppm db driver install mysql",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "delete",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{main}"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "deleted": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "delete again",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{main}"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "final list",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "zz",
+              "group_name": null,
+              "id": 2,
+              "logged_in": false,
+              "name": "Plain",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "127.0.0.1:1",
+              "single_database": true,
+              "type": "mysql",
+              "user": "other"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [
+                "<db>"
+              ],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 3,
+              "logged_in": false,
+              "name": "Settings",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": false,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 4,
+              "logged_in": false,
+              "name": "Main renamed (copy)",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 5,
+              "logged_in": false,
+              "name": "Main renamed (copy 2)",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 6,
+              "logged_in": false,
+              "name": "Main renamed (2)",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "zz",
+              "group_name": null,
+              "id": 7,
+              "logged_in": false,
+              "name": "Plain (2)",
+              "password_mode": "save",
+              "readonly": 1,
+              "server": "127.0.0.1:1",
+              "single_database": true,
+              "type": "mysql",
+              "user": "other"
+            },
+            {
+              "ai_access": 0,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 8,
+              "logged_in": false,
+              "name": "Imported readonly off",
+              "password_mode": "save",
+              "readonly": 0,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": "root"
+            },
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 9,
+              "logged_in": false,
+              "name": "Asks",
+              "password_mode": "askUser",
+              "readonly": 0,
+              "server": "<host>",
+              "single_database": true,
+              "type": "mysql",
+              "user": null
+            }
+          ],
+          "ok": true
+        }
+      }
+    }
+  ]
+}

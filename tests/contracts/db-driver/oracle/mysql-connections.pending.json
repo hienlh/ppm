@@ -1,0 +1,1324 @@
+{
+  "engine": "mysql",
+  "suite": "connections",
+  "image": "mysql:8.4",
+  "steps": 80,
+  "pending": [
+    {
+      "label": "connect main",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "  Main  ",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 0,
+          "color": "#3b82f6",
+          "groupName": "Fixtures"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "connect plain",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Plain",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "list",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "diff": {
+        "path": "$.body.data[0]",
+        "ts": {
+          "ai_access": 1,
+          "allowed_databases": [],
+          "allowed_databases_regex": null,
+          "color": "#3b82f6",
+          "default_database": "<db>",
+          "group_name": "Fixtures",
+          "id": 1,
+          "logged_in": false,
+          "name": "Main",
+          "password_mode": "save",
+          "readonly": 0,
+          "server": "<host>",
+          "single_database": true,
+          "type": "mysql",
+          "user": "root"
+        }
+      },
+      "rust": "{\"status\":200,\"type\":\"application/json\",\"body\":{\"data\":[],\"ok\":true}}"
+    },
+    {
+      "label": "get",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "config has no password",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/config"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "duplicate name",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Main",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 409,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "unknown type",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "oracle",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.body.error",
+        "ts": "type must be one of postgres, mysql, mariadb, sqlite",
+        "rs": "Expected SQLite connection"
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "other engine url",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "postgres://u:p@h:1/d"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.body.error",
+        "ts": "This is a PostgreSQL URL, and the connection is MySQL.",
+        "rs": "Expected SQLite connection"
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "sqlite file path as url",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "/tmp/x.db"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.body.error",
+        "ts": "This is a file path. Choose SQLite to open a database file.",
+        "rs": "Expected SQLite connection"
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "no server",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": ""
+          }
+        }
+      },
+      "diff": {
+        "path": "$.body.error",
+        "ts": "Enter the server, or a database URL",
+        "rs": "Expected SQLite connection"
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "bad password mode",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "%URL%",
+            "passwordMode": "never"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.body.error",
+        "ts": "Password mode must be one of save, askPassword, askUser",
+        "rs": "Expected SQLite connection"
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "bad isolation level",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "%URL%",
+            "isolationLevel": "CHAOS"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.body.error",
+        "ts": "Isolation level must be one of READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, SERIALIZABLE",
+        "rs": "Expected SQLite connection"
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "bad query timeout",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "X",
+          "connectionConfig": {
+            "connectionString": "%URL%",
+            "queryTimeoutSec": -1
+          }
+        }
+      },
+      "diff": {
+        "path": "$.body.error",
+        "ts": "The query timeout is a whole number of seconds from 1 to 86400, or empty for no limit",
+        "rs": "Expected SQLite connection"
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "with settings",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Settings",
+          "connectionConfig": {
+            "connectionString": "%URL%",
+            "isolationLevel": "read committed",
+            "queryTimeoutSec": 30,
+            "allowedDatabases": [
+              "%DB%",
+              " ",
+              "%DB%"
+            ],
+            "singleDatabase": false
+          },
+          "aiAccess": false
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "list shows settings",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "diff": {
+        "path": "$.body.data[0]",
+        "ts": {
+          "ai_access": 1,
+          "allowed_databases": [],
+          "allowed_databases_regex": null,
+          "color": "#3b82f6",
+          "default_database": "<db>",
+          "group_name": "Fixtures",
+          "id": 1,
+          "logged_in": false,
+          "name": "Main",
+          "password_mode": "save",
+          "readonly": 0,
+          "server": "<host>",
+          "single_database": true,
+          "type": "mysql",
+          "user": "root"
+        }
+      },
+      "rust": "{\"status\":200,\"type\":\"application/json\",\"body\":{\"data\":[],\"ok\":true}}"
+    },
+    {
+      "label": "rename",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "name": "Main renamed",
+          "color": null,
+          "groupName": null
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "rename conflict",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "name": "Plain"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 409,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "rename empty",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "name": " "
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "edit bad colour",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "color": "nope"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "toggle readonly and ai access",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "readonly": true,
+          "aiAccess": false
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "edit keeps password",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{main}",
+        "body": {
+          "connectionConfig": {
+            "connectionString": "%URLNOPW%",
+            "keepPassword": true
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "password still works after keep",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/test"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "edit to another server drops secrets",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{plain}",
+        "body": {
+          "connectionConfig": {
+            "connectionString": "mysql://other:@127.0.0.1:1/zz",
+            "keepPassword": true
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "duplicate",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/duplicate"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "duplicate again",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/duplicate"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "duplicate unknown",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/duplicate"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "folder rename",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/folder",
+        "body": {
+          "from": "Fixtures",
+          "to": "Moved"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 405
+      },
+      "rust": "{\"status\":405,\"type\":\"\",\"text\":\"\"}"
+    },
+    {
+      "label": "folder missing from",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/folder",
+        "body": {
+          "to": "x"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 405
+      },
+      "rust": "{\"status\":405,\"type\":\"\",\"text\":\"\"}"
+    },
+    {
+      "label": "folder blank to",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/folder",
+        "body": {
+          "from": "Moved",
+          "to": "  "
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 405
+      },
+      "rust": "{\"status\":405,\"type\":\"\",\"text\":\"\"}"
+    },
+    {
+      "label": "folder too long",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/folder",
+        "body": {
+          "from": "Moved",
+          "to": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 405
+      },
+      "rust": "{\"status\":405,\"type\":\"\",\"text\":\"\"}"
+    },
+    {
+      "label": "folder delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/folder",
+        "body": {
+          "from": "Moved",
+          "to": null
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 405
+      },
+      "rust": "{\"status\":405,\"type\":\"\",\"text\":\"\"}"
+    },
+    {
+      "label": "list after edits",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "diff": {
+        "path": "$.body.data[0]",
+        "ts": {
+          "ai_access": 0,
+          "allowed_databases": [],
+          "allowed_databases_regex": null,
+          "color": null,
+          "default_database": "<db>",
+          "group_name": null,
+          "id": 1,
+          "logged_in": false,
+          "name": "Main renamed",
+          "password_mode": "save",
+          "readonly": 1,
+          "server": "<host>",
+          "single_database": true,
+          "type": "mysql",
+          "user": "root"
+        }
+      },
+      "rust": "{\"status\":200,\"type\":\"application/json\",\"body\":{\"data\":[],\"ok\":true}}"
+    },
+    {
+      "label": "export wrong password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "wrong"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 405
+      },
+      "rust": "{\"status\":405,\"type\":\"\",\"text\":\"\"}"
+    },
+    {
+      "label": "export without password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {}
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 405
+      },
+      "rust": "{\"status\":405,\"type\":\"\",\"text\":\"\"}"
+    },
+    {
+      "label": "export",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/export",
+        "body": {
+          "ppmPassword": "%TOKEN%"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 405
+      },
+      "rust": "{\"status\":405,\"type\":\"\",\"text\":\"\"}"
+    },
+    {
+      "label": "import",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/import",
+        "body": {
+          "connections": [
+            {
+              "ai_access": 0,
+              "color": null,
+              "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"mysql://root:<pw>@<host>/<db>\"}",
+              "group_name": null,
+              "name": "Main renamed",
+              "readonly": 1,
+              "type": "mysql"
+            },
+            {
+              "ai_access": 1,
+              "color": null,
+              "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"mysql://other@127.0.0.1:1/zz\"}",
+              "group_name": null,
+              "name": "Plain",
+              "readonly": 1,
+              "type": "mysql"
+            },
+            {
+              "type": "nosuch",
+              "name": "Bad type",
+              "connection_config": "{}"
+            },
+            {
+              "type": "mysql",
+              "name": "Bad json",
+              "connection_config": "{"
+            },
+            {
+              "type": "mysql",
+              "name": "No config"
+            },
+            {
+              "type": "mysql",
+              "name": "Imported readonly off",
+              "connection_config": "{\"type\":\"mysql\",\"connectionString\":\"%URL%\"}",
+              "readonly": 0,
+              "ai_access": 0
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 405
+      },
+      "rust": "{\"status\":405,\"type\":\"\",\"text\":\"\"}"
+    },
+    {
+      "label": "import not a list",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/import",
+        "body": {
+          "connections": "no"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 405
+      },
+      "rust": "{\"status\":405,\"type\":\"\",\"text\":\"\"}"
+    },
+    {
+      "label": "list after import",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "diff": {
+        "path": "$.body.data[0]",
+        "ts": {
+          "ai_access": 0,
+          "allowed_databases": [],
+          "allowed_databases_regex": null,
+          "color": null,
+          "default_database": "<db>",
+          "group_name": null,
+          "id": 1,
+          "logged_in": false,
+          "name": "Main renamed",
+          "password_mode": "save",
+          "readonly": 1,
+          "server": "<host>",
+          "single_database": true,
+          "type": "mysql",
+          "user": "root"
+        }
+      },
+      "rust": "{\"status\":200,\"type\":\"application/json\",\"body\":{\"data\":[],\"ok\":true}}"
+    },
+    {
+      "label": "test unsaved good config",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "test unsaved wrong password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "mysql://root:wrong@127.0.0.1:15432/%DB%"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "test unsaved unreachable",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "mysql://root:x@127.0.0.1:1/x"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "test unsaved without config",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "test unsaved unknown type",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "oracle",
+          "connectionConfig": {}
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "test unsaved reusing saved password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionId": "{main}",
+          "connectionConfig": {
+            "connectionString": "%URLNOPW%",
+            "keepPassword": true
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "test unsaved type mismatch",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionId": "{main}",
+          "connectionConfig": {
+            "connectionString": "postgres://u@h/d"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "test saved",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/test"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "test saved unknown",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/test"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "connect asks",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Asks",
+          "connectionConfig": {
+            "connectionString": "%URLNOUSER%",
+            "passwordMode": "askUser"
+          },
+          "readonly": 0
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: get shows password_mode",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: test without a login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/test"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 428,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: unsaved test needs a login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "%URLNOUSER%",
+            "passwordMode": "askUser"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 428,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: unsaved test with login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "%URLNOUSER%",
+            "passwordMode": "askUser"
+          },
+          "login": {
+            "user": "root",
+            "password": "%PW%"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: login needs a user",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/login",
+        "body": {
+          "password": "%PW%"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: login not text",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/login",
+        "body": {
+          "user": 5,
+          "password": 6
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: wrong login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/login",
+        "body": {
+          "user": "root",
+          "password": "nope"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: still logged out",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/login",
+        "body": {
+          "user": "root",
+          "password": "%PW%"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: logged in",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: tables with the held login",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}/tables"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: reconnect keeps login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/disconnect",
+        "body": {
+          "keepLogin": true
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: still logged in",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: disconnect forgets login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{asks}/disconnect",
+        "body": {}
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "asks: logged out again",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{asks}"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "login on a saved password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/login",
+        "body": {
+          "user": "root",
+          "password": "x"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "disconnect unknown",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/disconnect",
+        "body": {}
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "drivers",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/drivers"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "uninstall mysql driver",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/drivers/mysql"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "drivers after uninstall",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/drivers"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "test needs the driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/test"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 424,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "unsaved test needs the driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "mysql",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 424,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "tables need the driver",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/tables"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 424,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "delete",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{main}"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 404
+      },
+      "rust": "{\"status\":404,\"type\":\"application/json\",\"body\":{\"error\":\"Connection not found\",\"ok\":false}}"
+    },
+    {
+      "label": "final list",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "diff": {
+        "path": "$.body.data[0]",
+        "ts": {
+          "ai_access": 1,
+          "allowed_databases": [],
+          "allowed_databases_regex": null,
+          "color": null,
+          "default_database": "zz",
+          "group_name": null,
+          "id": 2,
+          "logged_in": false,
+          "name": "Plain",
+          "password_mode": "save",
+          "readonly": 1,
+          "server": "127.0.0.1:1",
+          "single_database": true,
+          "type": "mysql",
+          "user": "other"
+        }
+      },
+      "rust": "{\"status\":200,\"type\":\"application/json\",\"body\":{\"data\":[],\"ok\":true}}"
+    }
+  ]
+}

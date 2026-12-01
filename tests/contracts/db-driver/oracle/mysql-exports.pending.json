@@ -1,0 +1,882 @@
+{
+  "engine": "mysql",
+  "suite": "exports",
+  "image": "mysql:8.4",
+  "steps": 46,
+  "pending": [
+    {
+      "label": "connect main",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Exports",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "export csv",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/export?table=books&format=csv"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "export json",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/export?table=books&format=json"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "export default format",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/export?table=authors"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "export limit",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/export?table=numbers&format=csv&limit=3"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "export limit above the cap",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/export?table=numbers&format=json&limit=99999"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "export a view",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/export?table=book_titles&format=csv"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "export without table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/export"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "export a missing table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/export?table=nope"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "export on an unknown connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/99999/export?table=books"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid export json",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id",
+            "title",
+            "price",
+            "published",
+            "in_print",
+            "cover",
+            "big",
+            "rating"
+          ],
+          "format": "json",
+          "sort": [
+            {
+              "column": "id",
+              "dir": "ASC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download json",
+      "request": {
+        "download": "books.json"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export jsonl",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id",
+            "title",
+            "price",
+            "published",
+            "in_print",
+            "cover",
+            "big",
+            "rating"
+          ],
+          "format": "jsonl",
+          "sort": [
+            {
+              "column": "id",
+              "dir": "ASC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download jsonl",
+      "request": {
+        "download": "books.jsonl"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export sql",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id",
+            "title",
+            "price",
+            "published",
+            "in_print",
+            "cover",
+            "big",
+            "rating"
+          ],
+          "format": "sql",
+          "sort": [
+            {
+              "column": "id",
+              "dir": "ASC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download sql",
+      "request": {
+        "download": "books.sql"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export csv",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id",
+            "title",
+            "price",
+            "published",
+            "in_print",
+            "cover",
+            "big",
+            "rating"
+          ],
+          "format": "csv",
+          "sort": [
+            {
+              "column": "id",
+              "dir": "ASC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download csv",
+      "request": {
+        "download": "books.csv"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export csvSemicolon",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id",
+            "title",
+            "price",
+            "published",
+            "in_print",
+            "cover",
+            "big",
+            "rating"
+          ],
+          "format": "csvSemicolon",
+          "sort": [
+            {
+              "column": "id",
+              "dir": "ASC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download csvSemicolon",
+      "request": {
+        "download": "books.csv"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export csvExcel",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id",
+            "title",
+            "price",
+            "published",
+            "in_print",
+            "cover",
+            "big",
+            "rating"
+          ],
+          "format": "csvExcel",
+          "sort": [
+            {
+              "column": "id",
+              "dir": "ASC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download csvExcel",
+      "request": {
+        "download": "books.csv"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export tsv",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id",
+            "title",
+            "price",
+            "published",
+            "in_print",
+            "cover",
+            "big",
+            "rating"
+          ],
+          "format": "tsv",
+          "sort": [
+            {
+              "column": "id",
+              "dir": "ASC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download tsv",
+      "request": {
+        "download": "books.tsv"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export xlsx",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id",
+            "title",
+            "price",
+            "published",
+            "in_print",
+            "cover",
+            "big",
+            "rating"
+          ],
+          "format": "xlsx",
+          "sort": [
+            {
+              "column": "id",
+              "dir": "ASC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download xlsx",
+      "request": {
+        "download": "books.xlsx"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export xml",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id",
+            "title",
+            "price",
+            "published",
+            "in_print",
+            "cover",
+            "big",
+            "rating"
+          ],
+          "format": "xml",
+          "sort": [
+            {
+              "column": "id",
+              "dir": "ASC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download xml",
+      "request": {
+        "download": "books.xml"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export filtered and sorted",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "title",
+            "id"
+          ],
+          "format": "csv",
+          "filters": [
+            {
+              "column": "in_print",
+              "anyOf": [
+                [
+                  {
+                    "op": "isTrue"
+                  }
+                ]
+              ]
+            }
+          ],
+          "sort": [
+            {
+              "column": "title",
+              "dir": "DESC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download filtered",
+      "request": {
+        "download": "books.csv"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export unicode, json and enum values",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "authors",
+          "columns": [
+            "id",
+            "name",
+            "born",
+            "meta",
+            "mood"
+          ],
+          "format": "csv"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download authors",
+      "request": {
+        "download": "authors.csv"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export sql dialect",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "authors",
+          "columns": [
+            "id",
+            "name",
+            "born",
+            "meta"
+          ],
+          "format": "sql"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download authors sql",
+      "request": {
+        "download": "authors.sql"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export many rows",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "numbers",
+          "columns": [
+            "n",
+            "label"
+          ],
+          "format": "jsonl"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download many rows",
+      "request": {
+        "download": "numbers.jsonl"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "a ticket is spent once",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "numbers",
+          "columns": [
+            "n"
+          ],
+          "format": "csv"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "first use",
+      "request": {
+        "download": "numbers.csv"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "second use",
+      "request": {
+        "download": "again"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 0
+      },
+      "rust": "{\"status\":0,\"error\":\"no ticket\"}"
+    },
+    {
+      "label": "grid export unknown format",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id"
+          ],
+          "format": "pdf"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid export no columns",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [],
+          "format": "csv"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid export a column twice",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id",
+            "id"
+          ],
+          "format": "csv"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid export an unknown column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "nope"
+          ],
+          "format": "csv"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid export a missing table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/export",
+        "body": {
+          "table": "nope",
+          "columns": [
+            "id"
+          ],
+          "format": "csv"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid export on an unknown connection",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/grid/export",
+        "body": {
+          "table": "books",
+          "columns": [
+            "id"
+          ],
+          "format": "csv"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "download an unknown ticket",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/grid-export/not-a-ticket"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    }
+  ]
+}
