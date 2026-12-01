@@ -66,6 +66,10 @@ fn forwarded_content(request: &DeliverWords) -> Result<String, String> {
 }
 
 impl ChatControl for Control {
+    fn turn_origin(&self, session_id: &str) -> Option<String> {
+        self.0.chats.turn_origin("__assistant__", session_id)
+            .map(|origin| origin.channel().to_owned())
+    }
     fn live_state(&self,session_id:&str)->Option<Live>{
         self.0.chats.session_live(session_id)
     }
