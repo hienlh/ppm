@@ -39,6 +39,7 @@ import { globalWebSocket } from "./ws/global.ts";
 import { groupChatWebSocket } from "./ws/group-chat.ts";
 import { remoteDesktopWebSocket } from "./ws/remote-desktop.ts";
 import { consoleHostRelayUpgradeRefusal, consoleHostRelayWebSocket } from "./ws/console-host-relay.ts";
+import { tokensEqual } from "../services/token-equal.ts";
 import { webBrowserWebSocket } from "./ws/web-browser.ts";
 import { checkWebBrowserAccess, isPublicRequest as isPublicWebBrowserRequest } from "../services/web-browser/web-browser-access.ts";
 import { lspWebSocket } from "./ws/lsp.ts";
@@ -127,7 +128,7 @@ async function followLogLevelConfig() {
 export function isWsUpgradeAuthorized(url: URL): boolean {
   const authConfig = configService.get("auth");
   if (!authConfig.enabled) return true;
-  return url.searchParams.get("token") === authConfig.token;
+  return tokensEqual(url.searchParams.get("token"), authConfig.token);
 }
 
 const wsLog = createLogger("ws");

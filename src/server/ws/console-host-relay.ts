@@ -28,6 +28,7 @@ import {
   LengthPrefixedFrameDecoder,
 } from "../../services/console-host/length-prefixed-frames.ts";
 import { createLogger } from "../../services/logger.ts";
+import { tokensEqual } from "../../services/token-equal.ts";
 import { CONSOLE_HOST_RELAY_MAX_FRAME_BYTES, RELAY_CLOSE } from "../../shared/console-host.ts";
 
 const log = createLogger("console-host-relay");
@@ -208,8 +209,7 @@ export function relayUpgradeRefusal(
   if (!auth.enabled) {
     return new Response("Forbidden: the Console Host relay requires PPM authentication to be enabled", { status: 403 });
   }
-  const token = url.searchParams.get("token");
-  if (!token || !auth.token || token !== auth.token) return new Response("Unauthorized", { status: 401 });
+  if (!tokensEqual(url.searchParams.get("token"), auth.token)) return new Response("Unauthorized", { status: 401 });
   return null;
 }
 
