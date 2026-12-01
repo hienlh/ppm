@@ -78,7 +78,7 @@ impl ChatControl for Control {
                 socket::open_assistant(server, request.session_id, request.provider_id == "codex")
                     .await
                     .map_err(|e| e.1)?;
-            let queued=chat.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":request.text,"images":images})).map_err(|e|e.to_string())?;
+            let queued=chat.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":request.text,"images":images,"_fromTelegram":request.origin=="telegram"})).map_err(|e|e.to_string())?;
             Ok(if queued {
                 Delivery::Queued
             } else {

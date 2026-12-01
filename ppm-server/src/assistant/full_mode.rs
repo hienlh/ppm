@@ -29,7 +29,7 @@ const HOUR_MS: i64 = 60 * 60_000;
 pub(crate) enum TurnOrigin {
     /// Typed in a PPM tab.
     Ws,
-    /// Typed on Telegram (the Telegram bridge is not installed in this build, so nothing sets it yet).
+    /// Typed in a paired Telegram chat.
     Telegram,
     /// PPM's own message to the chat (a task decision, a spec step).
     PpmUi,
@@ -44,6 +44,8 @@ impl TurnOrigin {
     pub(crate) fn of_message(msg: &Value) -> Self {
         if msg["_fromUserSocket"] == true {
             Self::Ws
+        } else if msg["_fromTelegram"] == true {
+            Self::Telegram
         } else if msg["_watchTurn"] == true {
             Self::Watch
         } else if msg["_systemTurn"] == true {
@@ -177,6 +179,7 @@ mod tests {
     #[test]
     fn a_message_says_who_started_its_turn() {
         assert_eq!(TurnOrigin::of_message(&json!({"_fromUserSocket":true})), TurnOrigin::Ws);
+        assert_eq!(TurnOrigin::of_message(&json!({"_fromTelegram":true})), TurnOrigin::Telegram);
         assert_eq!(TurnOrigin::of_message(&json!({"_systemTurn":true})), TurnOrigin::PpmUi);
         assert_eq!(TurnOrigin::of_message(&json!({"_watchTurn":true})), TurnOrigin::Watch);
         assert_eq!(TurnOrigin::of_message(&json!({})), TurnOrigin::Session);

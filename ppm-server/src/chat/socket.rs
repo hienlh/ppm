@@ -362,7 +362,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server) {
             input=ws.recv()=>match input{
                 Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){
                     if v["type"]=="tab_open_result"{let _=h.tab_results.send(v);continue;}
-                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
                     let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or("").to_owned();
