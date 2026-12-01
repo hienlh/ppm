@@ -22,6 +22,7 @@ pub mod handshake;
 pub mod handshake_checks;
 pub mod handshake_server;
 pub mod http;
+pub mod input_approval;
 pub mod limits;
 pub mod media_header;
 pub mod lifecycle;

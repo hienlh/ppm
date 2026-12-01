@@ -5,6 +5,8 @@
 pub const MAX_EVENTS_PER_SEC: u32 = 120;
 pub const MAX_TEXT_CHARS_PER_MIN: usize = 2048;
 pub const SAS_INTERVAL_MS: u64 = 5_000;
+/// Releases are never dropped by the event cap (nothing may stay held), but a flood of them is.
+pub const MAX_RELEASES_PER_SEC: u32 = 240;
 
 #[derive(Default)]
 pub struct InputLimiter {
@@ -12,6 +14,8 @@ pub struct InputLimiter {
     events_in_window: u32,
     text_log: Vec<(u64, usize)>,
     last_sas_ms: Option<u64>,
+    release_window_ms: u64,
+    releases_in_window: u32,
 }
 
 impl InputLimiter {
@@ -41,6 +45,15 @@ impl InputLimiter {
         }
         self.text_log.push((now_ms, chars));
         true
+    }
+
+    pub fn allow_release(&mut self, now_ms: u64) -> bool {
+        if now_ms.saturating_sub(self.release_window_ms) >= 1_000 {
+            self.release_window_ms = now_ms;
+            self.releases_in_window = 0;
+        }
+        self.releases_in_window += 1;
+        self.releases_in_window <= MAX_RELEASES_PER_SEC
     }
 
     pub fn allow_sas(&mut self, now_ms: u64) -> bool {
@@ -76,6 +89,19 @@ mod tests {
         }
         assert!(!l.allow_text(9_000, 1));
         assert!(l.allow_text(60_001, 256));
+    }
+
+    #[test]
+    fn releases_have_their_own_higher_cap() {
+        let mut l = InputLimiter::new();
+        for _ in 0..MAX_EVENTS_PER_SEC {
+            assert!(l.allow_event(10));
+        }
+        for _ in 0..MAX_RELEASES_PER_SEC {
+            assert!(l.allow_release(10), "the event cap does not stop releases");
+        }
+        assert!(!l.allow_release(10));
+        assert!(l.allow_release(1_010));
     }
 
     #[test]

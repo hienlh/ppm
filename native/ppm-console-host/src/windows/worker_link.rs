@@ -75,21 +75,21 @@ fn read_reports(mut up: File, hub: Hub, generation: u64) {
         match kind {
             KIND_FRAME => hub.set_frame(generation, payload),
             KIND_REPORT => match serde_json::from_slice::<WorkerReport>(&payload) {
-                Ok(WorkerReport::Surface { kind, desktop, detail }) => {
+                Ok(WorkerReport::Surface { kind, desktop, detail, instance }) => {
                     log::line(&format!(
                         "surface {} desktop={} detail={}",
                         kind.as_str(),
                         desktop.as_deref().unwrap_or("?"),
                         detail.as_deref().unwrap_or("-")
                     ));
-                    hub.set_surface(generation, kind, desktop);
+                    hub.set_surface(generation, kind, desktop, instance);
                 }
                 Ok(WorkerReport::Capture { method, width, height, error }) => {
                     log::line(&format!("capture {method:?} {width}x{height} error={}", error.as_deref().unwrap_or("-")));
                     hub.set_capture(generation, ServerMsg::Capture { method, width, height, error });
                 }
                 Ok(WorkerReport::Log { line }) => log::line(&format!("worker: {line}")),
-                Ok(WorkerReport::Refused {}) => hub.note_refused(generation),
+                Ok(WorkerReport::Refused { target }) => hub.note_refused(generation, target),
                 Err(e) => log::line(&format!("worker sent an unreadable report: {e}")),
             },
             _ => {}

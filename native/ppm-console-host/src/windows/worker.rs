@@ -10,7 +10,8 @@ use super::input;
 use super::pipes::{open_client, Direction};
 use super::session::{session_locked, user_signed_in};
 use crate::protocol::{Button, CaptureMethod, InputEvent};
-use crate::surface::{classify, Observation, SurfaceKind};
+use crate::input_approval::{allowed, Approval, Seen};
+use crate::surface::{classify, Observation, SurfaceKind, LOCK_CURTAIN_IMAGE};
 use crate::wire::{self, WorkerCommand, WorkerReport, KIND_COMMAND, KIND_FRAME, KIND_REPORT};
 use std::fs::File;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -34,6 +35,8 @@ struct State {
     method: CaptureMethod,
     dup: Option<Duplication>,
     surface: SurfaceKind,
+    /// Which appearance of the surface (consent.exe for one UAC prompt, the admin process in front).
+    instance: u64,
     detail: Option<String>,
     last_frame: Vec<u8>,
     last_rect: (i32, i32, u32, u32),
@@ -87,6 +90,7 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         method: CaptureMethod::Gdi,
         dup: None,
         surface: SurfaceKind::Unknown,
+        instance: 0,
         detail: None,
         last_frame: Vec::new(),
         last_rect: (0, 0, 0, 0),
@@ -147,44 +151,57 @@ impl State {
                 self.last_frame.clear();
             }
             WorkerCommand::Input(ev) => self.inject(ev),
-            WorkerCommand::GuardedInput(ev) => {
-                if self.target_above_user(&ev) {
-                    self.send_report(&WorkerReport::Refused {});
-                } else {
-                    self.inject(ev);
-                }
-            }
+            WorkerCommand::BoundInput { ev, approval } => self.inject_bound(ev, approval),
         }
     }
 
-    /// Whether a guarded input would land above the signed-in user: the window at a click's target
-    /// point, the window under the pointer for the wheel, the foreground window for keys and text.
-    /// Letting go is never refused.
-    fn target_above_user(&mut self, ev: &InputEvent) -> bool {
-        // Letting go first and always: a refused key-up or button-up would leave it held down.
-        if matches!(ev, InputEvent::Key { down: false, .. } | InputEvent::Pointer { down: Some(false), .. } | InputEvent::ReleaseAll) {
-            return false;
+    /// A relay input: release only what this worker pressed, without moving the pointer; anything
+    /// else only if the console, classified again right now, still matches its approval.
+    fn inject_bound(&mut self, ev: InputEvent, approval: Approval) {
+        match ev {
+            InputEvent::ReleaseAll => return self.release_pressed(),
+            InputEvent::Key { ref code, down: false } => {
+                if self.pressed_keys.contains(code) {
+                    self.inject(ev);
+                }
+                return;
+            }
+            InputEvent::Pointer { button: Some(b), down: Some(false), .. } => {
+                let left = b == Button::Left;
+                let held = if left { self.pressed_buttons.0 } else { self.pressed_buttons.1 };
+                if held {
+                    if left { self.pressed_buttons.0 = false } else { self.pressed_buttons.1 = false }
+                    input::send(&input::button_up_records(left, !left));
+                }
+                return;
+            }
+            _ => {}
         }
         if self.follower.refresh() {
             self.on_desktop_switch();
-            self.classify_now();
         }
+        self.classify_now();
         let on_default = self.follower.name().map(|d| d.eq_ignore_ascii_case("Default")).unwrap_or(false);
-        if !on_default {
-            // A secure desktop is never a guarded target: the service only sends guarded input
-            // where it believed the normal desktop was showing.
-            return true;
-        }
-        let owner = match ev {
-            InputEvent::Pointer { x, y, .. } => {
-                let (px, py) = self.to_pixel(*x, *y);
-                self.follower.owner_at(px, py)
+        let target = if on_default {
+            match &ev {
+                InputEvent::Pointer { x, y, .. } => {
+                    let (px, py) = self.to_pixel(*x, *y);
+                    self.follower.owner_at(px, py)
+                }
+                InputEvent::Wheel { .. } => self.follower.owner_under_cursor(),
+                _ => self.follower.foreground_owner(),
             }
-            InputEvent::Wheel { .. } => self.follower.owner_under_cursor(),
-            InputEvent::Key { .. } | InputEvent::Text { .. } => self.follower.foreground_owner(),
-            InputEvent::ReleaseAll => return false,
+            .filter(|o| o.may_be_elevated())
+            .map(|o| o.pid as u64)
+        } else {
+            None
         };
-        owner.map(|o| o.may_be_elevated()).unwrap_or(false)
+        let seen = Seen { kind: self.surface, instance: self.instance, elevated_target: target };
+        if allowed(&approval, &seen) {
+            self.inject(ev);
+        } else {
+            self.send_report(&WorkerReport::Refused { target: target.unwrap_or(0) });
+        }
     }
 
     fn inject(&mut self, ev: InputEvent) {
@@ -295,6 +312,7 @@ impl State {
         // Elevated means an admin window is in front or under the pointer; one merely open behind
         // others does not count (guarded input still refuses a click aimed at it).
         let elevated_here = front.as_ref().is_some_and(|w| w.is_elevated()) || under.as_ref().is_some_and(|w| w.is_elevated());
+        let front_pid = front.as_ref().map(|w| w.pid as u64);
         let kind = classify(&Observation {
             desktop: desktop.clone(),
             secure_window_processes: secure.clone(),
@@ -306,22 +324,34 @@ impl State {
         // For the log: which elevated windows are open, and which window is in front (covered
         // versus foreground elevated windows matter to the relay's limits).
         let detail = if on_default && (!elevated.is_empty() || kind == SurfaceKind::Lock) {
-            let front = front.map(|w| format!("{}:{:#x}", w.image, w.integrity.unwrap_or(0)));
+            let front = front.as_ref().map(|w| format!("{}:{:#x}", w.image, w.integrity.unwrap_or(0)));
             Some(format!("elevated=[{}] front={}", elevated.join(","), front.unwrap_or_else(|| "-".into())))
         } else if !secure.is_empty() {
             Some(secure.join(","))
         } else {
             None
         };
-        if kind != self.surface || detail != self.detail || !self.reported_once {
+        // One appearance of a surface: the process that owns it. A second UAC prompt, or another
+        // admin window in front, is a new instance and needs a confirmation of its own.
+        let pid_of = |image: &str| windows.iter().find(|w| w.image == image).map(|w| w.pid as u64).unwrap_or(0);
+        let instance = match kind {
+            SurfaceKind::Uac => pid_of("consent.exe"),
+            SurfaceKind::Login => pid_of("logonui.exe"),
+            SurfaceKind::Lock if on_default => front_pid.filter(|_| front.as_ref().is_some_and(|w| w.image == LOCK_CURTAIN_IMAGE)).unwrap_or(0),
+            SurfaceKind::Lock => pid_of("logonui.exe"),
+            SurfaceKind::Elevated => front.as_ref().filter(|w| w.is_elevated()).or(under.as_ref().filter(|w| w.is_elevated())).map(|w| w.pid as u64).unwrap_or(0),
+            _ => 0,
+        };
+        if kind != self.surface || instance != self.instance || detail != self.detail || !self.reported_once {
             if kind != self.surface {
                 self.release_pressed();
                 self.last_frame.clear();
             }
             self.reported_once = true;
             self.surface = kind;
+            self.instance = instance;
             self.detail = detail.clone();
-            self.send_report(&WorkerReport::Surface { kind, desktop, detail });
+            self.send_report(&WorkerReport::Surface { kind, desktop, detail, instance });
         }
     }
 

@@ -17,6 +17,7 @@
 //! Times are milliseconds passed in by the caller, so tests drive the clock.
 
 use crate::handshake::Path;
+use crate::input_approval::Approval;
 use crate::service_messages::BlockedReason;
 use crate::surface::SurfaceKind;
 use crate::viewer_messages::ViewerMsg;
@@ -42,8 +43,8 @@ pub struct SessionPolicy {
     node_id: Option<String>,
     started_ms: u64,
     dropped_at_ms: Option<u64>,
-    /// The surface the last confirmation was for, and until when it holds.
-    confirmed: Option<(SurfaceKind, u64)>,
+    /// The surface the last confirmation was for, which appearance of it, and until when it holds.
+    confirmed: Option<(SurfaceKind, u64, u64)>,
 }
 
 impl SessionPolicy {
@@ -68,40 +69,55 @@ impl SessionPolicy {
         self.path == Path::Relay && surface.is_sensitive()
     }
 
-    /// A confirmation for `surface` checked out: act there until `until_ms`.
-    pub fn grant_confirm(&mut self, surface: SurfaceKind, until_ms: u64) {
-        self.confirmed = Some((surface, until_ms));
+    /// A confirmation for one appearance of `surface` checked out: act there until `until_ms`.
+    pub fn grant_confirm(&mut self, surface: SurfaceKind, instance: u64, until_ms: u64) {
+        self.confirmed = Some((surface, instance, until_ms));
     }
 
-    /// Whether a confirmation for `kind` is open at `now_ms`.
-    pub fn confirmed_now(&self, kind: SurfaceKind, now_ms: u64) -> bool {
-        self.confirmed.is_some_and(|(k, until)| k == kind && now_ms < until)
+    /// The open confirmation that covers the console as it is (`surface`, `instance`), if any. A
+    /// confirmation for one admin process also covers the normal desktop around it.
+    fn covering(&self, surface: SurfaceKind, instance: u64, now_ms: u64) -> Option<(SurfaceKind, u64)> {
+        let (k, i, until) = self.confirmed?;
+        let covers = (k == surface && i == instance) || (k == SurfaceKind::Elevated && surface == SurfaceKind::None);
+        (covers && now_ms < until).then_some((k, i))
     }
 
-    /// What `confirm-begin` confirms on `surface`: the surface itself when it is sensitive; on the
-    /// normal desktop, `elevated`, because the only thing refused there is input aimed at an admin
-    /// window that is not (yet) in front or under the pointer.
-    pub fn confirm_target(&self, surface: SurfaceKind) -> Option<SurfaceKind> {
+    /// What `confirm-begin` confirms: a sensitive surface as it appears now; on the normal desktop,
+    /// the admin process the last refused click aimed at (`refused_target`), if there was one.
+    pub fn confirm_target(&self, surface: SurfaceKind, instance: u64, refused_target: u64) -> Option<(SurfaceKind, u64)> {
         match surface {
             _ if self.path != Path::Relay => None,
-            s if s.is_sensitive() => Some(s),
-            SurfaceKind::None => Some(SurfaceKind::Elevated),
+            s if s.is_sensitive() => Some((s, instance)),
+            SurfaceKind::None if refused_target != 0 => Some((SurfaceKind::Elevated, refused_target)),
             _ => None,
         }
     }
 
-    /// The console moved to another surface: a confirmation never carries over to it. The normal
-    /// desktop with and without an admin window in front is one place, so a confirmation for
-    /// `elevated` survives moving between the two.
-    pub fn note_surface(&mut self, surface: SurfaceKind) {
-        let same_place = |k: SurfaceKind| k == surface || (k == SurfaceKind::Elevated && surface == SurfaceKind::None);
-        if self.confirmed.is_some_and(|(k, _)| !same_place(k)) {
-            self.confirmed = None;
+    /// The console changed: a confirmation ends unless it still covers what shows now.
+    pub fn note_surface(&mut self, surface: SurfaceKind, instance: u64) {
+        if let Some((k, i, until)) = self.confirmed {
+            let still = (k == surface && i == instance) || (k == SurfaceKind::Elevated && surface == SurfaceKind::None);
+            if !still {
+                self.confirmed = None;
+            } else {
+                self.confirmed = Some((k, i, until));
+            }
         }
     }
 
+    /// The approval a relay input carries down to the worker (`None` on the direct path).
+    pub fn approval(&self, surface: SurfaceKind, instance: u64, now_ms: u64) -> Option<Approval> {
+        if self.path != Path::Relay {
+            return None;
+        }
+        Some(match self.covering(surface, instance, now_ms) {
+            Some((kind, instance)) => Approval { kind, instance, confirmed: true },
+            None => Approval { kind: SurfaceKind::None, instance: 0, confirmed: false },
+        })
+    }
+
     /// Whether this viewer message may act now, on `surface`.
-    pub fn decide(&self, msg: &ViewerMsg, surface: SurfaceKind, now_ms: u64) -> Decision {
+    pub fn decide(&self, msg: &ViewerMsg, surface: SurfaceKind, instance: u64, now_ms: u64) -> Decision {
         let is_input = matches!(msg, ViewerMsg::Input { .. });
         let is_sas = matches!(msg, ViewerMsg::Sas {});
         if !is_input && !is_sas {
@@ -116,7 +132,7 @@ impl SessionPolicy {
         if !self.control {
             return Decision::Drop(Some(BlockedReason::ViewOnly));
         }
-        if self.needs_confirm(surface) && !self.confirmed.is_some_and(|(k, until)| k == surface && now_ms < until) {
+        if self.needs_confirm(surface) && self.covering(surface, instance, now_ms).is_none() {
             return Decision::Drop(Some(BlockedReason::NeedsConfirm));
         }
         if is_sas && !surface.accepts_sas() {
@@ -154,6 +170,8 @@ impl SessionPolicy {
     /// The new connection took over.
     pub fn resumed(&mut self) {
         self.dropped_at_ms = None;
+        // A confirmation belongs to the connection that gave it.
+        self.confirmed = None;
     }
 
     /// Nobody can resume it any more: dropped more than 60 seconds ago, or past eight hours.
@@ -194,7 +212,7 @@ mod tests {
             assert!(!s.control);
             for surface in ALL_SURFACES {
                 for m in PRESSES {
-                    assert_eq!(s.decide(&msg(m), *surface, 0), Decision::Drop(Some(BlockedReason::ViewOnly)), "{path:?} {surface:?} {m}");
+                    assert_eq!(s.decide(&msg(m), *surface, 0, 0), Decision::Drop(Some(BlockedReason::ViewOnly)), "{path:?} {surface:?} {m}");
                 }
             }
         }
@@ -204,7 +222,7 @@ mod tests {
     fn letting_go_passes_even_with_control_off() {
         let s = SessionPolicy::open(Path::Direct, "cred", Some("nPHONE"), 0);
         for m in RELEASES {
-            assert_eq!(s.decide(&msg(m), SurfaceKind::Login, 0), Decision::Pass, "{m}");
+            assert_eq!(s.decide(&msg(m), SurfaceKind::Login, 0, 0), Decision::Pass, "{m}");
         }
     }
 
@@ -212,7 +230,7 @@ mod tests {
     fn settings_messages_are_not_input() {
         let s = SessionPolicy::open(Path::Relay, "cred", None, 0);
         for m in [r#"{"t":"quality","tier":"best"}"#, r#"{"t":"control","enabled":true}"#, r#"{"t":"ping","n":1}"#, r#"{"t":"audio","on":true}"#] {
-            assert_eq!(s.decide(&msg(m), SurfaceKind::Uac, 0), Decision::Pass, "{m}");
+            assert_eq!(s.decide(&msg(m), SurfaceKind::Uac, 0, 0), Decision::Pass, "{m}");
         }
     }
 
@@ -221,11 +239,11 @@ mod tests {
         let mut s = SessionPolicy::open(Path::Direct, "cred", Some("nPHONE"), 0);
         s.control = true;
         for surface in ALL_SURFACES {
-            assert_eq!(s.decide(&msg(PRESSES[1]), *surface, 0), Decision::Pass, "{surface:?}");
+            assert_eq!(s.decide(&msg(PRESSES[1]), *surface, 0, 0), Decision::Pass, "{surface:?}");
         }
-        assert_eq!(s.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 0), Decision::Pass);
-        assert_eq!(s.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::None, 0), Decision::Drop(None), "Ctrl+Alt+Del only from sign-in or lock");
-        assert_eq!(s.decide(&msg(PRESSES[1]), SurfaceKind::Unknown, 0), Decision::Drop(None), "an application's own desktop is never touched");
+        assert_eq!(s.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 0, 0), Decision::Pass);
+        assert_eq!(s.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::None, 0, 0), Decision::Drop(None), "Ctrl+Alt+Del only from sign-in or lock");
+        assert_eq!(s.decide(&msg(PRESSES[1]), SurfaceKind::Unknown, 0, 0), Decision::Drop(None), "an application's own desktop is never touched");
     }
 
     #[test]
@@ -234,31 +252,36 @@ mod tests {
         relay.control = true;
         for surface in [SurfaceKind::Login, SurfaceKind::Lock, SurfaceKind::Uac, SurfaceKind::Secure, SurfaceKind::Elevated] {
             for m in PRESSES {
-                assert_eq!(relay.decide(&msg(m), surface, 0), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "{surface:?} {m}");
+                assert_eq!(relay.decide(&msg(m), surface, 0, 0), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "{surface:?} {m}");
             }
             for m in RELEASES {
-                assert_eq!(relay.decide(&msg(m), surface, 0), Decision::Pass, "letting go never waits for a fingerprint");
+                assert_eq!(relay.decide(&msg(m), surface, 0, 0), Decision::Pass, "letting go never waits for a fingerprint");
             }
         }
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::None, 0), Decision::Pass, "the normal desktop needs none");
+        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::None, 0, 0), Decision::Pass, "the normal desktop needs none");
         let mut direct = SessionPolicy::open(Path::Direct, "cred", Some("nPHONE"), 0);
         direct.control = true;
-        assert_eq!(direct.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 0), Decision::Pass, "the direct port is unchanged");
+        assert_eq!(direct.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 0), Decision::Pass, "the direct port is unchanged");
     }
 
     #[test]
     fn a_confirmation_holds_for_its_surface_until_its_window_ends_or_the_surface_changes() {
         let mut relay = SessionPolicy::open(Path::Relay, "cred", None, 0);
         relay.control = true;
-        relay.grant_confirm(SurfaceKind::Uac, 1_000 + CONFIRM_WINDOW_MS);
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 1_000), Decision::Pass);
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Lock, 1_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "not for another surface");
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 1_000 + CONFIRM_WINDOW_MS), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "window over");
-        relay.grant_confirm(SurfaceKind::Lock, 50_000);
-        relay.note_surface(SurfaceKind::None);
-        relay.note_surface(SurfaceKind::Lock);
-        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Lock, 2_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "leaving the surface ends it");
-        assert_eq!(relay.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 2_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)));
+        relay.grant_confirm(SurfaceKind::Uac, 0, 1_000 + CONFIRM_WINDOW_MS);
+        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 1_000), Decision::Pass);
+        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 9, 1_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "another UAC prompt");
+        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Lock, 0, 1_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "not for another surface");
+        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Uac, 0, 1_000 + CONFIRM_WINDOW_MS), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "window over");
+        relay.grant_confirm(SurfaceKind::Lock, 5, 50_000);
+        relay.note_surface(SurfaceKind::None, 0);
+        relay.note_surface(SurfaceKind::Lock, 5);
+        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Lock, 5, 2_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)), "leaving the surface ends it");
+        assert_eq!(relay.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock, 5, 2_000), Decision::Drop(Some(BlockedReason::NeedsConfirm)));
+        relay.grant_confirm(SurfaceKind::Elevated, 77, 60_000);
+        assert_eq!(relay.approval(SurfaceKind::None, 0, 3_000), Some(Approval { kind: SurfaceKind::Elevated, instance: 77, confirmed: true }));
+        relay.resumed();
+        assert_eq!(relay.approval(SurfaceKind::None, 0, 3_000), Some(Approval { kind: SurfaceKind::None, instance: 0, confirmed: false }), "a resume drops the confirmation");
     }
 
     #[test]

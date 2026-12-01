@@ -4,6 +4,7 @@
 //!
 //! Each message: `u32` little-endian length of what follows, one kind byte, then the payload.
 
+use crate::input_approval::Approval;
 use crate::protocol::{CaptureMethod, InputEvent};
 use crate::surface::SurfaceKind;
 use serde::{Deserialize, Serialize};
@@ -19,11 +20,22 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "r", rename_all = "camelCase")]
 pub enum WorkerReport {
-    Surface { kind: SurfaceKind, desktop: Option<String>, detail: Option<String> },
+    Surface {
+        kind: SurfaceKind,
+        desktop: Option<String>,
+        detail: Option<String>,
+        /// Which appearance of the surface (see `input_approval`); 0 when it has none.
+        #[serde(default)]
+        instance: u64,
+    },
     Capture { method: CaptureMethod, width: u32, height: u32, error: Option<String> },
     Log { line: String },
-    /// A guarded input was dropped because its target runs above the signed-in user.
-    Refused {},
+    /// A bound input was dropped because the console no longer matched its approval. `target` is
+    /// the elevated process it was aimed at, if that was the reason (0 otherwise).
+    Refused {
+        #[serde(default)]
+        target: u64,
+    },
 }
 
 /// Service to worker.
@@ -34,10 +46,9 @@ pub enum WorkerCommand {
     Stream(bool),
     Capture(CaptureMethod),
     Input(InputEvent),
-    /// Inject only if the target is within the signed-in user's own reach: the window at the
-    /// click's target point, or the foreground window for keys, must not run elevated. Checked by
-    /// the worker at the moment it injects, so a move-and-click in one event cannot slip past.
-    GuardedInput(InputEvent),
+    /// A relay input: inject only if what the worker sees right before injecting still matches the
+    /// approval it was decided under (`input_approval::allowed`).
+    BoundInput { ev: InputEvent, approval: Approval },
 }
 
 impl<'de> Deserialize<'de> for SurfaceKind {
@@ -93,7 +104,7 @@ mod tests {
     #[test]
     fn round_trips_reports_frames_and_commands() {
         let mut buf = Vec::new();
-        let report = WorkerReport::Surface { kind: SurfaceKind::Uac, desktop: Some("Winlogon".into()), detail: None };
+        let report = WorkerReport::Surface { kind: SurfaceKind::Uac, desktop: Some("Winlogon".into()), detail: None, instance: 7 };
         write_json(&mut buf, KIND_REPORT, &report).unwrap();
         write_message(&mut buf, KIND_FRAME, &[0xFF, 0xD8, 0xFF]).unwrap();
         let cmd = WorkerCommand::Input(InputEvent::Pointer { x: 0.25, y: 0.5, button: Some(Button::Left), down: Some(true) });

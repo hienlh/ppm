@@ -8,6 +8,7 @@ use crate::frame_link::FrameLink;
 use crate::handshake::{confirm_challenge, Hash, Path};
 use crate::handshake_checks::{b64, unb64, ResumeTicket};
 use crate::handshake_server::{Handshake, Opened, Outcome, ServiceIdentity, Stores, NONCE_LIFETIME_MS};
+use crate::input_approval::Approval;
 use crate::service_messages::BlockedReason;
 use crate::session_policy::CONFIRM_WINDOW_MS;
 use crate::webauthn_verify::verify_assertion;
@@ -50,6 +51,7 @@ struct PendingConfirm {
     n: u32,
     nonce: [u8; 32],
     surface: SurfaceKind,
+    instance: u64,
     at_ms: u64,
 }
 
@@ -263,42 +265,42 @@ impl Gatekeeper {
         }
     }
 
-    pub fn decide(&self, g: &Grant, msg: &ViewerMsg, surface: SurfaceKind, now_ms: u64) -> Decision {
+    pub fn decide(&self, g: &Grant, msg: &ViewerMsg, surface: SurfaceKind, instance: u64, now_ms: u64) -> Decision {
         let st = self.lock();
         match &st.current {
-            Some(c) if c.id == g.session_id && c.holder == g.holder => c.policy.decide(msg, surface, now_ms),
+            Some(c) if c.id == g.session_id && c.holder == g.holder => c.policy.decide(msg, surface, instance, now_ms),
             _ => Decision::Drop(None),
         }
     }
 
     /// Whether input that passed the session rules still goes as guarded input: on the relay, outside
     /// a confirmed sensitive surface, the worker refuses anything aimed at an elevated window.
-    pub fn guard_input(&self, g: &Grant, surface: SurfaceKind, now_ms: u64) -> bool {
-        if g.path != Path::Relay || surface.is_sensitive() {
-            return false;
-        }
+    pub fn approval(&self, g: &Grant, surface: SurfaceKind, instance: u64, now_ms: u64) -> Option<Approval> {
         let st = self.lock();
-        let confirmed = st.current.as_ref().filter(|c| c.id == g.session_id && c.holder == g.holder).is_some_and(|c| c.policy.confirmed_now(SurfaceKind::Elevated, now_ms));
-        !confirmed
+        match st.current.as_ref().filter(|c| c.id == g.session_id && c.holder == g.holder) {
+            Some(c) => c.policy.approval(surface, instance, now_ms),
+            // Not the holder any more: the input must not go anywhere unbound.
+            None => Some(Approval { kind: SurfaceKind::Unknown, instance: 0, confirmed: true }),
+        }
     }
 
     /// The console now shows `surface`; a confirmation for another surface ends.
-    pub fn note_surface(&self, g: &Grant, surface: SurfaceKind) {
+    pub fn note_surface(&self, g: &Grant, surface: SurfaceKind, instance: u64) {
         let mut st = self.lock();
         if let Some(c) = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder) {
-            c.policy.note_surface(surface);
+            c.policy.note_surface(surface, instance);
         }
     }
 
     /// Issue a confirmation challenge for `surface` (relay sessions, sensitive surfaces only).
-    pub fn confirm_begin(&self, g: &Grant, surface: SurfaceKind, now_ms: u64) -> Result<(u32, [u8; 32], SurfaceKind), BlockedReason> {
+    pub fn confirm_begin(&self, g: &Grant, surface: SurfaceKind, instance: u64, refused_target: u64, now_ms: u64) -> Result<(u32, [u8; 32], SurfaceKind), BlockedReason> {
         let mut nonce = [0u8; 32];
         self.random(&mut nonce);
         let mut st = self.lock();
         let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or(BlockedReason::Unsupported)?;
-        let target = c.policy.confirm_target(surface).ok_or(BlockedReason::Unsupported)?;
+        let (target, target_instance) = c.policy.confirm_target(surface, instance, refused_target).ok_or(BlockedReason::Unsupported)?;
         c.next_confirm += 1;
-        c.pending_confirm = Some(PendingConfirm { n: c.next_confirm, nonce, surface: target, at_ms: now_ms });
+        c.pending_confirm = Some(PendingConfirm { n: c.next_confirm, nonce, surface: target, instance: target_instance, at_ms: now_ms });
         Ok((c.next_confirm, nonce, target))
     }
 
@@ -377,7 +379,7 @@ fn check_confirm(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[
     st.credentials.set_sign_count(cred_id, count);
     let until = now_ms + CONFIRM_WINDOW_MS;
     let c = st.current.as_mut().expect("checked above");
-    c.policy.grant_confirm(p.surface, until);
+    c.policy.grant_confirm(p.surface, p.instance, until);
     Ok((p.surface, until))
 }
 

@@ -2,6 +2,7 @@
 //! desktop), a surface a test script sets, and input that is **reported, never injected**. The
 //! developer mode runs on a working PC; a viewer under test must not click on its owner's desktop.
 
+use crate::input_approval::Approval;
 use crate::protocol::InputEvent;
 use crate::session_loop::{Screen, ScreenView};
 use crate::surface::SurfaceKind;
@@ -88,10 +89,11 @@ impl Screen for DevScreen {
             }
         }
         let desktop = if matches!(st.surface, SurfaceKind::None | SurfaceKind::Elevated) { "Default" } else { "Winlogon" };
-        ScreenView { surface: st.surface, desktop: Some(desktop.into()), surface_version: st.surface_version, frame: st.frame.clone(), frame_seq: st.frame_seq, width: st.size.0, height: st.size.1, refused: 0 }
+        ScreenView { surface: st.surface, desktop: Some(desktop.into()), surface_version: st.surface_version, frame: st.frame.clone(), frame_seq: st.frame_seq, width: st.size.0, height: st.size.1, instance: st.surface_version, refused: 0, refused_target: 0 }
     }
 
-    fn input(&self, ev: InputEvent, guarded: bool) {
+    fn input(&self, ev: InputEvent, approval: Option<Approval>) {
+        let guarded = approval.is_some_and(|a| !a.confirmed);
         let kind = match &ev {
             InputEvent::Pointer { button: Some(_), .. } => "button",
             InputEvent::Pointer { .. } => "move",
@@ -133,7 +135,7 @@ mod tests {
         let screen = DevScreen::new(SurfaceKind::Lock, Box::new(test_pattern), Box::new(move |l| s2.lock().unwrap().push(l.to_string())));
         screen.streaming(true);
         assert_eq!(screen.view().frame_seq, 1);
-        screen.input(InputEvent::Key { code: "KeyA".into(), down: true }, false);
+        screen.input(InputEvent::Key { code: "KeyA".into(), down: true }, None);
         screen.set_surface(SurfaceKind::Uac);
         let v = screen.view();
         assert_eq!((v.surface, v.surface_version), (SurfaceKind::Uac, 2));

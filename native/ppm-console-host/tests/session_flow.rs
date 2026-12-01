@@ -10,6 +10,7 @@ use ppm_console_host::frame_link::{memory_pair, FrameLink, MemoryLink};
 use ppm_console_host::gatekeeper::Gatekeeper;
 use ppm_console_host::handshake::*;
 use ppm_console_host::handshake_server::ServiceIdentity;
+use ppm_console_host::input_approval::Approval;
 use ppm_console_host::path_lockout::Lockouts;
 use ppm_console_host::protocol;
 use ppm_console_host::sealed_frame::{parse_plain_frame, KIND_CONTROL};
@@ -32,16 +33,18 @@ struct FakeScreen {
     surface: Mutex<SurfaceKind>,
     inputs: Mutex<Vec<protocol::InputEvent>>,
     guarded: Mutex<Vec<bool>>,
+    instance: Mutex<u64>,
+    refused_target: Mutex<u64>,
 }
 
 impl Screen for FakeScreen {
     fn view(&self) -> ScreenView {
         let surface = *self.surface.lock().unwrap();
-        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, frame: Some(Arc::new(vec![0xFF, 0xD8])), frame_seq: 1, width: 1920, height: 1080, refused: 0 }
+        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, frame: Some(Arc::new(vec![0xFF, 0xD8])), frame_seq: 1, width: 1920, height: 1080, instance: *self.instance.lock().unwrap(), refused: 0, refused_target: *self.refused_target.lock().unwrap() }
     }
-    fn input(&self, ev: protocol::InputEvent, guarded: bool) {
+    fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>) {
         if !matches!(ev, protocol::InputEvent::ReleaseAll) {
-            self.guarded.lock().unwrap().push(guarded);
+            self.guarded.lock().unwrap().push(approval.is_some_and(|a| !a.confirmed));
         }
         self.inputs.lock().unwrap().push(ev);
     }
@@ -68,7 +71,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
 
     fn now(&self) -> u64 {
@@ -228,10 +231,14 @@ fn on_the_normal_desktop_the_relay_confirms_elevated_and_then_stops_guarding() {
     let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 14, &auth);
     link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut link, &mut v, "control");
-    // A click on a covered admin window was refused (blocked needs-confirm on elevated): the
-    // viewer confirms, and the surface it gets is elevated even though the desktop shows.
+    // A click on a covered admin window (process 4242) was refused: the viewer confirms, and the
+    // surface it gets is elevated even though the desktop shows.
+    link.send(&v.seal(&json!({"t":"confirm-begin"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "unsupported", "nothing was refused yet, nothing to confirm");
+    *w.screen.refused_target.lock().unwrap() = 4242;
     assert_eq!(confirm(&mut link, &mut v, &mut auth, &session)["surface"], "elevated");
     link.send(&v.seal(&press())).unwrap();
+    *w.screen.instance.lock().unwrap() = 4242;
     *w.screen.surface.lock().unwrap() = SurfaceKind::Elevated;
     std::thread::sleep(Duration::from_millis(60));
     link.send(&v.seal(&press())).unwrap();

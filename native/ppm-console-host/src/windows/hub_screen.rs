@@ -3,6 +3,7 @@
 
 use super::hub::Hub;
 use super::sas;
+use crate::input_approval::Approval;
 use crate::protocol::{InputEvent, ServerMsg};
 use crate::session_loop::{Screen, ScreenView};
 use crate::wire::WorkerCommand;
@@ -22,12 +23,17 @@ impl Screen for Hub {
             frame_seq: snap.frame_seq,
             width,
             height,
+            instance: snap.surface_instance,
             refused: snap.refused,
+            refused_target: snap.refused_target,
         }
     }
 
-    fn input(&self, ev: InputEvent, guarded: bool) {
-        self.send(&if guarded { WorkerCommand::GuardedInput(ev) } else { WorkerCommand::Input(ev) });
+    fn input(&self, ev: InputEvent, approval: Option<Approval>) {
+        self.send(&match approval {
+            Some(approval) => WorkerCommand::BoundInput { ev, approval },
+            None => WorkerCommand::Input(ev),
+        });
     }
 
     fn sas(&self) -> Result<(), String> {

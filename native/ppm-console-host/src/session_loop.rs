@@ -6,6 +6,7 @@ use crate::frame_link::FrameLink;
 use crate::gatekeeper::{Clock, Gatekeeper, Grant};
 use crate::handshake::Path;
 use crate::handshake_checks::{b64, unb64};
+use crate::input_approval::Approval;
 use crate::limits::InputLimiter;
 use crate::media_header::{VideoCodec, VideoHeader, VIDEO_FLAG_KEY, VIDEO_FLAG_RESET};
 use crate::protocol;
@@ -20,9 +21,8 @@ use std::time::Duration;
 /// What the console looks like right now, and how to act on it.
 pub trait Screen {
     fn view(&self) -> ScreenView;
-    /// `guarded`: inject only if the target is within the signed-in user's reach (checked where the
-    /// input is injected, at that moment).
-    fn input(&self, ev: protocol::InputEvent, guarded: bool);
+    /// `approval`: a relay input, injected only if the console still matches it at that moment.
+    fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>);
     fn sas(&self) -> Result<(), String>;
     fn streaming(&self, on: bool);
 }
@@ -37,8 +37,12 @@ pub struct ScreenView {
     pub frame_seq: u64,
     pub width: u32,
     pub height: u32,
-    /// Guarded inputs refused so far (each one is told to the viewer).
+    /// Which appearance of the surface (see `input_approval`).
+    pub instance: u64,
+    /// Bound inputs refused so far (each one is told to the viewer), and the elevated process the
+    /// last one aimed at.
     pub refused: u64,
+    pub refused_target: u64,
 }
 
 const POLL: Duration = Duration::from_millis(15);
@@ -88,7 +92,7 @@ impl Out<'_> {
 pub fn run(link: &mut dyn FrameLink, mut g: Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> ByeReason {
     let reason = serve(link, &mut g, gate, screen, clock, stopping, log);
     screen.streaming(false);
-    screen.input(protocol::InputEvent::ReleaseAll, false);
+    screen.input(protocol::InputEvent::ReleaseAll, None);
     gate.connection_closed(&g, clock());
     reason
 }
@@ -119,7 +123,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     let (mut seen_surface, mut seen_frame, mut video_seq) = (u64::MAX, 0u64, 0u32);
     // The same reason on the same surface is not repeated within BLOCKED_EVERY_MS; a new surface always is.
     let mut last_blocked: Option<(BlockedReason, SurfaceKind, u64)> = None;
-    let mut last_kind = view.surface;
+    let mut last_kind = (view.surface, view.instance);
     let mut seen_refused = view.refused;
     loop {
         let now = clock();
@@ -137,9 +141,9 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             // A click aimed at an admin window from the relay: it needs a confirmation of its own.
             out.msg(&ServiceMsg::Blocked { reason: BlockedReason::NeedsConfirm, surface: SurfaceKind::Elevated.to_wire() });
         }
-        if v.surface != last_kind {
-            last_kind = v.surface;
-            gate.note_surface(out.g, v.surface);
+        if (v.surface, v.instance) != last_kind {
+            last_kind = (v.surface, v.instance);
+            gate.note_surface(out.g, v.surface, v.instance);
         }
         let mut reset = false;
         if v.surface_version != seen_surface {
@@ -176,7 +180,9 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         };
         // Judge input against the console as it is now, not as it was before waiting for this
         // message: the surface can change while the loop sits in `recv`.
-        let surface = screen.view().surface;
+        let now_view = screen.view();
+        let (surface, instance) = (now_view.surface, now_view.instance);
+        gate.note_surface(out.g, surface, instance);
         let mut blocked = |out: &mut Out, reason: BlockedReason| {
             let repeat = last_blocked.is_some_and(|(r, k, t)| r == reason && k == surface && now.saturating_sub(t) < BLOCKED_EVERY_MS);
             if !repeat {
@@ -185,18 +191,23 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             }
         };
         match &msg {
-            ViewerMsg::Input { .. } | ViewerMsg::Sas {} => match gate.decide(out.g, &msg, surface, now) {
+            ViewerMsg::Input { .. } | ViewerMsg::Sas {} => match gate.decide(out.g, &msg, surface, instance, now) {
                 Decision::Drop(Some(reason)) => blocked(&mut out, reason),
                 Decision::Drop(None) => {}
                 Decision::Pass => {
                     if let ViewerMsg::Input { e } = &msg {
                         let allowed = match e {
                             InputEvent::Text { text } => limiter.allow_text(now, text.chars().count()),
-                            _ if msg.is_release() => true,
+                            _ if msg.is_release() => limiter.allow_release(now),
                             _ => limiter.allow_event(now),
                         };
                         match (allowed, to_worker(e)) {
-                            (true, Some(ev)) => screen.input(ev, gate.guard_input(out.g, surface, now)),
+                            (true, Some(ev)) => {
+                                // A release, on either path, only lets go of what the worker itself pressed and
+                                // never moves the pointer: bound input handles releases before anything else.
+                                let approval = if msg.is_release() { Some(Approval { kind: SurfaceKind::None, instance: 0, confirmed: false }) } else { gate.approval(out.g, surface, instance, now) };
+                                screen.input(ev, approval)
+                            }
                             (false, _) => blocked(&mut out, BlockedReason::RateLimited),
                             (true, None) => {}
                         }
@@ -213,7 +224,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             ViewerMsg::Control { enabled } => {
                 gate.set_control(out.g, *enabled);
                 if !*enabled {
-                    screen.input(protocol::InputEvent::ReleaseAll, false);
+                    screen.input(protocol::InputEvent::ReleaseAll, None);
                 }
                 log(&format!("control turned {}", if *enabled { "on" } else { "off" }));
                 out.msg(&ServiceMsg::Control { enabled: *enabled });
@@ -234,7 +245,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             ViewerMsg::Quality { .. } | ViewerMsg::Display { .. } | ViewerMsg::Audio { .. } | ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} | ViewerMsg::Privacy { .. } => {
                 blocked(&mut out, BlockedReason::Unsupported)
             }
-            ViewerMsg::ConfirmBegin {} => match gate.confirm_begin(out.g, surface, now) {
+            ViewerMsg::ConfirmBegin {} => match gate.confirm_begin(out.g, surface, instance, now_view.refused_target, now) {
                 Ok((n, nonce, target)) => {
                     out.msg(&ServiceMsg::ConfirmChallenge { n, nonce: b64(&nonce), surface: target.to_wire(), window_ms: crate::session_policy::CONFIRM_WINDOW_MS as u32 });
                 }

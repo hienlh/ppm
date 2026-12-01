@@ -18,8 +18,11 @@ pub struct Snapshot {
     pub capture_version: u64,
     pub frame: Option<Arc<Vec<u8>>>,
     pub frame_seq: u64,
-    /// Guarded inputs the worker refused so far.
+    /// Which appearance of the surface (see `input_approval`).
+    pub surface_instance: u64,
+    /// Bound inputs the worker refused so far, and the elevated process the last one aimed at.
     pub refused: u64,
+    pub refused_target: u64,
 }
 
 struct Inner {
@@ -47,7 +50,9 @@ impl Hub {
             capture_version: 0,
             frame: None,
             frame_seq: 0,
+            surface_instance: 0,
             refused: 0,
+            refused_target: 0,
         };
         let inner = Inner { snap, down: None, streaming: false, method, generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
@@ -121,13 +126,14 @@ impl Hub {
         self.lock().method
     }
 
-    pub fn set_surface(&self, generation: u64, kind: SurfaceKind, desktop: Option<String>) {
+    pub fn set_surface(&self, generation: u64, kind: SurfaceKind, desktop: Option<String>, instance: u64) {
         let mut inner = self.lock();
         if inner.generation != generation {
             return;
         }
         inner.snap.surface = kind;
         inner.snap.desktop = desktop;
+        inner.snap.surface_instance = instance;
         inner.snap.surface_version += 1;
         if !kind.is_served() {
             inner.snap.frame = None;
@@ -147,10 +153,13 @@ impl Hub {
         self.changed();
     }
 
-    pub fn note_refused(&self, generation: u64) {
+    pub fn note_refused(&self, generation: u64, target: u64) {
         let mut inner = self.lock();
         if inner.generation == generation {
             inner.snap.refused += 1;
+            if target != 0 {
+                inner.snap.refused_target = target;
+            }
         }
     }
 
