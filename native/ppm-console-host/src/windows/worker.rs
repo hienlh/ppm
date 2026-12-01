@@ -459,6 +459,15 @@ impl State {
     }
 
     fn on_desktop_switch(&mut self) {
+        // Leaving the normal desktop (Ctrl+Alt+Del at the machine, lock, UAC) ends privacy mode:
+        // Ctrl+Alt+Del lifts BlockInput, so the person at the machine may already be using it behind
+        // the black window, and the viewer must not go on being told the machine is held.
+        let on_default = self.follower.name().map(|d| d.eq_ignore_ascii_case("Default")).unwrap_or(false);
+        if self.curtain.is_some() && !on_default {
+            self.privacy_off();
+            self.log("privacy mode ended: the console left the normal desktop");
+            self.send_report(&WorkerReport::Privacy { on: false });
+        }
         self.dup = None;
         self.last_frame.clear();
         self.encoder.request_keyframe();
