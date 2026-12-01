@@ -19,6 +19,9 @@ mod script_run;
 mod query_routes;
 mod grid;
 mod grid_routes;
+mod ovalue;
+mod cs_build;
+mod changeset_routes;
 mod audit;
 pub(crate) mod audit_retention;
 mod changeset;
@@ -72,6 +75,11 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/{id}/grid", axum::routing::post(grid_routes::page))
         .route("/api/db/connections/{id}/grid/count", axum::routing::post(grid_routes::count_rows))
         .route("/api/db/connections/{id}/grid/values", axum::routing::post(grid_routes::values))
+        .route("/api/db/connections/{id}/changeset/preview", axum::routing::post(changeset_routes::preview))
+        .route("/api/db/connections/{id}/changeset/apply", axum::routing::post(changeset_routes::apply))
+        .route("/api/db/connections/{id}/cell", axum::routing::put(changeset_routes::cell))
+        .route("/api/db/connections/{id}/row", axum::routing::post(changeset_routes::insert_row).delete(changeset_routes::delete_row))
+        .route("/api/db/connections/{id}/rows/delete", axum::routing::post(changeset_routes::delete_rows))
         .route("/api/db/test", axum::routing::post(servers::test_unsaved))
         .route("/api/db/search", get(server_routes::search))
         .route("/api/db/drivers", get(servers::drivers))

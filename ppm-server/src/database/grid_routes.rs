@@ -142,7 +142,7 @@ impl Bind for PgTyped {
 
 /// mysql2 adopts the type the server describes for a placeholder when the value is a safe integer that fits it (a `LIMIT ?` is
 /// described as an integer, and MySQL refuses a DOUBLE there); every other number goes as a DOUBLE.
-fn my_param(v: &Value, described: Option<&mysql_async::Column>) -> MyValue {
+pub(super) fn my_param(v: &Value, described: Option<&mysql_async::Column>) -> MyValue {
     use mysql_async::consts::{ColumnFlags, ColumnType::*};
     if let (Value::Number(n), Some(c)) = (v, described) {
         let bits = match c.column_type() {
