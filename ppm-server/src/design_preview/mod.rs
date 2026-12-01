@@ -44,7 +44,7 @@ fn missing(msg: &str) -> Failure {
 fn denied() -> Failure {
     Failure(StatusCode::FORBIDDEN, "Access denied".into())
 }
-fn slug_ok(s: &str) -> bool {
+pub(crate) fn slug_ok(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 63
         && s != "systems"
@@ -117,7 +117,7 @@ fn expired(asset: &str, nonce: Option<&String>) -> Response {
     );
     (StatusCode::NOT_FOUND,[("content-security-policy","sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"),("cache-control","no-store"),("referrer-policy","no-referrer"),("x-content-type-options","nosniff")],Html(html)).into_response()
 }
-fn policy(source: &str, print: bool) -> String {
+pub(crate) fn policy(source: &str, print: bool) -> String {
     let own = format!("https://{source} http://{source}");
     let cdns="https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com https://fonts.googleapis.com https://fonts.gstatic.com";
     let modals = if print { " allow-modals" } else { "" };
@@ -177,20 +177,7 @@ async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Respo
             return Err(denied());
         }
         if id == "default" {
-            if tail == "tokens.css" {
-                (designs.to_owned(), tail)
-            } else if let Some(file) = tail.strip_prefix("kit/") {
-                let kit = designs.join("kit");
-                if ["index.html", "design.json"]
-                    .iter()
-                    .any(|name| kit.join(name).symlink_metadata().is_ok())
-                {
-                    return Err(denied());
-                }
-                (kit, file)
-            } else {
-                return Err(denied());
-            }
+            (designs.to_owned(), tail)
         } else {
             (designs.join("systems").join(id), tail)
         }

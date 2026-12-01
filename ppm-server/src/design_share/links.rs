@@ -1,0 +1,172 @@
+use crate::{
+    api::{self, bad, Failure},
+    design_preview::slug_ok,
+    files::project::Project,
+    Server,
+};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use hmac::{Hmac, Mac};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::OpenOptions,
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::PathBuf,
+};
+
+fn now() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+fn code(s: &Server, id: &str, v: i64) -> Result<String, Failure> {
+    let path = s.home.join("design-share.key");
+    if !path.exists() {
+        let mut tmp = tempfile::NamedTempFile::new_in(&*s.home).map_err(|e| bad(e.to_string()))?;
+        for _ in 0..2 {
+            tmp.write_all(uuid::Uuid::new_v4().as_bytes())
+                .map_err(|e| bad(e.to_string()))?;
+        }
+        if let Err(e) = tmp.persist_noclobber(&path) {
+            if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(bad(e.error.to_string()));
+            }
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+        .map_err(|e| bad(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| bad(e.to_string()))?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() != 32 {
+        return Err(bad("Invalid design share key"));
+    }
+    let mut key = [0; 32];
+    file.take(32)
+        .read_exact(&mut key)
+        .map_err(|e| bad(e.to_string()))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+    mac.update(format!("{id}.{v}").as_bytes());
+    Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+fn hash(code: &str) -> String {
+    format!("{:x}", Sha256::digest(code.as_bytes()))
+}
+pub(super) fn schema(db: &Connection) -> Result<(), Failure> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS design_share_links(id TEXT PRIMARY KEY,code_hash TEXT NOT NULL UNIQUE,code_version INTEGER NOT NULL,project_path TEXT NOT NULL,slug TEXT NOT NULL,snapshot_id TEXT NOT NULL,label TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,expires_at INTEGER,revoked_at INTEGER)")?;
+    Ok(())
+}
+fn refusal(status: StatusCode, msg: &str, code: &str) -> Response {
+    (status, Json(json!({"ok":false,"error":msg,"code":code}))).into_response()
+}
+fn read_json(root: &Project, name: &str, max: u64) -> Option<Value> {
+    let f = root.file(name).ok()?;
+    if f.metadata().ok()?.len() > max {
+        return None;
+    }
+    serde_json::from_reader(f.take(max)).ok()
+}
+pub(super) struct Pin {
+    pub designs: PathBuf,
+    pub slug: String,
+    pub files: PathBuf,
+    pub system: String,
+    pub created: String,
+}
+fn pin(s: &Server, project: &str, slug: &str, id: &str) -> Option<Pin> {
+    if !slug_ok(slug)
+        || !regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
+            .ok()?
+            .is_match(id)
+    {
+        return None;
+    }
+    let designs = PathBuf::from(project).join("designs");
+    let dir = designs.join(slug).join(".design/history").join(id);
+    let snap = Project::open(dir.clone(), &s.home, id, s.protected.clone())
+        .ok()?
+        .confined();
+    let info = read_json(&snap, "meta.json", 65536)?;
+    let created = info["createdAt"].as_str()?.to_owned();
+    if info["id"] != id
+        || created.parse::<jiff::Timestamp>().is_err()
+        || !["turn", "manual", "pre-restore", "before-edit"].contains(&info["reason"].as_str()?)
+        || !info["bytes"].is_number()
+        || !info["fileCount"].is_number()
+        || !regex::Regex::new("^[0-9a-f]{64}$")
+            .ok()?
+            .is_match(info["treeHash"].as_str()?)
+    {
+        return None;
+    }
+    let files = dir.join("files");
+    let root = Project::open(files.clone(), &s.home, id, s.protected.clone())
+        .ok()?
+        .confined();
+    let meta = read_json(&root, "design.json", 262144).unwrap_or(Value::Null);
+    let system = meta["system"]
+        .as_str()
+        .filter(|s| slug_ok(s))
+        .unwrap_or("default")
+        .to_owned();
+    Some(Pin {
+        designs,
+        slug: slug.into(),
+        files,
+        system,
+        created,
+    })
+}
+pub(super) async fn resolve(s: Server, token: String) -> Option<Pin> {
+    if token.len() != 43
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let state = s.clone();
+    api::db(s,move|db|{schema(db)?;
+        let row=db.query_row("SELECT l.id,l.code_version,l.project_path,l.slug,l.snapshot_id FROM design_share_links l WHERE l.code_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND EXISTS(SELECT 1 FROM projects p WHERE p.path=l.project_path)",params![hash(&token),now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?;
+        let Some((id,v,path,slug,version))=row else{return Ok(None)};
+        if code(&state,&id,v)?!=token{return Ok(None);}
+        Ok(pin(&state,&path,&slug,&version))
+    }).await.ok().flatten()
+}
+
+pub(crate) async fn create(
+    State(s): State<Server>,
+    Path((name, slug)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<Response, Failure> {
+    let state = s.clone();
+    api::db(s,move|db|{
+        let project=api::project_path(db,&name)?;
+        if !body.is_object(){return Err(bad("Expected a JSON object"));}
+        let fail=|msg:&str|Ok(refusal(StatusCode::BAD_REQUEST,msg,"bad-input"));
+        let label=match &body["label"]{Value::Null=>"",Value::String(v)=>v.trim(),_=>return fail("The label must be text")};
+        if label.chars().any(|c|c.is_control()||matches!(c,'\u{2028}'|'\u{2029}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return fail("The label may not contain control characters");}
+        if label.chars().count()>60{return fail("The label may be at most 60 characters");}
+        let time=now();
+        let exp=match body.get("expiresAt"){None=>return fail("expiresAt is required (null for never)"),Some(Value::Null)=>None,Some(v)=>match v.as_i64(){Some(n) if n<=time=>return fail("The expiry must be in the future"),Some(n) if n>time+366*86400000=>return fail("The expiry may be at most a year ahead"),Some(n)=>Some(n),None=>return fail("expiresAt must be null or a time in milliseconds")}};
+        let version=body["version"].as_str().unwrap_or("");
+        if !regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$").unwrap().is_match(version){return fail("version must be \"current\" or a snapshot id");}
+        let Some(pin)=pin(&state,&project,&slug,version)else{return Ok(refusal(StatusCode::NOT_FOUND,&format!("Snapshot not found: {version}"),"not-found"));};
+        schema(db)?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count:i64=tx.query_row("SELECT count(*) FROM design_share_links WHERE project_path=? AND slug=?",params![project,slug],|r|r.get(0))?;
+        if count>=20{return Ok(refusal(StatusCode::CONFLICT,"This design already has 20 share links; delete one first","limit"));}
+        let id=uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let token=code(&state,&id,1)?;
+        tx.execute("INSERT INTO design_share_links VALUES(?,?,1,?,?,?,?,?,?,?,NULL)",params![id,hash(&token),project,slug,version,label,time,time,exp])?;
+        tx.commit()?;
+        Ok((StatusCode::CREATED,api::ok(json!({"link":{"id":id,"path":format!("/s/{token}"),"label":label,"snapshotId":version,"snapshotCreatedAt":pin.created,"createdAt":time,"updatedAt":time,"expiresAt":exp,"revokedAt":null,"status":"active"}}))).into_response())
+    }).await
+}

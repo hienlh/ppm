@@ -181,6 +181,7 @@ async fn run() -> storage::Result<()> {
         .merge(bootstrap::routes())
         .merge(basic::routes())
         .merge(database::routes())
+        .route("/api/project/{name}/designs/{slug}/shares",axum::routing::post(design_share::links::create))
         .route("/api/design-preview",axum::routing::post(design_preview::mint))
         .merge(journal::routes())
         .merge(notifications::routes())

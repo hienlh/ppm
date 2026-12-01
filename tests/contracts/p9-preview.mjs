@@ -3,6 +3,7 @@ import {mkdirSync,writeFileSync} from "node:fs";
 import {Database} from "bun:sqlite";
 const clients=[];
 const printers=[];
+const guests=[];
 for(const [port,home,file,lookup] of [
   [process.env.PPM_TS_PORT,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
   [process.env.PPM_RS_PORT,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
@@ -21,6 +22,7 @@ for(const [port,home,file,lookup] of [
   writeFileSync(path+"/designs/tokens.css",":root { --text: navy }");
   writeFileSync(path+"/designs/kit/app.css","body { color: navy }");
   writeFileSync(path+"/designs/systems/site/kit/site.css","p { margin: 0 }");
+  writeFileSync(path+"/designs/owner.css","p { color: navy }");
   const post=(url,body)=>fetch(base+url,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});
   assert((await post("/api/projects",{name:"studio",path})).ok);
   const mint=await post("/api/design-preview",{projectName:"studio",slug:"sample",purpose:"standalone"});
@@ -29,6 +31,20 @@ for(const [port,home,file,lookup] of [
   assert.match(data.token,/^[a-f0-9-]{36}$/);
   assert.equal(data.rotated,false);
   assert.equal(data.url,"/api/design-preview/content/"+data.token+"/sample/index.html");
+  const version="20261201-080000-abcd";
+  const history=path+"/designs/sample/.design/history/"+version;
+  mkdirSync(history+"/files",{recursive:true});
+  writeFileSync(history+"/meta.json",JSON.stringify({id:version,createdAt:"2026-12-01T00:00:00.000Z",reason:"manual",fileCount:1,bytes:2,treeHash:"a".repeat(64)}));
+  writeFileSync(history+"/files/design.json","{}");
+  const share=await post("/api/project/studio/designs/sample/shares",{version,expiresAt:null});
+  const shareBody=await share.json();
+  assert.equal(share.status,201,JSON.stringify(shareBody));
+  const link=shareBody.data.link.path;
+  guests.push(async(tail,kitIsDesign=false)=>{
+    if(kitIsDesign)writeFileSync(path+"/designs/kit/design.json","{}");
+    const r=await fetch(base+link+"/f/"+tail);
+    return [r.status,r.headers.get("content-type")==="application/json"?await r.json():await r.text()];
+  });
   printers.push(async(kind)=>{
     writeFileSync(path+"/designs/sample/design.json",JSON.stringify({kind,title:"Sample",entry:"index.html"}));
     const mint=await post("/api/design-preview",{projectName:"studio",slug:"sample",purpose:"print"});
@@ -50,7 +66,7 @@ for(const [port,home,file,lookup] of [
     return [res.status,headers,headers[0]==="application/json"?await res.json():await res.text()];
   });
 }
-for(const [tail,status] of [["TOKEN/sample/index.html",200],["TOKEN/sample/page.css",200],["TOKEN/tokens.css",200],["TOKEN/systems/default/tokens.css",200],["TOKEN/systems/default/kit/app.css",200],["TOKEN/systems/site/kit/site.css",200],["TOKEN/other/index.html",403],["expired/sample/index.html?n=abcdefghijklmnop",404],["expired/sample/page.css",404]]){
+for(const [tail,status] of [["TOKEN/sample/index.html",200],["TOKEN/sample/page.css",200],["TOKEN/tokens.css",200],["TOKEN/systems/default/tokens.css",200],["TOKEN/systems/default/owner.css",200],["TOKEN/systems/default/kit/app.css",200],["TOKEN/systems/site/kit/site.css",200],["TOKEN/other/index.html",403],["expired/sample/index.html?n=abcdefghijklmnop",404],["expired/sample/page.css",404]]){
   const [ts,rs]=await Promise.all(clients.map(run=>run(tail)));
   assert.equal(ts[0],status);
   assert.deepEqual(rs,ts,tail);
@@ -61,4 +77,16 @@ for(const kind of ["page","slides"]){
   const [ts,rs]=await Promise.all(printers.map(run=>run(kind)));
   assert.deepEqual(rs,ts,kind);
   console.log("PASS print",kind);
+}
+
+for(const [asset,status,kitIsDesign] of [
+  ["systems/default/owner.css",403,false],
+  ["systems/default/kit/app.css",200,false],
+  ["systems/site/kit/site.css",403,false],
+  ["systems/default/kit/app.css",403,true],
+]){
+  const [ts,rs]=await Promise.all(guests.map(run=>run(asset,kitIsDesign)));
+  assert.equal(ts[0],status);
+  assert.deepEqual(rs,ts);
+  console.log("PASS guest",asset,status);
 }

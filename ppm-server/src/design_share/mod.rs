@@ -1,3 +1,5 @@
+mod assets;
+pub(crate) mod links;
 use crate::Server;
 use axum::{
     http::StatusCode,
@@ -24,8 +26,11 @@ async fn invalid_page() -> Response {
 }
 
 pub fn routes() -> Router<Server> {
+    let guest = Router::new()
+        .route("/{code}/f/{*asset}", axum::routing::get(assets::get))
+        .route("/", any(invalid_page))
+        .fallback(invalid_page);
     Router::new()
-        .route("/s", any(invalid_page))
+        .nest("/s", guest)
         .route("/s/", any(invalid_page))
-        .route("/s/{*path}", any(invalid_page))
 }
