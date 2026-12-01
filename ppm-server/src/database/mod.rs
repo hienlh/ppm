@@ -1,6 +1,7 @@
 pub(crate) mod mcp;
 mod saved;
 mod imported;
+pub(crate) mod uploads;
 mod servers;
 mod server_routes;
 mod ppm_password;
@@ -53,6 +54,8 @@ type Params = HashMap<String, String>;
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/db/impexp/uploads", axum::routing::put(uploads::save))
+        .route("/api/db/impexp/uploads/{id}", axum::routing::delete(uploads::remove))
         .route("/api/settings/query-audit", get(audit_retention::get).put(audit_retention::update))
         .route("/api/settings/query-audit/logs", axum::routing::delete(audit_retention::clear))
         .route("/api/db/ai-approvals/{id}",axum::routing::post(mcp::answer))

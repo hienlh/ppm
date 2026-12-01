@@ -54,8 +54,8 @@ The fixture enumerates the Hono routes mounted by the TypeScript reference at `b
 | `/api/db/impexp/jobs/:id` | GET | 501 | 404 | p9-route-coverage |
 | `/api/db/impexp/jobs/:id/download` | POST | 501 | 404 | p9-route-coverage |
 | `/api/db/impexp/jobs/:id/stop` | POST | 501 | 404 | p9-route-coverage |
-| `/api/db/impexp/uploads` | PUT | 501 | 400 | p9-route-coverage |
-| `/api/db/impexp/uploads/:id` | DELETE | 501 | 200 | p9-route-coverage |
+| `/api/db/impexp/uploads` | PUT | 400 | 400 | p9-impexp, p9-route-coverage |
+| `/api/db/impexp/uploads/:id` | DELETE | 200 | 200 | p9-impexp, p9-route-coverage |
 | `/api/db/impexp/uploads/:id/preview` | POST | 501 | 400 | p9-route-coverage |
 | `/api/db/search` | GET | 200 | 200 | p9-route-coverage |
 | `/api/db/ssh/agent` | GET | 501 | 200 | p9-route-coverage |
