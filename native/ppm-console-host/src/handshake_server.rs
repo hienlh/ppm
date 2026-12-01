@@ -95,9 +95,14 @@ impl Handshake {
 
     /// When the caller gives up waiting (no `hello` yet: 5 s; otherwise the whole budget).
     pub fn deadline_ms(&self) -> u64 {
-        match self.state {
+        let budget = self.started_ms + WHOLE_HANDSHAKE_MS;
+        match &self.state {
             State::AwaitHello => self.started_ms + HELLO_WITHIN_MS,
-            _ => self.started_ms + WHOLE_HANDSHAKE_MS,
+            // Silence after the challenge holds a handshake slot only while the nonce could still
+            // be used, not for the whole budget.
+            State::Challenged { at_ms, .. } => (at_ms + NONCE_LIFETIME_MS).min(budget),
+            State::Enrolling { at_ms, .. } => (at_ms + ENROLL_FINISH_MS).min(budget + ENROLL_FINISH_MS),
+            State::Done => budget,
         }
     }
 
@@ -214,7 +219,8 @@ impl Handshake {
             Err(e) => return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, true, e)),
         };
         if v != PROTOCOL_VERSION {
-            return (vec![plain_bye(ByeReason::Version)], reject(ByeReason::Version, false, format!("viewer speaks v{v}")));
+            // Counted: an endless stream of wrong-version hellos is probing, and must not cost nothing.
+            return (vec![plain_bye(ByeReason::Version)], reject(ByeReason::Version, true, format!("viewer speaks v{v}")));
         }
         if path != self.path {
             return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, true, "hello names the other path"));

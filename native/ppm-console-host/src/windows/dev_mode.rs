@@ -171,6 +171,12 @@ fn tls_config(cert: &std::path::Path, key: &std::path::Path) -> Result<Arc<Serve
 }
 
 pub fn run(args: &[String]) -> i32 {
+    // An elevated developer mode could be pointed at the installed state folder and write a
+    // localhost passkey into it; it is a normal user's tool only.
+    if super::admin_pipe::this_process_is_elevated() {
+        eprintln!("dev: refusing to run elevated; start it from a normal shell");
+        return 2;
+    }
     let opts = match parse(args) {
         Ok(o) => Arc::new(o),
         Err(e) => {

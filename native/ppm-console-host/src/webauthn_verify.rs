@@ -44,13 +44,17 @@ struct ClientData {
     kind: String,
     challenge: String,
     origin: String,
+    #[serde(rename = "crossOrigin", default)]
+    cross_origin: Option<bool>,
 }
 
 fn b64(s: &str) -> Result<Vec<u8>, String> {
     URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).map_err(|_| "bad base64url".to_string())
 }
 
-fn check_client_data(client_data_json: &[u8], kind: &str, challenge: &Hash, origin: &str) -> Result<(), String> {
+/// `allow_cross_origin`: only the direct viewer runs framed inside another page (PPM). A relay
+/// viewer is PPM's own page; a relay ceremony run from inside some other site's frame is refused.
+fn check_client_data(client_data_json: &[u8], kind: &str, challenge: &Hash, origin: &str, allow_cross_origin: bool) -> Result<(), String> {
     if client_data_json.len() > MAX_CLIENT_DATA {
         return Err("clientDataJSON too large".into());
     }
@@ -63,6 +67,9 @@ fn check_client_data(client_data_json: &[u8], kind: &str, challenge: &Hash, orig
     }
     if cd.origin != origin {
         return Err(format!("origin {} is not the enrolled origin", cd.origin));
+    }
+    if cd.cross_origin == Some(true) && !allow_cross_origin {
+        return Err("a relay ceremony may not run inside another site's frame".into());
     }
     Ok(())
 }
@@ -116,7 +123,7 @@ pub fn verify_assertion(cred: &Credential, path: Path, challenge: &Hash, auth_da
     if cred.path != path {
         return Err("this passkey was enrolled for the other path".into());
     }
-    check_client_data(client_data_json, "webauthn.get", challenge, &cred.origin)?;
+    check_client_data(client_data_json, "webauthn.get", challenge, &cred.origin, path == Path::Direct)?;
     let count = check_auth_data_head(auth_data, &cred.rp_id, 0)?;
     if (count != 0 || cred.sign_count != 0) && count <= cred.sign_count {
         return Err("signature counter went backwards".into());
@@ -139,7 +146,7 @@ pub struct Registration<'a> {
 /// Checks a registration made under this connection's enrollment challenge and returns the record
 /// to store.
 pub fn verify_registration(reg: &Registration, path: Path, rp_id: &str, origin: &str, challenge: &Hash, now: u64) -> Result<Credential, String> {
-    check_client_data(reg.client_data_json, "webauthn.create", challenge, origin)?;
+    check_client_data(reg.client_data_json, "webauthn.create", challenge, origin, path == Path::Direct)?;
     let count = check_auth_data_head(reg.auth_data, rp_id, FLAG_AT)?;
     if reg.credential_id.is_empty() || reg.credential_id.len() > MAX_CREDENTIAL_ID {
         return Err("credential id length".into());
@@ -175,4 +182,23 @@ pub fn verify_registration(reg: &Registration, path: Path, rp_id: &str, origin: 
         sign_count: count,
         enrolled_at: now,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    fn cd(cross: bool, challenge: &Hash) -> Vec<u8> {
+        format!(r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://ppm.example.com","crossOrigin":{cross}}}"#, URL_SAFE_NO_PAD.encode(challenge)).into_bytes()
+    }
+
+    #[test]
+    fn only_the_direct_path_accepts_a_framed_ceremony() {
+        let ch = [4u8; 32];
+        assert!(check_client_data(&cd(true, &ch), "webauthn.get", &ch, "https://ppm.example.com", true).is_ok());
+        assert!(check_client_data(&cd(true, &ch), "webauthn.get", &ch, "https://ppm.example.com", false).is_err());
+        assert!(check_client_data(&cd(false, &ch), "webauthn.get", &ch, "https://ppm.example.com", false).is_ok());
+    }
 }

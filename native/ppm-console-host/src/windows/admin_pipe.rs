@@ -57,6 +57,22 @@ fn client_is_elevated_admin(pipe: &File) -> Result<bool, String> {
     }
 }
 
+/// Whether this process runs with an elevated token.
+pub fn this_process_is_elevated() -> bool {
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut e = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenElevation, Some((&mut e as *mut TOKEN_ELEVATION).cast()), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len).is_ok();
+        let _ = CloseHandle(token);
+        ok && e.TokenIsElevated != 0
+    }
+}
+
 /// One request line within 2 s, or nothing.
 fn read_request(pipe: &mut File) -> Option<String> {
     let until = Instant::now() + Duration::from_secs(2);

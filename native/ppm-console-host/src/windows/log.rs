@@ -42,8 +42,10 @@ pub fn line(text: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    // A trailing newline in the text (tailscaled's error strings carry one) would leave a blank line.
-    let entry = format!("{ms} [{}] {}\n", std::process::id(), text.trim_end());
+    // One record per line, whatever the text holds: control characters (a newline a remote peer
+    // smuggled into a field, or the one tailscaled's errors end with) are written escaped.
+    let clean: String = text.trim_end().chars().map(|c| if c.is_control() { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() }).collect();
+    let entry = format!("{ms} [{}] {clean}\n", std::process::id());
     let mut guard = LOG.lock().unwrap_or_else(|e| e.into_inner());
     let Some(sink) = guard.as_mut() else {
         eprint!("{entry}");

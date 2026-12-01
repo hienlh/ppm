@@ -63,6 +63,19 @@ struct State {
     next_holder: u64,
 }
 
+/// Refusals before a session are logged at most this often per minute; the rest are counted.
+const REFUSALS_LOGGED_PER_MINUTE: u32 = 20;
+/// Text a viewer controls (an origin, a message type) is cut to this length in the log.
+const MAX_LOGGED_DETAIL: usize = 160;
+
+fn clip(s: &str) -> String {
+    let mut out: String = s.chars().take(MAX_LOGGED_DETAIL).collect();
+    if s.chars().count() > MAX_LOGGED_DETAIL {
+        out.push('…');
+    }
+    out
+}
+
 pub struct Gatekeeper {
     /// Behind a lock because the direct name is only known once Tailscale answers, while the relay
     /// may already be serving.
@@ -71,6 +84,8 @@ pub struct Gatekeeper {
     files: Option<StateFiles>,
     random: Mutex<Random>,
     pending: [AtomicUsize; 2],
+    /// (minute, logged, skipped): someone hammering the doors must not flush the log.
+    refusal_log: Mutex<(u64, u32, u32)>,
 }
 
 /// A session handed to one connection.
@@ -89,7 +104,7 @@ pub struct Grant {
 impl Gatekeeper {
     pub fn new(identity: ServiceIdentity, credentials: CredentialStore, lockouts: Lockouts, files: Option<StateFiles>, random: Random) -> Self {
         let state = State { credentials, codes: EnrollCodes::default(), tickets: vec![], lockouts, current: None, next_holder: 1 };
-        Self { identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0)] }
+        Self { identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0)], refusal_log: Mutex::new((0, 0, 0)) }
     }
 
     /// The MagicDNS name and `https://<name>:<port>` direct passkeys are enrolled under.
@@ -101,6 +116,25 @@ impl Gatekeeper {
 
     pub fn core_version(&self) -> String {
         self.identity.read().unwrap_or_else(|e| e.into_inner()).core_version.clone()
+    }
+
+    /// Log a refusal before a session, at most [`REFUSALS_LOGGED_PER_MINUTE`] a minute.
+    fn log_refusal(&self, now_ms: u64, log: &dyn Fn(&str), line: &str) {
+        let minute = now_ms / 60_000;
+        let mut t = self.refusal_log.lock().unwrap_or_else(|e| e.into_inner());
+        if t.0 != minute {
+            if t.2 > 0 {
+                log(&format!("{} more refusals were not logged in the previous minute", t.2));
+            }
+            *t = (minute, 0, 0);
+        }
+        if t.1 < REFUSALS_LOGGED_PER_MINUTE {
+            t.1 += 1;
+            drop(t);
+            log(line);
+        } else {
+            t.2 += 1;
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -144,7 +178,7 @@ impl Gatekeeper {
     fn admit_inner(&self, link: &mut dyn FrameLink, path: Path, node_id: Option<&str>, clock: &Clock, log: &dyn Fn(&str)) -> Option<Grant> {
         let gate = self.lock().lockouts.path(path).gate(clock() / 1000);
         if gate != Gate::Open {
-            log(&format!("refusing a {path:?} viewer: that path is locked ({gate:?})"));
+            self.log_refusal(clock(), log, &format!("refusing a {path:?} viewer: that path is locked ({gate:?})"));
             let _ = link.send(&plain_frame(&ServiceMsg::Bye { reason: ByeReason::LockedOut }.to_json()).expect("fits"));
             return None;
         }
@@ -181,7 +215,7 @@ impl Gatekeeper {
                 Outcome::Continue => continue,
                 Outcome::Opened(o) => break o,
                 Outcome::Rejected { reason, count, detail } => {
-                    log(&format!("{path:?} viewer refused ({reason:?}): {detail}"));
+                    self.log_refusal(now, log, &format!("{path:?} viewer refused ({reason:?}): {}", clip(&detail)));
                     if count {
                         let mut st = self.lock();
                         let after = st.lockouts.path(path).record_failure(now / 1000);
@@ -199,7 +233,6 @@ impl Gatekeeper {
 
     fn grant(&self, o: Opened, path: Path, node_id: Option<&str>, now: u64, log: &dyn Fn(&str)) -> Option<Grant> {
         let mut st = self.lock();
-        st.lockouts.path(path).record_success();
         let holder = st.next_holder;
         st.next_holder += 1;
         let resumed = o.resumed.is_some();
@@ -243,6 +276,8 @@ impl Gatekeeper {
         self.random(&mut tid);
         let ticket = ResumeTicket { id: b64(&tid), secret, session_id: session_id.clone(), path, credential_id: o.credential_id.clone() };
         let mut st = self.lock();
+        // Only now is a session really handed over; a refused resume above clears nothing.
+        st.lockouts.path(path).record_success();
         st.tickets.retain(|t| t.session_id != session_id);
         st.tickets.push(ticket.clone());
         self.save(&st, log);

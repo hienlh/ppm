@@ -143,7 +143,14 @@ pub fn run(signal: &StopSignal) -> StopReason {
 /// Passkeys, lockouts and the static key from the state folder (SYSTEM and Administrators only).
 fn build_gatekeeper(paths: &InstallPaths, relay: bool) -> Result<Gatekeeper, String> {
     let files = StateFiles { credentials: paths.state_file("credentials.json"), lockouts: paths.lockout_file() };
-    let credentials = CredentialStore::load(&files.credentials)?;
+    let mut credentials = CredentialStore::load(&files.credentials)?;
+    // A passkey enrolled on http:// or localhost can only have come from the developer mode run
+    // against this folder; the installed service never trusts one.
+    let before = credentials.credentials.len();
+    credentials.credentials.retain(|c| c.origin.starts_with("https://") && c.rp_id != "localhost");
+    if credentials.credentials.len() != before {
+        log::line(&format!("ignoring {} developer-mode passkeys in the state folder", before - credentials.credentials.len()));
+    }
     let lockouts = Lockouts::load(&files.lockouts);
     let static_key = load_or_create_static_key(&paths.state_file("service-static.key"), |b| getrandom::getrandom(b).expect("system randomness"))?;
     let machine_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "this PC".into());
