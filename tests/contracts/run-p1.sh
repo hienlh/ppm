@@ -44,6 +44,8 @@ if [ "$suite" = p9-design-crud ]; then : "${PPM_CONTRACT_TZ:=America/New_York}";
 if [ "$suite" = p5-accounts ]; then
     mkdir -p "$scratch/account-bin"
     install -m 700 "$repo/tests/contracts/account-fixture-codex.py" "$scratch/account-bin/codex"
+    install -m 700 "$repo/tests/contracts/account-fixture-stream.py" "$scratch/account-bin/chat-claude"
+    set -- "$@" --ro-bind "$scratch/account-bin/chat-claude" /tools/claude --ro-bind "$scratch/account-bin/chat-claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
     set -- "$@" --ro-bind "$repo/tests/contracts/account-fixture-hosts" /etc/hosts --ro-bind "$scratch/account-bin" /oracle/node_modules/.bin --ro-bind "$scratch/account-bin/codex" /tools/codex
 fi
 if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- --setenv TZ "$PPM_CONTRACT_TZ"; fi

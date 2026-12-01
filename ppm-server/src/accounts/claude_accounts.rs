@@ -28,19 +28,34 @@ pub(super) async fn list(State(s): State<Server>) -> api::Reply {
 }
 
 async fn choose(s: Server, consume: bool) -> api::Reply {
+    let home = s.home.clone();
     api::db(s,move |db| {
         let now=chrono::Utc::now().timestamp();
         let cooldown=settings_store::get(db,"account_cooldown_enabled")?==Some(json!(true));
         let mut rows=store::all(db,"claude")?;
         rows.retain(|a| a["status"]=="active" || (a["status"]=="cooldown" && (!cooldown || a["cooldownUntil"].as_i64().unwrap_or(0)<=now)));
+        let mut ranked=Vec::new();
+        for a in rows{
+            let id=a["id"].as_str().unwrap_or_default();
+            if a["reauthRequired"]==true{continue}
+            if a["expiresAt"].as_i64().is_some_and(|t|t<now) && store::tokens(db,&home,"claude",id)?.is_some_and(|v|v["refreshToken"].as_str().is_none_or(str::is_empty)){continue}
+            let u=super::claude_usage::latest(db,id)?;
+            let short=u["session"]["utilization"].as_f64().unwrap_or(0.);
+            let long=u["weekly"]["utilization"].as_f64().unwrap_or(0.);
+            let hours=u["weekly"]["resetsAt"].as_str().and_then(|t|chrono::DateTime::parse_from_rfc3339(t).ok()).map_or(168.,|t|(t.timestamp()-now) as f64/3600.);
+            ranked.push((a, short<0.95 && long<1., 0.35*(1.-short)+0.325*((1.-long)/(hours/168.).max(0.05)).min(2.)));
+        }
+        if ranked.iter().any(|(_,room,_)|*room){ranked.retain(|(_,room,_)|*room)}
         let cursor=settings_store::get(db,"account_round_robin_last")?;
         let strategy=settings_store::get(db,"account_strategy")?.unwrap_or(json!("round-robin"));
+        if strategy=="lowest-usage"{ranked.sort_by(|a,b|b.2.total_cmp(&a.2));}
+        let rows:Vec<_>=ranked.into_iter().map(|(a,_,_)|a).collect();
         let index=if strategy=="round-robin" && !rows.is_empty() {
             rows.iter().position(|a| Some(&a["id"])==cursor.as_ref()).map_or(0,|i|(i+1)%rows.len())
         } else {0};
         let Some(a)=rows.get(index) else{return Ok(api::ok(Value::Null))};
         if consume {
-            settings_store::put(db,"account_round_robin_last",&a["id"])?;
+            if strategy=="round-robin"{settings_store::put(db,"account_round_robin_last",&a["id"])?;}
             return Ok(api::ok(json!({"id":a["id"],"label":a.get("label").filter(|v|!v.is_null()).unwrap_or(&a["email"])})))
         }
         Ok(api::ok(a.clone()))
@@ -154,7 +169,7 @@ pub(super) async fn add(
         return Err(api::bad("Invalid token — could not authenticate"));
     }
     let home = s.home.clone();
-    api::db(s,move |db| {
+    let response=api::db(s.clone(),move |db| {
         let rows=store::all(db,"claude")?;
         let email=&info["email"];
         let profile=&info["profileData"];
@@ -175,7 +190,11 @@ pub(super) async fn add(
         tokens["accessToken"]=json!(key);
         store::save(db,&home,"claude",&a,&tokens)?;
         Ok((StatusCode::OK,api::ok(a)))
-    }).await
+    }).await?;
+    if let Some(id) = response.1 .0["data"]["id"].as_str() {
+        let _ = super::claude_usage::sample(s, id.into()).await;
+    }
+    Ok(response)
 }
 
 pub(super) async fn delete(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {

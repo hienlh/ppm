@@ -140,6 +140,29 @@ fn codex_home(home: &Path, id: &str) -> Result<std::path::PathBuf, api::Failure>
 fn portable(a: &Value, t: &Value, refresh: bool) -> Value {
     json!({"id":a["id"],"label":a["label"],"email":a["email"],"access_token":t["accessToken"],"refresh_token":if refresh{t["refreshToken"].clone()}else{json!("")},"expires_at":a["expiresAt"],"status":a["status"],"cooldown_until":a["cooldownUntil"],"priority":a["priority"],"total_requests":a["totalRequests"],"last_used_at":a["lastUsedAt"],"created_at":a["createdAt"],"profile_json":a.get("profileData").filter(|v|!v.is_null()).map(Value::to_string),"granted_at":a["grantedAt"],"refresh_expires_at":a["refreshExpiresAt"],"reauth_required":i32::from(a["reauthRequired"]==true),"last_refresh_attempt_at":null})
 }
+async fn refresh_selected(s: &Server, ids: Value) -> Result<(), api::Failure> {
+    let home = s.home.clone();
+    let ids = api::db(s.clone(), move |db| {
+        let mut refreshable = Vec::new();
+        for account in selected(db, "claude", &ids)? {
+            let id = account["id"].as_str().unwrap_or_default();
+            let tokens = store::tokens(db, &home, "claude", id)?.unwrap_or_default();
+            if account["expiresAt"].is_number()
+                && tokens["accessToken"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("sk-ant-oat"))
+            {
+                refreshable.push(id.to_owned());
+            }
+        }
+        Ok(refreshable)
+    })
+    .await?;
+    for id in ids {
+        let _ = super::oauth::refresh(s.clone(), id, false).await;
+    }
+    Ok(())
+}
 pub(super) async fn export(
     State(s): State<Server>,
     uri: OriginalUri,
@@ -152,6 +175,9 @@ pub(super) async fn export(
         .ok_or_else(|| api::bad("Password required"))?
         .to_owned();
     let provider = provider(&uri);
+    if provider == "claude" && body["refreshBeforeExport"] == true {
+        refresh_selected(&s, body["accountIds"].clone()).await?;
+    }
     let home = s.home.clone();
     api::db(s,move|db|{
         let mut rows=Vec::new();
@@ -200,8 +226,9 @@ pub(super) async fn import(
         .to_owned();
     let provider = provider(&uri);
     let home = s.home.clone();
-    api::db(s,move |db|{
+    let (mut answer,refresh_ids)=api::db(s.clone(),move |db|{
         let payload=open(&data,&password)?;
+        let mut refresh_ids=Vec::new();
         let mut imported=0;
         let mut skipped=0;
         if provider=="codex" {
@@ -218,7 +245,7 @@ pub(super) async fn import(
                 store::save(db,&home,provider,&a,&row["creds"])?;
                 imported+=1;
             }
-            return Ok(api::ok(json!({"imported":imported,"skipped":skipped})))
+            return Ok((json!({"imported":imported,"skipped":skipped}),refresh_ids))
         }
         let rows=payload.as_array().ok_or_else(||api::bad("Invalid backup format"))?;
         for row in rows{
@@ -235,8 +262,19 @@ pub(super) async fn import(
                 json!({"id":id,"label":row["label"],"email":row["email"],"expiresAt":row["expires_at"],"status":match row["status"].as_str(){Some("cooldown")=>"cooldown",Some("disabled")=>"disabled",_=>"active"},"cooldownUntil":row["cooldown_until"],"priority":row["priority"].as_i64().unwrap_or(0),"totalRequests":row["total_requests"].as_i64().unwrap_or(0),"lastUsedAt":row["last_used_at"],"profileData":row["profile_json"].as_str().and_then(|v|serde_json::from_str::<Value>(v).ok()),"createdAt":chrono::Utc::now().timestamp(),"grantedAt":row["granted_at"],"refreshExpiresAt":row["refresh_expires_at"],"reauthRequired":false})
             };
             store::save(db,&home,provider,&a,&json!({"accessToken":access,"refreshToken":refresh}))?;
+            if !refresh.is_empty() && a["status"]!="disabled"{refresh_ids.push(a["id"].as_str().unwrap_or_default().to_owned());}
             imported+=1;
         }
-        Ok(api::ok(json!({"imported":imported,"refreshed":0})))
-    }).await
+        Ok((json!({"imported":imported,"refreshed":0}),refresh_ids))
+    }).await?;
+    let mut refreshed = 0;
+    for id in refresh_ids {
+        if super::oauth::refresh(s.clone(), id, false).await.is_ok() {
+            refreshed += 1
+        }
+    }
+    if provider == "claude" {
+        answer["refreshed"] = json!(refreshed);
+    }
+    Ok(api::ok(answer))
 }

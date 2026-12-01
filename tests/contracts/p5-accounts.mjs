@@ -1,7 +1,7 @@
 // Run inside the disposable two-listener namespace with independent, empty data homes.
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync,existsSync,rmSync,writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -78,6 +78,7 @@ for(const provider of ["accounts","codex-accounts"]){
   await compare(base+"/export","POST",{password:"fixture-backup"});
   const exports=await Promise.all(clients.map(async c=>{
     if(provider==="accounts") assert.equal((await c(base,"POST",{apiKey:"fixture-alice"},true))[0],200);
+    else assert.equal((await c(base+"/api-key","POST",{apiKey:"fixture-room",label:"Transfer"},true))[0],201);
     const [status,blob]=await c(base+"/export","POST",{ppmPassword:c.password,password:"fixture-backup"},true);
     assert.equal(status,200);
     assert.equal(blob.kdf,"scrypt");
@@ -93,7 +94,14 @@ for(const provider of ["accounts","codex-accounts"]){
     }
     const [status,result]=await send("fixture-backup");
     assert.equal(status,200);
-    assert.equal(result.data.imported,provider==="accounts"?1:0);
+    assert.equal(result.data.imported,1);
+    if(provider==="codex-accounts"){
+      const again=await send("fixture-backup");
+      assert.equal(again[1].data.skipped,1);
+      const records=(await c(base,"GET",undefined,true))[1].data.accounts;
+      assert.equal(records.length,2);
+      for(const record of records)await c(base+"/"+record.id,"DELETE",undefined,true);
+    }
   }
 }
 assert.deepEqual(failures,[]);
@@ -185,3 +193,48 @@ for(const [family,router] of [["accounts","accountsRoutes"],["codex-accounts","c
   }
 }
 assert.equal(mounted,40);
+for(const [i,client] of clients.entries()){
+  const root=mkdtempSync(join(tmpdir(),"account-chat-"));
+  assert.equal((await client("/api/projects","POST",{name:"account-test",path:root},true))[0],201);
+  for(const provider of ["claude","codex"]){
+    const base=provider==="claude"?"/api/accounts":"/api/codex-accounts";
+    const labels=provider==="claude"?["alice","bob"]:["room","next"];
+    const enrolled=[];
+    for(const label of labels){
+      const [,v]=await client(base+(provider==="codex"?"/api-key":""),"POST",{apiKey:"fixture-"+label,label},true);
+      enrolled.push(v.data.id);
+    }
+    const route="/api/project/account-test/chat/sessions";
+    let session=(await client(route,"POST",{providerId:provider,accountId:enrolled[0]},true))[1].data.id;
+    async function turn(content="account identity"){
+      const ws=new WebSocket("ws://127.0.0.1:"+listeners[i][0]+"/ws/project/account-test/chat/"+session+"?providerId="+provider+"&token="+encodeURIComponent(client.password));
+      try{return await new Promise((resolve,reject)=>{
+        let sent=false,answer="";const seen=[];
+        const timer=setTimeout(()=>reject(Error("fixture turn timeout "+provider+" "+seen.join(","))),15000);
+        ws.onmessage=event=>{
+          const f=JSON.parse(event.data);seen.push(f.type);
+          if(f.type==="session_migrated")session=f.newSessionId;
+          if(f.type==="session_state"&&!sent){sent=true;ws.send(JSON.stringify({type:"message",content,clientMessageId:crypto.randomUUID()}));}
+          if(f.type==="text")answer+=f.content;
+          if(f.type==="error" || f.type==="done"){clearTimeout(timer); f.type==="done"?resolve(answer):reject(Error("fixture chat error "+JSON.stringify(f)));}
+        };
+      })}finally{ws.close()}
+    }
+    assert.equal(await turn(),labels[0],provider+" initial child identity");
+    const [switched,result]=await client(route+"/"+session+"/account","PUT",{accountId:enrolled[1]},true);
+    assert.equal(switched,200,JSON.stringify(result));
+    for(const flag of ["turn-started","turn-release"])rmSync("/scratch/"+flag,{force:true});
+    const running=turn("pause-account-turn");
+    for(let n=0;n<400&&!existsSync("/scratch/turn-started");n++)await Bun.sleep(25);
+    assert(existsSync("/scratch/turn-started"),"second account child accepted the message");
+    const records=(await client(base,"GET",undefined,true))[1].data;
+    for(const record of (provider==="claude"?records:records.accounts)){
+      if(record.id!==enrolled[0])assert.equal((await client(base+"/"+record.id,"PATCH",{status:"disabled"},true))[0],200);
+    }
+    writeFileSync("/scratch/turn-release","");
+    assert.equal(await running,labels[1],provider+" in-flight turn completes under its original account");
+    assert.equal(await turn(),labels[i===1?0:1],provider+" child after bound account parked");
+    console.log("PASS chat switch",provider,i);
+    for(const id of enrolled)await client(base+"/"+id,"DELETE",undefined,true);
+  }
+}

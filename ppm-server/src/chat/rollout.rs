@@ -39,6 +39,45 @@ fn locate(root: &Path, id: &str) -> Option<PathBuf> {
         })
         .map(|e| e.into_path())
 }
+
+pub(super) fn localize(server:&Server, home:&Path, cwd:&Path, id:&str)->std::io::Result<()>{
+    use std::io::{self,Seek};
+    let pool=server.home.join("codex-accounts").canonicalize()?;
+    let target=home.canonicalize()?;
+    if target.parent()!=Some(pool.as_path()){return Err(io::Error::other("Invalid Codex account home"))}
+    let mut homes=vec![target.clone()];
+    for entry in fs::read_dir(&pool)?{
+        let entry=entry?;
+        if entry.file_type()?.is_dir() && entry.path()!=target{homes.push(entry.path())}
+    }
+    for source in homes{
+        let root=source.join("sessions");
+        if root.canonicalize().ok().as_ref()!=Some(&root){continue}
+        let Some(path)=locate(&root,id) else{continue};
+        let mut file=fs::File::options().read(true).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(&path)?;
+        let meta=file.metadata()?;
+        if !meta.is_file() || server.protected.refuses(&meta).unwrap_or(true){continue}
+        let mut line=String::new();
+        BufReader::new((&mut file).take(1024*1024)).read_line(&mut line)?;
+        let Ok(first)=serde_json::from_str::<Value>(&line)else{continue};
+        if first["type"]!="session_meta" || first["payload"]["id"]!=id || first["payload"]["cwd"].as_str().map(Path::new)!=Some(cwd){continue}
+        if source==target{return Ok(())}
+        let destination=target.join("sessions").join(path.strip_prefix(&root).map_err(io::Error::other)?);
+        let parent=destination.parent().unwrap();
+        let mut directory=target.clone();
+        for part in parent.strip_prefix(&target).unwrap().components(){
+            directory.push(part);
+            match fs::create_dir(&directory){Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{},result=>result?}
+            if !fs::symlink_metadata(&directory)?.is_dir(){return Err(io::Error::other("Invalid transcript directory"))}
+        }
+        file.rewind()?;
+        let mut copy=tempfile::NamedTempFile::new_in(parent)?;
+        io::copy(&mut file,&mut copy)?;
+        copy.persist_noclobber(destination).map_err(|e|e.error)?;
+        return Ok(())
+    }
+    Err(io::Error::other(format!("Cannot resume Codex session {id}: its transcript was not found in the available account homes for this project. Restore the original account/transcript and retry, or explicitly open a new chat.")))
+}
 fn text(v: &Value) -> String {
     v.as_str().map(str::to_owned).unwrap_or_else(|| {
         v.as_array()

@@ -5,6 +5,8 @@ import os
 import pathlib
 import sys
 import threading
+import uuid
+import time
 from urllib.parse import urlencode
 
 home = pathlib.Path(os.environ.get("CODEX_HOME", "/scratch/home"))
@@ -25,7 +27,32 @@ for line in sys.stdin:
     method = request.get("method")
     params = request.get("params") or {}
     result = {}
-    if method == "account/login/start":
+    if method in ("thread/start","thread/resume"):
+        thread=params.get("threadId") or str(uuid.uuid4())
+        cwd=params.get("cwd") or os.getcwd()
+        folder=home/"sessions/2026/01/01"
+        folder.mkdir(parents=True,exist_ok=True)
+        rollout=folder/("rollout-2026-01-01T00-00-00-"+str(uuid.UUID(thread))+".jsonl")
+        if method=="thread/resume" and not rollout.is_file():
+            send({"id":request["id"],"error":{"code":-1,"message":"No rollout in chosen account home"}})
+            continue
+        rollout.write_text(json.dumps({"type":"session_meta","timestamp":"2026-01-01T00:00:00Z","payload":{"id":thread,"cwd":cwd,"timestamp":"2026-01-01T00:00:00Z"}})+"\n")
+        result={"thread":{"id":thread,"turns":[],"cwd":cwd,"path":str(rollout)},"model":"fixture","reasoningEffort":"low"}
+    elif method=="turn/start":
+        if "pause-account-turn" in json.dumps(params):
+            pathlib.Path("/scratch/turn-started").touch()
+            for _ in range(500):
+                if pathlib.Path("/scratch/turn-release").exists(): break
+                time.sleep(.02)
+            else: raise TimeoutError("fixture never released the turn")
+        turn=str(uuid.uuid4())
+        label=json.loads(auth.read_text()).get("fixture","") if auth.is_file() else ""
+        label={"fixture-next":"next","fixture-full":"full","fixture-room":"room","fixture-reset":"reset"}.get(label,"unbound")
+        send({"id":request["id"],"result":{"turn":{"id":turn,"status":"inProgress","items":[]}}})
+        for event,fields in [("turn/started",{"turn":{"id":turn,"status":"inProgress","items":[]}}),("item/agentMessage/delta",{"delta":label,"itemId":"answer","turnId":turn}),("turn/completed",{"turn":{"id":turn,"status":"completed","items":[],"error":None}})]:
+            send({"method":event,"params":{"threadId":thread,**fields}})
+        continue
+    elif method == "account/login/start":
         if params["type"] == "apiKey":
             assert params["apiKey"].startswith("fixture-")
             auth.write_text(json.dumps({"fixture":params["apiKey"]}))
