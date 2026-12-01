@@ -48,7 +48,7 @@ Each intentional difference has a contract test that checks both servers. Preser
 | Themes | Import by URL or `.vsix` | Fetches | No fetch | [basic-settings-appearance.mjs](../tests/contracts/basic-settings-appearance.mjs). |
 | `POST /api/settings/design/skill` | Install the suggested design skill | Downloads it (500 when offline, with the network's own wording) | 500 "needs to download it, and this build cannot make HTTPS requests" | Status pairs; wording differs. |
 | AI providers | `POST .../:id/probe` | Probes | Simulated for Codex only | [basic-settings-access.mjs](../tests/contracts/basic-settings-access.mjs). |
-| Proxy, tunnel, access password | Proxy `requestCount`; the tunnel; the password lock | Counts, tunnels | `requestCount` 0, no tunnel; the lock lives in the process | |
+| Tunnel, access password | The tunnel; the password lock | Tunnels, locks | No tunnel; the lock lives in the process | |
 | `GET /api/info` | After setting a device name | Reflects the name | Does not | |
 | Session trace, config key | The trace database; some config keys | Present | No trace DB; config-key gaps | [basic-settings-config.mjs](../tests/contracts/basic-settings-config.mjs). |
 | `GET /api/system/hardware` | Disks, network cards, GPUs; DMI memory | Collected | Always `[]`; memory read from udev only (unpaired in the sandbox) | [basic-system-info.mjs](../tests/contracts/basic-system-info.mjs). |

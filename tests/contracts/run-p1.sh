@@ -14,7 +14,7 @@ for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p10-vault|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
+case "$suite" in p10-vault|p10-proxy|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
 test -x "$binary"
@@ -54,6 +54,12 @@ if [ "$suite" = p5-accounts ]; then
     install -m 700 "$repo/tests/contracts/account-fixture-stream.py" "$scratch/account-bin/chat-claude"
     set -- "$@" --ro-bind "$scratch/account-bin/chat-claude" /tools/claude --ro-bind "$scratch/account-bin/chat-claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
     set -- "$@" --ro-bind "$repo/tests/contracts/account-fixture-hosts" /etc/hosts --ro-bind "$scratch/account-bin" /oracle/node_modules/.bin --ro-bind "$scratch/account-bin/codex" /tools/codex
+fi
+if [ "$suite" = p10-proxy ]; then
+    mkdir -p "$scratch/proxy-bin"
+    install -m 700 "$repo/tests/contracts/proxy-fixture-claude.py" "$scratch/proxy-bin/claude"
+    set -- "$@" --ro-bind "$scratch/proxy-bin/claude" /tools/claude --ro-bind "$scratch/proxy-bin/claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+    set -- "$@" --ro-bind "$repo/tests/contracts/account-fixture-hosts" /etc/hosts
 fi
 if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- --setenv TZ "$PPM_CONTRACT_TZ"; fi
 if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- --ro-bind "$(command -v node)" /tools/node; fi
@@ -117,6 +123,14 @@ fi
       export CURL_CA_BUNDLE=/scratch/peer.pem NODE_EXTRA_CA_CERTS=/scratch/peer.pem
       export HTTPS_PROXY=http://127.0.0.1:18444 https_proxy=http://127.0.0.1:18444 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
       bun /contracts/account-fixture-peer.mjs &
+      fake=$!
+      for i in $(seq 1 100); do curl -fs https://api.anthropic.com/health >/dev/null && break; sleep .05; done
+    fi
+    if [ "$PPM_CONTRACT" = p10-proxy ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=api.anthropic.com -addext subjectAltName=DNS:api.anthropic.com -keyout /scratch/peer.key -out /scratch/peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/peer.pem NODE_EXTRA_CA_CERTS=/scratch/peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18446 https_proxy=http://127.0.0.1:18446 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+      bun /contracts/proxy-fixture-peer.mjs &
       fake=$!
       for i in $(seq 1 100); do curl -fs https://api.anthropic.com/health >/dev/null && break; sleep .05; done
     fi

@@ -42,6 +42,7 @@ mod design_shots;
 mod design_preview;
 mod database;
 mod vault;
+mod proxy;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -104,6 +105,7 @@ pub struct Server {
     watches: files::watch::Registry,
     leases: metrics::Leases,
     vault: vault::VaultState,
+    proxy: proxy::ProxyState,
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
@@ -147,6 +149,7 @@ async fn run() -> storage::Result<()> {
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     extensions::catalog::seed(&db)?;
     let _ = vault::service::sweep_files(&db, &home);
+    let _ = proxy::cleanup_old_requests(&db, 30);
     drop(db);
     let user_home=std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?);
     let protected=std::sync::Arc::new(protected::Protected::new(&home,&user_home)?);
@@ -213,6 +216,7 @@ async fn run() -> storage::Result<()> {
         watches: Default::default(),
         leases: Default::default(),
         vault: Default::default(),
+        proxy: Default::default(),
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
@@ -305,6 +309,7 @@ async fn run() -> storage::Result<()> {
         .route("/api/mcp-auth/callback",get(basic::mcp_auth::callback))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .merge(design_share::routes())
+        .merge(proxy::routes())
         .route("/api/design-preview/content/{token}/{*asset}",get(design_preview::content))
         .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))

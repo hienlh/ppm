@@ -55,7 +55,7 @@ fn reveals(raw: Option<&str>) -> bool {
     matches!(super::query_first(raw).get("reveal").map(String::as_str), Some("1" | "true"))
 }
 
-fn proxy_view(c: &Connection, reveal: bool) -> Result<Value, Failure> {
+fn proxy_view(c: &Connection, reveal: bool, request_count: u64) -> Result<Value, Failure> {
     let key = config_get(c, "proxy_auth_key")?.filter(|k| !k.is_empty());
     let port = store::get(c, "port")?.and_then(|p| p.as_i64()).unwrap_or(8080);
     let origin = format!("http://localhost:{port}");
@@ -63,7 +63,7 @@ fn proxy_view(c: &Connection, reveal: bool) -> Result<Value, Failure> {
         "enabled": config_get(c, "proxy_enabled")?.as_deref() == Some("true"),
         "authKey": key.as_ref().map(|k| if reveal { k.clone() } else { redact(k) }),
         "authKeyRevealed": reveal && key.is_some(),
-        "requestCount": 0,
+        "requestCount": request_count,
         "localEndpoint": format!("{origin}/proxy/v1/messages"),
         "localOpenAiEndpoint": format!("{origin}/proxy/v1/chat/completions"),
         "tunnelUrl": null, "proxyEndpoint": null, "openAiEndpoint": null,
@@ -72,7 +72,8 @@ fn proxy_view(c: &Connection, reveal: bool) -> Result<Value, Failure> {
 
 async fn proxy(State(s): State<Server>, RawQuery(query): RawQuery) -> Reply {
     let reveal = reveals(query.as_deref());
-    db(s, move |c| Ok(ok(proxy_view(c, reveal)?))).await
+    let count = s.proxy.request_count();
+    db(s, move |c| Ok(ok(proxy_view(c, reveal, count)?))).await
 }
 
 async fn set_proxy(State(s): State<Server>, headers: HeaderMap, RawQuery(query): RawQuery, body: Bytes) -> Reply {
@@ -87,6 +88,7 @@ async fn set_proxy(State(s): State<Server>, headers: HeaderMap, RawQuery(query):
     }
     let (generate, key) = (body.get("generateKey").is_some_and(truthy), body.get("authKey").cloned());
     let events = s.clone();
+    let count = s.proxy.request_count();
     let reply = db(s, move |c| {
         if let Some(on) = enabled.and_then(|e| e.as_bool()) {
             config_put(c, "proxy_enabled", &json!(on.to_string()))?;
@@ -97,7 +99,7 @@ async fn set_proxy(State(s): State<Server>, headers: HeaderMap, RawQuery(query):
         } else if let Some(key) = key {
             config_put(c, "proxy_auth_key", &key)?;
         }
-        Ok(ok(proxy_view(c, reveal)?))
+        Ok(ok(proxy_view(c, reveal, count)?))
     })
     .await?;
     store::announce(&events, &headers, "proxy");
