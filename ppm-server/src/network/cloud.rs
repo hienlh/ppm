@@ -33,6 +33,7 @@ const HEARTBEAT_INTERVAL_SECS: u64 = 5 * 60;
 const PPM_VERSION: &str = "0.26.48";
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static MACHINE_ID_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CloudAuth {
@@ -72,6 +73,12 @@ impl CloudState {
         let mut g = self.heartbeat.lock().unwrap();
         if let Some(prev) = g.replace(handle.abort_handle()) {
             prev.abort();
+        }
+    }
+
+    pub fn sync_if_linked(&self, home: &Path, tunnel_url: &str) {
+        if get_cloud_device(home).is_some() {
+            self.start_heartbeat(home.to_path_buf(), tunnel_url.to_owned());
         }
     }
 
@@ -125,6 +132,7 @@ fn atomic_write_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn get_machine_id(home: &Path) -> Result<String, String> {
+    let _guard = MACHINE_ID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let p = machine_id_file(home);
     if let Ok(raw) = fs::read_to_string(&p) {
         let trimmed = raw.trim();
@@ -132,9 +140,29 @@ pub fn get_machine_id(home: &Path) -> Result<String, String> {
             return Ok(trimmed.to_owned());
         }
     }
+    fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let id = Uuid::new_v4().simple().to_string();
-    atomic_write_private(&p, id.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(id)
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&p)
+    {
+        Ok(mut f) => {
+            f.write_all(id.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(id)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let raw = fs::read_to_string(&p).map_err(|e| e.to_string())?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err("machine-id file is empty".to_owned())
+            } else {
+                Ok(trimmed.to_owned())
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 pub fn get_cloud_auth(home: &Path) -> Option<CloudAuth> {
@@ -649,6 +677,32 @@ mod tests {
         assert!(get_cloud_auth(&dir).is_none());
         assert!(get_cloud_device(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_get_machine_id_returns_single_persisted_id() {
+        let dir = std::env::temp_dir().join(format!("ppm-machine-id-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dir = Arc::new(dir);
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let d = dir.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                get_machine_id(&d).unwrap()
+            }));
+        }
+        let ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let persisted = fs::read_to_string(machine_id_file(&dir)).unwrap();
+        assert_eq!(persisted.len(), 32);
+        for id in &ids {
+            assert_eq!(id, &persisted);
+        }
+        let _ = fs::remove_dir_all(&*dir);
     }
 
     #[test]

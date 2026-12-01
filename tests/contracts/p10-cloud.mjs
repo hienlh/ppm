@@ -1,6 +1,15 @@
 import { compare, call, check, finish, HOMES } from "./basic-lib.mjs";
-import { writeFileSync, readFileSync, existsSync, unlinkSync, statSync } from "node:fs";
+import { writeFileSync, readFileSync, existsSync, unlinkSync, statSync, mkdirSync, copyFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
+
+// Install fake cloudflared in both scratch homes for tunnel-driven heartbeat tests
+for (const side of ["ts", "rs"]) {
+  const binDir = join(HOMES[side], "bin");
+  mkdirSync(binDir, { recursive: true });
+  const dst = join(binDir, "cloudflared");
+  copyFileSync("/contracts/fake-cloudflared.sh", dst);
+  chmodSync(dst, 0o755);
+}
 
 // In-process loopback fake PPM Cloud API (isolated per-side via machine_id/device_id)
 let mode = "ok"; // "ok" | "reg-500" | "alias-401"
@@ -153,6 +162,45 @@ try {
   mode = "ok";
   await compare("patch alias null removes slug -> 200", "/api/cloud/alias", "PATCH", { slug: null }, { expectStatus: 200 });
   await compare("get alias after remove -> 200", "/api/cloud/alias", "GET", undefined, { expectStatus: 200 });
+
+  // 6b. Tunnel-driven heartbeat for already-linked device:
+  // Link was done while tunnel was down (synced=false). Starting a fake quick tunnel must trigger
+  // heartbeat with URL #1 on both servers; stopping + restarting must report ONLY URL #2 afterward.
+  heartbeats.length = 0;
+  const [st1Ts, st1Rs] = await compare("start quick tunnel #1 while already linked", "/api/tunnel/start", "POST", undefined, { expectStatus: 200 });
+  const url1 = st1Ts.body?.data?.url;
+  let hb1Ok = false;
+  for (let i = 0; i < 40; i++) {
+    if (heartbeats.filter((h) => h.tunnel_url === url1 && h.device_id === "dev-dev-box").length >= 2) {
+      hb1Ok = true;
+      break;
+    }
+    await Bun.sleep(50);
+  }
+  check("starting tunnel for already-linked device triggers heartbeat with URL #1 on both servers",
+    hb1Ok && url1 === st1Rs.body?.data?.url,
+    { url1, heartbeats: [...heartbeats] });
+
+  await compare("stop quick tunnel #1", "/api/tunnel/stop", "POST", undefined, { expectStatus: 200 });
+  heartbeats.length = 0;
+
+  const [st2Ts, st2Rs] = await compare("restart quick tunnel #2", "/api/tunnel/start", "POST", undefined, { expectStatus: 200 });
+  const url2 = st2Ts.body?.data?.url;
+  let hb2Ok = false;
+  for (let i = 0; i < 40; i++) {
+    if (heartbeats.filter((h) => h.tunnel_url === url2 && h.device_id === "dev-dev-box").length >= 2) {
+      hb2Ok = true;
+      break;
+    }
+    await Bun.sleep(50);
+  }
+  await Bun.sleep(150);
+  check("restarting tunnel reports only URL #2 (never stale URL #1) on both servers",
+    hb2Ok && url2 !== url1 && url2 === st2Rs.body?.data?.url
+    && heartbeats.every((h) => h.tunnel_url === url2),
+    { url1, url2, heartbeats: [...heartbeats] });
+
+  await compare("stop quick tunnel #2", "/api/tunnel/stop", "POST", undefined, { expectStatus: 200 });
 
   // 7. Link with active tunnel triggers immediate heartbeat with degraded tunnel health
   for (const side of ["ts", "rs"]) {
