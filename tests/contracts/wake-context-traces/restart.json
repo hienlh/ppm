@@ -1,0 +1,131 @@
+{
+  "cases": [
+    {"name": "every start reason, given out of order", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1767225600000, "restart": {"restarts": [
+      {"at": 1767229200000, "kind": "crash", "toVersion": "1.0.0"},
+      {"at": 1767225600000, "kind": "boot", "toVersion": "1.0.0"},
+      {"at": 1767226200000, "kind": "upgrade", "toVersion": "1.0.0"},
+      {"at": 1767227000000, "kind": "manual", "toVersion": "1.0.0"},
+      {"at": 1767228000000, "kind": "watchdog", "toVersion": "1.0.0"},
+      {"at": 1767228500000, "kind": "recycle", "toVersion": "1.0.0"},
+      {"at": 1767229900000, "kind": "oom", "toVersion": "1.0.0"},
+      {"at": 1767230000000, "kind": "unknown", "toVersion": "1.0.0"},
+      {"at": 1767231000000, "kind": "nonsense", "toVersion": "1.0.0"}
+    ], "chats": []}}]},
+    {"name": "one restart reads as one", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "manual", "toVersion": "0.9.9"}], "chats": []}}]},
+    {"name": "versions: changed, unchanged, unknown before", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [
+      {"at": 1767225600000, "kind": "upgrade", "fromVersion": "0.9.0", "toVersion": "1.0.0"},
+      {"at": 1767225700000, "kind": "manual", "fromVersion": "1.0.0", "toVersion": "1.0.0"},
+      {"at": 1767225800000, "kind": "manual", "toVersion": "1.0.0"},
+      {"at": 1767225900000, "kind": "manual", "fromVersion": "", "toVersion": "1.0.0"}
+    ], "chats": []}}]},
+    {"name": "an upgrade that did not take", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [
+      {"at": 1767225600000, "kind": "upgrade", "fromVersion": "1.1.0", "toVersion": "1.0.0", "upgradeFailed": true, "detail": "ignored here", "requestedBy": "ignored too"},
+      {"at": 1767225700000, "kind": "upgrade", "toVersion": "1.0.0", "upgradeFailed": true, "cleanStop": false},
+      {"at": 1767225800000, "kind": "upgrade", "toVersion": "1.0.0", "upgradeFailed": false, "fromVersion": "0.8.0"}
+    ], "chats": []}}]},
+    {"name": "who asked and why, quoted", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [
+      {"at": 1767225600000, "kind": "manual", "toVersion": "1.0.0", "detail": "deploy \"v2\" <now>‮", "requestedBy": "pid 123 (zsh > claude)"},
+      {"at": 1767225700000, "kind": "watchdog", "toVersion": "1.0.0", "detail": {"$repeat": ["d", 250]}, "requestedBy": {"$repeat": ["r", 250]}},
+      {"at": 1767225800000, "kind": "crash", "toVersion": {"$repeat": ["9", 60]}, "fromVersion": {"$repeat": ["8", 60]}}
+    ], "chats": []}}]},
+    {"name": "how the run before it ended", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [
+      {"at": 1767225600000, "kind": "manual", "toVersion": "1.0.0", "stopOrderedBy": "supervisor: ppm upgrade", "cleanStop": false, "stoppedAt": 1767225500000},
+      {"at": 1767225700000, "kind": "manual", "toVersion": "1.0.0", "cleanStop": false},
+      {"at": 1767225800000, "kind": "manual", "toVersion": "1.0.0", "cleanStop": true, "stoppedAt": 1767225790000, "stopTrigger": "SIGTERM"},
+      {"at": 1767225900000, "kind": "manual", "toVersion": "1.0.0", "stoppedAt": 1767225890000},
+      {"at": 1767226000000, "kind": "manual", "toVersion": "1.0.0", "stopOrderedBy": {"$repeat": ["o", 150]}},
+      {"at": 1767226100000, "kind": "manual", "toVersion": "1.0.0", "stoppedAt": 1767226090000, "stopTrigger": {"$repeat": ["t", 90]}},
+      {"at": 1767226200000, "kind": "manual", "toVersion": "1.0.0", "cleanStop": true}
+    ], "chats": []}}]},
+    {"name": "nothing cut off and no background work: the Assistant may stay quiet", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "boot", "toVersion": "1.0.0"}], "chats": [], "backgroundChats": []}}]},
+    {"name": "cut-off chats of one project: a manager, its chat, theirs", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "manual", "toVersion": "1.0.0"}],
+      "managers": [{"projectName": "ppm", "sessionId": "mgr"}],
+      "chats": [
+        {"sessionId": "w2", "providerId": "claude", "projectName": "ppm", "title": "Worker two", "lastAt": 1767225500000, "restartAt": 1767225600000, "parentSessionId": "w1", "activity": "writing", "prompt": "Add the tests"},
+        {"sessionId": "w1", "providerId": "codex", "projectName": "ppm", "title": "Worker one", "lastAt": 1767225400000, "restartAt": 1767225600000, "parentSessionId": "mgr", "activity": "tool Bash", "prompt": "Fix the build\nsecond line"},
+        {"sessionId": "mgr", "providerId": "claude", "projectName": "ppm", "title": "Manager", "lastAt": 1767225300000, "restartAt": 1767225600000, "manager": true, "continued": true},
+        {"sessionId": "w3", "providerId": "claude", "projectName": "ppm", "title": "Loose chat", "lastAt": 1767225700000, "restartAt": 1767225600000, "parentSessionId": "elsewhere", "pendingApproval": "Bash rm -rf build", "openCards": 2},
+        {"sessionId": "w4", "providerId": "antigravity", "projectName": "ppm", "title": "Newest root", "lastAt": 1767225900000, "restartAt": 1767225600000}
+      ]}}]},
+    {"name": "a manager found only through its flag, a project with none, and a manager table naming one", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "oom", "toVersion": "1.0.0"}],
+      "managers": [{"projectName": "api", "sessionId": "api-mgr"}, {"projectName": "api", "sessionId": "api-mgr-2"}, {"projectName": "empty", "sessionId": ""}],
+      "chats": [
+        {"sessionId": "a1", "providerId": "claude", "projectName": "web", "title": "Web manager", "lastAt": 1767225500000, "restartAt": 1, "manager": true},
+        {"sessionId": "a2", "providerId": "claude", "projectName": "web", "title": "Web worker", "lastAt": 1767225600000, "restartAt": 1},
+        {"sessionId": "b1", "providerId": "claude", "projectName": "api", "title": "Api worker", "lastAt": 1767225600000, "restartAt": 1},
+        {"sessionId": "c1", "providerId": "claude", "projectName": "solo", "title": "No manager here", "lastAt": 1767225600000, "restartAt": 1},
+        {"sessionId": "e1", "providerId": "claude", "projectName": "empty", "title": "Manager id is blank", "lastAt": 1767225600000, "restartAt": 1, "manager": true}
+      ]}}]},
+    {"name": "chat trees: a long chain, a loop, a chat that is its own parent", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "crash", "toVersion": "1.0.0"}],
+      "chats": [
+        {"sessionId": "c0", "providerId": "claude", "projectName": "deep", "title": "c0", "lastAt": 9, "restartAt": 1},
+        {"sessionId": "c1", "providerId": "claude", "projectName": "deep", "title": "c1", "lastAt": 9, "restartAt": 1, "parentSessionId": "c0"},
+        {"sessionId": "c2", "providerId": "claude", "projectName": "deep", "title": "c2", "lastAt": 9, "restartAt": 1, "parentSessionId": "c1"},
+        {"sessionId": "c3", "providerId": "claude", "projectName": "deep", "title": "c3", "lastAt": 9, "restartAt": 1, "parentSessionId": "c2"},
+        {"sessionId": "c4", "providerId": "claude", "projectName": "deep", "title": "c4", "lastAt": 9, "restartAt": 1, "parentSessionId": "c3"},
+        {"sessionId": "c5", "providerId": "claude", "projectName": "deep", "title": "c5", "lastAt": 9, "restartAt": 1, "parentSessionId": "c4"},
+        {"sessionId": "c6", "providerId": "claude", "projectName": "deep", "title": "c6", "lastAt": 9, "restartAt": 1, "parentSessionId": "c5"},
+        {"sessionId": "c7", "providerId": "claude", "projectName": "deep", "title": "c7", "lastAt": 9, "restartAt": 1, "parentSessionId": "c6"},
+        {"sessionId": "c8", "providerId": "claude", "projectName": "deep", "title": "c8", "lastAt": 9, "restartAt": 1, "parentSessionId": "c7"},
+        {"sessionId": "l1", "providerId": "claude", "projectName": "deep", "title": "loop one", "lastAt": 9, "restartAt": 1, "parentSessionId": "l2"},
+        {"sessionId": "l2", "providerId": "claude", "projectName": "deep", "title": "loop two", "lastAt": 9, "restartAt": 1, "parentSessionId": "l1"},
+        {"sessionId": "me", "providerId": "claude", "projectName": "deep", "title": "own parent", "lastAt": 9, "restartAt": 1, "parentSessionId": "me"}
+      ]}}]},
+    {"name": "what cut a chat off, in each shape", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "crash", "toVersion": "1.0.0"}],
+      "chats": [
+        {"sessionId": "k1", "providerId": "claude", "projectName": "k", "title": "Killed work", "lastAt": 1767225500000, "restartAt": 1, "prompt": "Run the suite",
+         "killedTasks": [
+           {"taskId": "t1", "tool": "Bash", "description": "the full suite", "command": "bun test", "startedAt": 1, "state": "stopped"},
+           {"taskId": "t2", "tool": "Bash", "command": "sleep 600", "startedAt": 1, "state": "stopped"},
+           {"taskId": "t3", "tool": "Monitor", "startedAt": 1, "state": "stopped"},
+           {"taskId": "t4", "startedAt": 1, "state": "stopped"},
+           {"taskId": "t5", "tool": "Bash", "description": "<b>\"q\"</b>", "startedAt": 1, "state": "stopped"}
+         ]},
+        {"sessionId": "k2", "providerId": "claude", "projectName": "k", "title": "Carried on alone", "lastAt": 1767225500000, "restartAt": 1, "continued": true, "pendingApproval": {"$repeat": ["a", 70]}, "openCards": 1},
+        {"sessionId": "k3", "providerId": "claude", "projectName": "k", "title": "Nothing known", "lastAt": 1767225500000, "restartAt": 1, "continued": false, "activity": "", "prompt": ""},
+        {"sessionId": "k4", "providerId": "claude", "projectName": "k", "title": {"$repeat": ["t", 130]}, "lastAt": 1767225500000, "restartAt": 1, "activity": {"$repeat": ["a", 90]}, "prompt": {"$repeat": ["😀p", 100]}, "openCards": 0}
+      ]}}]},
+    {"name": "more cut-off chats than listed, across notices; a later notice replaces a chat", "news": [
+      {"kind": "restart", "key": "r1", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "manual", "toVersion": "1.0.0"}], "moreChats": 5,
+        "managers": [{"projectName": "p", "sessionId": "m-old"}],
+        "chats": [{"sessionId": "x", "providerId": "claude", "projectName": "p", "title": "first version", "lastAt": 1, "restartAt": 1}, {"sessionId": "y", "providerId": "claude", "projectName": "p", "title": "y", "lastAt": 2, "restartAt": 1}]}},
+      {"kind": "restart", "key": "r2", "project": "", "sessionId": "", "at": 2, "restart": {"restarts": [{"at": 1767225500000, "kind": "boot", "toVersion": "1.0.0"}], "moreChats": 2,
+        "managers": [{"projectName": "p", "sessionId": "m-new"}],
+        "chats": [{"sessionId": "x", "providerId": "codex", "projectName": "p", "title": "second version", "lastAt": 3, "restartAt": 2}, {"sessionId": "z", "providerId": "claude", "projectName": "q", "title": "z", "lastAt": 4, "restartAt": 2}]}}
+    ]},
+    {"name": "background work stopped by a restart", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "upgrade", "fromVersion": "1.0.0", "toVersion": "1.1.0"}],
+      "managers": [{"projectName": "ops", "sessionId": "ops-mgr"}],
+      "chats": [],
+      "backgroundChats": [
+        {"sessionId": "b1", "providerId": "claude", "projectName": "ops", "title": "Deploy watcher", "lastAt": 1767225500000, "restartAt": 1, "openCards": 3, "parentSessionId": "ops-mgr",
+         "tasks": [
+           {"taskId": "1", "tool": "Bash", "description": "wait for the deploy", "command": "tail -f deploy.log", "startedAt": 1767225000000, "state": "alive"},
+           {"taskId": "2", "tool": "Bash", "command": "docker compose up", "startedAt": 1767225100000, "state": "unknown"},
+           {"taskId": "3", "tool": "Agent", "description": "review the diff", "startedAt": 1767225200000, "state": "stopped"},
+           {"taskId": "4", "startedAt": 1767225300000, "state": "stopped"},
+           {"taskId": "5", "tool": "Monitor", "startedAt": 1767225400000, "state": "weird"},
+           {"taskId": "6", "tool": "Bash", "startedAt": 1767225500000, "state": "alive"},
+           {"taskId": "7", "tool": "Bash", "startedAt": 1767225600000, "state": "alive"}
+         ], "moreTasks": 3},
+        {"sessionId": "ops-mgr", "providerId": "claude", "projectName": "ops", "title": "Ops manager", "lastAt": 1767225400000, "restartAt": 1, "manager": true,
+         "tasks": [{"taskId": "9", "tool": "Bash", "description": {"$repeat": ["d", 170]}, "command": {"$repeat": ["c", 170]}, "startedAt": 1767225000000, "state": "alive"}]},
+        {"sessionId": "n1", "providerId": "codex", "projectName": "nomgr", "title": "Nobody manages this", "lastAt": 1767225400000, "restartAt": 1, "tasks": [], "moreTasks": 1}
+      ], "moreBackgroundChats": 4}}]},
+    {"name": "a chat cut off mid-turn is not listed again as background work", "news": [
+      {"kind": "restart", "key": "r1", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "manual", "toVersion": "1.0.0"}],
+        "chats": [{"sessionId": "dup", "providerId": "claude", "projectName": "p", "title": "cut off", "lastAt": 1, "restartAt": 1}],
+        "backgroundChats": [
+          {"sessionId": "dup", "providerId": "claude", "projectName": "p", "title": "same chat", "lastAt": 1, "restartAt": 1, "tasks": []},
+          {"sessionId": "other", "providerId": "claude", "projectName": "p", "title": "between turns", "lastAt": 1, "restartAt": 1, "tasks": [{"taskId": "1", "tool": "Bash", "startedAt": 1, "state": "alive"}]}]}},
+      {"kind": "restart", "key": "r2", "project": "", "sessionId": "", "at": 2, "restart": {"restarts": [{"at": 1767225700000, "kind": "manual", "toVersion": "1.0.0"}],
+        "chats": [],
+        "backgroundChats": [{"sessionId": "other", "providerId": "claude", "projectName": "p", "title": "between turns, newer", "lastAt": 2, "restartAt": 2, "tasks": [{"taskId": "2", "tool": "Bash", "startedAt": 2, "state": "stopped"}]}]}}
+    ]},
+    {"name": "a restart notice with no payload is ignored", "news": [
+      {"kind": "restart", "key": "r"},
+      {"kind": "restart", "key": "r", "restart": null}
+    ]},
+    {"name": "the restart list is cut at 14000 characters, the steps kept", "news": [{"kind": "restart", "key": "r", "project": "", "sessionId": "", "at": 1, "restart": {"restarts": [{"at": 1767225600000, "kind": "crash", "toVersion": "1.0.0"}],
+      "chats": {"$each": [60, {"sessionId": "s{i}", "providerId": "claude", "projectName": "p{i}", "title": {"$repeat": ["t", 120]}, "lastAt": "$i", "restartAt": 1, "prompt": {"$repeat": ["p", 160]}, "activity": "writing"}]}}}]}
+  ]
+}

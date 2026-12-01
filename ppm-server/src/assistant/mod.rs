@@ -52,6 +52,10 @@ pub(crate) mod card_outbound;
 pub(crate) mod card_followup;
 pub(crate) mod card_followup_tracker;
 mod followup_golden;
+// The shared-context entry of a turn PPM starts on its own; `send_wake` (chat/socket.rs, main's wiring) is its caller.
+#[allow(dead_code)]
+pub(crate) mod wake_context;
+mod wake_context_golden;
 pub(crate) mod forward_blocks;
 pub(crate) mod chat_control;
 mod card_images;
