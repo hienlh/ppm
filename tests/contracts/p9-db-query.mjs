@@ -14,8 +14,8 @@ const clients=listeners.map(([port,home,file,lookup])=>{
   const data=new Database(path,{create:true});
   data.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT NOT NULL UNIQUE, b BLOB)");
   data.close();
-  return async(sql)=>{
-    const r=await fetch("http://127.0.0.1:"+port+"/api/db/connections/file/query?path="+path,{method:"POST",headers:{Authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify({sql})});
+  return async(payload,endpoint="query")=>{
+    const r=await fetch("http://127.0.0.1:"+port+"/api/db/connections/file/"+endpoint+"?path="+path,{method:"POST",headers:{Authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify(endpoint==="query"?{sql:payload}:payload)});
     const body=await r.json();
     if(body.ok){assert(Number.isFinite(body.data.executionTimeMs));delete body.data.executionTimeMs;}
     return [r.status,body];
@@ -36,3 +36,19 @@ for (const [sql,status] of [
   assert.deepEqual(rs,ts,sql);
   console.log("PASS",sql);
 }
+
+for (const [change,status] of [
+  [{inserts:[{id:2,label:"Second"}],updates:[{key:{id:1},set:{label:"First"}}]},200],
+  [{inserts:[{id:3,label:"Third"},{id:4,label:"Second"}]},400],
+  [{inserts:[{id:5,label:"Fifth"}],updates:[{key:{id:1},original:{label:"stale"},set:{label:"replacement"}}]},409],
+  [{deletes:[{key:{id:2}},{key:{id:2}}]},200],
+]) {
+  const [ts,rs]=await Promise.all(clients.map(run=>run({table:"items",...change},"changeset/apply")));
+  assert.equal(ts[0],status);
+  assert.deepEqual(rs,ts);
+  console.log("PASS changeset",status);
+}
+const [ts,rs]=await Promise.all(clients.map(run=>run("SELECT id,label FROM items ORDER BY id")));
+assert.deepEqual(rs,ts);
+assert.deepEqual(rs[1].data.rows,[[1,"First"]]);
+console.log("PASS verified rows after two rolled-back changesets");

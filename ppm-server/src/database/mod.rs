@@ -1,3 +1,4 @@
+mod changeset;
 mod export;
 mod query;
 use crate::{
@@ -22,6 +23,10 @@ type Params = HashMap<String, String>;
 pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/db/connections/file/tables", get(tables))
+        .route(
+            "/api/db/connections/file/changeset/apply",
+            axum::routing::post(changeset::apply),
+        )
         .route(
             "/api/db/connections/file/query",
             axum::routing::post(query::execute),
