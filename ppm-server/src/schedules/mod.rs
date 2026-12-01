@@ -3,11 +3,13 @@
 //! answer 501 until they are built (docs/p8-schedules.md lists every gap).
 pub(crate) mod cron;
 mod definition;
+mod dispatch;
 mod edit;
 mod notify;
 mod owner;
 mod problem;
 mod run;
+mod run_block;
 mod scheduler;
 mod script;
 mod script_routes;

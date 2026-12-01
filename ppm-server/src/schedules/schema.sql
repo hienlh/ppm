@@ -95,3 +95,11 @@ CREATE TABLE IF NOT EXISTS schedule_runtime (
   last_exit_at TEXT,
   last_error   TEXT
 );
+
+-- A session schedule lives and dies with its chat: the chat's rows going (it was deleted, or its
+-- project) takes the schedules aimed at it, under its own id or its Codex thread id.
+CREATE TRIGGER IF NOT EXISTS schedules_follow_chat_delete AFTER DELETE ON chat_sessions
+BEGIN
+  DELETE FROM schedules WHERE kind = 'session'
+    AND (target_session_id = OLD.id OR target_session_id IN (SELECT thread_id FROM codex_sessions WHERE id = OLD.id));
+END;

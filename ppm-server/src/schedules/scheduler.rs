@@ -29,6 +29,7 @@ struct Inner {
     /// child's pid) and each schedule's log ring.
     scripts: Mutex<HashMap<i64, super::script::process::ScriptProcess>>,
     always: super::script::always_on::Supervisor,
+    dispatch: super::dispatch::Dispatcher,
     /// Set once the previous server's children are settled: no script starts before.
     ready: (AtomicBool, Notify),
     blocked: Mutex<HashMap<i64, u32>>,
@@ -42,8 +43,8 @@ pub struct Live {
     pub scripts: HashMap<i64, u32>,
     pub always_on: HashMap<i64, Value>,
     pub blocked: HashMap<i64, u32>,
-    /// Session schedules whose pending fire waits after a Stop in their chat.
-    pub held: HashSet<i64>,
+    /// Chats whose pending session schedules wait after a Stop.
+    pub held: HashSet<String>,
 }
 
 impl State {
@@ -53,7 +54,7 @@ impl State {
             scripts: self.0.scripts.lock().unwrap().iter().map(|(id, p)| (*id, p.pid)).collect(),
             always_on: self.0.always.statuses(),
             blocked: self.0.blocked.lock().unwrap().clone(),
-            held: HashSet::new(),
+            held: self.0.dispatch.held_sessions(),
         }
     }
     /// The schedule's log ring, made on first use (`logRing`).
@@ -84,6 +85,9 @@ impl State {
     }
     pub fn unblock(&self, id: i64) {
         self.0.blocked.lock().unwrap().remove(&id);
+    }
+    pub fn dispatch(&self) -> &super::dispatch::Dispatcher {
+        &self.0.dispatch
     }
     pub fn always(&self) -> &super::script::always_on::Supervisor {
         &self.0.always
@@ -135,11 +139,14 @@ pub async fn serve(s: Server) {
     if let Err(e) = start(&s).await {
         eprintln!("Scheduler start failed: {}", e.1);
     }
+    let wakes = s.schedules.dispatch().start();
+    tokio::spawn(super::dispatch::run(s.clone(), wakes));
     let settle = s.clone();
     tokio::spawn(async move {
         super::script::always_on::prepare(&settle).await;
         settle.schedules.set_ready();
         super::script::always_on::sync(&settle).await;
+        super::dispatch::hand_over_pending(&settle).await;
     });
     loop {
         let delay = next_delay(&s).await;
@@ -148,6 +155,64 @@ pub async fn serve(s: Server) {
             _ = s.schedules.0.wake.notified() => resync(&s),
         }
     }
+}
+
+/// At start, before the timer is armed: a session schedule's fire missed while PPM was off becomes
+/// one pending fire, and its next fire is counted from now. A paused schedule is not touched.
+fn catch_up(db: &rusqlite::Connection, schedule: &Value) {
+    if !schedule["paused_reason"].is_null() {
+        return;
+    }
+    let id = schedule["id"].as_i64().unwrap_or(0);
+    let now = chrono::Utc::now();
+    let result = (|| -> rusqlite::Result<()> {
+        let due = schedule["next_fire_at"].as_str().is_some_and(|n| chrono::DateTime::parse_from_rfc3339(n).is_ok_and(|d| d.with_timezone(&chrono::Utc) <= now));
+        if due {
+            let following = following_fire(schedule, now);
+            db.execute("UPDATE schedules SET pending_since=COALESCE(pending_since,?), next_fire_at=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![schedule["next_fire_at"].as_str(), following, id])?;
+            eprintln!("Schedule {id} ({}) came due while PPM was off; it is delivered once", schedule["name"].as_str().unwrap_or(""));
+        } else if schedule["recurring"].as_i64() == Some(1) {
+            let next = cron::next_fire_at(schedule["cron_expr"].as_str().unwrap_or(""), schedule["timezone"].as_str(), now).unwrap_or(None);
+            store::update(db, id, &[("next_fire_at", next.map_or(Sql::Null, Sql::Text))])?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        eprintln!("failed to reschedule schedule {id}: {e}");
+    }
+}
+
+/// The fire after the one that just came due; a one-shot has none.
+fn following_fire(schedule: &Value, from: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    if schedule["recurring"].as_i64() != Some(1) {
+        return None;
+    }
+    match cron::next_fire_at(schedule["cron_expr"].as_str().unwrap_or(""), schedule["timezone"].as_str(), from) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("invalid cron for schedule {} ({}): {e}", schedule["id"], schedule["name"].as_str().unwrap_or(""));
+            None
+        }
+    }
+}
+
+/// A due fire from the timer: pending at its scheduled time, next fire from now, dispatcher told.
+async fn mark_due(s: &Server, schedule: &Value) {
+    let id = schedule["id"].as_i64().unwrap_or(0);
+    let now = chrono::Utc::now();
+    let since = schedule["next_fire_at"].as_str().map(str::to_owned).unwrap_or_else(|| cron::to_iso(now));
+    let following = following_fire(schedule, now);
+    let recorded = api::db(s.clone(), move |db| {
+        db.execute("UPDATE schedules SET pending_since=COALESCE(pending_since,?), next_fire_at=?, updated_at=datetime('now') WHERE id=?", rusqlite::params![since, following, id])?;
+        Ok(())
+    })
+    .await;
+    if let Err(e) = recorded {
+        return eprintln!("failed to record the fire of schedule {id}: {}", e.1);
+    }
+    eprintln!("Schedule {id} ({}) came due for session {}", schedule["name"].as_str().unwrap_or(""), schedule["target_session_id"].as_str().unwrap_or(""));
+    announce(s);
+    super::dispatch::due(s, id).await;
 }
 
 /// A change was made to the schedules: processes are made to match them once the boot settling is over.
@@ -168,7 +233,11 @@ async fn start(s: &Server) -> Result<(), api::Failure> {
              DELETE FROM schedule_runs WHERE started_at < datetime('now','-30 days');",
         )?;
         for row in store::query(db, "SELECT * FROM schedules WHERE enabled=1 ORDER BY id", [])? {
-            if row["kind"] == "session" || row["mode"] != "tick" {
+            if row["kind"] == "session" {
+                catch_up(db, &row);
+                continue;
+            }
+            if row["mode"] != "tick" {
                 continue;
             }
             let id = row["id"].as_i64().unwrap_or(0);
@@ -220,7 +289,9 @@ async fn tick(s: &Server) {
         Err(e) => return eprintln!("tick query failed: {}", e.1),
     };
     for schedule in due {
+        // Delivered into its chat once that chat is idle, never run here.
         if schedule["kind"] == "session" {
+            mark_due(s, &schedule).await;
             continue;
         }
         advance(s, &schedule).await;
@@ -325,7 +396,26 @@ pub enum Failure {
 pub async fn run_now(s: &Server, id: i64) -> Result<Value, Failure> {
     let schedule = api::db(s.clone(), move |db| Ok(store::get(db, id)?)).await.map_err(|e| Failure::Plain(e.1))?.ok_or_else(|| Failure::Plain(format!("Schedule {id} not found")))?;
     if schedule["kind"] == "session" {
-        return Err(Failure::Plain("A session schedule is unavailable in this build".into()));
+        // A fire asked for by hand: pending now, the cron's own next fire left as it is.
+        if let Some(reason) = schedule["paused_reason"].as_str() {
+            return Err(Failure::Plain(format!("This schedule is paused: {reason}")));
+        }
+        let session = schedule["target_session_id"].as_str().unwrap_or("").to_owned();
+        if let Some(at) = s.schedules.dispatch().retry_at(&session) {
+            let when = chrono::DateTime::from_timestamp_millis(at).unwrap_or_default().with_timezone(&chrono::Local).format("%H:%M:%S");
+            return Err(Failure::Busy(format!("Waiting to retry after a failed send into its chat; next attempt at {when}.")));
+        }
+        let now = cron::to_iso(chrono::Utc::now());
+        api::db(s.clone(), move |db| {
+            db.execute("UPDATE schedules SET pending_since=COALESCE(pending_since,?), updated_at=datetime('now') WHERE id=?", rusqlite::params![now, id])?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| Failure::Plain(e.1))?;
+        eprintln!("Schedule {id} ({}) queued by hand for session {session}", schedule["name"].as_str().unwrap_or(""));
+        let server = s.clone();
+        tokio::spawn(async move { super::dispatch::due(&server, id).await });
+        return Ok(json!({"runId":Value::Null,"wasRunning":false}));
     }
     let was_running = s.schedules.running(id);
     if schedule["kind"] == "script" && schedule["mode"] == "always-on" {

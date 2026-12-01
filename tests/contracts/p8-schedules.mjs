@@ -22,7 +22,8 @@ function scrub(v, key = "") {
   if (typeof v === "string") {
     if (STAMPS.has(key)) return "<stamp>";
     if (UUID.test(v)) return "<uuid>";
-    if (key === "next_fire_at") return /^\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z$/.test(v) ? "<minute>" : v;
+    // A seconds cron's next fire depends on which second each server was asked in.
+    if (key === "next_fire_at") return /^\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z$/.test(v) ? "<minute>" : /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$/.test(v) ? "<second>" : v;
     return v.replace(/(sched|missing)-(8303|8305)/g, "$1-<port>").replace(/Invalid cron expression: .*/g, "Invalid cron expression: <library text>").replace(/failed:\d+/, "failed:<run>");
   }
   return v;
@@ -279,6 +280,10 @@ async function drive(port, home, file, query) {
   note("deleted get", (await call("GET", "/schedules/" + slow.id))[0]);
   assert.equal(db.query("SELECT count(*) n FROM schedule_runs WHERE schedule_id=?").get(slow.id).n, 0, "runs go with their schedule");
 
+  const until = async (what, fn, ms = 30000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(150)) { const v = await fn(); if (v) return v; }
+    throw Error(port + " never reached: " + what);
+  };
   // Session schedules: the rules for one prompt into one existing chat, and how it is saved and edited.
   const ss = {kind: "session", target_session_id: chat, prompt: "remind me", cron_expr: "0 0 1 1 *", enabled: false};
   const sesPost = (extra, drop = []) => {
@@ -339,6 +344,47 @@ async function drive(port, home, file, query) {
   note("session delete", await changed("session delete", () => call("DELETE", "/schedules/" + sesId)));
   note("session deleted", (await call("GET", "/schedules/" + sesId))[0]);
   for (const s of (await call("GET", "/schedules"))[1].data.filter(x => x.kind === "session")) await call("DELETE", "/schedules/" + s.id);
+
+  // Delivery: a session schedule's fire goes into its chat as a turn, once the chat is idle.
+  const carrier = (await call("POST", "/schedules", {...valid, name: "Carrier", enabled: false, prompt: "carry"}))[1].data;
+  const carried = await call("POST", "/schedules/" + carrier.id + "/run-now");
+  const carrierRun = await waitRun(carrier.id, carried[1].data.runId);
+  const target = carrierRun.session_id;
+  assert(target, port + " the carrier run named no chat");
+  const iso = text => (text ?? "").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<iso>");
+  const delivered = async (id, ms = 60000) => until("a delivered run", async () => (await runsOf(id)).find(r => r.status !== "running"), ms);
+  const sesShape = r => ({status: r.status, own: r.session_id === target, output: iso(r.output_truncated), error: r.error});
+  const recurring = (await sesPost({target_session_id: target, prompt: "deliver me", name: "Recurring", enabled: true}))[1].data;
+  note("deliver queue", await call("POST", "/schedules/" + recurring.id + "/run-now"));
+  const deliveredFirst = await delivered(recurring.id);
+  note("deliver run", sesShape(deliveredFirst));
+  const deliveredView = await stable(recurring.id);
+  note("deliver after", [deliveredView.pending_since, deliveredView.last_run_at !== null, deliveredView.enabled, deliveredView.paused_reason, deliveredView.held_after_stop, deliveredView.next_fire_at !== null]);
+  note("deliver again", await call("POST", "/schedules/" + recurring.id + "/run-now"));
+  await until("a second run", async () => (await runsOf(recurring.id)).filter(r => r.status !== "running").length === 2);
+  note("deliver runs", (await runsOf(recurring.id)).map(sesShape));
+  const once = (await sesPost({target_session_id: target, prompt: "just once", name: "Once", recurring: false, enabled: true}))[1].data;
+  note("deliver one-shot queue", await call("POST", "/schedules/" + once.id + "/run-now"));
+  await until("the one-shot gone", async () => (await call("GET", "/schedules/" + once.id))[0] === 404);
+  note("deliver one-shot gone", (await call("GET", "/schedules/" + once.id))[0]);
+  const paused = (await sesPost({target_session_id: target, prompt: "paused", name: "Paused one"}))[1].data;
+  db.query("UPDATE schedules SET paused_reason='the chat was busy' WHERE id=?").run(paused.id);
+  note("deliver paused run-now", await call("POST", "/schedules/" + paused.id + "/run-now"));
+  // A chat whose conversation was never written is not one a schedule may create: it pauses.
+  const hollow = (await sesPost({target_session_id: chat, prompt: "to nowhere", name: "Hollow", enabled: true}))[1].data;
+  note("deliver hollow queue", await call("POST", "/schedules/" + hollow.id + "/run-now"));
+  const hollowView = await until("hollow pauses", async () => { const v = await stable(hollow.id); return v.paused_reason && v; });
+  note("deliver hollow paused", [hollowView.paused_reason, hollowView.pending_since, hollowView.enabled]);
+  note("deliver hollow resume", await call("PATCH", "/schedules/" + hollow.id, {enabled: true}));
+  note("deliver hollow runs", (await runsOf(hollow.id)).length);
+  for (const id of [carrier.id, recurring.id, paused.id, hollow.id]) await call("DELETE", "/schedules/" + id);
+  // A chat's schedules go with it.
+  const doomed = (await call("POST", "/project/sched/chat/sessions", {title: "Doomed"}))[1].data.id;
+  const doomedSchedule = (await sesPost({target_session_id: doomed, prompt: "orphan soon"}))[1].data;
+  // Rust has no chat-delete route yet: the rows go as the route would remove them.
+  if (port === 8303) db.query("DELETE FROM chat_sessions WHERE id=?").run(doomed);
+  else await call("DELETE", "/project/sched/chat/sessions/" + doomed);
+  note("session follows chat delete", (await call("GET", "/schedules/" + doomedSchedule.id))[0]);
 
   // Script schedules: the definition's rules, inputs and secrets, state, templates and the log.
   const body0 = "export default async function (ctx) {}\n";
@@ -502,10 +548,6 @@ async function drive(port, home, file, query) {
 
   // Script schedules that run: a tick's log, state, secrets, failure and timeout; ctx.ai.ask and ctx.notify;
   // an always-on process's life, restart and backoff.
-  const until = async (what, fn, ms = 30000) => {
-    for (const end = Date.now() + ms; Date.now() < end; await sleep(150)) { const v = await fn(); if (v) return v; }
-    throw Error(port + " never reached: " + what);
-  };
   const firstLine = e => (e ?? "").split("\n")[0];
   const shape = r => ({status: r.status, output: r.output_truncated, error: firstLine(r.error)});
   const mkScript = async (name, script, extra = {}) => {
@@ -524,6 +566,7 @@ async function drive(port, home, file, query) {
     "export default async function (ctx) {",
     "  console.log('hello ' + ctx.schedule.name + ' ' + ctx.project.name + ' ' + JSON.stringify(ctx.inputs));",
     "  console.log('the token is ' + ctx.inputs.tok);",
+    "  await ctx.sleep(300);",
     "  console.error('to stderr');",
     "  ctx.state.count = (ctx.state.count ?? 0) + 1;",
     "  ctx.state.z = 1; ctx.state.a = {b: 2};",
