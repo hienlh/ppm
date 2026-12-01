@@ -1,5 +1,6 @@
 mod mcp_http;
 mod loopback;
+mod network;
 mod group_chat;
 mod notifications;
 mod schedules;
@@ -48,6 +49,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    network:network::NetworkState,
     schedules:schedules::Scheduler,
     group_runs:group_chat::engine::Runs,
     memory_install:memory::install::Installer,
@@ -155,6 +157,7 @@ async fn run() -> storage::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
+        network:Default::default(),
         schedules:Default::default(),
         group_runs:Default::default(),
         memory_install:Default::default(),
@@ -216,6 +219,7 @@ async fn run() -> storage::Result<()> {
     let state=(*root).clone();
     state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
     let protected = Router::new()
+        .merge(network::routes())
         .merge(bootstrap::routes())
         .merge(basic::routes())
         .merge(session_trace::routes())
