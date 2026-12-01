@@ -1,19 +1,25 @@
 use crate::network::{
     cloudflared,
-    forward_hop::{tunnel_url_regex, ForwardHop},
+    forward_hop::{listening_loopback, tunnel_url_regex, ForwardHop},
     frame_ancestors::FrameAncestors,
 };
 use serde_json::{json, Value};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{io::AsyncReadExt, process::Command, sync::oneshot};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::oneshot,
+};
+
+pub const MAX_PROBE_FAILURES: u32 = 2;
 
 pub struct ActiveTunnelInfo {
     pub pid: u32,
@@ -28,6 +34,7 @@ struct LiveTunnel {
     url: String,
     pid: u32,
     started_at: i64,
+    probe_failures: AtomicU32,
     hop: Arc<ForwardHop>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -45,6 +52,7 @@ impl LiveTunnel {
 pub struct ActiveTunnels {
     inner: Arc<Mutex<Vec<Arc<LiveTunnel>>>>,
     next_seq: Arc<AtomicU64>,
+    cleanup_running: Arc<AtomicBool>,
 }
 
 fn now_ms() -> i64 {
@@ -52,6 +60,86 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Some(raw) = rustix::process::Pid::from_raw(pid as i32) else {
+        return false;
+    };
+    rustix::process::test_kill_process(raw).is_ok()
+}
+
+/// Scans stderr bytes for a trycloudflare URL without ever slicing mid-codepoint.
+pub(crate) async fn scan_stderr_for_url<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<String, String> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => return Err("cloudflared exited without tunnel URL".to_owned()),
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(m) = tunnel_url_regex().find(&text) {
+                    return Ok(m.as_str().to_owned());
+                }
+                // Keep a bounded raw-byte tail (ASCII URLs can never be corrupted across UTF-8 multibyte drops).
+                if raw.len() > 16384 {
+                    let drop_len = raw.len() - 4096;
+                    raw.drain(..drop_len);
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Probes whether `url` still accepts a HEAD request (8s timeout, follows redirects).
+/// Any HTTP response (even 404/500) means the tunnel is alive; only transport/DNS/TLS errors fail.
+pub async fn probe_tunnel_url(url: &str) -> bool {
+    let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
+    if escaped.contains(['\r', '\n', '\0']) {
+        return false;
+    }
+    let Ok(mut child) = Command::new("curl")
+        .args([
+            "-q",
+            "--silent",
+            "--head",
+            "--location",
+            "--max-redirs",
+            "5",
+            "--max-time",
+            "8",
+            "--globoff",
+            "--proto",
+            "=http,https",
+            "--output",
+            "/dev/null",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin
+            .write_all(format!("url = \"{escaped}\"\n").as_bytes())
+            .await;
+    }
+    matches!(
+        tokio::time::timeout(Duration::from_secs(9), child.wait()).await,
+        Ok(Ok(st)) if st.success()
+    )
 }
 
 impl ActiveTunnels {
@@ -105,6 +193,14 @@ impl ActiveTunnels {
         }
     }
 
+    fn remove_seq(&self, seq: u64) -> Option<Arc<LiveTunnel>> {
+        let mut guard = self.inner.lock().unwrap();
+        guard
+            .iter()
+            .position(|t| t.seq == seq)
+            .map(|pos| guard.remove(pos))
+    }
+
     #[allow(dead_code)]
     pub fn remove_by_pid(&self, pid: u32) -> Option<u16> {
         let removed = {
@@ -132,7 +228,7 @@ impl ActiveTunnels {
             return Ok(url);
         }
 
-        let bin = cloudflared::ensure_cloudflared(home)?;
+        let bin = cloudflared::ensure_cloudflared(home).await?;
         let hop = Arc::new(ForwardHop::start(port, framers).await?);
         let args = match cloudflared::quick_tunnel_args_to(
             home,
@@ -166,29 +262,7 @@ impl ActiveTunnels {
             .take()
             .ok_or_else(|| "cloudflared stderr unavailable".to_owned())?;
 
-        let read_url = async {
-            let mut buf = String::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                match stderr.read(&mut chunk).await {
-                    Ok(0) => return Err("cloudflared exited without tunnel URL".to_owned()),
-                    Ok(n) => {
-                        buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                        if let Some(m) = tunnel_url_regex().find(&buf) {
-                            return Ok(m.as_str().to_owned());
-                        }
-                        // Prevent unbounded memory growth while keeping enough tail for URL match.
-                        if buf.len() > 16384 {
-                            let keep = buf.len() - 4096;
-                            buf.drain(..keep);
-                        }
-                    }
-                    Err(e) => return Err(e.to_string()),
-                }
-            }
-        };
-
-        let url = match tokio::time::timeout(Duration::from_secs(30), read_url).await {
+        let url = match tokio::time::timeout(Duration::from_secs(30), scan_stderr_for_url(&mut stderr)).await {
             Ok(Ok(u)) => u,
             Ok(Err(e)) => {
                 let _ = child.kill().await;
@@ -224,6 +298,7 @@ impl ActiveTunnels {
             url: url.clone(),
             pid,
             started_at: now_ms(),
+            probe_failures: AtomicU32::new(0),
             hop: hop.clone(),
             stop_tx: Mutex::new(Some(stop_tx)),
         });
@@ -254,5 +329,83 @@ impl ActiveTunnels {
         });
 
         Ok(url)
+    }
+
+    /// Mirrors TS `cleanupGhostTunnels` (port-forwarding.ts:102-148):
+    /// drops tunnels whose cloudflared died or target port stopped listening, and restarts tunnels
+    /// whose public URL fails `MAX_PROBE_FAILURES` consecutive HEAD probes.
+    pub async fn cleanup_ghost_tunnels(&self, home: &Path, framers: FrameAncestors) {
+        if self
+            .cleanup_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let entries: Vec<Arc<LiveTunnel>> = self.inner.lock().unwrap().clone();
+        for entry in entries {
+            if !is_pid_alive(entry.pid) {
+                if let Some(removed) = self.remove_seq(entry.seq) {
+                    removed.stop();
+                }
+                continue;
+            }
+            if listening_loopback(entry.port).await.is_none() {
+                if let Some(removed) = self.remove_seq(entry.seq) {
+                    removed.stop();
+                }
+                continue;
+            }
+            if probe_tunnel_url(&entry.url).await {
+                entry.probe_failures.store(0, Ordering::SeqCst);
+                continue;
+            }
+            let failures = entry.probe_failures.fetch_add(1, Ordering::SeqCst) + 1;
+            if failures >= MAX_PROBE_FAILURES {
+                if let Some(removed) = self.remove_seq(entry.seq) {
+                    removed.stop();
+                    let _ = self
+                        .start_or_reuse(home, entry.port, framers.clone())
+                        .await;
+                }
+            }
+        }
+        self.cleanup_running.store(false, Ordering::SeqCst);
+    }
+}
+
+pub async fn run_ghost_cleanup(
+    tunnels: ActiveTunnels,
+    home: PathBuf,
+    framers: FrameAncestors,
+) {
+    let interval_ms = std::env::var("PPM_PREVIEW_CLEANUP_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms >= 50)
+        .unwrap_or(30_000);
+    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        tunnels.cleanup_ghost_tunnels(&home, framers.clone()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scans_long_multibyte_stderr_without_panicking() {
+        // Emit >24 KiB of 4-byte UTF-8 emoji + Vietnamese text before the URL so truncation triggers across multibyte characters.
+        let mut payload = Vec::new();
+        for _ in 0..2000 {
+            payload.extend_from_slice("🔥 tiếng Việt cảnh báo dài ".as_bytes());
+        }
+        payload.extend_from_slice(b"\nINF | https://multi-byte-safe.trycloudflare.com |\n");
+        let mut cursor = std::io::Cursor::new(payload);
+        let url = scan_stderr_for_url(&mut cursor).await.unwrap();
+        assert_eq!(url, "https://multi-byte-safe.trycloudflare.com");
     }
 }

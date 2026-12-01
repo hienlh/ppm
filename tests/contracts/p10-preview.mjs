@@ -1,15 +1,6 @@
 import { compare, call, check, finish, HOMES } from "./basic-lib.mjs";
-import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync, chmodSync, copyFileSync } from "node:fs";
+import { writeFileSync, readFileSync, existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-
-// Install fake cloudflared into both scratch homes so neither server downloads or runs a real binary.
-for (const side of ["ts", "rs"]) {
-  const binDir = join(HOMES[side], "bin");
-  mkdirSync(binDir, { recursive: true });
-  const dst = join(binDir, "cloudflared");
-  copyFileSync("/contracts/fake-cloudflared.sh", dst);
-  chmodSync(dst, 0o755);
-}
 
 const setMode = (mode) => {
   for (const side of ["ts", "rs"]) {
@@ -17,6 +8,12 @@ const setMode = (mode) => {
     if (mode == null) { try { unlinkSync(p); } catch {} }
     else writeFileSync(p, mode);
   }
+};
+
+const setFailProbeHosts = (hosts) => {
+  const p = "/scratch/fail-probe-hosts";
+  if (!hosts || hosts.length === 0) { try { unlinkSync(p); } catch {} }
+  else writeFileSync(p, hosts.join("\n") + "\n");
 };
 
 const readLaunches = (side) => {
@@ -28,16 +25,64 @@ const readLaunches = (side) => {
   });
 };
 
-// Local loopback dev server for verifying the forward hop.
+const normList = (r) => {
+  if (Array.isArray(r.body?.data)) {
+    for (const item of r.body.data) {
+      if (typeof item.startedAt === "number" && item.startedAt > 1_700_000_000_000) item.startedAt = "TS";
+    }
+  }
+  return r;
+};
+
+// Local loopback dev server for verifying HTTP proxy, large uploads (>64 MiB), SSE streaming, and WebSocket HMR echo.
+let sseRelease = [];
 const devServer = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
-  fetch(req) {
+  fetch(req, server) {
     const u = new URL(req.url);
+    if (u.pathname === "/ws") {
+      const proto = req.headers.get("sec-websocket-protocol")?.split(",")[0]?.trim();
+      const ok = server.upgrade(req, {
+        headers: proto ? { "Sec-WebSocket-Protocol": proto } : undefined,
+        data: { proto: proto ?? "" },
+      });
+      return ok ? undefined : new Response("upgrade failed", { status: 400 });
+    }
     if (u.pathname === "/redirect") {
       return new Response(null, {
         status: 302,
         headers: { location: `http://localhost:${devServer.port}/dest?ok=1` },
+      });
+    }
+    if (u.pathname === "/upload" && req.method === "POST") {
+      return (async () => {
+        const reader = req.body.getReader();
+        const hasher = new Bun.CryptoHasher("sha256");
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          hasher.update(value);
+        }
+        return Response.json({ total, sha256: hasher.digest("hex") });
+      })();
+    }
+    if (u.pathname === "/sse") {
+      let ctrl;
+      const stream = new ReadableStream({
+        start(c) {
+          ctrl = c;
+          c.enqueue(new TextEncoder().encode("event: tick\ndata: first-event\n\n"));
+        },
+      });
+      sseRelease.push(() => { try { ctrl.close(); } catch {} });
+      return new Response(stream, {
+        headers: {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+        },
       });
     }
     return new Response(JSON.stringify({
@@ -49,6 +94,19 @@ const devServer = Bun.serve({
       headers: { "content-type": "application/json" },
     });
   },
+  websocket: {
+    message(ws, msg) {
+      if (typeof msg === "string") ws.send(`echo:${msg}`);
+      else ws.send(msg);
+    },
+    close() {},
+  },
+});
+
+let ephemeralServer = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch() { return new Response("ephemeral"); },
 });
 
 try {
@@ -69,100 +127,225 @@ try {
   await compare("delete non-numeric", "/api/preview/tunnel/notaport", "DELETE", undefined, { expectStatus: 404 });
   await compare("delete unknown port", "/api/preview/tunnel/41001", "DELETE", undefined, { expectStatus: 404 });
 
-  // 5. cloudflared exits without URL
-  setMode("fail-exit");
-  await compare("cloudflared exit error", "/api/preview/tunnel", "POST", { port: devServer.port }, { expectStatus: 500 });
-  await compare("still empty after failed start", "/api/preview/tunnels", "GET", undefined, { expectStatus: 200 });
+  // 5. Fresh install: neither scratch home has bin/cloudflared yet; both must download it on demand from fake upstream!
+  check("no preinstalled cloudflared on ts", !existsSync(join(HOMES.ts, "bin", "cloudflared")));
+  check("no preinstalled cloudflared on rs", !existsSync(join(HOMES.rs, "bin", "cloudflared")));
+
+  // Also test long multibyte UTF-8 stderr diagnostics on this first spawn!
+  setMode("multibyte-stderr");
+  await compare("fresh-install download + multibyte stderr", "/api/preview/tunnel", "POST", { port: devServer.port }, { expectStatus: 200 });
   setMode(null);
 
-  // 6. Start preview tunnel
-  await compare("start tunnel", "/api/preview/tunnel", "POST", { port: devServer.port }, { expectStatus: 200 });
+  check("cloudflared downloaded on ts", existsSync(join(HOMES.ts, "bin", "cloudflared")));
+  check("cloudflared downloaded on rs", existsSync(join(HOMES.rs, "bin", "cloudflared")));
+  const downloads = existsSync("/scratch/cf-downloads.log")
+    ? readFileSync("/scratch/cf-downloads.log", "utf8").trim().split("\n").filter(Boolean)
+    : [];
+  check("both servers downloaded cloudflared from fake upstream", downloads.length === 2, downloads);
 
-  // 7. Reuse running tunnel (must not spawn a second cloudflared)
+  // 6. Reuse running tunnel (must not spawn a second cloudflared)
   await compare("reuse tunnel", "/api/preview/tunnel", "POST", { port: devServer.port }, { expectStatus: 200 });
   check("single launch on ts", readLaunches("ts").length === 1, readLaunches("ts"));
   check("single launch on rs", readLaunches("rs").length === 1, readLaunches("rs"));
-
-  // Check cloudflared-quick.yml created on both sides
   check("quick config exists on ts", existsSync(join(HOMES.ts, "cloudflared-quick.yml")));
   check("quick config exists on rs", existsSync(join(HOMES.rs, "cloudflared-quick.yml")));
 
-  // 8. List shows the running tunnel
-  const normList = (r) => {
-    if (Array.isArray(r.body?.data)) {
-      for (const item of r.body.data) {
-        if (typeof item.startedAt === "number" && item.startedAt > 1_700_000_000_000) item.startedAt = "TS";
-      }
-    }
-    return r;
-  };
+  // 7. List shows the running tunnel
   await compare("list 1 tunnel", "/api/preview/tunnels", "GET", undefined, { normalize: normList, expectStatus: 200 });
 
-  // 9. Verify the forward hop proxies requests identically on both sides
+  // 8. Verify forward hop: 421, HTTP rewrite, Location rewrite, >64 MiB POST upload, SSE streaming, WebSocket echo!
   const tsHop = readLaunches("ts")[0].originUrl;
   const rsHop = readLaunches("rs")[0].originUrl;
   const pubHost = "preview-tunnel-1.trycloudflare.com";
+
+  // 8a. 421 on wrong host
   {
     const [a421, b421] = await Promise.all([
       fetch(`${tsHop}/echo`, { headers: { host: "evil.example" } }),
       fetch(`${rsHop}/echo`, { headers: { host: "evil.example" } }),
     ]);
     check("hop 421 on wrong host", a421.status === 421 && b421.status === 421, { ts: a421.status, rs: b421.status });
+  }
 
+  // 8b. HTTP Host/Origin/Referer + Location rewrite
+  {
     const [aOk, bOk] = await Promise.all([
       fetch(`${tsHop}/echo?a=1`, {
-        headers: {
-          host: pubHost,
-          origin: `https://${pubHost}`,
-          referer: `https://${pubHost}/page`,
-        },
+        headers: { host: pubHost, origin: `https://${pubHost}`, referer: `https://${pubHost}/page` },
       }),
       fetch(`${rsHop}/echo?a=1`, {
-        headers: {
-          host: pubHost,
-          origin: `https://${pubHost}`,
-          referer: `https://${pubHost}/page`,
-        },
+        headers: { host: pubHost, origin: `https://${pubHost}`, referer: `https://${pubHost}/page` },
       }),
     ]);
     const [ja, jb] = [await aOk.json(), await bOk.json()];
-    check("hop proxies and rewrites Host/Origin/Referer", aOk.status === 200 && bOk.status === 200 && JSON.stringify(ja) === JSON.stringify(jb) && ja.host === `localhost:${devServer.port}` && ja.origin === `http://localhost:${devServer.port}` && ja.referer === `http://localhost:${devServer.port}/page`, { ts: ja, rs: jb });
+    check("hop proxies and rewrites Host/Origin/Referer",
+      aOk.status === 200 && bOk.status === 200 && JSON.stringify(ja) === JSON.stringify(jb)
+      && ja.host === `localhost:${devServer.port}` && ja.origin === `http://localhost:${devServer.port}`
+      && ja.referer === `http://localhost:${devServer.port}/page`,
+      { ts: ja, rs: jb });
 
     const [aRedir, bRedir] = await Promise.all([
       fetch(`${tsHop}/redirect`, { headers: { host: pubHost }, redirect: "manual" }),
       fetch(`${rsHop}/redirect`, { headers: { host: pubHost }, redirect: "manual" }),
     ]);
-    check("hop rewrites localhost Location", aRedir.status === 302 && bRedir.status === 302 && aRedir.headers.get("location") === "/dest?ok=1" && bRedir.headers.get("location") === "/dest?ok=1", { ts: aRedir.headers.get("location"), rs: bRedir.headers.get("location") });
+    check("hop rewrites localhost Location",
+      aRedir.status === 302 && bRedir.status === 302
+      && aRedir.headers.get("location") === "/dest?ok=1" && bRedir.headers.get("location") === "/dest?ok=1",
+      { ts: aRedir.headers.get("location"), rs: bRedir.headers.get("location") });
   }
 
-  // 10. Start a second tunnel and verify order
-  await compare("start second tunnel", "/api/preview/tunnel", "POST", { port: 41002 }, { expectStatus: 200 });
-  await compare("list 2 tunnels", "/api/preview/tunnels", "GET", undefined, { normalize: normList, expectStatus: 200 });
+  // 8c. >64 MiB POST upload streamed without truncation or silent empty body
+  {
+    const uploadSize = 66 * 1024 * 1024; // 66 MiB > 64 MiB
+    const chunk = new Uint8Array(1024 * 1024);
+    chunk.fill(0x5a);
+    const makeStream = () => {
+      let sent = 0;
+      return new ReadableStream({
+        pull(controller) {
+          if (sent >= uploadSize) { controller.close(); return; }
+          sent += chunk.byteLength;
+          controller.enqueue(chunk);
+        },
+      });
+    };
+    const [upTs, upRs] = await Promise.all([
+      fetch(`${tsHop}/upload`, { method: "POST", headers: { host: pubHost, "content-length": String(uploadSize) }, body: makeStream() }).then((r) => r.json()),
+      fetch(`${rsHop}/upload`, { method: "POST", headers: { host: pubHost, "content-length": String(uploadSize) }, body: makeStream() }).then((r) => r.json()),
+    ]);
+    check("hop forwards >64 MiB POST without truncation",
+      upTs.total === uploadSize && upRs.total === uploadSize && upTs.sha256 === upRs.sha256,
+      { ts: upTs, rs: upRs });
+  }
 
-  // 11. Stop first tunnel
-  await compare("stop first tunnel", `/api/preview/tunnel/${devServer.port}`, "DELETE", undefined, { expectStatus: 200 });
-  await compare("stop first again -> 404", `/api/preview/tunnel/${devServer.port}`, "DELETE", undefined, { expectStatus: 404 });
-  await compare("list after stop first", "/api/preview/tunnels", "GET", undefined, { normalize: normList, expectStatus: 200 });
+  // 8d. SSE first event arrives BEFORE upstream closes
+  {
+    const readFirstEvent = async (hopUrl) => {
+      const ac = new AbortController();
+      const res = await fetch(`${hopUrl}/sse`, { headers: { host: pubHost }, signal: ac.signal });
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      const { value } = await Promise.race([
+        reader.read(),
+        Bun.sleep(2000).then(() => { throw new Error("SSE first event timed out"); }),
+      ]);
+      const text = dec.decode(value);
+      ac.abort();
+      return { status: res.status, text };
+    };
+    const [sseTs, sseRs] = await Promise.all([readFirstEvent(tsHop), readFirstEvent(rsHop)]);
+    check("hop streams SSE first event before upstream closes",
+      sseTs.status === 200 && sseRs.status === 200
+      && sseTs.text.includes("data: first-event") && sseRs.text.includes("data: first-event"),
+      { ts: sseTs, rs: sseRs });
+    for (const release of sseRelease) release();
+    sseRelease = [];
+  }
+
+  // 8e. WebSocket upgrade through the hop: subprotocol, text frame, binary frame, clean close
+  {
+    const runWsEcho = (hopUrl) => new Promise((resolve, reject) => {
+      const wsUrl = hopUrl.replace(/^http:/, "ws:") + "/ws";
+      const ws = new WebSocket(wsUrl, {
+        headers: { host: pubHost, origin: `https://${pubHost}` },
+        protocols: ["vite-hmr"],
+      });
+      ws.binaryType = "arraybuffer";
+      const timer = setTimeout(() => { ws.close(); reject(new Error("ws timeout")); }, 5000);
+      const received = [];
+      let negotiated = "";
+      ws.addEventListener("open", () => {
+        negotiated = ws.protocol;
+        ws.send("hello-hmr");
+        ws.send(new Uint8Array([1, 2, 3, 4]));
+      });
+      ws.addEventListener("message", (ev) => {
+        if (typeof ev.data === "string") received.push({ kind: "text", v: ev.data });
+        else received.push({ kind: "bin", v: Array.from(new Uint8Array(ev.data)) });
+        if (received.length === 2) ws.close(1000, "done");
+      });
+      ws.addEventListener("close", (ev) => {
+        clearTimeout(timer);
+        resolve({ protocol: negotiated, received, code: ev.code });
+      });
+      ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("ws error")); });
+    });
+    const [wsTs, wsRs] = await Promise.all([runWsEcho(tsHop), runWsEcho(rsHop)]);
+    check("hop bridges WebSocket subprotocol, text/binary frames, and close",
+      wsTs.protocol === "vite-hmr" && wsRs.protocol === "vite-hmr"
+      && JSON.stringify(wsTs.received) === JSON.stringify(wsRs.received)
+      && wsTs.received[0]?.v === "echo:hello-hmr"
+      && JSON.stringify(wsTs.received[1]?.v) === "[1,2,3,4]"
+      && wsTs.code === 1000 && wsRs.code === 1000,
+      { ts: wsTs, rs: wsRs });
+  }
+
+  // 9. Ghost cleanup: probe failures (2 consecutive failed HEAD probes) -> auto-restart with new URL!
+  setFailProbeHosts([pubHost]);
+  let restarted = null;
+  for (let i = 0; i < 40; i++) {
+    await Bun.sleep(200);
+    const [lt, lr] = [await call("ts", "/api/preview/tunnels"), await call("rs", "/api/preview/tunnels")];
+    const tTs = lt.body.data.find((t) => t.port === devServer.port);
+    const tRs = lr.body.data.find((t) => t.port === devServer.port);
+    if (tTs && tRs && tTs.url !== `https://${pubHost}` && tRs.url !== `https://${pubHost}`) {
+      restarted = { ts: tTs.url, rs: tRs.url };
+      break;
+    }
+  }
+  setFailProbeHosts([]);
+  check("ghost cleanup replaces URL after repeated probe failures",
+    restarted != null && restarted.ts === restarted.rs && restarted.ts === "https://preview-tunnel-2.trycloudflare.com",
+    restarted);
+
+  // 10. Ghost cleanup: target dev server vanishes -> stops and removes tunnel automatically!
+  const epPort = ephemeralServer.port;
+  await compare("start tunnel for ephemeral server", "/api/preview/tunnel", "POST", { port: epPort }, { expectStatus: 200 });
+  ephemeralServer.stop(true);
+  ephemeralServer = null;
+  let epRemoved = false;
+  for (let i = 0; i < 30; i++) {
+    await Bun.sleep(200);
+    const [lt, lr] = [await call("ts", "/api/preview/tunnels"), await call("rs", "/api/preview/tunnels")];
+    const hasTs = lt.body.data.some((t) => t.port === epPort);
+    const hasRs = lr.body.data.some((t) => t.port === epPort);
+    if (!hasTs && !hasRs) { epRemoved = true; break; }
+  }
+  check("ghost cleanup stops tunnel when target port stops listening", epRemoved);
+
+  // 11. cloudflared exits without URL
+  setMode("fail-exit");
+  await compare("cloudflared exit error", "/api/preview/tunnel", "POST", { port: 41002 }, { expectStatus: 500 });
+  setMode(null);
 
   // 12. Unexpected child exit cleans up automatically
-  setMode("short-lived");
-  await compare("start short-lived tunnel", "/api/preview/tunnel", "POST", { port: 41003 }, { expectStatus: 200 });
-  setMode(null);
-  let cleaned = false;
-  for (let i = 0; i < 30; i++) {
-    await Bun.sleep(100);
-    const [lt, lr] = [await call("ts", "/api/preview/tunnels"), await call("rs", "/api/preview/tunnels")];
-    const hasTs = lt.body.data.some((t) => t.port === 41003);
-    const hasRs = lr.body.data.some((t) => t.port === 41003);
-    if (!hasTs && !hasRs) { cleaned = true; break; }
+  const shortServer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { return new Response("ok"); } });
+  try {
+    setMode("short-lived");
+    await compare("start short-lived tunnel", "/api/preview/tunnel", "POST", { port: shortServer.port }, { expectStatus: 200 });
+    setMode(null);
+    let cleaned = false;
+    for (let i = 0; i < 30; i++) {
+      await Bun.sleep(100);
+      const [lt, lr] = [await call("ts", "/api/preview/tunnels"), await call("rs", "/api/preview/tunnels")];
+      if (!lt.body.data.some((t) => t.port === shortServer.port) && !lr.body.data.some((t) => t.port === shortServer.port)) {
+        cleaned = true; break;
+      }
+    }
+    check("short-lived tunnel removed on exit", cleaned);
+  } finally {
+    shortServer.stop(true);
   }
-  check("short-lived tunnel removed on exit", cleaned);
 
-  // 13. Stop second tunnel -> empty again
-  await compare("stop second tunnel", "/api/preview/tunnel/41002", "DELETE", undefined, { expectStatus: 200 });
+  // 13. Stop remaining tunnel -> empty
+  await compare("stop devServer tunnel", `/api/preview/tunnel/${devServer.port}`, "DELETE", undefined, { expectStatus: 200 });
+  await compare("stop again -> 404", `/api/preview/tunnel/${devServer.port}`, "DELETE", undefined, { expectStatus: 404 });
   await compare("final list empty", "/api/preview/tunnels", "GET", undefined, { expectStatus: 200 });
 } finally {
+  setFailProbeHosts([]);
+  for (const release of sseRelease) release();
   devServer.stop(true);
+  if (ephemeralServer) ephemeralServer.stop(true);
 }
 
 finish("p10-preview");

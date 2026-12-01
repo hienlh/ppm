@@ -1,11 +1,5 @@
 use crate::network::frame_ancestors::{let_origins_frame, FrameAncestors};
-use axum::{
-    body::Body,
-    extract::{Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
-    response::{IntoResponse, Response},
-    Router,
-};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use flate2::read::{GzDecoder, ZlibDecoder};
 use lol_html::{element, html_content::ContentType, HtmlRewriter, Settings};
 use regex::Regex;
@@ -16,12 +10,14 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::watch,
 };
 
 pub const PREVIEW_NAVIGATION_PATH: &str = "/__ppm_preview_navigation__.js";
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTML_INSTRUMENT_BYTES: usize = 50 * 1024 * 1024;
 
 const HOP_BY_HOP_REQUEST: &[&str] = &[
     "connection",
@@ -136,60 +132,40 @@ fn rewrite_location(location: &str, target_port: u16) -> String {
     location.to_owned()
 }
 
-fn upstream_request_headers(
-    incoming: &HeaderMap,
+fn rewrite_origin_referer(
+    lower: &str,
+    val: &str,
     target_port: u16,
     public_host: Option<&str>,
-) -> Vec<(String, String)> {
+) -> String {
+    let Some(ph) = public_host else {
+        return val.to_owned();
+    };
     let local = format!("http://localhost:{target_port}");
-    let mut out = Vec::new();
-    for (name, value) in incoming {
-        let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP_REQUEST.contains(&lower.as_str()) || lower.starts_with("sec-websocket-") {
-            continue;
-        }
-        let Ok(val) = value.to_str() else { continue };
-        if let Some(ph) = public_host {
-            let own_https = format!("https://{ph}");
-            let own_http = format!("http://{ph}");
-            if lower == "origin" && (val == own_https || val == own_http) {
-                out.push(("origin".into(), local.clone()));
-                continue;
-            }
-            if lower == "referer" {
-                let matched = [own_https.as_str(), own_http.as_str()]
-                    .into_iter()
-                    .find(|o| val == *o || val.starts_with(&format!("{o}/")));
-                if let Some(prefix) = matched {
-                    out.push(("referer".into(), format!("{local}{}", &val[prefix.len()..])));
-                    continue;
-                }
-            }
-        }
-        out.push((lower, val.to_owned()));
+    let own_https = format!("https://{ph}");
+    let own_http = format!("http://{ph}");
+    if lower == "origin" && (val == own_https || val == own_http) {
+        return local;
     }
-    out.push(("host".into(), format!("localhost:{target_port}")));
-    out.push(("connection".into(), "close".into()));
-    out
+    if lower == "referer" {
+        let matched = [own_https.as_str(), own_http.as_str()]
+            .into_iter()
+            .find(|o| val == *o || val.starts_with(&format!("{o}/")));
+        if let Some(prefix) = matched {
+            return format!("{local}{}", &val[prefix.len()..]);
+        }
+    }
+    val.to_owned()
 }
 
-fn unreachable_page(target_port: u16) -> Response {
-    let body = format!(
+fn unreachable_body(target_port: u16) -> String {
+    format!(
         "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\n\
          <title>localhost:{target_port} is not answering</title>\n\
          <body style=\"font:14px/1.5 system-ui,sans-serif;padding:24px;color:#444\">\n\
          <h1 style=\"font-size:16px;margin:0 0 8px\">Nothing answers on localhost:{target_port}</h1>\n\
          <p style=\"margin:0\">PPM could not reach a server on that port on the host. Start it, then reload this page.</p>"
-    );
-    (
-        StatusCode::BAD_GATEWAY,
-        [
-            ("content-type", "text/html; charset=utf-8"),
-            ("cache-control", "no-store"),
-        ],
-        body,
     )
-        .into_response()
 }
 
 fn inject_preview_navigation(body: &[u8], public_origin: &str) -> Vec<u8> {
@@ -246,19 +222,161 @@ struct HopState {
     framers: FrameAncestors,
 }
 
-async fn resolve_upstream(state: &HopState, refresh: bool) -> Option<Loopback> {
-    if !refresh {
-        if let Some(h) = state.meta.lock().unwrap().upstream_host {
-            return Some(h);
+async fn connect_upstream(state: &HopState) -> Option<TcpStream> {
+    for refresh in [false, true] {
+        let host = if !refresh {
+            let cached = state.meta.lock().unwrap().upstream_host;
+            match cached {
+                Some(h) => h,
+                None => {
+                    let found = listening_loopback(state.target_port).await?;
+                    state.meta.lock().unwrap().upstream_host = Some(found);
+                    found
+                }
+            }
+        } else {
+            let found = listening_loopback(state.target_port).await?;
+            state.meta.lock().unwrap().upstream_host = Some(found);
+            found
+        };
+        match TcpStream::connect(host.connect_addr(state.target_port)).await {
+            Ok(stream) => return Some(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
+            Err(_) => return None,
         }
     }
-    let found = listening_loopback(state.target_port).await;
-    state.meta.lock().unwrap().upstream_host = found;
-    found
+    None
 }
 
-async fn read_chunked<R: tokio::io::AsyncBufRead + Unpin>(
+async fn write_simple_response(
+    client: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) {
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(&format!(
+        "content-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    ));
+    let _ = client.write_all(head.as_bytes()).await;
+    if !body.is_empty() {
+        let _ = client.write_all(body).await;
+    }
+    let _ = client.flush().await;
+}
+
+async fn read_http_head<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
+) -> std::io::Result<Option<(String, Vec<(String, String)>)>> {
+    let mut first_line = String::new();
+    let n = reader.read_line(&mut first_line).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let first = first_line.trim_end_matches(['\r', '\n']).to_owned();
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        let m = reader.read_line(&mut line).await?;
+        if m == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
+            headers.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
+        if headers.len() > 256 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "too many headers",
+            ));
+        }
+    }
+    Ok(Some((first, headers)))
+}
+
+async fn stream_chunked_request_to_upstream<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    client: &mut R,
+    upstream: &mut W,
+) -> std::io::Result<()> {
+    loop {
+        let mut size_line = String::new();
+        if client.read_line(&mut size_line).await? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated chunked request",
+            ));
+        }
+        let hex = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
+        upstream.write_all(size_line.as_bytes()).await?;
+        if size == 0 {
+            // Forward any trailing headers and final blank line
+            loop {
+                let mut trailer = String::new();
+                if client.read_line(&mut trailer).await? == 0 {
+                    break;
+                }
+                upstream.write_all(trailer.as_bytes()).await?;
+                if trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        let mut remaining = size;
+        let mut buf = [0u8; 65536];
+        while remaining > 0 {
+            let want = remaining.min(buf.len());
+            client.read_exact(&mut buf[..want]).await?;
+            upstream.write_all(&buf[..want]).await?;
+            remaining -= want;
+        }
+        let mut crlf = [0u8; 2];
+        client.read_exact(&mut crlf).await?;
+        upstream.write_all(&crlf).await?;
+    }
+    upstream.flush().await
+}
+
+async fn copy_exact_stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    mut remaining: u64,
+    flush_each: bool,
+) -> std::io::Result<()> {
+    let mut buf = [0u8; 65536];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = reader.read(&mut buf[..want]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated body",
+            ));
+        }
+        writer.write_all(&buf[..n]).await?;
+        if flush_each {
+            writer.flush().await?;
+        }
+        remaining -= n as u64;
+    }
+    writer.flush().await
+}
+
+async fn read_chunked_into_vec<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
 ) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -270,7 +388,6 @@ async fn read_chunked<R: tokio::io::AsyncBufRead + Unpin>(
         let size = usize::from_str_radix(hex, 16)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk"))?;
         if size == 0 {
-            // Drain trailer lines until blank line
             loop {
                 line.clear();
                 if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
@@ -279,271 +396,570 @@ async fn read_chunked<R: tokio::io::AsyncBufRead + Unpin>(
             }
             break;
         }
-        let mut buf = vec![0u8; size];
-        reader.read_exact(&mut buf).await?;
-        out.extend_from_slice(&buf);
+        if out.len().saturating_add(size) > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "body too large",
+            ));
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader.read_exact(&mut out[start..]).await?;
         let mut crlf = [0u8; 2];
         let _ = reader.read_exact(&mut crlf).await;
     }
     Ok(out)
 }
 
-async fn forward_http_once(
-    host: Loopback,
-    target_port: u16,
-    method: &Method,
-    path_and_query: &str,
-    headers: &[(String, String)],
-    body: &[u8],
-) -> Result<(u16, HeaderMap, Vec<u8>), std::io::Error> {
-    let mut stream = TcpStream::connect(host.connect_addr(target_port)).await?;
-    let mut req = format!("{method} {path_and_query} HTTP/1.1\r\n");
-    let mut has_cl = false;
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("content-length") {
-            has_cl = true;
+async fn stream_chunked_response_to_client<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
+    upstream: &mut R,
+    client: &mut W,
+) -> std::io::Result<()> {
+    loop {
+        let mut line = String::new();
+        if upstream.read_line(&mut line).await? == 0 {
+            break;
         }
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if !body.is_empty() && !has_cl {
-        req.push_str(&format!("content-length: {}\r\n", body.len()));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await?;
-
-    let mut reader = BufReader::new(stream);
-    let (status, resp_headers) = loop {
-        let mut status_line = String::new();
-        if reader.read_line(&mut status_line).await? == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "empty upstream response",
-            ));
-        }
-        let code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "bad status line")
-            })?;
-        let mut map = HeaderMap::new();
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).await? == 0 {
-                break;
-            }
-            if line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
-                if let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(k.trim().as_bytes()),
-                    HeaderValue::from_str(v.trim()),
-                ) {
-                    map.append(name, val);
+        let hex = line.trim().split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk"))?;
+        if size == 0 {
+            loop {
+                line.clear();
+                if upstream.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
+                    break;
                 }
             }
+            client.write_all(b"0\r\n\r\n").await?;
+            client.flush().await?;
+            break;
         }
-        if !(100..200).contains(&code) {
-            break (code, map);
+        let mut remaining = size;
+        let mut buf = [0u8; 16384];
+        while remaining > 0 {
+            let want = remaining.min(buf.len());
+            let n = upstream.read(&mut buf[..want]).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated upstream chunk",
+                ));
+            }
+            let header = format!("{:x}\r\n", n);
+            client.write_all(header.as_bytes()).await?;
+            client.write_all(&buf[..n]).await?;
+            client.write_all(b"\r\n").await?;
+            client.flush().await?;
+            remaining -= n;
         }
-    };
-
-    let null_body = matches!(status, 101 | 204 | 205 | 304) || *method == Method::HEAD;
-    let resp_body = if null_body {
-        Vec::new()
-    } else if resp_headers
-        .get("transfer-encoding")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-    {
-        read_chunked(&mut reader).await?
-    } else if let Some(len) = resp_headers
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<usize>().ok())
-    {
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).await?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await?;
-        buf
-    };
-
-    Ok((status, resp_headers, resp_body))
+        let mut crlf = [0u8; 2];
+        let _ = upstream.read_exact(&mut crlf).await;
+    }
+    Ok(())
 }
 
-async fn handle_hop(State(state): State<HopState>, req: Request) -> Response {
+async fn handle_websocket(
+    state: HopState,
+    client_reader: BufReader<TcpStream>,
+    target: &str,
+    req_headers: &[(String, String)],
+    raw_host: Option<&str>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let Some(mut upstream) = connect_upstream(&state).await else {
+        let mut client = client_reader.into_inner();
+        write_simple_response(
+            &mut client,
+            502,
+            "Bad Gateway",
+            &[("content-type", "text/plain")],
+            b"The dev server refused the WebSocket",
+        )
+        .await;
+        return;
+    };
+
+    let mut req = format!("GET {target} HTTP/1.1\r\n");
+    req.push_str(&format!("host: localhost:{}\r\n", state.target_port));
+    req.push_str("connection: Upgrade\r\n");
+    req.push_str("upgrade: websocket\r\n");
+    for (k, v) in req_headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "upgrade"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "expect"
+                | "x-forwarded-host"
+                | "forwarded"
+        ) {
+            continue;
+        }
+        let val = rewrite_origin_referer(&lower, v, state.target_port, raw_host);
+        req.push_str(&format!("{k}: {val}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    let handshake = tokio::time::timeout(WS_CONNECT_TIMEOUT, async {
+        upstream.write_all(req.as_bytes()).await?;
+        upstream.flush().await?;
+        let mut up_reader = BufReader::new(upstream);
+        let head = read_http_head(&mut up_reader).await?;
+        Ok::<_, std::io::Error>((up_reader, head))
+    })
+    .await;
+
+    let (up_reader, Some((status_line, resp_headers))) = (match handshake {
+        Ok(Ok((r, h))) => (r, h),
+        _ => {
+            let mut client = client_reader.into_inner();
+            write_simple_response(
+                &mut client,
+                502,
+                "Bad Gateway",
+                &[("content-type", "text/plain")],
+                b"The dev server refused the WebSocket",
+            )
+            .await;
+            return;
+        }
+    }) else {
+        let mut client = client_reader.into_inner();
+        write_simple_response(
+            &mut client,
+            502,
+            "Bad Gateway",
+            &[("content-type", "text/plain")],
+            b"The dev server refused the WebSocket",
+        )
+        .await;
+        return;
+    };
+
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(502);
+    if status_code != 101 {
+        let mut client = client_reader.into_inner();
+        write_simple_response(
+            &mut client,
+            502,
+            "Bad Gateway",
+            &[("content-type", "text/plain")],
+            b"The dev server refused the WebSocket",
+        )
+        .await;
+        return;
+    }
+
+    let up_leftover = up_reader.buffer().to_vec();
+    let mut upstream = up_reader.into_inner();
+    let client_leftover = client_reader.buffer().to_vec();
+    let mut client = client_reader.into_inner();
+
+    let mut resp = format!("{status_line}\r\n");
+    for (k, v) in &resp_headers {
+        resp.push_str(&format!("{k}: {v}\r\n"));
+    }
+    resp.push_str("\r\n");
+    if client.write_all(resp.as_bytes()).await.is_err() {
+        return;
+    }
+    if !up_leftover.is_empty() && client.write_all(&up_leftover).await.is_err() {
+        return;
+    }
+    if client.flush().await.is_err() {
+        return;
+    }
+    if !client_leftover.is_empty() && upstream.write_all(&client_leftover).await.is_err() {
+        return;
+    }
+    let _ = upstream.flush().await;
+
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+        _ = shutdown_rx.changed() => {
+            let _ = client.shutdown().await;
+            let _ = upstream.shutdown().await;
+        }
+    }
+}
+
+async fn handle_connection(
+    state: HopState,
+    stream: TcpStream,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut client_reader = BufReader::new(stream);
+    let Ok(Some((req_line, req_headers))) = read_http_head(&mut client_reader).await else {
+        return;
+    };
+
+    let mut parts = req_line.split_whitespace();
+    let Some(method) = parts.next() else { return };
+    let Some(target) = parts.next() else { return };
+
+    let raw_host = req_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.clone());
+    let req_host_lower = raw_host.as_deref().map(|s| s.to_ascii_lowercase());
     let (public_host, public_origin) = {
         let m = state.meta.lock().unwrap();
         (m.public_host.clone(), m.public_origin.clone())
     };
-    let req_host = req
-        .headers()
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_ascii_lowercase());
-    if public_host.is_none() || req_host != public_host {
-        return (
-            StatusCode::MISDIRECTED_REQUEST,
-            "This forward does not answer for that host",
+    if public_host.is_none() || req_host_lower != public_host {
+        let mut client = client_reader.into_inner();
+        write_simple_response(
+            &mut client,
+            421,
+            "Misdirected Request",
+            &[("content-type", "text/plain")],
+            b"This forward does not answer for that host",
         )
-            .into_response();
+        .await;
+        return;
     }
 
+    let is_ws = req_headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket"));
+    if is_ws {
+        handle_websocket(
+            state,
+            client_reader,
+            target,
+            &req_headers,
+            raw_host.as_deref(),
+            shutdown_rx,
+        )
+        .await;
+        return;
+    }
+
+    let path_only = target.split('?').next().unwrap_or(target);
     let framers = state.framers.origins();
-    if req.method() == Method::GET && req.uri().path() == PREVIEW_NAVIGATION_PATH {
-        return (
-            StatusCode::OK,
-            [
+    if method == "GET" && path_only == PREVIEW_NAVIGATION_PATH {
+        let script = preview_navigation_script(&framers);
+        let mut client = client_reader.into_inner();
+        write_simple_response(
+            &mut client,
+            200,
+            "OK",
+            &[
                 ("content-type", "text/javascript"),
                 ("cache-control", "no-store"),
             ],
-            preview_navigation_script(&framers),
+            script.as_bytes(),
         )
-            .into_response();
+        .await;
+        return;
     }
 
-    let method = req.method().clone();
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str().to_owned())
-        .unwrap_or_else(|| "/".into());
-    let sec_fetch_dest = req
-        .headers()
-        .get("sec-fetch-dest")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_owned());
-    let accept_html = req
-        .headers()
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.contains("text/html"));
+    let sec_fetch_dest = req_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest"))
+        .map(|(_, v)| v.as_str());
+    let accept_html = req_headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/html"));
     let document_request = !framers.is_empty()
-        && method == Method::GET
-        && (sec_fetch_dest.as_deref() == Some("iframe")
-            || sec_fetch_dest.as_deref() == Some("document")
-            || accept_html);
-    let raw_host = req
-        .headers()
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_owned());
-    let up_headers = upstream_request_headers(req.headers(), state.target_port, raw_host.as_deref());
-    let body_bytes = if method == Method::GET || method == Method::HEAD {
-        Vec::new()
+        && method == "GET"
+        && (sec_fetch_dest == Some("iframe") || sec_fetch_dest == Some("document") || accept_html);
+
+    let req_chunked = req_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    let req_content_length: Option<u64> = if req_chunked {
+        None
     } else {
-        axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024)
-            .await
-            .map(|b| b.to_vec())
-            .unwrap_or_default()
+        req_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
     };
 
-    for refresh in [false, true] {
-        let Some(host) = resolve_upstream(&state, refresh).await else {
-            break;
-        };
-        match forward_http_once(
-            host,
-            state.target_port,
-            &method,
-            &path_and_query,
-            &up_headers,
-            &body_bytes,
+    let Some(mut upstream) = connect_upstream(&state).await else {
+        let body = unreachable_body(state.target_port);
+        let mut client = client_reader.into_inner();
+        write_simple_response(
+            &mut client,
+            502,
+            "Bad Gateway",
+            &[
+                ("content-type", "text/html; charset=utf-8"),
+                ("cache-control", "no-store"),
+            ],
+            body.as_bytes(),
         )
-        .await
-        {
-            Ok((code, mut headers, mut body)) => {
-                for name in HOP_BY_HOP_RESPONSE {
-                    headers.remove(*name);
-                }
-                if let Some(loc) = headers.get("location").and_then(|v| v.to_str().ok()) {
-                    let rewritten = rewrite_location(loc, state.target_port);
-                    if let Ok(val) = HeaderValue::from_str(&rewritten) {
-                        headers.insert(HeaderName::from_static("location"), val);
-                    }
-                }
-                let_origins_frame(&mut headers, &framers);
+        .await;
+        return;
+    };
 
-                if document_request {
-                    if let Some(enc) = headers
-                        .get("content-encoding")
-                        .and_then(|v| v.to_str().ok())
-                        .map(|s| s.trim().to_ascii_lowercase())
-                    {
-                        let decoded = match enc.as_str() {
-                            "gzip" => {
-                                let mut d = GzDecoder::new(body.as_slice());
-                                let mut buf = Vec::new();
-                                d.read_to_end(&mut buf).ok().map(|_| buf)
-                            }
-                            "deflate" => {
-                                let mut d = ZlibDecoder::new(body.as_slice());
-                                let mut buf = Vec::new();
-                                d.read_to_end(&mut buf).ok().map(|_| buf)
-                            }
-                            _ => None,
-                        };
-                        if let Some(buf) = decoded {
-                            body = buf;
-                            headers.remove("content-encoding");
-                            headers.remove("content-length");
-                        }
-                    }
-                }
+    // Build and stream upstream request headers + body (no fixed size limit; never sends silent empty body).
+    let mut up_head = format!("{method} {target} HTTP/1.1\r\n");
+    up_head.push_str(&format!("host: localhost:{}\r\n", state.target_port));
+    up_head.push_str("connection: close\r\n");
+    for (k, v) in &req_headers {
+        let lower = k.to_ascii_lowercase();
+        if HOP_BY_HOP_REQUEST.contains(&lower.as_str()) || lower.starts_with("sec-websocket-") {
+            continue;
+        }
+        if lower == "content-length" && req_chunked {
+            continue;
+        }
+        let val = rewrite_origin_referer(&lower, v, state.target_port, raw_host.as_deref());
+        up_head.push_str(&format!("{lower}: {val}\r\n"));
+    }
+    if req_chunked {
+        up_head.push_str("transfer-encoding: chunked\r\n");
+    }
+    up_head.push_str("\r\n");
 
-                let null_body = matches!(code, 101 | 204 | 205 | 304) || method == Method::HEAD;
-                if document_request
-                    && !null_body
-                    && code == 200
-                    && headers.get("content-disposition").is_none()
-                    && headers
-                        .get("content-type")
-                        .and_then(|v| v.to_str().ok())
-                        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
-                {
-                    for h in ["content-length", "etag", "last-modified", "content-md5"] {
-                        headers.remove(h);
-                    }
-                    headers.insert(
-                        HeaderName::from_static("cache-control"),
-                        HeaderValue::from_static("no-store"),
-                    );
-                    body = inject_preview_navigation(&body, &public_origin);
-                }
-
-                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
-                let mut builder = Response::builder().status(status);
-                if let Some(h) = builder.headers_mut() {
-                    *h = headers;
-                }
-                return builder
-                    .body(if null_body {
-                        Body::empty()
-                    } else {
-                        Body::from(body)
-                    })
-                    .unwrap_or_else(|_| unreachable_page(state.target_port));
+    let send_res: std::io::Result<()> = async {
+        upstream.write_all(up_head.as_bytes()).await?;
+        if req_chunked {
+            stream_chunked_request_to_upstream(&mut client_reader, &mut upstream).await?;
+        } else if let Some(len) = req_content_length {
+            if len > 0 {
+                copy_exact_stream(&mut client_reader, &mut upstream, len, false).await?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
-            Err(_) => return unreachable_page(state.target_port),
+        }
+        upstream.flush().await
+    }
+    .await;
+
+    if send_res.is_err() {
+        let body = unreachable_body(state.target_port);
+        let mut client = client_reader.into_inner();
+        write_simple_response(
+            &mut client,
+            502,
+            "Bad Gateway",
+            &[
+                ("content-type", "text/html; charset=utf-8"),
+                ("cache-control", "no-store"),
+            ],
+            body.as_bytes(),
+        )
+        .await;
+        return;
+    }
+
+    let mut client = client_reader.into_inner();
+    let mut up_reader = BufReader::new(upstream);
+    let (status_code, status_reason, raw_resp_headers) = loop {
+        match read_http_head(&mut up_reader).await {
+            Ok(Some((status_line, hdrs))) => {
+                let mut sp = status_line.splitn(3, ' ');
+                let _ver = sp.next();
+                let code: u16 = sp.next().and_then(|s| s.parse().ok()).unwrap_or(502);
+                let reason = sp.next().unwrap_or("OK").to_owned();
+                if (100..200).contains(&code) {
+                    continue;
+                }
+                break (code, reason, hdrs);
+            }
+            _ => {
+                let body = unreachable_body(state.target_port);
+                write_simple_response(
+                    &mut client,
+                    502,
+                    "Bad Gateway",
+                    &[
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("cache-control", "no-store"),
+                    ],
+                    body.as_bytes(),
+                )
+                .await;
+                return;
+            }
+        }
+    };
+
+    let up_chunked = raw_resp_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    let up_content_length: Option<u64> = if up_chunked {
+        None
+    } else {
+        raw_resp_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+    };
+
+    let mut headers = HeaderMap::new();
+    for (k, v) in &raw_resp_headers {
+        let lower = k.to_ascii_lowercase();
+        if HOP_BY_HOP_RESPONSE.contains(&lower.as_str()) {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.append(name, val);
         }
     }
-    unreachable_page(state.target_port)
+    if let Some(loc) = headers.get("location").and_then(|v| v.to_str().ok()) {
+        let rewritten = rewrite_location(loc, state.target_port);
+        if let Ok(val) = HeaderValue::from_str(&rewritten) {
+            headers.insert(HeaderName::from_static("location"), val);
+        }
+    }
+    let_origins_frame(&mut headers, &framers);
+
+    let null_body = matches!(status_code, 101 | 204 | 205 | 304) || method == "HEAD";
+    let should_instrument_html = document_request
+        && !null_body
+        && status_code == 200
+        && headers.get("content-disposition").is_none()
+        && headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+
+    if should_instrument_html {
+        let raw_body = if up_chunked {
+            read_chunked_into_vec(&mut up_reader, MAX_HTML_INSTRUMENT_BYTES).await
+        } else if let Some(len) = up_content_length {
+            if len as usize > MAX_HTML_INSTRUMENT_BYTES {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "html too large",
+                ))
+            } else {
+                let mut buf = vec![0u8; len as usize];
+                up_reader.read_exact(&mut buf).await.map(|_| buf)
+            }
+        } else {
+            let mut buf = Vec::new();
+            up_reader
+                .take(MAX_HTML_INSTRUMENT_BYTES as u64)
+                .read_to_end(&mut buf)
+                .await
+                .map(|_| buf)
+        };
+        let Ok(mut body) = raw_body else {
+            let body = unreachable_body(state.target_port);
+            write_simple_response(
+                &mut client,
+                502,
+                "Bad Gateway",
+                &[
+                    ("content-type", "text/html; charset=utf-8"),
+                    ("cache-control", "no-store"),
+                ],
+                body.as_bytes(),
+            )
+            .await;
+            return;
+        };
+
+        if let Some(enc) = headers
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            let decoded = match enc.as_str() {
+                "gzip" => {
+                    let mut d = GzDecoder::new(body.as_slice());
+                    let mut buf = Vec::new();
+                    d.read_to_end(&mut buf).ok().map(|_| buf)
+                }
+                "deflate" => {
+                    let mut d = ZlibDecoder::new(body.as_slice());
+                    let mut buf = Vec::new();
+                    d.read_to_end(&mut buf).ok().map(|_| buf)
+                }
+                _ => None,
+            };
+            if let Some(buf) = decoded {
+                body = buf;
+                headers.remove("content-encoding");
+            }
+        }
+
+        for h in ["content-length", "etag", "last-modified", "content-md5"] {
+            headers.remove(h);
+        }
+        headers.insert(
+            HeaderName::from_static("cache-control"),
+            HeaderValue::from_static("no-store"),
+        );
+        body = inject_preview_navigation(&body, &public_origin);
+
+        let mut head = format!("HTTP/1.1 {status_code} {status_reason}\r\n");
+        for (name, value) in &headers {
+            if let Ok(v) = value.to_str() {
+                head.push_str(&format!("{}: {v}\r\n", name.as_str()));
+            }
+        }
+        head.push_str(&format!(
+            "content-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        ));
+        let _ = client.write_all(head.as_bytes()).await;
+        let _ = client.write_all(&body).await;
+        let _ = client.flush().await;
+        return;
+    }
+
+    // Stream non-document responses immediately without buffering until EOF (supports SSE/streaming).
+    let mut head = format!("HTTP/1.1 {status_code} {status_reason}\r\n");
+    for (name, value) in &headers {
+        if let Ok(v) = value.to_str() {
+            head.push_str(&format!("{}: {v}\r\n", name.as_str()));
+        }
+    }
+    if !null_body && up_chunked {
+        head.push_str("transfer-encoding: chunked\r\n");
+    }
+    head.push_str("connection: close\r\n\r\n");
+    if client.write_all(head.as_bytes()).await.is_err() || client.flush().await.is_err() {
+        return;
+    }
+
+    if null_body {
+        return;
+    }
+
+    if up_chunked {
+        let _ = stream_chunked_response_to_client(&mut up_reader, &mut client).await;
+    } else if let Some(len) = up_content_length {
+        let _ = copy_exact_stream(&mut up_reader, &mut client, len, true).await;
+    } else {
+        let mut buf = [0u8; 16384];
+        loop {
+            match up_reader.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if client.write_all(&buf[..n]).await.is_err() || client.flush().await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 pub struct ForwardHop {
     port: u16,
     meta: Arc<Mutex<HopMeta>>,
-    stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    stop_tx: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl ForwardHop {
@@ -561,14 +977,27 @@ impl ForwardHop {
             meta: meta.clone(),
             framers,
         };
-        let app = Router::new().fallback(handle_hop).with_state(state);
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = stop_rx.await;
-                })
-                .await;
+            loop {
+                tokio::select! {
+                    res = listener.accept() => {
+                        match res {
+                            Ok((stream, _)) => {
+                                let st = state.clone();
+                                let rx = stop_rx.clone();
+                                tokio::spawn(handle_connection(st, stream, rx));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
         });
         Ok(Self {
             port,
@@ -596,7 +1025,7 @@ impl ForwardHop {
 
     pub fn stop(&self) {
         if let Some(tx) = self.stop_tx.lock().unwrap().take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
     }
 }

@@ -37,6 +37,15 @@ else
   url="https://preview-tunnel-${seq}.trycloudflare.com"
 fi
 
+if [ "$mode" = "multibyte-stderr" ]; then
+  # Emit >24 KiB of multibyte UTF-8 diagnostics before the URL so ring-buffer truncation is exercised.
+  i=0
+  while [ "$i" -lt 220 ]; do
+    printf '🔥 tiếng Việt cảnh báo đường hầm rất dài %03d 🚀 tiếng Việt cảnh báo đường hầm rất dài\n' "$i" >&2
+    i=$((i + 1))
+  done
+fi
+
 printf '%s\t%s\t%s\n' "$url" "$origin_url" "$$" >> "$home_dir/fake-cf-launches.log"
 echo "2026-12-01T00:00:00Z INF +--------------------------------------------------------------------------------------------+" >&2
 echo "2026-12-01T00:00:00Z INF |  Your quick Tunnel has been created! Visit it at (it may take some time to be reachable):  |" >&2
@@ -48,4 +57,8 @@ if [ "$mode" = "short-lived" ]; then
   exit 0
 fi
 
-exec sleep 300
+# Keep /proc/<pid>/comm as "cloudflared" (do not exec sleep) while exiting promptly on SIGTERM.
+trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM INT
+sleep 300 &
+sp=$!
+wait "$sp" || true

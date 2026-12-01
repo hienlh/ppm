@@ -46,6 +46,10 @@ if [ "$suite" = p8-spec-mcp ]; then
     # Record only the isolated SDK session's two permission settings in the scratch fixture.
     sed -i 's/^      permissionMode: p.permissionMode,$/      get permissionMode() { if (p.isolated) require("node:fs").writeFileSync("\/scratch\/assistant-sdk-mode", JSON.stringify([p.permissionMode, this.settingSources])); return p.permissionMode; },/' "$scratch/source/src/providers/claude-agent-sdk.ts"
 fi
+if [ "$suite" = p10-preview ]; then
+    # Allow the preview ghost-cleanup interval to be shortened in the fixture without waiting 30s per tick.
+    sed -i 's/setInterval(cleanupGhostTunnels, 30_000);/setInterval(cleanupGhostTunnels, Number(process.env.PPM_PREVIEW_CLEANUP_MS || 30000));/' "$scratch/source/src/server/routes/port-forwarding.ts"
+fi
 # A date-time with no offset is local time, so the design suite runs in a zone with daylight saving (override with PPM_CONTRACT_TZ).
 if [ "$suite" = p9-design-crud ]; then : "${PPM_CONTRACT_TZ:=America/New_York}"; fi
 if [ "$suite" = p5-accounts ]; then
@@ -119,6 +123,15 @@ fi
       bun /contracts/account-fixture-peer.mjs &
       fake=$!
       for i in $(seq 1 100); do curl -fs https://api.anthropic.com/health >/dev/null && break; sleep .05; done
+    fi
+    if [ "$PPM_CONTRACT" = p10-preview ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=github.com -addext "subjectAltName=DNS:github.com,DNS:*.trycloudflare.com" -keyout /scratch/peer.key -out /scratch/peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/peer.pem NODE_EXTRA_CA_CERTS=/scratch/peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18446 https_proxy=http://127.0.0.1:18446 NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1
+      export PPM_PREVIEW_CLEANUP_MS=500
+      bun /contracts/preview-fixture-peer.mjs &
+      fake=$!
+      for i in $(seq 1 100); do curl -fs https://github.com/health >/dev/null && break; sleep .05; done
     fi
     if [ "$PPM_CONTRACT" = p7-http ]; then
       mkdir -p /scratch/bin

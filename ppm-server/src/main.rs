@@ -336,6 +336,11 @@ async fn run() -> storage::Result<()> {
     tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
+    tokio::spawn(network::tunnel_spawn::run_ghost_cleanup(
+        root.network.active_tunnels.clone(),
+        (*root.home).clone(),
+        root.network.frame_ancestors.clone(),
+    ));
     axum::serve(listener, app).await?;
     Ok(())
 }
