@@ -99,6 +99,8 @@ export interface RemoteViewerHost {
   /** Why the host cannot block its local input, or null. */
   privacyReason: string | null;
   privacyCanBlank: boolean;
+  /** Whether the host's pointer can be switched on and off; false hides the toggle. Absent = yes. */
+  cursorToggle?: boolean;
   /** What fixes a host that has no clipboard tool; null when clipboard sync works. */
   clipboardFix: HostFixCommand | null;
   /** Runs a fix command on the host. Only PPM's viewer has a terminal to do it in. */

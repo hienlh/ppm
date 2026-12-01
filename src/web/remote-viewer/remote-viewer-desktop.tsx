@@ -116,6 +116,7 @@ export function RemoteViewerDesktop({
         onSetCustomScale={settings.setCustomScale}
         showCursor={showCursor}
         onSetShowCursor={setShowCursor}
+        cursorToggle={host.cursorToggle !== false}
         audioOn={audioOn}
         audioReason={host.audioReason}
         onSetAudioOn={setAudioOn}

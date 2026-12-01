@@ -25,6 +25,7 @@ Encodings used everywhere:
 Every WebSocket message is **binary**. Its first byte is the kind.
 
 | Kind | Name | Layout | Who |
+| `cursor{on}` | Draw the host's mouse pointer into the pictures. On at the start of every session, whatever the previous viewer chose; only `on: false` hides it. Answered `cursor{on}`, or `blocked{unsupported}` when `caps.cursor` is false |
 |---|---|---|---|
 | `0x01` | plain | `0x01 \|\| UTF-8 JSON`, JSON ≤ 4096 bytes | `hello`, `challenge`, a `bye` before keys exist |
 | `0x10` | control | sealed, plaintext = UTF-8 JSON | both |
@@ -209,7 +210,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `displays{displays, display}` | The display list changed |
 | `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
 | `blocked{reason, surface}` | `reason` ∈ needs-direct (relay on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
-| `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}` | State actually in force |
+| `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}`, `cursor{on}` | State actually in force |
 | `clipboard{text}` | Answer to `clipboard-pull` |
 | `stats{fps, kbps, encoder, width, height, queueMs, dropped}` | About once a second |
 | `resume-ticket{ticketId, secret, expiresInMs}` | Section 2.3 |
@@ -268,10 +269,10 @@ Any signed-in user may connect; only these five commands exist.
 | `{"cmd":"hello"}` | `{"ok":true,"coreVersion","uiVersion","protocolVersion":1,"minProtocol":1,"relay":bool}` |
 | `{"cmd":"status"}` | `{"ok":true,"mode":"test"\|"real","expiresAt","runEndsAt","direct":{"listening","url"},"relay":{"enabled","pipe"},"session":{"path","since"}\|null,"lockout":{"direct","relay"}}` (no secrets) |
 | `{"cmd":"off"}` | `{"ok":true}`, then the service stops |
-| `{"cmd":"stage-ui", …}` / `{"cmd":"stage-core", …}` | Signed package; format fixed when that part is built |
+| `{"cmd":"stage-ui","dir":"C:\\…"}` / `{"cmd":"stage-core","dir":"C:\\…"}` | `{"ok":true,"kind":"ui","version"}`. `dir` is a local folder (`X:\…`, no `\\` paths) holding `manifest.json` (`name`, `version`, `minProtocol`, `files[]` with `path`, `size`, `sha256`), `manifest.json.minisig` (minisign signature of the manifest by a release key) and the listed files, nothing else. The service reads it as the user who asked, checks the signature first, refuses a version not newer than the installed one, and serves a staged viewer package at once. `stage-core` (package name `ppm-console-host`, must carry `ppm-console-host.exe`) answers `{"ok":true,"kind":"core","version"}`, then the service ends its run and its launcher starts the new core, going back to the previous one by itself after three quick failures; refused when the service does not run under the launcher |
 
-Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now; until signed packages are
-verified, `stage-*` is answered with `ok:false`. `uiVersion` is absent while the service serves no UI package.
+Errors: `{"ok":false,"error":"…"}`. A core built without a release key refuses every package. `uiVersion` is absent
+while the service serves no UI package.
 A bare `off` line (earlier clients) still turns the service off. `ppm-console-host.exe status` prints both answers.
 
 **Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,

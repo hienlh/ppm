@@ -84,6 +84,8 @@ export type ViewerSessionMsg =
   | { t: "clipboard"; text: string }
   | { t: "clipboard-pull" }
   | { t: "privacy"; on: boolean }
+  /** Draw the host's mouse pointer into the pictures. On at the start of every session; only an explicit `on: false` hides it. */
+  | { t: "cursor"; on: boolean }
   | { t: "ack"; seq: number }
   | { t: "keyframe" }
   | { t: "ping"; n: number }
@@ -120,6 +122,8 @@ export interface ConsoleCaps {
   clipboard: boolean;
   privacy: boolean;
   sas: boolean;
+  /** The pictures can carry the host's mouse pointer, switched by `cursor{on}`. `false` means a `cursor` message is answered `blocked{unsupported}`. */
+  cursor: boolean;
   enrollCode: boolean;
   /** Whether this service offers per-action passkey confirmations on the relay. `false` on every current service: the relay never acts on sensitive surfaces (`blocked{needs-direct}`). */
   confirm: boolean;
@@ -174,6 +178,7 @@ export type ServiceMsg =
   | ({ t: "quality" } & QualityState)
   | { t: "audio"; on: boolean }
   | { t: "privacy"; on: boolean }
+  | { t: "cursor"; on: boolean }
   | { t: "clipboard"; text: string }
   | { t: "stats"; fps: number; kbps: number; encoder: string; width: number; height: number; queueMs: number; dropped: number }
   | { t: "resume-ticket"; ticketId: B64u; secret: B64u; expiresInMs: number }

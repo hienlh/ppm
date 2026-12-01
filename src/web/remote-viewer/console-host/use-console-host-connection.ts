@@ -20,6 +20,7 @@ import { VideoCodec, type Bytes, type ServiceMsg, type SessionMsg, type SurfaceK
 import { isDecoderReset, isKeyFrame, type ConfirmChallengeMsg } from "../transport/service-protocol";
 import { codecFromAccessUnit } from "./h264-codec-from-access-unit";
 import { toConsoleMessages } from "./console-input-mapper";
+import { nextDisplayId, toViewerDisplays } from "./console-host-displays";
 
 export interface ConsoleBlocked { reason: string; surface: SurfaceKind; at: number }
 
@@ -82,6 +83,8 @@ export function useConsoleHostConnection(
   const [quality, setQualityState] = useState<{ preset: QualityPresetId; held: number }>({ preset: "balanced", held: 1 });
   const [audioOn, setAudioOnState] = useState(false);
   const [privacyOn, setPrivacyOnState] = useState(false);
+  /** The pointer drawn into the pictures, as the service reports it. Every session starts with it on. */
+  const [cursorOn, setCursorOn] = useState(true);
   const [pendingHostClipboard, setPendingHostClipboard] = useState<string | null>(null);
   const [displayIndex, setDisplayIndex] = useState(0);
   const [videoInfo, setVideoInfo] = useState<{ codec: "h264" | "jpeg"; firstKey: boolean } | null>(null);
@@ -175,6 +178,7 @@ export function useConsoleHostConnection(
         if (msg.on) void audioRef.current.configure(2, 48_000); else audioRef.current.reset();
         return;
       case "privacy": setPrivacyOnState(msg.on); return;
+      case "cursor": setCursorOn(msg.on); return;
       case "stats": setServiceStats({ encoder: msg.encoder, fps: msg.fps, kbps: msg.kbps }); return;
       case "displays": setSession((s) => (s ? { ...s, displays: msg.displays, display: msg.display } : s)); setDisplayIndex(msg.display); return;
       case "clipboard": {
@@ -196,6 +200,7 @@ export function useConsoleHostConnection(
         onState: (s, d) => { setTransportState(s); setDetail(d ?? null); },
         onSession: (s) => {
           setSession(s);
+          setCursorOn(true);
           setControlState(s.control);
           setDisplayIndex(s.display);
           if (s.quality.tier) setQualityState({ preset: s.quality.tier, held: 1 });
@@ -259,12 +264,13 @@ export function useConsoleHostConnection(
   const getFrameCount = useCallback(() => decoderRef.current.getFrameCount() + jpegFrames.current, []);
 
   const display: RemoteViewerDisplayChoice = useMemo(() => {
-    const displays = (session?.displays ?? []).map((d) => ({ id: d.id, label: d.label, primary: d.primary, width: d.width, height: d.height }));
+    const displays = toViewerDisplays(session?.displays ?? []);
     return {
       displays,
       current: displays[displayIndex],
+      // The service answers with `displays{display}`, and the next key frame carries the reset flag.
       select: (id: string) => send({ t: "display", id }),
-      next: () => { if (displays.length > 1) send({ t: "display", id: displays[(displayIndex + 1) % displays.length]!.id }); },
+      next: () => { const id = nextDisplayId(displays, displayIndex); if (id) send({ t: "display", id }); },
     };
   }, [session, displayIndex, send]);
 
@@ -284,8 +290,9 @@ export function useConsoleHostConnection(
       else send({ t: "quality", tier: choice });
     },
     setCustomQuality: (percent: number, fps: number) => send({ t: "quality", percent: Math.round(percent), fps }),
-    showCursor: true,
-    setShowCursor: () => {},
+    showCursor: cursorOn,
+    // Not optimistic: the service answers with the state it applies.
+    setShowCursor: (on: boolean) => send({ t: "cursor", on }),
     codec: null,
     setCodec: () => {},
     audioOn,

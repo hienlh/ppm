@@ -288,7 +288,7 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
     }
     case "display":
       return onlyKeys(o, ["id"]) && str(o.id, 256);
-    case "audio": case "privacy":
+    case "audio": case "privacy": case "cursor":
       return onlyKeys(o, ["on"]) && bool(o.on);
     case "clipboard":
       return onlyKeys(o, ["text"]) && typeof o.text === "string" && encoder.encode(o.text).length <= FRAME_LIMITS.clipboardBytes;
@@ -304,7 +304,7 @@ export function isValidViewerMessage(msg: unknown): msg is ViewerMsg {
 const SERVICE_TAGS = new Set([
   "challenge", "bye", "enroll-options", "enrolled", "session", "displays", "surface", "blocked", "control",
   "quality", "audio", "privacy", "clipboard", "stats", "resume-ticket", "enroll-code", "pong",
-  "confirm-challenge", "confirmed",
+  "confirm-challenge", "confirmed", "cursor",
 ]);
 
 /** A shape check on what the service sent: tag known, and the fields the viewer reads typed. */
@@ -328,7 +328,7 @@ export function isServiceMessage(msg: unknown): msg is ServiceMsg | ConfirmChall
     case "blocked": return typeof o.reason === "string";
     case "control": return bool(o.enabled);
     case "quality": return num(o.fps);
-    case "audio": case "privacy": return bool(o.on);
+    case "audio": case "privacy": case "cursor": return bool(o.on);
     case "clipboard": return typeof o.text === "string";
     case "stats": return num(o.fps) && num(o.kbps);
     case "resume-ticket": return b64u(o.ticketId) && b64u(o.secret) && num(o.expiresInMs);

@@ -91,6 +91,7 @@ export function ConsoleHostViewer({
     audioReason: caps && !caps.audio ? "The machine has no sound to send." : null,
     privacyReason: caps && !caps.privacy ? "The black screen is not available on this machine." : null,
     privacyCanBlank: caps?.privacy ?? false,
+    cursorToggle: (caps as { cursor?: boolean } | undefined)?.cursor === true,
     clipboardFix: null,
   };
 

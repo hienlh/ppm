@@ -23,6 +23,8 @@ export interface RemoteDesktopMobileSettingsProps {
   onToggleStats: () => void;
   showCursor: boolean;
   onSetShowCursor: (show: boolean) => void;
+  /** False when the host cannot switch its pointer: the row is not offered. */
+  cursorToggle?: boolean;
   /** Size of the virtual cursor drawn in Mouse mode. */
   cursorSize: RemoteDesktopCursorSize;
   onSetCursorSize: (size: RemoteDesktopCursorSize) => void;
@@ -98,7 +100,7 @@ function SettingRow({
 }
 
 export function RemoteDesktopMobileSettings({
-  statsVisible, onToggleStats, showCursor, onSetShowCursor, cursorSize, onSetCursorSize,
+  statsVisible, onToggleStats, showCursor, onSetShowCursor, cursorToggle = true, cursorSize, onSetCursorSize,
   clipboardEnabled, onSetClipboardEnabled,
   audioOn, audioReason, onSetAudioOn,
   privacyOn, privacyReason, onSetPrivacyOn,
@@ -123,14 +125,14 @@ export function RemoteDesktopMobileSettings({
         onToggle={onToggleStats}
         testId="remote-desktop-mobile-stats-toggle"
       />
-      <SettingRow
+      {cursorToggle && <SettingRow
         icon={<MousePointer2 className="size-4" />}
         label="Show remote cursor"
         hint="Restarts the stream"
         checked={showCursor}
         onToggle={() => onSetShowCursor(!showCursor)}
         testId="remote-desktop-mobile-cursor-toggle"
-      />
+      />}
       <div className="flex items-center gap-3 px-3 py-1.5 text-white/80" data-testid="remote-desktop-mobile-cursor-size">
         <span className="min-w-0 flex-1 truncate text-xs">Pointer size (Mouse mode)</span>
         <div className="flex shrink-0 gap-1" role="radiogroup" aria-label="Pointer size">

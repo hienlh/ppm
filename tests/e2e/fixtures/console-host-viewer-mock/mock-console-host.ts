@@ -48,6 +48,8 @@ export interface MockConsoleHostOptions {
   /** The relay confirms each sensitive action with a fingerprint (true), or refuses it outright
    *  with `needs-direct` (false, the default: only an address of the machine's own may use it). */
   relayConfirm?: boolean;
+  /** The pictures can carry the pointer, switched by `cursor{on}` (`caps.cursor`). */
+  cursor?: boolean;
   displays?: ConsoleDisplay[];
 }
 
@@ -255,7 +257,8 @@ class Connection {
     const caps = {
       codecs: ["h264", "jpeg"], audio: true, clipboard: true, privacy: true, sas: true, enrollCode: this.path === "direct",
       confirm: this.path === "relay" && this.host.opts.relayConfirm === true,
-    } as ConsoleCaps & { confirm: boolean };
+      cursor: this.host.opts.cursor === true,
+    } as ConsoleCaps & { confirm: boolean; cursor: boolean };
     this.sessionId = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
     const displays = this.host.opts.displays ?? [{ id: "\\\\.\\DISPLAY1", label: "Mock Monitor", primary: true, x: 0, y: 0, width: this.host.opts.width, height: this.host.opts.height }];
     await this.sendControl({
@@ -348,6 +351,10 @@ class Connection {
         return this.sendControl({ t: "quality", ...(msg.tier ? { tier: msg.tier } : { percent: msg.percent }), fps: (msg.fps as number) ?? 30 } as ServiceMsg);
       case "audio":
         return this.sendControl({ t: "audio", on: msg.on === true });
+      case "cursor":
+        if (!this.host.opts.cursor) return this.sendControl({ t: "blocked", reason: "unsupported", surface: this.host.surface });
+        this.host.log(this.path, "cursor", msg.on);
+        return this.sendControl({ t: "cursor", on: msg.on === true } as ServiceMsg);
       case "privacy":
         return this.sendControl({ t: "privacy", on: msg.on === true });
       case "clipboard":

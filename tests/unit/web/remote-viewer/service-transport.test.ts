@@ -47,12 +47,12 @@ function wire(host: MockConsoleHost, path: Path) {
 let transports: ServiceTransport[] = [];
 afterEach(() => { for (const t of transports) t.close(); transports = []; });
 
-async function setup(path: Path, opts: { code?: string; relayConfirm?: boolean } = {}) {
+async function setup(path: Path, opts: { code?: string; relayConfirm?: boolean; cursor?: boolean } = {}) {
   const host = await new MockConsoleHost({
     directRpId: "mock-pc.tail0000.ts.net", directOrigin: DIRECT_ORIGIN,
     enrollCodes: { [path]: opts.code ?? "7K3M-9QXR-2ABP" },
     pictures: [{ codec: "jpeg", key: true, data: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) }],
-    width: 640, height: 360, fps: 50, relayConfirm: opts.relayConfirm,
+    width: 640, height: 360, fps: 50, relayConfirm: opts.relayConfirm, cursor: opts.cursor,
   }).init();
   const pageOrigin = path === "direct" ? DIRECT_ORIGIN : RELAY_ORIGIN;
   const auth = await new SoftwareAuthenticator(pageOrigin).init();
@@ -172,6 +172,21 @@ describe("service transport against the mock console host", () => {
     expect(s.host.events.some((e) => e.kind === "input" || e.kind === "sas")).toBe(false);
     const before = s.videos();
     await until(() => s.videos() > before + 2);
+  });
+
+  test("cursor{on} is answered with the state applied, or refused when the host cannot draw it", async () => {
+    for (const cursor of [true, false]) {
+      const s = await setup("direct", { cursor });
+      const t = s.make();
+      await t.connect();
+      await until(() => t.currentState === "needs-enroll");
+      await t.enroll("7K3M-9QXR-2ABP");
+      expect((s.session()!.caps as { cursor?: boolean }).cursor).toBe(cursor);
+      await t.send({ t: "cursor", on: false } as never);
+      if (cursor) await until(() => s.messages.some((m) => m.t === ("cursor" as never) && (m as { on?: boolean }).on === false));
+      else await until(() => s.messages.some((m) => m.t === "blocked" && m.reason === "unsupported"));
+      t.close();
+    }
   });
 
   test("the direct path never asks for a confirmation", async () => {

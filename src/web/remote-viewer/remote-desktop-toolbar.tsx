@@ -81,6 +81,8 @@ export interface RemoteDesktopToolbarProps {
 
   showCursor: boolean;
   onSetShowCursor: (show: boolean) => void;
+  /** False when the host cannot switch its pointer: the item is not offered. */
+  cursorToggle?: boolean;
 
   /** Host audio. `audioReason` is why it cannot be turned on (no loopback device on the host);
    *  non-null disables the item and explains itself rather than hiding it, because "there is no
@@ -119,7 +121,7 @@ export function RemoteDesktopToolbar({
   codecs, codec, onSetCodec,
   hostModes, hostModeId, hostOriginalModeId, onSetHostMode, canResizeHost, resolutionError,
   viewStyle, customScale, onSetViewStyle, onSetCustomScale,
-  showCursor, onSetShowCursor,
+  showCursor, onSetShowCursor, cursorToggle = true,
   audioOn, audioReason, onSetAudioOn,
   privacyOn, privacyReason, privacyCanBlank, onSetPrivacyOn,
   recording, recordingElapsedSec, recordingSupported, onToggleRecording, onScreenshot,
@@ -309,13 +311,13 @@ export function RemoteDesktopToolbar({
           <DropdownMenuSeparator />
           {/* Toggling the cursor respawns the capture (~400ms of held picture), because ffmpeg
               takes `-draw_mouse` at startup and there is no way to retune it on a live process. */}
-          <DropdownMenuCheckboxItem
+          {cursorToggle && <DropdownMenuCheckboxItem
             checked={showCursor}
             onCheckedChange={onSetShowCursor}
             data-testid="remote-desktop-show-cursor"
           >
             Show remote cursor
-          </DropdownMenuCheckboxItem>
+          </DropdownMenuCheckboxItem>}
           <DropdownMenuCheckboxItem
             checked={clipboardEnabled}
             onCheckedChange={onSetClipboardEnabled}

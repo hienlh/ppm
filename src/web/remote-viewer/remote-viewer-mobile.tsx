@@ -236,6 +236,7 @@ export function RemoteViewerMobile({
             onToggleStats={settings.toggleStats}
             showCursor={showCursor}
             onSetShowCursor={setShowCursor}
+            cursorToggle={host.cursorToggle !== false}
             cursorSize={cursorSize}
             onSetCursorSize={settings.setCursorSize}
             clipboardEnabled={clipboardSync}
