@@ -13,8 +13,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+mod members;
+mod view;
 pub fn routes() -> Router<Server> {
     Router::new()
+        .merge(members::routes())
         .route("/api/org", get(chart))
         .route("/api/org/settings", put(settings))
         .route("/api/org/departments", post(add_department))
@@ -107,7 +110,7 @@ fn dept(db: &Connection, id: &str) -> Result<Value, Failure> {
 }
 fn head(db: &Connection, key: &str, id: Option<String>) -> Result<Option<String>, Failure> {
     if let Some(id) = &id {
-        if !db.query_row("SELECT EXISTS(SELECT 1 FROM org_members WHERE project_key=? AND session_id=? AND archived_at IS NULL)",params![key,id],|r|r.get::<_,bool>(0))?{return Err(api::bad("A department's head must be an agent of the project or its manager chat"));}
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM org_members WHERE project_key=?1 AND session_id=?2 AND archived_at IS NULL UNION ALL SELECT 1 FROM manager_chats WHERE project_key=?1 AND session_id=?2)",params![key,id],|r|r.get::<_,bool>(0))?{return Err(api::bad("A department's head must be an agent of the project or its manager chat"));}
     }
     Ok(id)
 }
@@ -173,10 +176,10 @@ async fn delete_department(State(s): State<Server>, Path(id): Path<String>) -> R
     .await
 }
 async fn chart(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Reply {
-    api::db(s,move|db|{
+    api::db(s.clone(),move|db|{
         let on=enabled(db)?;let mut projects=Vec::new();
         if on{
-            let mut query=db.prepare("SELECT DISTINCT d.project_key FROM org_departments d LEFT JOIN projects p ON p.path=d.project_key WHERE d.archived_at IS NULL ORDER BY coalesce(p.sort_order,2147483647),d.created_at,d.id")?;
+            let mut query=db.prepare("SELECT k FROM (SELECT project_key AS k FROM manager_chats UNION SELECT project_key FROM org_members UNION SELECT project_key FROM org_departments WHERE archived_at IS NULL) LEFT JOIN projects p ON p.path=k ORDER BY coalesce(p.sort_order,2147483647),k")?;
             for path in query.query_map([],|r|r.get::<_,String>(0))?{
                 let key=path?;let name=project_name(db,&key)?;
                 if q.get("project").is_some_and(|v|!v.is_empty() && v!=&name){continue;}
@@ -184,7 +187,8 @@ async fn chart(State(s): State<Server>, Query(q): Query<HashMap<String, String>>
                 let mut departments=Vec::new();for id in ds.query_map([&key],|r|r.get::<_,String>(0))?{
                     let mut row=dept(db,&id?)?;let obj=row.as_object_mut().unwrap();obj.remove("projectKey");obj.remove("archivedAt");row["projectName"]=json!(name);departments.push(row);
                 }
-                projects.push(json!({"name":name,"path":key,"departments":departments,"members":[],"manager":null,"children":[],"childCounts":{}}));
+                let (manager,members)=view::people(db,&s,&key,&name)?;
+                projects.push(json!({"name":name,"path":key,"departments":departments,"members":members,"manager":manager,"children":[],"childCounts":{}}));
             }
         }
         Ok(api::ok(json!({"enabled":on,"assistant":{"sessionId":null},"projects":projects})))

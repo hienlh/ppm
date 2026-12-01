@@ -47,3 +47,5 @@ CREATE TABLE IF NOT EXISTS org_rules_history (
     at INTEGER NOT NULL
   );
 CREATE INDEX IF NOT EXISTS idx_org_rules_history_scope ON org_rules_history(scope_kind, scope_id, at);
+
+CREATE TABLE IF NOT EXISTS session_titles(session_id TEXT PRIMARY KEY,title TEXT NOT NULL,updated_at TEXT DEFAULT (datetime('now')));

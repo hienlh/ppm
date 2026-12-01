@@ -1,0 +1,98 @@
+use super::*;
+fn info(
+    db: &Connection,
+    s: &Server,
+    name: &str,
+    id: &str,
+    provider: &str,
+) -> Result<Value, Failure> {
+    let id = members::canonical(db, id)?;
+    let alias: String = db.query_row(
+        "SELECT coalesce((SELECT id FROM codex_sessions WHERE thread_id=?1),?1)",
+        [&id],
+        |r| r.get(0),
+    )?;
+    let title: Option<String> = db
+        .query_row(
+            "SELECT title FROM session_titles WHERE session_id IN (?,?) LIMIT 1",
+            params![id, alias],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let schedules = if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schedules')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.query_row(
+            "SELECT COUNT(*) FROM schedules WHERE kind='session' AND target_session_id IN (?,?)",
+            params![id, alias],
+            |r| r.get::<_, i64>(0),
+        )?
+    } else {
+        0
+    };
+    let current=db.query_row("SELECT t.id,t.title,t.number,t.project_key FROM tasks t JOIN task_projects p ON p.project_key=t.project_key AND p.enabled=1 LEFT JOIN task_statuses st ON st.id=t.status_id WHERE t.deleted_at IS NULL AND coalesce(st.base_group,'')<>'closed' AND working_session_id IN (?,?) ORDER BY t.updated_at DESC LIMIT 1",params![id,alias],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?))).optional()?;
+    let current = match current {
+        Some((id, title, n, key)) => {
+            json!({"id":id,"title":title,"ref":format!("{}/{n}",project_name(db,&key)?)})
+        }
+        None => Value::Null,
+    };
+    let phase = s.chats.phase(name, &alias);
+    let state = if phase["running"] == true {
+        "working"
+    } else {
+        "idle"
+    };
+    Ok(
+        json!({"sessionId":id,"providerId":provider,"chatTitle":title,"state":state,"schedules":schedules,"currentTask":current}),
+    )
+}
+pub(super) fn people(
+    db: &Connection,
+    s: &Server,
+    key: &str,
+    name: &str,
+) -> Result<(Value, Vec<Value>), Failure> {
+    let manager = db
+        .query_row(
+            "SELECT session_id,provider_id FROM manager_chats WHERE project_key=?",
+            [key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let manager = match manager {
+        Some((id, p)) => info(db, s, name, &id, &p)?,
+        None => Value::Null,
+    };
+    let mut q=db.prepare("SELECT session_id FROM org_members WHERE project_key=? ORDER BY archived_at IS NOT NULL,created_at,session_id")?;
+    let mut out = Vec::new();
+    for id in q.query_map([key], |r| r.get::<_, String>(0))? {
+        let id = id?;
+        let mut m = members::row(db, &id)?;
+        let facts = info(db, s, name, &id, m["providerId"].as_str().unwrap())?;
+        m.as_object_mut()
+            .unwrap()
+            .extend(facts.as_object().unwrap().clone());
+        m.as_object_mut().unwrap().remove("projectKey");
+        m["projectName"] = json!(name);
+        if let Some(up) = m["superiorSessionId"].as_str() {
+            m["superiorSessionId"] = json!(members::canonical(db, up)?);
+        }
+        let superior = m["superiorSessionId"]
+            .as_str()
+            .filter(|_| manager["sessionId"] != m["sessionId"]);
+        m["reportsTo"] = if let Some(up) = superior.filter(|up| {
+            members::row(db, up).is_ok_and(|r| r["archivedAt"].is_null() && r["projectKey"] == key)
+        }) {
+            json!({"kind":"member","sessionId":up})
+        } else if !manager.is_null() && manager["sessionId"] != m["sessionId"] {
+            json!({"kind":"manager","sessionId":manager["sessionId"]})
+        } else {
+            json!({"kind":"assistant","sessionId":null})
+        };
+        out.push(m);
+    }
+    Ok((manager, out))
+}

@@ -13,10 +13,12 @@ for(const [port,home,file,sql] of [
   const path="/scratch/org-"+port;
   mkdirSync(path);
   const steps=[];
+  const ids=new Map();
+  function norm(v){if(typeof v==="string" && /^[0-9a-f-]{36}$/.test(v)){if(!ids.has(v))ids.set(v,"id"+ids.size);return ids.get(v);}return v;}
   const api=async (method,route,body)=>{
     const response=await fetch("http://127.0.0.1:"+port+"/api/"+route,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
     const result=await response.json();
-    const normalized=JSON.parse(JSON.stringify(result,(k,v)=>["id","createdAt","updatedAt"].includes(k) && v!==null ? "<"+k+">" : v===path?"<project>":v));
+    const normalized=JSON.parse(JSON.stringify(result,(k,v)=>["createdAt","updatedAt","archivedAt"].includes(k) && v!==null ? "<"+k+">" : v===path?"<project>":norm(v)));
     steps.push([method,route.replace(/[0-9a-f-]{36}/g,"<id>"),response.status,normalized]);
     return [response.status,result.data];
   };
@@ -38,6 +40,29 @@ for(const [port,home,file,sql] of [
   await api("DELETE",route);
   await api("DELETE",route);
   assert.deepEqual((await api("GET","org"))[1].projects,[]);
+  const [agentStatus,created]=await api("POST","org/agents",{project:"org-fixture",title:"Lead",providerId:"claude"});
+  assert.equal(agentStatus,201,JSON.stringify(created));
+  const lead=created.sessionId;
+  const chat=await api("POST","project/org-fixture/chat/sessions",{title:"Existing",providerId:"claude"});
+  steps.pop();
+  const child=chat[1].id;
+  const member=(id)=>"org/members/"+id;
+  const add={project:"org-fixture",sessionId:child,title:" Reviewer ",icon:"search",superiorSessionId:lead};
+  assert.equal((await api("POST","org/members",add))[0],201);
+  assert.equal((await api("POST","org/members",add))[0],409);
+  assert.equal((await api("PATCH",member(lead),{superiorSessionId:child}))[0],400);
+  const detail=(await api("GET","org"))[1].projects[0];
+  assert.equal(detail.members[0].chatTitle,"Lead");
+  assert.equal(detail.members[1].reportsTo.sessionId,lead);
+  const dep=(await api("POST","org/departments",{...base,headSessionId:lead}))[1].department;
+  await api("PATCH",member(child),{departmentId:dep.id});
+  await api("POST",member(lead)+"/archive",{});
+  assert.equal((await api("GET","org"))[1].projects[0].departments[0].headSessionId,null);
+  await api("POST",member(lead)+"/restore",{});
+  await api("DELETE",member(lead));
+  await api("DELETE","org/departments/"+dep.id);
+  assert.equal((await api("GET","org"))[1].projects[0].members[0].departmentId,null);
+  await api("DELETE",member(child));
   if(reference)assert.deepEqual(steps,reference);else reference=steps;
   console.log("PASS Org settings and department lifecycle",port,steps.length);
 }
