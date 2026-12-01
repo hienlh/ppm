@@ -97,6 +97,11 @@ for (const side of ["ts", "rs"]) {
   });
   writeFileSync(fileOf(side, id), lines.join("\n") + "\n");
   review[side] = S(id) + "/file-changes/turns";
+  for (const request of [{ calls: ["call_note"] }, { calls: ["call_note"], apply: [] }]) {
+    const reverted = await call(side, S(id) + "/file-changes/revert-turn", "POST", request);
+    check(side + " transcript without recorded file history has nothing to revert", reverted.status === 200 &&
+      Array.isArray(reverted.body.data?.files) && reverted.body.data.files.length === 0 && !reverted.body.data.undoId, reverted);
+  }
 }
 for (const suffix of ["", "?limit=1"]) {
   const [ts, rs] = await Promise.all(["ts", "rs"].map(side => call(side, review[side] + suffix)));

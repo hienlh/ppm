@@ -331,17 +331,8 @@ async fn undo(State(server): State<Server>, Path((name, id)): Path<(String, Stri
     )
 }
 
-/// Whether the session has a transcript to read its turns from; a codex one is looked for by the chat's own reader.
-fn has_history(server: &Server, s: &Session, name: &str, provider: &str) -> bool {
-    match provider {
-        "claude" => super::turns::session_file(&s.project_path, &s.id).is_ok_and(|p| p.is_file()),
-        "codex" => crate::chat::rollout::read(server, name, &s.id).is_ok_and(|m| !m.is_empty()),
-        _ => false,
-    }
-}
-
 async fn revert_turn(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
-    let (home, shared) = (server.home.clone(), server.clone());
+    let home = server.home.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
@@ -355,8 +346,10 @@ async fn revert_turn(State(server): State<Server>, Path((name, id)): Path<(Strin
             if calls == 0 || !apply_ok {
                 return Err(bad("calls must name the turn's calls, and apply each file's path and version"));
             }
-            let provider = if s.codex { "codex" } else { "claude" };
-            if has_history(&shared, &s, &name, provider) {
+            let history = home.join("session-baselines").join(&s.id).join("history");
+            if history.read_dir().is_ok_and(|mut entries| entries.any(|entry| {
+                entry.is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+            })) {
                 return Err(unsupported());
             }
             Ok(json!({"files":[]}))
