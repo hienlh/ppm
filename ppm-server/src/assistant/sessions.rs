@@ -15,17 +15,22 @@ fn main_ref(id: Option<String>) -> Value {
         |id| json!({"providerId":"claude","sessionId":id}),
     )
 }
-fn announce(s: &Server, id: &str) {
+fn announce(s: &Server, id: Option<&str>) {
     let _ = s.events.send(
-        json!({"type":"assistant:main_session_changed","providerId":"claude","sessionId":id})
+        json!({"type":"assistant:main_session_changed","providerId":id.map(|_|"claude"),"sessionId":id})
             .to_string(),
     );
 }
 pub(super) fn routes() -> Router<Server> {
-    Router::new().route(
-        "/api/assistant/main-session",
-        get(main_session).put(set_main),
-    )
+    Router::new()
+        .route(
+            "/api/project/__assistant__/chat/sessions/{id}",
+            axum::routing::delete(remove),
+        )
+        .route(
+            "/api/assistant/main-session",
+            get(main_session).put(set_main),
+        )
 }
 async fn main_session(State(s): State<Server>) -> Reply {
     api::db(s, |db| Ok(api::ok(json!({"main":main_ref(main_id(db)?)})))).await
@@ -40,7 +45,7 @@ async fn set_main(State(s): State<Server>, raw: Bytes) -> Reply {
         let prev=main_id(&tx)?;
         tx.execute("INSERT INTO assistant_main VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET session_id=excluded.session_id",[&id])?;
         tx.commit()?;
-        if prev.as_ref()!=Some(&id){announce(&s,&id);}
+        if prev.as_ref()!=Some(&id){announce(&s,Some(&id));}
         Ok(api::ok(json!({"main":main_ref(Some(id))})))
     }).await
 }
@@ -58,7 +63,33 @@ pub(crate) async fn create(
         tx.execute("INSERT INTO assistant_sessions VALUES(?,?,?,?)",params![id,provider,title,created])?;
         let adopted=provider=="claude" && tx.execute("INSERT OR IGNORE INTO assistant_main VALUES(1,?)",[&id])?==1;
         tx.commit()?;
-        if adopted{announce(&s,&id);}
+        if adopted{announce(&s,Some(&id));}
         Ok((StatusCode::CREATED,api::ok(json!({"id":id,"providerId":provider,"title":title,"projectName":PROJECT,"projectPath":path,"createdAt":created}))))
     }).await
+}
+
+async fn remove(State(s): State<Server>, Path(id): Path<String>) -> Reply {
+    api::db(s.clone(), move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_branches WHERE parent=?)",
+            [&id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Failure(
+                StatusCode::CONFLICT,
+                "Cannot delete: this session has edited versions branched from it".into(),
+            ));
+        }
+        let was_main = main_id(&tx)?.as_ref() == Some(&id);
+        if tx.execute("DELETE FROM assistant_sessions WHERE id=?", [&id])? == 0 {
+            return Err(Failure(StatusCode::NOT_FOUND, "Session not found".into()));
+        }
+        tx.commit()?;
+        if was_main {
+            announce(&s, None);
+        }
+        Ok(api::ok(json!({"deleted":id})))
+    })
+    .await
 }

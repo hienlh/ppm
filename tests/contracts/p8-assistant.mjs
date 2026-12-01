@@ -59,6 +59,10 @@ for (const [port,home,file,query] of [
   assert.equal((await request("GET","main-session")).data.main,null);
   await request("PUT","main-session",{sessionId:"?"});
   await request("PUT","main-session",{sessionId:"absent"});
+  const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
+  await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
+  const changes=[];
+  ws.onmessage=e=>{const v=JSON.parse(e.data);if(v.type==="assistant:main_session_changed")changes.push([v.sessionId,v.providerId]);};
   const makeAssistant=providerId=>post("project/__assistant__/chat/sessions",{providerId,title:"Desk",assistant:true});
   const codex=await makeAssistant("codex");
   assert.ok(codex.id);
@@ -80,7 +84,19 @@ for (const [port,home,file,query] of [
   await checkMain("GET",second.id);
   const chart=await (await fetch(base+"org",{headers:{Authorization:"Bearer "+token}})).json();
   assert.equal(chart.data.assistant.sessionId,second.id);
+  const assistantRoute=base+"project/__assistant__/chat/sessions";
+  const headers={Authorization:"Bearer "+token};
+  const erase=async id=>{
+    const response=await fetch(assistantRoute+"/"+id+"?providerId=claude",{method:"DELETE",headers});
+    return [response.status, await response.json()];
+  };
+  const removed=await erase(second.id);
+  assert.deepEqual(removed,[200,{ok:true,data:{deleted:second.id}}]);
+  assert.equal((await request("GET","main-session")).data.main,null);
+  for(let i=0;i<100 && changes.length<3;i++)await Bun.sleep(10);
+  ws.close();
+  assert.deepEqual(changes,[[first.id,"claude"],[second.id,"claude"],[null,null]]);
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
-  console.log("PASS Assistant notebook",port,transcript.length,"steps");
+  console.log("PASS Assistant",port,transcript.length,"steps");
 }
