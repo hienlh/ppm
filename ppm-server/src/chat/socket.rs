@@ -37,6 +37,20 @@ fn with_card_notes(project: &str, session: &str, original: &Value, rendered: &Va
     rendered.clone()
 }
 impl Chats {
+    pub(crate) fn session_live(&self,id:&str)->Option<crate::assistant::telegram::ports::Live>{
+        let handles=self.0.lock().unwrap();
+        for handle in handles.values(){
+            let state=handle.state.lock().unwrap();
+            let preview=handle.preview.lock().unwrap();
+            if state["sessionId"]!=id && preview.canonical.as_deref()!=Some(id){continue}
+            return Some(crate::assistant::telegram::ports::Live{
+                running:state["phase"]!="idle",card:!state["pendingApproval"].is_null(),
+                provider_id:Some(if handle.codex{"codex"}else{"claude"}.into()),
+                turn_id:preview.turn_id.clone(),
+            });
+        }
+        None
+    }
     pub(crate) fn stream_predates(&self, project: &str, id: &str, assigned_at: i64) -> bool {
         self.0.lock().unwrap().get(&format!("{project}/{id}")).is_some_and(|handle| {
             handle.preview.lock().unwrap().stream_start.is_some_and(|at| at < assigned_at)
@@ -136,6 +150,8 @@ pub(crate) enum Offer {
 }
 #[derive(Default)]
 struct Preview {
+    canonical: Option<String>,
+    turn_id: Option<String>,
     stream_start: Option<i64>,
     model: Option<String>,
     ended: Option<String>,
@@ -198,6 +214,7 @@ fn bounded_line(value: &str, limit: usize) -> String {
 }
 #[derive(Clone)]
 pub(super) struct Handle {
+    codex: bool,
     cards:Arc<Mutex<Cards>>,
     preview:Arc<Mutex<Preview>>,
     tab_results:broadcast::Sender<Value>,
@@ -343,7 +360,7 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
     let (path,title,started,stop,id,codex,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
-        let h=Handle{cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        let h=Handle{codex,cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
         tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
     }).clone();
     Ok(handle)
@@ -423,6 +440,9 @@ fn provider_card(server: &Server, session: &str, event: &Value) {
     );
 }
 struct Turn {
+    codex:bool,
+    cancel_origin:Option<String>,
+    last_error:Option<String>,
     cards:Arc<Mutex<Cards>>,
     preview:Arc<Mutex<Preview>>,
     project:String,
@@ -437,6 +457,33 @@ struct Turn {
     queue_paused: bool,
 }
 impl Turn {
+    fn publish_end(&self,subtype:&str){
+        use crate::assistant::telegram::ports::{self,Lifecycle,Outcome};
+        if let Some(ports)=ports::get(){
+            let preview=self.preview.lock().unwrap();
+            let outcome=if self.cancel_origin.is_some(){Outcome::Stopped}
+                else if subtype.starts_with("error") || self.last_error.is_some(){Outcome::Failed}else{Outcome::Done};
+            let _=ports.lifecycle.send(Lifecycle::TurnEnded{
+                session_id:preview.canonical.clone().unwrap_or_else(||self.id.clone()),outcome,
+                final_text:None,error:self.last_error.clone(),cancelled_by:self.cancel_origin.clone(),
+                turn_still_running:!self.queue_paused && !self.queue.is_empty(),
+                origin:preview.origin.map(|o|o.channel().into()),
+                project_name:self.project.clone(),provider_id:if self.codex{"codex"}else{"claude"}.into(),
+            });
+        }
+    }
+    fn publish_user_message(&self,msg:&Value){
+        use crate::assistant::{full_mode::TurnOrigin,telegram::ports::{self,Lifecycle}};
+        if let Some(ports)=ports::get(){
+            let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+            let _=ports.lifecycle.send(Lifecycle::UserMessage{
+                session_id,text:msg["content"].as_str().unwrap_or_default().into(),
+                origin:TurnOrigin::of_message(msg).channel().into(),
+                image_count:msg["images"].as_array().map_or(0,Vec::len),
+                project_name:self.project.clone(),provider_id:if self.codex{"codex"}else{"claude"}.into(),
+            });
+        }
+    }
     fn finish_provider_card(&self,id:&str,resolved:Option<Value>){
         let mut state=self.state.lock().unwrap();
         self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
@@ -481,8 +528,10 @@ impl Turn {
         Some(msg)
     }
     fn emit(&self, mut event: Value) {
+        use crate::assistant::telegram::ports::{self,Lifecycle};
         let mut s = self.state.lock().unwrap();
         match event["type"].as_str() {
+            Some("turn_started") => self.preview.lock().unwrap().turn_id=event["turnId"].as_str().map(str::to_owned),
             Some("phase_changed") => {
                 if s["phase"] == event["phase"] { return; }
                 s["phase"] = event["phase"].clone();
@@ -495,6 +544,7 @@ impl Turn {
             }
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("done") => {
+                self.publish_end(event["resultSubtype"].as_str().unwrap_or_default());
                 self.preview.lock().unwrap().finish();
                 s["phase"] = json!("idle");
                 s["pendingApproval"] = Value::Null;
@@ -510,6 +560,20 @@ impl Turn {
             s["streamSeq"] = json!(seq);
             event["streamSeq"] = json!(seq);
         }
+        if let Some(ports)=ports::get(){
+            let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
+            match event["type"].as_str(){
+                Some("turn_started"|"text"|"tool_use")=>{
+                    let _=ports.lifecycle.send(Lifecycle::Stream{session_id,event:event.clone()});
+                }
+                Some("session_migrated")=>{
+                    if let (Some(old),Some(new))=(event["oldSessionId"].as_str(),event["newSessionId"].as_str()){
+                        let _=ports.lifecycle.send(Lifecycle::Migrated{old_session_id:old.into(),new_session_id:new.into()});
+                    }
+                }
+                _=>{}
+            }
+        }
         let _ = self.events.send(event);
     }
     fn claude_done(&self,event:Value) {
@@ -519,7 +583,7 @@ impl Turn {
     }
     async fn accept(&self, msg:&Value) -> io::Result<bool> {
         let client=msg["clientMessageId"].as_str().unwrap_or("");
-        if client.is_empty(){return Ok(true);}
+        if client.is_empty(){self.publish_user_message(msg);return Ok(true);}
         let project=self.project.clone();
         let session=self.id.clone();
         let key=client.to_owned();
@@ -532,6 +596,7 @@ impl Turn {
             Ok((fresh,accepted))
         }).await.map_err(|e|io::Error::other(e.1))?;
         self.emit(json!({"type":"message_accepted","clientMessageId":client,"content":accepted}));
+        if fresh{self.publish_user_message(msg);}
         Ok(fresh)
     }
     async fn store_mode(&self,msg:&Value)->io::Result<()> {
@@ -682,6 +747,8 @@ impl Turn {
                 }
                 input=rx.recv()=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
                     Some("cancel")=>{self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
+                        self.cancel_origin=Some("user".into());
+                        self.publish_end("stopped");
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
                         {let mut state=self.state.lock().unwrap();state["pendingApproval"]=Value::Null;*self.cards.lock().unwrap()=Cards::default();}
@@ -882,6 +949,9 @@ async fn run(
     cards:Arc<Mutex<Cards>>,
 ) {
     let mut turn = Turn {
+        codex,
+        cancel_origin:None,
+        last_error:None,
         cards,
         preview,
         id,
@@ -901,6 +971,8 @@ async fn run(
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
 
         if msg["type"] == "message" {
+            turn.cancel_origin=None;
+            turn.last_error=None;
             turn.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
             let delivery=msg["clientMessageId"].as_str().unwrap_or("").to_owned();
             turn.server.collab_unread.taken(&delivery);
@@ -918,6 +990,7 @@ async fn run(
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
             turn.server.full_mode.turn_ended(&turn.id);
             if let Err(e) = result {
+                turn.last_error=Some(e.to_string());
                 // The init event can precede the first transcript write. A killed first turn
                 // then has nothing for --resume to load on the next send.
                 if !codex && turn.started {
@@ -979,6 +1052,7 @@ impl Turn {
         let response=rpc.request(method,params).await?;
         self.preview.lock().unwrap().model=msg["model"].as_str().or(response["model"].as_str()).map(str::to_owned);
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
+        self.preview.lock().unwrap().canonical=Some(canonical.clone());
         if thread.is_none(){
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
             api::db(self.server.clone(),move|db|{
@@ -1008,7 +1082,7 @@ impl Turn {
         loop {
             tokio::select!{
                 command=rx.recv()=>{let Some(cmd)=command else{break;};match cmd["type"].as_str(){
-                    Some("cancel")=>{self.queue_paused=!self.queue.is_empty();rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
+                    Some("cancel")=>{self.queue_paused=!self.queue.is_empty();self.cancel_origin=Some("user".into());rpc.call("turn/interrupt",json!({"threadId":canonical,"turnId":turn})).await?;}
                     Some("message"|"queue_send_now")=>{
                         if cmd["type"]=="message" {
                         if let Err(error) = crate::codex::permission(cmd.get("permissionMode"), mode.as_deref(), design, self.project=="__assistant__") {
@@ -1053,7 +1127,7 @@ impl Turn {
                         "thread/tokenUsage/updated"=>{usage=super::codex_usage::turn(p,msg["model"].as_str().or(response["model"].as_str()).unwrap_or(""));}
                         "item/started"|"item/completed"=>if let Some(ev)=super::codex_events::item_event(method,&p["item"]){self.emit(ev);},
                         "item/agentMessage/delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
-                        "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.emit(json!({"type":"error","message":err}));}
+                        "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.last_error=Some(err.into());self.emit(json!({"type":"error","message":err}));}
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}

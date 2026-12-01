@@ -58,6 +58,9 @@ impl TurnOrigin {
     pub(crate) fn is_user(self) -> bool {
         matches!(self, Self::Ws | Self::Telegram)
     }
+    pub(crate) fn channel(self) -> &'static str {
+        match self { Self::Ws=>"ws", Self::Telegram=>"telegram", Self::Watch=>"watch", Self::Session=>"session", Self::PpmUi=>"ppm" }
+    }
     /// `telegram` when the turn was typed there, else `ppm`: what a settings change records as its origin.
     pub(crate) fn change_origin(self) -> &'static str {
         if self == Self::Telegram {

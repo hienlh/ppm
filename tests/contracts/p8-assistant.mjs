@@ -268,6 +268,17 @@ for (const [port,home,file,query] of [
   assert.equal(reply?.to,"manager");
   assert.equal(reply.projectName,"managed");
   transcript.push(["forward to live manager",reply.to,reply.projectName,reply.card.status]);
+  const followDb=new Database(home+"/"+file,{readonly:true});
+  let follow;
+  try {
+    const query=followDb.query("SELECT json_extract(answer_json,'$.followUp.text') AS text FROM assistant_cards WHERE id=?");
+    for(let attempt=0;attempt<100;attempt++){
+      follow=query.get(replyId)?.text;
+      if(follow)break;
+      await Bun.sleep(100);
+    }
+    assert.ok(follow,"missing manager follow-up on "+port);
+  }finally{followDb.close();}
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant",port,transcript.length,"steps");

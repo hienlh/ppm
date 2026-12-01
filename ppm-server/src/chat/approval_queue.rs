@@ -18,6 +18,24 @@ fn is_ppm(card: &Value) -> bool {
 }
 
 impl Cards {
+    fn publish(state: &Value, events: &broadcast::Sender<Value>, event: Value, shown: bool) {
+        use crate::assistant::telegram::ports::{self, Lifecycle};
+        if let (Some(ports), Some(session), Some(request)) =
+            (ports::get(), state["sessionId"].as_str(), event["requestId"].as_str()) {
+            let transition = if shown {
+                Lifecycle::ApprovalShown { session_id: session.into(), request_id: request.into(), card: event.clone() }
+            } else {
+                Lifecycle::ApprovalResolved {
+                    session_id: session.into(), request_id: request.into(), approved: event["approved"]==true,
+                    reason: event["reason"].as_str().unwrap_or("answered").into(),
+                    by: event["by"].as_str().map(str::to_owned),
+                    answers: event.get("answers").filter(|v|!v.is_null()).cloned(),
+                }
+            };
+            let _=ports.lifecycle.send(transition);
+        }
+        let _=events.send(event);
+    }
     pub(super) fn offer(
         &mut self,
         state: &mut Value,
@@ -37,7 +55,7 @@ impl Cards {
             self.provider.push_back(card);
             return;
         }
-        let _ = events.send(card);
+        Self::publish(state,events,card,true);
     }
 
     pub(super) fn finish(
@@ -53,12 +71,12 @@ impl Cards {
             return;
         }
         if let Some(event) = resolved {
-            let _ = events.send(event);
+            Self::publish(state,events,event,false);
         }
         let next = self.provider.pop_front().or_else(|| self.ppm.pop_front());
         state["pendingApproval"] = next.clone().unwrap_or(Value::Null);
         if let Some(card) = next {
-            let _ = events.send(card);
+            Self::publish(state,events,card,true);
         }
     }
 }

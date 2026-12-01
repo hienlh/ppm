@@ -66,6 +66,9 @@ fn forwarded_content(request: &DeliverWords) -> Result<String, String> {
 }
 
 impl ChatControl for Control {
+    fn live_state(&self,session_id:&str)->Option<Live>{
+        self.0.chats.session_live(session_id)
+    }
     fn send_user_message(&self, request: SendRequest) -> BoxFut<Result<Delivery, String>> {
         let server = self.0.clone();
         Box::pin(async move {
