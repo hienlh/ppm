@@ -22,11 +22,12 @@ impl Screen for Hub {
             frame_seq: snap.frame_seq,
             width,
             height,
+            refused: snap.refused,
         }
     }
 
-    fn input(&self, ev: InputEvent) {
-        self.send(&WorkerCommand::Input(ev));
+    fn input(&self, ev: InputEvent, guarded: bool) {
+        self.send(&if guarded { WorkerCommand::GuardedInput(ev) } else { WorkerCommand::Input(ev) });
     }
 
     fn sas(&self) -> Result<(), String> {

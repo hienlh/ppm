@@ -73,9 +73,29 @@ impl SessionPolicy {
         self.confirmed = Some((surface, until_ms));
     }
 
-    /// The console moved to another surface: a confirmation never carries over to it.
+    /// Whether a confirmation for `kind` is open at `now_ms`.
+    pub fn confirmed_now(&self, kind: SurfaceKind, now_ms: u64) -> bool {
+        self.confirmed.is_some_and(|(k, until)| k == kind && now_ms < until)
+    }
+
+    /// What `confirm-begin` confirms on `surface`: the surface itself when it is sensitive; on the
+    /// normal desktop, `elevated`, because the only thing refused there is input aimed at an admin
+    /// window that is not (yet) in front or under the pointer.
+    pub fn confirm_target(&self, surface: SurfaceKind) -> Option<SurfaceKind> {
+        match surface {
+            _ if self.path != Path::Relay => None,
+            s if s.is_sensitive() => Some(s),
+            SurfaceKind::None => Some(SurfaceKind::Elevated),
+            _ => None,
+        }
+    }
+
+    /// The console moved to another surface: a confirmation never carries over to it. The normal
+    /// desktop with and without an admin window in front is one place, so a confirmation for
+    /// `elevated` survives moving between the two.
     pub fn note_surface(&mut self, surface: SurfaceKind) {
-        if self.confirmed.is_some_and(|(k, _)| k != surface) {
+        let same_place = |k: SurfaceKind| k == surface || (k == SurfaceKind::Elevated && surface == SurfaceKind::None);
+        if self.confirmed.is_some_and(|(k, _)| !same_place(k)) {
             self.confirmed = None;
         }
     }

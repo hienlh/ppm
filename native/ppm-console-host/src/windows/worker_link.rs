@@ -89,6 +89,7 @@ fn read_reports(mut up: File, hub: Hub, generation: u64) {
                     hub.set_capture(generation, ServerMsg::Capture { method, width, height, error });
                 }
                 Ok(WorkerReport::Log { line }) => log::line(&format!("worker: {line}")),
+                Ok(WorkerReport::Refused {}) => hub.note_refused(generation),
                 Err(e) => log::line(&format!("worker sent an unreadable report: {e}")),
             },
             _ => {}

@@ -31,14 +31,18 @@ const RELAY_ORIGIN: &str = "https://ppm.example.com";
 struct FakeScreen {
     surface: Mutex<SurfaceKind>,
     inputs: Mutex<Vec<protocol::InputEvent>>,
+    guarded: Mutex<Vec<bool>>,
 }
 
 impl Screen for FakeScreen {
     fn view(&self) -> ScreenView {
         let surface = *self.surface.lock().unwrap();
-        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, frame: Some(Arc::new(vec![0xFF, 0xD8])), frame_seq: 1, width: 1920, height: 1080 }
+        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, frame: Some(Arc::new(vec![0xFF, 0xD8])), frame_seq: 1, width: 1920, height: 1080, refused: 0 }
     }
-    fn input(&self, ev: protocol::InputEvent) {
+    fn input(&self, ev: protocol::InputEvent, guarded: bool) {
+        if !matches!(ev, protocol::InputEvent::ReleaseAll) {
+            self.guarded.lock().unwrap().push(guarded);
+        }
         self.inputs.lock().unwrap().push(ev);
     }
     fn sas(&self) -> Result<(), String> {
@@ -64,7 +68,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
 
     fn now(&self) -> u64 {
@@ -194,6 +198,46 @@ fn the_relay_clicks_uac_only_within_a_fresh_confirmation() {
     link.send(&v.seal(&json!({"t":"ping","n":2}))).unwrap();
     next(&mut link, &mut v, "pong");
     assert_eq!(w.screen.presses(), 2);
+    assert_eq!(*w.screen.guarded.lock().unwrap(), vec![false, false], "inside a confirmation the click is not guarded");
+}
+
+#[test]
+fn relay_input_on_the_normal_desktop_goes_guarded_and_direct_input_does_not() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, _s, _svc) = enroll(&w, Path::Relay, None, 12, &Authenticator::new(12));
+    link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut link, &mut v, "control");
+    link.send(&v.seal(&press())).unwrap();
+    link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
+    next(&mut link, &mut v, "pong");
+    assert_eq!(*w.screen.guarded.lock().unwrap(), vec![true], "the worker must check what the click lands on");
+    let w2 = World::new(SurfaceKind::None);
+    let (mut l2, mut v2, _s2, _svc2) = enroll(&w2, Path::Direct, Some("nPHONE"), 13, &Authenticator::new(13));
+    l2.send(&v2.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut l2, &mut v2, "control");
+    l2.send(&v2.seal(&press())).unwrap();
+    l2.send(&v2.seal(&json!({"t":"ping","n":1}))).unwrap();
+    next(&mut l2, &mut v2, "pong");
+    assert_eq!(*w2.screen.guarded.lock().unwrap(), vec![false]);
+}
+
+#[test]
+fn on_the_normal_desktop_the_relay_confirms_elevated_and_then_stops_guarding() {
+    let w = World::new(SurfaceKind::None);
+    let mut auth = Authenticator::new(14);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 14, &auth);
+    link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut link, &mut v, "control");
+    // A click on a covered admin window was refused (blocked needs-confirm on elevated): the
+    // viewer confirms, and the surface it gets is elevated even though the desktop shows.
+    assert_eq!(confirm(&mut link, &mut v, &mut auth, &session)["surface"], "elevated");
+    link.send(&v.seal(&press())).unwrap();
+    *w.screen.surface.lock().unwrap() = SurfaceKind::Elevated;
+    std::thread::sleep(Duration::from_millis(60));
+    link.send(&v.seal(&press())).unwrap();
+    link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
+    next(&mut link, &mut v, "pong");
+    assert_eq!(*w.screen.guarded.lock().unwrap(), vec![false, false], "inside the confirmation, on and off the admin window");
 }
 
 #[test]

@@ -22,6 +22,8 @@ pub enum WorkerReport {
     Surface { kind: SurfaceKind, desktop: Option<String>, detail: Option<String> },
     Capture { method: CaptureMethod, width: u32, height: u32, error: Option<String> },
     Log { line: String },
+    /// A guarded input was dropped because its target runs above the signed-in user.
+    Refused {},
 }
 
 /// Service to worker.
@@ -32,6 +34,10 @@ pub enum WorkerCommand {
     Stream(bool),
     Capture(CaptureMethod),
     Input(InputEvent),
+    /// Inject only if the target is within the signed-in user's own reach: the window at the
+    /// click's target point, or the foreground window for keys, must not run elevated. Checked by
+    /// the worker at the moment it injects, so a move-and-click in one event cannot slip past.
+    GuardedInput(InputEvent),
 }
 
 impl<'de> Deserialize<'de> for SurfaceKind {

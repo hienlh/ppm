@@ -18,6 +18,8 @@ pub struct Snapshot {
     pub capture_version: u64,
     pub frame: Option<Arc<Vec<u8>>>,
     pub frame_seq: u64,
+    /// Guarded inputs the worker refused so far.
+    pub refused: u64,
 }
 
 struct Inner {
@@ -45,6 +47,7 @@ impl Hub {
             capture_version: 0,
             frame: None,
             frame_seq: 0,
+            refused: 0,
         };
         let inner = Inner { snap, down: None, streaming: false, method, generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
@@ -142,6 +145,13 @@ impl Hub {
         inner.snap.capture_version += 1;
         drop(inner);
         self.changed();
+    }
+
+    pub fn note_refused(&self, generation: u64) {
+        let mut inner = self.lock();
+        if inner.generation == generation {
+            inner.snap.refused += 1;
+        }
     }
 
     pub fn set_frame(&self, generation: u64, jpeg: Vec<u8>) {

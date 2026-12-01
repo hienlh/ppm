@@ -271,6 +271,17 @@ impl Gatekeeper {
         }
     }
 
+    /// Whether input that passed the session rules still goes as guarded input: on the relay, outside
+    /// a confirmed sensitive surface, the worker refuses anything aimed at an elevated window.
+    pub fn guard_input(&self, g: &Grant, surface: SurfaceKind, now_ms: u64) -> bool {
+        if g.path != Path::Relay || surface.is_sensitive() {
+            return false;
+        }
+        let st = self.lock();
+        let confirmed = st.current.as_ref().filter(|c| c.id == g.session_id && c.holder == g.holder).is_some_and(|c| c.policy.confirmed_now(SurfaceKind::Elevated, now_ms));
+        !confirmed
+    }
+
     /// The console now shows `surface`; a confirmation for another surface ends.
     pub fn note_surface(&self, g: &Grant, surface: SurfaceKind) {
         let mut st = self.lock();
@@ -280,17 +291,15 @@ impl Gatekeeper {
     }
 
     /// Issue a confirmation challenge for `surface` (relay sessions, sensitive surfaces only).
-    pub fn confirm_begin(&self, g: &Grant, surface: SurfaceKind, now_ms: u64) -> Result<(u32, [u8; 32]), BlockedReason> {
+    pub fn confirm_begin(&self, g: &Grant, surface: SurfaceKind, now_ms: u64) -> Result<(u32, [u8; 32], SurfaceKind), BlockedReason> {
         let mut nonce = [0u8; 32];
         self.random(&mut nonce);
         let mut st = self.lock();
         let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or(BlockedReason::Unsupported)?;
-        if !c.policy.needs_confirm(surface) {
-            return Err(BlockedReason::Unsupported);
-        }
+        let target = c.policy.confirm_target(surface).ok_or(BlockedReason::Unsupported)?;
         c.next_confirm += 1;
-        c.pending_confirm = Some(PendingConfirm { n: c.next_confirm, nonce, surface, at_ms: now_ms });
-        Ok((c.next_confirm, nonce))
+        c.pending_confirm = Some(PendingConfirm { n: c.next_confirm, nonce, surface: target, at_ms: now_ms });
+        Ok((c.next_confirm, nonce, target))
     }
 
     /// Check a confirmation and open its window. A wrong one ends the session and counts as a

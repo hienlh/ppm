@@ -147,7 +147,44 @@ impl State {
                 self.last_frame.clear();
             }
             WorkerCommand::Input(ev) => self.inject(ev),
+            WorkerCommand::GuardedInput(ev) => {
+                if self.target_above_user(&ev) {
+                    self.send_report(&WorkerReport::Refused {});
+                } else {
+                    self.inject(ev);
+                }
+            }
         }
+    }
+
+    /// Whether a guarded input would land above the signed-in user: the window at a click's target
+    /// point, the window under the pointer for the wheel, the foreground window for keys and text.
+    /// Letting go is never refused.
+    fn target_above_user(&mut self, ev: &InputEvent) -> bool {
+        // Letting go first and always: a refused key-up or button-up would leave it held down.
+        if matches!(ev, InputEvent::Key { down: false, .. } | InputEvent::Pointer { down: Some(false), .. } | InputEvent::ReleaseAll) {
+            return false;
+        }
+        if self.follower.refresh() {
+            self.on_desktop_switch();
+            self.classify_now();
+        }
+        let on_default = self.follower.name().map(|d| d.eq_ignore_ascii_case("Default")).unwrap_or(false);
+        if !on_default {
+            // A secure desktop is never a guarded target: the service only sends guarded input
+            // where it believed the normal desktop was showing.
+            return true;
+        }
+        let owner = match ev {
+            InputEvent::Pointer { x, y, .. } => {
+                let (px, py) = self.to_pixel(*x, *y);
+                self.follower.owner_at(px, py)
+            }
+            InputEvent::Wheel { .. } => self.follower.owner_under_cursor(),
+            InputEvent::Key { .. } | InputEvent::Text { .. } => self.follower.foreground_owner(),
+            InputEvent::ReleaseAll => return false,
+        };
+        owner.map(|o| o.may_be_elevated()).unwrap_or(false)
     }
 
     fn inject(&mut self, ev: InputEvent) {
@@ -210,6 +247,12 @@ impl State {
         }
     }
 
+    /// Fractions of the last frame to a screen pixel.
+    fn to_pixel(&self, x: f64, y: f64) -> (i32, i32) {
+        let (left, top, w, h) = self.last_rect;
+        (left + (x * (w.max(1) as f64 - 1.0)).round() as i32, top + (y * (h.max(1) as f64 - 1.0)).round() as i32)
+    }
+
     /// Fractions of the last frame to fractions of the virtual desktop.
     fn to_virtual(&self, x: f64, y: f64) -> (f64, f64) {
         let (left, top, w, h) = self.last_rect;
@@ -248,11 +291,15 @@ impl State {
         };
         let secure: Vec<String> = if on_default { Vec::new() } else { windows.iter().map(|w| w.image.clone()).collect() };
         let front = if on_default { self.follower.foreground_owner() } else { None };
+        let under = if on_default { self.follower.owner_under_cursor() } else { None };
+        // Elevated means an admin window is in front or under the pointer; one merely open behind
+        // others does not count (guarded input still refuses a click aimed at it).
+        let elevated_here = front.as_ref().is_some_and(|w| w.is_elevated()) || under.as_ref().is_some_and(|w| w.is_elevated());
         let kind = classify(&Observation {
             desktop: desktop.clone(),
             secure_window_processes: secure.clone(),
             user_signed_in: user_signed_in(self.session),
-            elevated_window: !elevated.is_empty(),
+            elevated_window: elevated_here,
             foreground_image: front.as_ref().map(|w| w.image.clone()),
             session_locked: session_locked(self.session),
         });

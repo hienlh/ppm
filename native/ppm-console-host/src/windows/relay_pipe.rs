@@ -191,3 +191,79 @@ pub fn serve(cfg: RelayPipeConfig, gate: Arc<Gatekeeper>, screen: Arc<dyn Screen
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay_framing::read_record;
+    use windows::Win32::Security::{GetTokenInformation as TokenInfo, TokenElevation, TOKEN_ELEVATION};
+
+    fn unique(name: &str) -> String {
+        let mut nonce = [0u8; 8];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        format!(r"\\.\pipe\ppm-console-host-test-{name}-{hex}")
+    }
+
+    /// Whether this test runs with an elevated token (then Administrators applies and the "no new
+    /// instance" check cannot be shown).
+    fn elevated() -> bool {
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut e = TOKEN_ELEVATION::default();
+            let mut len = 0u32;
+            let ok = TokenInfo(token, TokenElevation, Some((&mut e as *mut TOKEN_ELEVATION).cast()), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len).is_ok();
+            let _ = CloseHandle(token);
+            ok && e.TokenIsElevated != 0
+        }
+    }
+
+    fn open_client(name: &str) -> std::io::Result<File> {
+        std::fs::OpenOptions::new().read(true).write(true).open(name)
+    }
+
+    #[test]
+    fn the_installed_dacl_lets_a_signed_in_user_connect_but_never_add_an_instance() {
+        let name = unique("installed");
+        let _server = create_server_sized(&name, SDDL_RELAY, Direction::Duplex, true, MAX_INSTANCES, PIPE_BUFFER).expect("first instance");
+        // The lesson of the control pipe: a DACL that looks right can still refuse the open.
+        open_client(&name).expect("a signed-in user opens the relay pipe for read and write");
+        if elevated() {
+            println!("running elevated: Administrators applies, the instance check is not meaningful here");
+            return;
+        }
+        let second = create_server_sized(&name, SDDL_RELAY, Direction::Duplex, false, MAX_INSTANCES, PIPE_BUFFER);
+        let err = second.expect_err("a normal user must not add a server instance and pose as the service");
+        assert_eq!(err.raw_os_error(), Some(5), "access denied, not some other failure: {err}");
+    }
+
+    #[test]
+    fn the_developer_dacl_lets_its_owner_add_instances() {
+        let name = unique("dev");
+        let _first = create_server_sized(&name, SDDL_DEV_RELAY, Direction::Duplex, true, MAX_INSTANCES, PIPE_BUFFER).expect("first instance");
+        let _second = create_server_sized(&name, SDDL_DEV_RELAY, Direction::Duplex, false, MAX_INSTANCES, PIPE_BUFFER).expect("the owner adds a waiting instance");
+        assert!(create_server_sized(&name, SDDL_DEV_RELAY, Direction::Duplex, true, MAX_INSTANCES, PIPE_BUFFER).is_err(), "FIRST_PIPE_INSTANCE refuses a name already in use");
+    }
+
+    #[test]
+    fn records_cross_both_ways_and_the_same_user_is_accepted() {
+        let name = unique("roundtrip");
+        let server = create_server_sized(&name, SDDL_DEV_RELAY, Direction::Duplex, true, MAX_INSTANCES, PIPE_BUFFER).unwrap();
+        let mut client = open_client(&name).unwrap();
+        wait_for_client(&server).unwrap();
+        assert_eq!(client_is_expected_user(&server, ClientCheck::SameUserAsService), Ok(true));
+        // Without SYSTEM, Windows will not say who is at the console: the installed check fails closed.
+        assert!(client_is_expected_user(&server, ClientCheck::ConsoleUser).is_err());
+        let mut link = PipeLink { pipe: server };
+        assert_eq!(link.recv(Duration::from_millis(50)).unwrap(), None, "nothing sent yet");
+        write_record(&mut client, b"\x01{\"t\":\"hello\"}").unwrap();
+        assert_eq!(link.recv(Duration::from_secs(2)).unwrap().as_deref(), Some(&b"\x01{\"t\":\"hello\"}"[..]));
+        link.send(b"\x10reply").unwrap();
+        assert_eq!(read_record(&mut client, 1024).unwrap(), b"\x10reply");
+        write_record(&mut client, &vec![0x10; 1024 * 1024]).unwrap();
+        assert_eq!(link.recv(Duration::from_secs(5)).unwrap().map(|r| r.len()), Some(1024 * 1024), "a 1 MB clipboard frame arrives whole");
+    }
+}

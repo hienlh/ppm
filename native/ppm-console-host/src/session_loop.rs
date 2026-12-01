@@ -20,7 +20,9 @@ use std::time::Duration;
 /// What the console looks like right now, and how to act on it.
 pub trait Screen {
     fn view(&self) -> ScreenView;
-    fn input(&self, ev: protocol::InputEvent);
+    /// `guarded`: inject only if the target is within the signed-in user's reach (checked where the
+    /// input is injected, at that moment).
+    fn input(&self, ev: protocol::InputEvent, guarded: bool);
     fn sas(&self) -> Result<(), String>;
     fn streaming(&self, on: bool);
 }
@@ -35,6 +37,8 @@ pub struct ScreenView {
     pub frame_seq: u64,
     pub width: u32,
     pub height: u32,
+    /// Guarded inputs refused so far (each one is told to the viewer).
+    pub refused: u64,
 }
 
 const POLL: Duration = Duration::from_millis(15);
@@ -84,7 +88,7 @@ impl Out<'_> {
 pub fn run(link: &mut dyn FrameLink, mut g: Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> ByeReason {
     let reason = serve(link, &mut g, gate, screen, clock, stopping, log);
     screen.streaming(false);
-    screen.input(protocol::InputEvent::ReleaseAll);
+    screen.input(protocol::InputEvent::ReleaseAll, false);
     gate.connection_closed(&g, clock());
     reason
 }
@@ -116,6 +120,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     // The same reason on the same surface is not repeated within BLOCKED_EVERY_MS; a new surface always is.
     let mut last_blocked: Option<(BlockedReason, SurfaceKind, u64)> = None;
     let mut last_kind = view.surface;
+    let mut seen_refused = view.refused;
     loop {
         let now = clock();
         if stopping() {
@@ -127,6 +132,11 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             return reason;
         }
         let v = screen.view();
+        if v.refused != seen_refused {
+            seen_refused = v.refused;
+            // A click aimed at an admin window from the relay: it needs a confirmation of its own.
+            out.msg(&ServiceMsg::Blocked { reason: BlockedReason::NeedsConfirm, surface: SurfaceKind::Elevated.to_wire() });
+        }
         if v.surface != last_kind {
             last_kind = v.surface;
             gate.note_surface(out.g, v.surface);
@@ -186,7 +196,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                             _ => limiter.allow_event(now),
                         };
                         match (allowed, to_worker(e)) {
-                            (true, Some(ev)) => screen.input(ev),
+                            (true, Some(ev)) => screen.input(ev, gate.guard_input(out.g, surface, now)),
                             (false, _) => blocked(&mut out, BlockedReason::RateLimited),
                             (true, None) => {}
                         }
@@ -203,7 +213,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             ViewerMsg::Control { enabled } => {
                 gate.set_control(out.g, *enabled);
                 if !*enabled {
-                    screen.input(protocol::InputEvent::ReleaseAll);
+                    screen.input(protocol::InputEvent::ReleaseAll, false);
                 }
                 log(&format!("control turned {}", if *enabled { "on" } else { "off" }));
                 out.msg(&ServiceMsg::Control { enabled: *enabled });
@@ -225,8 +235,8 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 blocked(&mut out, BlockedReason::Unsupported)
             }
             ViewerMsg::ConfirmBegin {} => match gate.confirm_begin(out.g, surface, now) {
-                Ok((n, nonce)) => {
-                    out.msg(&ServiceMsg::ConfirmChallenge { n, nonce: b64(&nonce), surface: surface.to_wire(), window_ms: crate::session_policy::CONFIRM_WINDOW_MS as u32 });
+                Ok((n, nonce, target)) => {
+                    out.msg(&ServiceMsg::ConfirmChallenge { n, nonce: b64(&nonce), surface: target.to_wire(), window_ms: crate::session_policy::CONFIRM_WINDOW_MS as u32 });
                 }
                 Err(reason) => blocked(&mut out, reason),
             },

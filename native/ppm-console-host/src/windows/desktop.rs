@@ -29,7 +29,19 @@ extern "system" {
     fn GetWindowLongPtrW(hWnd: isize, nIndex: i32) -> isize;
     fn GetWindowRect(hWnd: isize, lpRect: *mut [i32; 4]) -> i32;
     fn GetForegroundWindow() -> isize;
+    fn WindowFromPoint(point: Point) -> isize;
+    fn GetAncestor(hWnd: isize, gaFlags: u32) -> isize;
+    fn GetCursorPos(point: *mut Point) -> i32;
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+const GA_ROOT: u32 = 2;
 
 #[link(name = "dwmapi")]
 #[allow(non_snake_case)]
@@ -128,6 +140,27 @@ impl DesktopFollower {
 }
 
 impl DesktopFollower {
+    /// The process owning the top-level window at screen point (`x`, `y`) on the attached desktop.
+    pub fn owner_at(&self, x: i32, y: i32) -> Option<WindowOwner> {
+        let hwnd = unsafe { WindowFromPoint(Point { x, y }) };
+        if hwnd == 0 {
+            return None;
+        }
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(if root != 0 { root } else { hwnd }, &mut pid) };
+        (pid != 0).then(|| describe_process(pid))
+    }
+
+    /// The process owning the window under the mouse pointer.
+    pub fn owner_under_cursor(&self) -> Option<WindowOwner> {
+        let mut p = Point::default();
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return None;
+        }
+        self.owner_at(p.x, p.y)
+    }
+
     /// The process owning the window in front, if any. Read-only; used to tell a covered elevated
     /// window from one the user is working in.
     pub fn foreground_owner(&self) -> Option<WindowOwner> {
@@ -163,6 +196,11 @@ pub struct WindowOwner {
 impl WindowOwner {
     pub fn is_elevated(&self) -> bool {
         self.integrity.map(|rid| rid >= HIGH_INTEGRITY_RID).unwrap_or(false)
+    }
+
+    /// For refusing input: a window whose integrity cannot be read counts as elevated.
+    pub fn may_be_elevated(&self) -> bool {
+        self.integrity.map(|rid| rid >= HIGH_INTEGRITY_RID).unwrap_or(true)
     }
 }
 

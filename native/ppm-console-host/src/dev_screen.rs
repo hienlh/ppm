@@ -88,10 +88,10 @@ impl Screen for DevScreen {
             }
         }
         let desktop = if matches!(st.surface, SurfaceKind::None | SurfaceKind::Elevated) { "Default" } else { "Winlogon" };
-        ScreenView { surface: st.surface, desktop: Some(desktop.into()), surface_version: st.surface_version, frame: st.frame.clone(), frame_seq: st.frame_seq, width: st.size.0, height: st.size.1 }
+        ScreenView { surface: st.surface, desktop: Some(desktop.into()), surface_version: st.surface_version, frame: st.frame.clone(), frame_seq: st.frame_seq, width: st.size.0, height: st.size.1, refused: 0 }
     }
 
-    fn input(&self, ev: InputEvent) {
+    fn input(&self, ev: InputEvent, guarded: bool) {
         let kind = match &ev {
             InputEvent::Pointer { button: Some(_), .. } => "button",
             InputEvent::Pointer { .. } => "move",
@@ -102,7 +102,7 @@ impl Screen for DevScreen {
         };
         // The protocol's name for the surface (`desktop`, not the internal `none`).
         let surface = serde_json::to_value(self.lock().surface.to_wire()).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-        (self.report)(&format!(r#"{{"event":"input","kind":"{kind}","surface":"{surface}"}}"#));
+        (self.report)(&format!(r#"{{"event":"input","kind":"{kind}","surface":"{surface}","guarded":{guarded}}}"#));
     }
 
     fn sas(&self) -> Result<(), String> {
@@ -133,10 +133,10 @@ mod tests {
         let screen = DevScreen::new(SurfaceKind::Lock, Box::new(test_pattern), Box::new(move |l| s2.lock().unwrap().push(l.to_string())));
         screen.streaming(true);
         assert_eq!(screen.view().frame_seq, 1);
-        screen.input(InputEvent::Key { code: "KeyA".into(), down: true });
+        screen.input(InputEvent::Key { code: "KeyA".into(), down: true }, false);
         screen.set_surface(SurfaceKind::Uac);
         let v = screen.view();
         assert_eq!((v.surface, v.surface_version), (SurfaceKind::Uac, 2));
-        assert_eq!(seen.lock().unwrap()[0], r#"{"event":"input","kind":"key","surface":"lock"}"#);
+        assert_eq!(seen.lock().unwrap()[0], r#"{"event":"input","kind":"key","surface":"lock","guarded":false}"#);
     }
 }

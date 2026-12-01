@@ -146,7 +146,12 @@ On the relay (`caps.confirm: true`), input and `sas` on a **sensitive** surface 
 `secure`, `elevated`) are dropped with `blocked{reason:"needs-confirm", surface}` unless a confirmation for
 that surface is open. Releases always pass. The direct path never asks.
 
-1. Viewer → `confirm-begin` (no fields: the service confirms the surface it sees, not one the viewer names).
+1. Viewer → `confirm-begin` (no fields: the service picks what is confirmed, never the viewer). On a
+   sensitive surface it confirms that surface. On the normal desktop it confirms `elevated`: there,
+   relay input is checked where it is injected, and a click aimed at an admin window that is not in
+   front or under the pointer (or a key while one is in front) is refused and reported as
+   `blocked{reason:"needs-confirm", surface:"elevated"}`. A confirmation for `elevated` holds across the
+   normal desktop with or without an admin window in front.
 2. Service → `confirm-challenge{n, nonce, surface, windowMs}`. `n` counts confirmations in this session
    from 1; `nonce` is 32 random bytes, valid 60 s, one use.
 3. Viewer computes `challenge = SHA-256("ppm-console-host/1 confirm" || 0x00 || th || sessionId || surfaceByte || n (u32 BE) || nonce)`,
