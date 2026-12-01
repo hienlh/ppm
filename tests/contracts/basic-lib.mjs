@@ -40,7 +40,16 @@ export async function call(side, path, method = "GET", body, { login = true, hea
 export const failures = [];
 export const record = [];
 const ok = (m) => { console.log("PASS", m); record.push(["PASS", m]); };
-const fail = (m, a, b) => { failures.push(m); record.push(["FAIL", m]); console.log("FAIL", m, "\n  ts:", JSON.stringify(a)?.slice(0, 600), "\n  rs:", JSON.stringify(b)?.slice(0, 600)); };
+/** The first place two values differ, as a path with both sides' value there. */
+const firstDiff = (a, b, path = "") => {
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) { const d = firstDiff(a[k], b[k], path + "/" + k); if (d) return d; }
+    return null;
+  }
+  if (JSON.stringify(a) === JSON.stringify(b)) return null;
+  return path + " ts=" + JSON.stringify(a)?.slice(0, 160) + " rs=" + JSON.stringify(b)?.slice(0, 160);
+};
+const fail = (m, a, b) => { failures.push(m); record.push(["FAIL", m]); console.log("FAIL", m, "\n  ts:", JSON.stringify(a)?.slice(0, 600), "\n  rs:", JSON.stringify(b)?.slice(0, 600), "\n  first difference:", firstDiff(a, b)); };
 
 /** Text that differs by side only because each server was given its own folder; replaced by @P before comparing. */
 export const masks = { ts: [], rs: [] };

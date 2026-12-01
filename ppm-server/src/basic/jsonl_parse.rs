@@ -1,0 +1,536 @@
+//! A Claude transcript's lines as the chat's messages: the reference's `parseJsonlTranscript`.
+//!
+//! It is not `chat::history::parse_transcript` (the SDK-history reader): it keeps meta records, shows thinking as its own
+//! message, folds each tool result into the message that made the call, nests a subagent's events under its Agent card and
+//! stamps a compaction's figures on the summary that follows it. Subagent transcripts kept in `<session>/subagents/` are not
+//! merged back (see docs/deviations.md).
+use super::appearance::js_trim;
+use regex::Regex;
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
+use serde_json::{json, Map, Number, Value};
+use std::{collections::HashMap, sync::OnceLock};
+
+/// A JSON value that keeps its keys in file order, so a tool result's text reads as the model wrote it.
+#[derive(Clone)]
+enum Ordered {
+    Null,
+    Bool(bool),
+    Num(Number),
+    Str(String),
+    Arr(Vec<Ordered>),
+    Obj(Vec<(String, Ordered)>),
+}
+
+impl Ordered {
+    fn get(&self, key: &str) -> Option<&Ordered> {
+        match self {
+            Ordered::Obj(pairs) => pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn is_str(&self, text: &str) -> bool {
+        matches!(self, Ordered::Str(s) if s == text)
+    }
+}
+
+impl<'de> Deserialize<'de> for Ordered {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Ordered;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Ordered, E> {
+                Ok(Ordered::Null)
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Ordered, E> {
+                Ok(Ordered::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Ordered, E> {
+                Ok(Ordered::Num(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Ordered, E> {
+                Ok(Ordered::Num(v.into()))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Ordered, E> {
+                Ok(Number::from_f64(v).map(Ordered::Num).unwrap_or(Ordered::Null))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Ordered, E> {
+                Ok(Ordered::Str(v.to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Ordered, E> {
+                Ok(Ordered::Str(v))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Ordered, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Ordered::Arr(items))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Ordered, A::Error> {
+                let mut pairs: Vec<(String, Ordered)> = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, Ordered>()? {
+                    // A repeated key keeps its first place and the last value, as JSON.parse does.
+                    match pairs.iter_mut().find(|(have, _)| *have == k) {
+                        Some(slot) => slot.1 = v,
+                        None => pairs.push((k, v)),
+                    }
+                }
+                Ok(Ordered::Obj(pairs))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl Serialize for Ordered {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Ordered::Null => s.serialize_unit(),
+            Ordered::Bool(b) => s.serialize_bool(*b),
+            Ordered::Num(n) => n.serialize(s),
+            Ordered::Str(t) => s.serialize_str(t),
+            Ordered::Arr(items) => {
+                let mut seq = s.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Ordered::Obj(pairs) => {
+                let mut map = s.serialize_map(Some(pairs.len()))?;
+                for (k, v) in pairs {
+                    map.serialize_entry(k, v)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("pattern"))
+}
+
+// ---- tool results as text (`stringifyToolResultContent`)
+
+fn format_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{}KB", js_round(bytes as f64 / 1024.0))
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+/// `Math.round`: halves go up.
+fn js_round(x: f64) -> i64 {
+    (x + 0.5).floor() as i64
+}
+
+fn image_placeholder(block: &Ordered) -> String {
+    let data = block.get("source").and_then(|s| s.get("data"));
+    match data {
+        Some(Ordered::Str(d)) if !d.is_empty() => {
+            let padding = if d.ends_with("==") { 2 } else if d.ends_with('=') { 1 } else { 0 };
+            let bytes = ((d.encode_utf16().count() * 3) / 4).saturating_sub(padding);
+            format!("[image · {}]", format_bytes(bytes))
+        }
+        _ => "[image]".to_string(),
+    }
+}
+
+fn stringify_result(content: &Ordered) -> String {
+    match content {
+        Ordered::Str(t) => t.clone(),
+        Ordered::Arr(blocks) => {
+            let is_image = |b: &Ordered| matches!(b, Ordered::Obj(_)) && b.get("type").is_some_and(|t| t.is_str("image"));
+            if !blocks.iter().any(is_image) {
+                return serde_json::to_string(content).unwrap_or_default();
+            }
+            let rewritten: Vec<Ordered> = blocks
+                .iter()
+                .map(|b| {
+                    if is_image(b) {
+                        Ordered::Obj(vec![("type".into(), Ordered::Str("text".into())), ("text".into(), Ordered::Str(image_placeholder(b)))])
+                    } else {
+                        b.clone()
+                    }
+                })
+                .collect();
+            serde_json::to_string(&Ordered::Arr(rewritten)).unwrap_or_default()
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+// ---- one record as a message (`parseSessionMessage`)
+
+fn strip_teammate_xml(text: &str) -> String {
+    static BLOCK: OnceLock<Regex> = OnceLock::new();
+    static BLANKS: OnceLock<Regex> = OnceLock::new();
+    if !text.contains("<teammate-message") {
+        return text.to_string();
+    }
+    let without = re(&BLOCK, r"(?s)<teammate-message[^>]*>.*?</teammate-message>").replace_all(text, "");
+    let squeezed = re(&BLANKS, r"\n{3,}").replace_all(&without, "\n\n");
+    js_trim(&squeezed).to_string()
+}
+
+pub(crate) struct Msg {
+    pub id: String,
+    pub role: String,
+    pub content: String,
+    pub events: Option<Vec<Value>>,
+    pub timestamp: Value,
+    pub not_prompt: bool,
+    pub compaction: Option<Value>,
+}
+
+impl Msg {
+    pub fn to_value(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("id".into(), json!(self.id));
+        m.insert("role".into(), json!(self.role));
+        m.insert("content".into(), json!(self.content));
+        if let Some(events) = &self.events {
+            m.insert("events".into(), Value::Array(events.clone()));
+        }
+        m.insert("timestamp".into(), self.timestamp.clone());
+        m.insert("sdkUuid".into(), json!(self.id));
+        if self.not_prompt {
+            m.insert("notPrompt".into(), json!(true));
+        }
+        if let Some(c) = &self.compaction {
+            m.insert("compaction".into(), c.clone());
+        }
+        Value::Object(m)
+    }
+}
+
+fn now_iso() -> String {
+    jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+fn is_error_message(entry: &Value, message: &Value) -> bool {
+    static BAD: OnceLock<Regex> = OnceLock::new();
+    if entry["isApiErrorMessage"] == true || entry["error"].is_string() {
+        return true;
+    }
+    message["model"] == "<synthetic>"
+        && message["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                b["type"] == "text"
+                    && b["text"].as_str().is_some_and(|t| re(&BAD, r"(?i)Failed to authenticate|API Error: 40[13]|hit your limit|rate.?limit").is_match(t))
+            })
+        })
+}
+
+fn is_no_op_assistant(role: &str, message: &Value) -> bool {
+    role == "assistant"
+        && message["content"].as_array().is_some_and(|blocks| {
+            !blocks.is_empty() && blocks.iter().all(|b| b["type"] == "text" && b["text"].as_str().is_some_and(|t| js_trim(t) == "No response requested."))
+        })
+}
+
+/// `ordered_message` is the same record parsed with its key order (only read for tool results).
+fn parse_message(entry: &Value, ordered_message: Option<&Ordered>) -> Msg {
+    let message = &entry["message"];
+    let role = entry["type"].as_str().unwrap_or("").to_string();
+    let id = entry["uuid"].as_str().unwrap_or("").to_string();
+    let timestamp = match &entry["timestamp"] {
+        Value::Null => json!(now_iso()),
+        other => other.clone(),
+    };
+    let blank = |timestamp: Value| Msg { id: id.clone(), role: role.clone(), content: String::new(), events: None, timestamp, not_prompt: false, compaction: None };
+    if is_error_message(entry, message) || is_no_op_assistant(&role, message) {
+        return blank(timestamp);
+    }
+    let parent = entry["parent_tool_use_id"].as_str().filter(|p| !p.is_empty());
+    let with_parent = |mut ev: Map<String, Value>| {
+        if let Some(p) = parent {
+            ev.insert("parentToolUseId".into(), json!(p));
+        }
+        Value::Object(ev)
+    };
+    let mut events: Vec<Value> = Vec::new();
+    let mut text = String::new();
+    if let Some(blocks) = message["content"].as_array() {
+        for (at, block) in blocks.iter().enumerate() {
+            let kind = block["type"].as_str().unwrap_or("");
+            if kind == "text" && block["text"].is_string() {
+                let raw = block["text"].as_str().unwrap_or("");
+                let cleaned = if role == "assistant" { strip_teammate_xml(raw) } else { raw.to_string() };
+                text.push_str(&cleaned);
+                if role == "assistant" && !cleaned.is_empty() {
+                    let mut ev = Map::new();
+                    ev.insert("type".into(), json!("text"));
+                    ev.insert("content".into(), json!(cleaned));
+                    events.push(with_parent(ev));
+                }
+            } else if kind == "thinking" && block["thinking"].is_string() {
+                let mut ev = Map::new();
+                ev.insert("type".into(), json!("thinking"));
+                ev.insert("content".into(), block["thinking"].clone());
+                events.push(with_parent(ev));
+            } else if kind == "tool_use" {
+                let mut ev = Map::new();
+                ev.insert("type".into(), json!("tool_use"));
+                ev.insert("tool".into(), if block["name"].is_null() { json!("unknown") } else { block["name"].clone() });
+                ev.insert("input".into(), if block["input"].is_null() { json!({}) } else { block["input"].clone() });
+                if !block["id"].is_null() {
+                    ev.insert("toolUseId".into(), block["id"].clone());
+                }
+                events.push(with_parent(ev));
+            } else if kind == "tool_result" {
+                let ordered_block = ordered_message.and_then(|m| m.get("content")).and_then(|c| match c {
+                    Ordered::Arr(items) => items.get(at),
+                    _ => None,
+                });
+                let wanted = |key: &str| ordered_block.and_then(|b| b.get(key)).filter(|v| !matches!(v, Ordered::Null));
+                let output = match wanted("content").or_else(|| wanted("output")) {
+                    Some(v) => stringify_result(v),
+                    None => String::new(),
+                };
+                let mut ev = Map::new();
+                ev.insert("type".into(), json!("tool_result"));
+                ev.insert("output".into(), json!(output));
+                ev.insert("isError".into(), json!(is_truthy(&block["is_error"])));
+                if !block["tool_use_id"].is_null() {
+                    ev.insert("toolUseId".into(), block["tool_use_id"].clone());
+                }
+                events.push(with_parent(ev));
+            }
+        }
+    } else if let Some(t) = message["content"].as_str() {
+        text = t.to_string();
+    }
+    if role == "user" && (events.iter().any(|e| e["type"] == "tool_result") || text.contains("<teammate-message")) {
+        text.clear();
+    }
+    Msg {
+        id: id.clone(),
+        role: role.clone(),
+        content: if role == "user" { super::turns::strip_shared_context(&text) } else { text },
+        events: if events.is_empty() { None } else { Some(events) },
+        timestamp,
+        not_prompt: role == "user" && super::turns::flagged(entry),
+        compaction: None,
+    }
+}
+
+fn is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+
+// ---- folding results into their calls, and subagent events into their cards
+
+fn merge_tool_results(parsed: Vec<Msg>) -> Vec<Msg> {
+    let mut merged: Vec<Msg> = Vec::new();
+    let mut callers: HashMap<String, usize> = HashMap::new();
+    for msg in parsed {
+        let only_results = msg.events.as_ref().is_some_and(|e| !e.is_empty() && e.iter().all(|ev| ev["type"] == "tool_result"));
+        if only_results {
+            let last = merged.iter().rposition(|m| m.role == "assistant");
+            if let Some(last) = last.filter(|&l| merged[l].events.is_some()) {
+                for event in msg.events.unwrap_or_default() {
+                    let target = event["toolUseId"].as_str().and_then(|id| callers.get(id).copied()).unwrap_or(last);
+                    merged[target].events.get_or_insert_with(Vec::new).push(event);
+                }
+                continue;
+            }
+        }
+        if msg.role == "assistant" {
+            for event in msg.events.iter().flatten() {
+                if let (Some("tool_use"), Some(id)) = (event["type"].as_str(), event["toolUseId"].as_str()) {
+                    callers.insert(id.to_string(), merged.len());
+                }
+            }
+        }
+        merged.push(msg);
+    }
+    merged
+}
+
+fn nest_across_messages(messages: &mut [Msg]) {
+    // Every event gets a slot, so a card that is itself nested can still collect its own children.
+    let mut slots: Vec<Option<Value>> = Vec::new();
+    let mut place: Vec<Vec<usize>> = Vec::new();
+    let mut parents: HashMap<String, usize> = HashMap::new();
+    for msg in messages.iter() {
+        let mut here = Vec::new();
+        for ev in msg.events.iter().flatten() {
+            if ev["type"] == "tool_use" && (ev["tool"] == "Agent" || ev["tool"] == "Task") {
+                if let Some(id) = ev["toolUseId"].as_str().filter(|i| !i.is_empty()) {
+                    parents.insert(id.to_string(), slots.len());
+                }
+            }
+            here.push(slots.len());
+            slots.push(Some(ev.clone()));
+        }
+        place.push(here);
+    }
+    if parents.is_empty() {
+        return;
+    }
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut moved_slot = vec![false; slots.len()];
+    for (m, here) in place.iter().enumerate() {
+        let mut moved = 0;
+        for (at, &slot) in here.iter().enumerate() {
+            let _ = at;
+            let ev = slots[slot].as_ref().expect("slot");
+            let parent = ev["parentToolUseId"].as_str().and_then(|p| parents.get(p).copied());
+            if let Some(parent) = parent.filter(|&p| p != slot) {
+                children.entry(parent).or_default().push(slot);
+                moved_slot[slot] = true;
+                moved += 1;
+            }
+        }
+        if moved == 0 {
+            continue;
+        }
+        let kept = here.iter().filter(|&&s| !moved_slot[s]).count();
+        if kept == 0 {
+            messages[m].content.clear();
+        }
+    }
+    fn build(slot: usize, slots: &mut Vec<Option<Value>>, children: &HashMap<usize, Vec<usize>>) -> Value {
+        let mut ev = slots[slot].take().expect("slot");
+        if let Some(kids) = children.get(&slot) {
+            let built: Vec<Value> = kids.iter().map(|&k| build(k, slots, children)).collect();
+            ev["children"] = Value::Array(built);
+        }
+        ev
+    }
+    for (m, here) in place.iter().enumerate() {
+        let mut kept = Vec::new();
+        let any_moved = here.iter().any(|&s| moved_slot[s]);
+        for &slot in here {
+            if !moved_slot[slot] {
+                kept.push(build(slot, &mut slots, &children));
+            }
+        }
+        if any_moved {
+            messages[m].events = if kept.is_empty() { None } else { Some(kept) };
+        } else if !here.is_empty() {
+            messages[m].events = Some(kept);
+        }
+    }
+}
+
+// ---- compaction figures (`readCompactions`)
+
+fn finite(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|f| f.is_finite())
+}
+
+fn num(f: f64) -> Value {
+    if f.fract() == 0.0 && f.abs() < 9e15 {
+        json!(f as i64)
+    } else {
+        json!(f)
+    }
+}
+
+fn boundary(line: &str) -> Option<(String, Value)> {
+    let entry: Value = serde_json::from_str(line).ok()?;
+    if entry["type"] != "system" || entry["subtype"] != "compact_boundary" {
+        return None;
+    }
+    let meta = entry.get("compactMetadata").filter(|m| !m.is_null())?;
+    let uuid = entry["uuid"].as_str()?.to_string();
+    let pre = finite(&meta["preTokens"]).unwrap_or(0.0);
+    let post = finite(&meta["postTokens"]).unwrap_or(0.0);
+    if pre <= 0.0 {
+        return None;
+    }
+    let mut info = Map::new();
+    info.insert("trigger".into(), json!(if meta["trigger"] == "manual" { "manual" } else { "auto" }));
+    info.insert("preTokens".into(), num(pre));
+    info.insert("postTokens".into(), num(post));
+    info.insert("savedTokens".into(), num((pre - post).max(0.0)));
+    if let Some(d) = meta["durationMs"].as_f64() {
+        info.insert("durationMs".into(), num(d));
+    }
+    Some((uuid, Value::Object(info)))
+}
+
+fn compactions(lines: &[String]) -> HashMap<String, Value> {
+    let mut found = HashMap::new();
+    let mut pending: Option<(String, Value)> = None;
+    for line in lines {
+        if line.contains("\"compact_boundary\"") {
+            pending = boundary(line);
+            continue;
+        }
+        let Some((uuid, info)) = &pending else { continue };
+        if !line.contains(uuid.as_str()) {
+            continue;
+        }
+        let Ok(child) = serde_json::from_str::<Value>(line) else { continue };
+        if let (Some(own), Some(parent)) = (child["uuid"].as_str(), child["parentUuid"].as_str()) {
+            if parent == uuid {
+                found.insert(own.to_string(), info.clone());
+                pending = None;
+            }
+        }
+    }
+    found
+}
+
+// ---- the whole parse
+
+pub(crate) struct Options<'a> {
+    /// Stop at the line with this uuid (exclusive).
+    pub before_uuid: Option<&'a str>,
+    /// Keep only the stretch since the last compaction summary passed.
+    pub one_segment: bool,
+}
+
+pub(crate) fn parse(lines: &[String], opts: &Options) -> Vec<Msg> {
+    let mut parsed: Vec<Msg> = Vec::new();
+    for line in lines {
+        let trimmed = js_trim(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else { continue };
+        if opts.before_uuid.is_some_and(|b| entry["uuid"].as_str() == Some(b)) {
+            break;
+        }
+        if opts.one_segment && entry["isCompactSummary"] == true {
+            parsed.clear();
+        }
+        if entry["type"] != "user" && entry["type"] != "assistant" {
+            continue;
+        }
+        if !entry["uuid"].as_str().is_some_and(|u| !u.is_empty()) || !is_truthy(&entry["message"]) {
+            continue;
+        }
+        let ordered: Option<Ordered> = if trimmed.contains("tool_result") { serde_json::from_str::<Ordered>(trimmed).ok() } else { None };
+        parsed.push(parse_message(&entry, ordered.as_ref().and_then(|o| o.get("message"))));
+    }
+    let mut merged = merge_tool_results(parsed);
+    nest_across_messages(&mut merged);
+    let found = compactions(lines);
+    if !found.is_empty() {
+        for msg in merged.iter_mut() {
+            if let Some(info) = found.get(&msg.id) {
+                msg.compaction = Some(info.clone());
+            }
+        }
+    }
+    merged.retain(|m| !js_trim(&m.content).is_empty() || m.events.as_ref().is_some_and(|e| !e.is_empty()));
+    merged
+}

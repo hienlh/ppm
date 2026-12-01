@@ -144,7 +144,7 @@ fn js_string(v: &Value) -> String {
 }
 
 /// `Number(text)` for a string that is not blank: decimal, `0x`/`0o`/`0b`, with an exponent; NaN is None.
-fn js_number(text: &str) -> Option<f64> {
+pub(crate) fn js_number(text: &str) -> Option<f64> {
     let t = super::appearance::js_trim(text);
     let radix = |digits: &str, base: u32| if digits.is_empty() { None } else { u64::from_str_radix(digits, base).ok().map(|n| n as f64) };
     match t.get(..2) {
