@@ -863,7 +863,8 @@ impl Turn {
         if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
         if limit!="0"{args.extend(["--max-turns",&limit]);}
-        let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &CliLogin::default(), &args)?;
+        let token=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
+        let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &CliLogin{token,..Default::default()}, &args)?;
         struct LiveStream(Arc<Mutex<Preview>>);
         impl Drop for LiveStream {
             fn drop(&mut self) {
@@ -1209,7 +1210,8 @@ impl Turn {
         if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
         let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
-        let mut rpc=crate::codex::Client::open_with_tools(&self.cwd,spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
+        let home=crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await.map_err(|e|io::Error::other(e.1))?;
+        let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};

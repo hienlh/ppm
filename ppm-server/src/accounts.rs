@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 mod claude_accounts;
 mod backup;
 mod store;
+mod claude_usage;
+pub(crate) mod oauth;
+pub(crate) mod codex_accounts;
 
 fn valid_strategy(value: &Value) -> bool {
     matches!(
@@ -120,12 +123,20 @@ pub fn routes() -> Router<Server> {
             axum::routing::patch(claude_accounts::patch).delete(claude_accounts::delete),
         )
         .route("/{id}/verify", post(claude_accounts::verify_saved))
+        .route("/test-raw-token",post(claude_usage::test_raw))
+        .route("/{id}/test-token",post(claude_usage::test_saved))
+        .route("/{id}/limit-reset",post(claude_usage::reset))
+        .route("/oauth/start",get(oauth::start))
+        .route("/oauth/url",get(oauth::url))
+        .route("/oauth/exchange",post(oauth::exchange))
+        .route("/oauth/callback",get(oauth::callback))
+        .route("/oauth/refresh/{id}",post(oauth::refresh_route))
         .route("/export", post(backup::export))
         .route("/import", post(backup::import))
         .route("/test-export", post(backup::test_export))
-        .route("/usage", get(list))
-        .route("/{id}/usage", get(no_snapshot))
-        .route("/{id}/usage-history", get(list))
+        .route("/usage", get(claude_usage::all))
+        .route("/{id}/usage", get(claude_usage::usage))
+        .route("/{id}/usage-history", get(claude_usage::history))
         .fallback(unavailable)
         .method_not_allowed_fallback(unavailable);
     let codex = Router::new()
@@ -133,8 +144,18 @@ pub fn routes() -> Router<Server> {
         .route("/export", post(backup::export))
         .route("/import", post(backup::import))
         .route("/strategy", axum::routing::put(codex_strategy))
-        .route("/usage", get(no_snapshot))
-        .route("/pick", post(no_binding))
+        .route("/usage", get(codex_accounts::usage))
+        .route("/pick", post(codex_accounts::pick))
+        .route("/api-key",post(codex_accounts::add_key))
+        .route("/{id}",axum::routing::patch(codex_accounts::patch).delete(codex_accounts::delete))
+        .route("/browser-login",post(codex_accounts::start))
+        .route("/device-login",post(codex_accounts::start))
+        .route("/browser-login/{id}/status",get(codex_accounts::status))
+        .route("/device-login/{id}/status",get(codex_accounts::status))
+        .route("/browser-login/{id}",axum::routing::delete(codex_accounts::cancel))
+        .route("/device-login/{id}",axum::routing::delete(codex_accounts::cancel))
+        .route("/browser-login/{id}/callback",post(codex_accounts::callback))
+        .route("/{id}/reset-credit",post(codex_accounts::reset))
         .fallback(unavailable)
         .method_not_allowed_fallback(unavailable);
     Router::new()
@@ -147,4 +168,36 @@ pub fn routes() -> Router<Server> {
 #[derive(Default)]
 pub struct CliLogin {
     pub config_dir: Option<std::path::PathBuf>,
+    pub token: Option<String>,
+}
+
+pub(crate) fn bind(db:&rusqlite::Connection, session:&str, provider:&str, id:&str)->Result<(),api::Failure>{
+    let account=store::account(db,provider,id)?.ok_or_else(||api::bad("That account no longer exists."))?;
+    if account["status"]=="disabled"{return Err(api::bad("That account is switched off."))}
+    db.execute("INSERT OR REPLACE INTO managed_session_accounts(session,provider,account) VALUES (COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1),?2,?3)",rusqlite::params![session,provider,id])?;
+    Ok(())
+}
+
+pub(crate) async fn pick_account(s:Server,provider:&str)->Result<Value,api::Failure>{
+    let reply=match provider{"claude"=>claude_accounts::pick(State(s)).await?,"codex"=>codex_accounts::pick(State(s)).await?,_=>return Ok(Value::Null)};
+    Ok(reply.0["data"].clone())
+}
+
+pub(crate) async fn session_login(s:Server,session:String,provider:&'static str)->Result<Option<String>,api::Failure>{
+    use rusqlite::OptionalExtension;
+    let key=session.clone();
+    let (bound,managed)=api::db(s.clone(),move|db|{
+        let id:Option<String>=db.query_row("SELECT account FROM managed_session_accounts WHERE provider=? AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?2),?2)",rusqlite::params![provider,key],|r|r.get(0)).optional()?;
+        let rows=store::all(db,provider)?;
+        let bound=id.filter(|id|rows.iter().any(|a|a["id"]==id.as_str() && a["status"]=="active"));
+        Ok((bound,!rows.is_empty()))
+    }).await?;
+    if !managed{return Ok(None)}
+    let id=match bound{Some(id)=>id,None=>pick_account(s.clone(),provider).await?["id"].as_str().ok_or_else(||api::bad("No account is available."))?.to_owned()};
+    let home=s.home.clone();
+    api::db(s,move|db|{
+        bind(db,&session,provider,&id)?;
+        let value=if provider=="claude"{store::tokens(db,&home,provider,&id)?.unwrap_or_default()["accessToken"].clone()}else{store::account(db,provider,&id)?.unwrap_or_default()["home"].clone()};
+        Ok(Some(value.as_str().ok_or_else(||api::bad("Account login is unavailable."))?.to_owned()))
+    }).await
 }

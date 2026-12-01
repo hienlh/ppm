@@ -98,3 +98,90 @@ for(const provider of ["accounts","codex-accounts"]){
 }
 assert.deepEqual(failures,[]);
 console.log("PASS encrypted backups cross-import in both directions; wrong passwords refused");
+for(const client of clients){
+  const req=(u,method="GET",body)=>client("/api/accounts/"+u,method,body,true);
+  const [s,v]=await req("oauth/url");
+  assert.equal(s,200);
+  const {url,state}=v.data;
+  const params=new URL(url).searchParams;
+  assert.equal(params.get("state"),state);
+  assert.match(state,/^[0-9a-f]{32}$/);
+  assert.equal(params.get("code_challenge_method"),"S256");
+  assert.match(params.get("code_challenge"),/^[\w-]{43}$/);
+  const exchange=code=>req("oauth/exchange","POST",{code,state});
+  assert.equal((await exchange("wrong"))[0],400);
+  const [status,account]=await exchange("fixture-code#"+state);
+  assert.equal(status,200);
+  assert.equal(account.data.label,"Fixture (Team)");
+  assert.equal(account.data.email,"oauth@example.invalid");
+  assert.equal((await exchange("fixture-code"))[0],410);
+  assert.equal((await req("oauth/refresh/"+account.data.id,"POST",{}))[0],200);
+}
+console.log("PASS Claude OAuth PKCE, retry, single use, enrollment and refresh");
+async function codexLifecycle(client) {
+  const req=(path,method="GET",body)=>client("/api/codex-accounts"+path,method,body,true);
+  const evidence=[];
+  const names=new Map();
+  function normal(v){
+    if(Array.isArray(v))return v.map(normal);
+    if(v && typeof v==="object") return Object.fromEntries(Object.entries(v).map(([k,x])=>[names.get(k)??k,k==="home"?"HOME/"+x.split("/").map(p=>names.get(p)??p).at(-1):k==="addedAt"?"timestamp":normal(x)]));
+    return names.get(v)??v;
+  }
+  async function call(path,method,body){const r=await req(path,method,body);evidence.push(normal(r));return r}
+  for(const label of ["full","room"]){
+    const [status,v]=await req("/api-key","POST",{apiKey:"fixture-"+label,label});
+    assert.equal(status,201,JSON.stringify(v));names.set(v.data.id,label);evidence.push(normal(v.data));
+  }
+  const [full,room]=names.keys();
+  await call("");await call("/pick","POST",{});await call("/usage");
+  await call("/"+room,"PATCH",{status:"disabled"});await call("/pick","POST",{});
+  await call("/"+room,"PATCH",{dailyGuardEnabled:false});
+  await call("/"+full+"/reset-credit","POST",{creditId:"fixture-credit"});
+  for(const method of ["device","browser"]){
+    const route="/"+method+"-login";
+    const [status,v]=await req(route,"POST",{label:method});
+    assert.equal(status,200,JSON.stringify(v));
+    const id=v.data.id;names.set(id,method);evidence.push(normal(v));
+    if(method==="browser"){
+      await call(route+"/"+id+"/callback","POST",{callbackUrl:"http://localhost:1455/auth/callback?code=synthetic&state=wrong"});
+      await call(route+"/"+id+"/callback","POST",{callbackUrl:"http://localhost:1455/auth/callback?code=synthetic&state=fixture-state"});
+    }
+    let final;
+    for(let n=0;n<100;n++){
+      final=(await req(route+"/"+id+"/status"))[1].data;
+      if(final.state!=="pending")break;
+      await Bun.sleep(100);
+    }
+    assert.equal(final.state,"done",JSON.stringify(final));
+    evidence.push(normal(final));
+    await call(route+"/"+id,"DELETE");await call(route+"/"+id+"/status");
+  }
+  await call("/"+full,"DELETE");await call("/"+room,"DELETE");
+  return evidence;
+}
+const codexTS=await codexLifecycle(clients[0]);
+const codexRS=await codexLifecycle(clients[1]);
+for(const [i,row] of codexTS.entries()) assert.deepEqual(codexRS[i],row,"Codex lifecycle step "+i);
+console.log("PASS Codex API key, device and browser enrollment, scope, rotation, reset and cancel");
+let mounted=0;
+for(const [family,router] of [["accounts","accountsRoutes"],["codex-accounts","codexAccountsRoutes"]]){
+  const reference=await Bun.file("/oracle/src/server/routes/"+family+".ts").text();
+  const entries=reference.matchAll(new RegExp(router+'\\.(get|post|patch|delete|put)\\("([^"]+)"',"g"));
+  for(const [,verb,suffix] of entries){
+    const method=verb.toUpperCase();
+    const path="/api/"+family+(suffix==="/"?"":suffix);
+    const statuses=await Promise.all(listeners.map(async([port],i)=>{
+      const response=await fetch("http://127.0.0.1:"+port+path.replace(":id","unknown"),{
+        method,redirect:"manual",headers:{Authorization:"Bearer "+clients[i].password,"Content-Type":"application/json"},
+        body:method==="GET"?undefined:JSON.stringify({accountId:1})
+      });
+      await response.arrayBuffer();
+      return response.status;
+    }));
+    console.log("P10ROUTE",method,path,...statuses);
+    assert.equal(statuses[0],statuses[1],method+" "+path);
+    assert.notEqual(statuses[1],501);
+    mounted++;
+  }
+}
+assert.equal(mounted,40);

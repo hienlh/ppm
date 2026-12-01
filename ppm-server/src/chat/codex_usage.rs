@@ -52,6 +52,27 @@ pub fn quota(params: &Value) -> Value {
         };
         out["activeAccountLabel"] = json!(label);
     }
+    if let Some(credits)=params.pointer("/rateLimitResetCredits/credits").and_then(Value::as_array) {
+        let mut available: Vec<_>=credits.iter().filter(|c|c["status"]=="available" && c["expiresAt"].as_i64().is_none_or(|sec|sec>now/1000)).collect();
+        available.sort_by_key(|c|c["expiresAt"].as_i64().unwrap_or(i64::MAX));
+        let mut reset=json!({"available":available.len()});
+        if let Some(next)=available.first(){
+            if let Some(id)=next["id"].as_str(){reset["nextCreditId"]=json!(id)}
+            if let Some(t)=next["title"].as_str(){reset["title"]=json!(t)}
+            if let Some(t)=next["expiresAt"].as_i64().and_then(|s|s.checked_mul(1000)).and_then(iso){reset["nextExpiresAt"]=json!(t)}
+        }
+        let mut listed=Vec::new();
+        for c in available {
+            if let Some(id)=c["id"].as_str(){
+                let mut entry=json!({"id":id});
+                if let Some(t)=c["title"].as_str(){entry["title"]=json!(t)}
+                if let Some(t)=c["expiresAt"].as_i64().and_then(|s|s.checked_mul(1000)).and_then(iso){entry["expiresAt"]=json!(t)}
+                listed.push(entry);
+            }
+        }
+        if !listed.is_empty(){reset["credits"]=json!(listed)}
+        out["resetCredits"]=reset;
+    }
     out
 }
 

@@ -407,6 +407,7 @@ async fn prepare(State(s): State<Server>, Path(name): Path<String>, body: Bytes)
     let draft =
         super::drafts::load(State(s.clone()), Path((name.clone(), "__new__".to_owned()))).await?;
     let q = HashMap::from([("providerId".into(), provider.to_owned())]);
+    let picked=if input["skipPick"]==true{json!("skipped")}else{crate::accounts::pick_account(s.clone(),provider).await?};
     let slash = tokio::time::timeout(
         Duration::from_millis(400),
         super::slash::list(State(s), Path(name), Query(q)),
@@ -417,7 +418,7 @@ async fn prepare(State(s): State<Server>, Path(name): Path<String>, body: Bytes)
     .map(|r| r.0["data"].clone());
     Ok(api::ok(
         json!({"settings":settings,"providers":providers,"providerId":provider,"resolvedProviderId":resolved,
-        "pickedAccount":if input["skipPick"]==true{json!("skipped")}else{Value::Null},"usage":null,
+        "pickedAccount":picked,"usage":null,
         "draft":draft.0["data"],"tags":tags.0["data"],"slash":slash}),
     ))
 }

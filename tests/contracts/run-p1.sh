@@ -41,6 +41,11 @@ if [ "$suite" = p8-spec-mcp ]; then
 fi
 # A date-time with no offset is local time, so the design suite runs in a zone with daylight saving (override with PPM_CONTRACT_TZ).
 if [ "$suite" = p9-design-crud ]; then : "${PPM_CONTRACT_TZ:=America/New_York}"; fi
+if [ "$suite" = p5-accounts ]; then
+    mkdir -p "$scratch/account-bin"
+    install -m 700 "$repo/tests/contracts/account-fixture-codex.py" "$scratch/account-bin/codex"
+    set -- "$@" --ro-bind "$repo/tests/contracts/account-fixture-hosts" /etc/hosts --ro-bind "$scratch/account-bin" /oracle/node_modules/.bin --ro-bind "$scratch/account-bin/codex" /tools/codex
+fi
 if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- --setenv TZ "$PPM_CONTRACT_TZ"; fi
 if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- --ro-bind "$(command -v node)" /tools/node; fi
 if [ "$suite" = p5-recovery ] || [ "$suite" = p8-spec-mcp ]; then
@@ -99,6 +104,12 @@ fi
       mkdir -p /scratch/bin
       install -m 700 /contracts/account-fixture-claude.sh /scratch/bin/claude
       export PATH=/scratch/bin:$PATH
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=api.anthropic.com -addext subjectAltName=DNS:api.anthropic.com -keyout /scratch/peer.key -out /scratch/peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/peer.pem NODE_EXTRA_CA_CERTS=/scratch/peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18444 https_proxy=http://127.0.0.1:18444 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+      bun /contracts/account-fixture-peer.mjs &
+      fake=$!
+      for i in $(seq 1 100); do curl -fs https://api.anthropic.com/health >/dev/null && break; sleep .05; done
     fi
     if [ "$PPM_CONTRACT" = p7-http ]; then
       mkdir -p /scratch/bin

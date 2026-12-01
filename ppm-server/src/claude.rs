@@ -17,6 +17,10 @@ pub struct Connection {
 impl Connection {
     pub fn spawn(cli: &Path, cwd: &Path, login: &CliLogin, args: &[&str]) -> io::Result<Self> {
         let mut command = Command::new(cli);
+        if let Some(token)=&login.token{
+            command.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("ANTHROPIC_API_KEY").env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+            command.env(if token.starts_with("sk-ant-oat"){"CLAUDE_CODE_OAUTH_TOKEN"}else{"ANTHROPIC_API_KEY"},token);
+        }
         if let Some(dir) = &login.config_dir {
             command.env("CLAUDE_CONFIG_DIR", dir);
         }
@@ -129,6 +133,7 @@ impl Connection {
 pub async fn check(cli: &Path, cwd: &Path) -> io::Result<()> {
     let login = CliLogin {
         config_dir: std::env::var_os("CLAUDE_CONFIG_DIR").map(Into::into),
+        token: None,
     };
     let mut connection = Connection::spawn(cli, cwd, &login, &[])?;
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
