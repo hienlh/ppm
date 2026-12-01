@@ -15,6 +15,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{broadcast, mpsc};
+use super::approval_queue::Cards;
 
 fn assistant_tool_allowed(name: &Value) -> bool {
     matches!(name.as_str(), Some("ToolSearch" | "TodoWrite" | "mcp__ppm-assistant__projects_list"
@@ -57,17 +58,14 @@ impl Chats {
         let map=self.0.lock().unwrap();
         let Some(h)=map.get(&format!("{p}/{id}")) else {return false};
         let mut state=h.state.lock().unwrap();
-        if !state["pendingApproval"].is_null() || h.events.send(e.clone()).is_err(){return false;}
-        state["pendingApproval"]=e;
+        if h.events.receiver_count()==0{return false;}
+        h.cards.lock().unwrap().offer(&mut state,&h.events,e);
         true
     }
     pub(crate) fn finish_db_card(&self,p:&str,id:&str,request:&str,approved:bool){
         if let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")){
             let mut state=h.state.lock().unwrap();
-            if state["pendingApproval"]["requestId"]==request {
-                state["pendingApproval"]=Value::Null;
-                let _=h.events.send(json!({"type":"approval_resolved","requestId":request,"approved":approved,"answers":null}));
-            }
+            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(json!({"type":"approval_resolved","requestId":request,"approved":approved,"answers":null})));
         }
     }
     pub(crate) fn open_query_tab(&self,p:&str,id:&str,e:Value)->Option<broadcast::Receiver<Value>>{
@@ -87,17 +85,13 @@ impl Chats {
     pub(crate) fn offer_card(&self,project:&str,id:&str,event:Value)->bool{
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return false};
         let mut state=h.state.lock().unwrap();
-        if !state["pendingApproval"].is_null() {return false}
-        state["pendingApproval"]=event.clone();
-        let _=h.events.send(event);
+        h.cards.lock().unwrap().offer(&mut state,&h.events,event);
         true
     }
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
         let mut state=h.state.lock().unwrap();
-        if state["pendingApproval"]["requestId"]!=request{return}
-        state["pendingApproval"]=Value::Null;
-        let _=h.events.send(json!({"type":"approval_resolved","requestId":request,"approved":answer.is_some_and(|a|a!="deny"),"answers":answer.map(|a|json!({"answer":a}))}));
+        h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(json!({"type":"approval_resolved","requestId":request,"approved":answer.is_some_and(|a|a!="deny"),"answers":answer.map(|a|json!({"answer":a}))})));
     }
     pub(crate) fn collab_status(&self, project:&str,id:&str)->Value {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
@@ -179,6 +173,7 @@ fn bounded_line(value: &str, limit: usize) -> String {
 }
 #[derive(Clone)]
 pub(super) struct Handle {
+    cards:Arc<Mutex<Cards>>,
     preview:Arc<Mutex<Preview>>,
     tab_results:broadcast::Sender<Value>,
     commands: mpsc::Sender<Value>,
@@ -312,8 +307,8 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
     let (path,title,started,stop,id,codex,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
-        let h=Handle{tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
-        tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone())); h
+        let h=Handle{cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
     }).clone();
     Ok(handle)
 }
@@ -380,6 +375,7 @@ fn provider_card(server: &Server, session: &str, event: &Value) {
     );
 }
 struct Turn {
+    cards:Arc<Mutex<Cards>>,
     preview:Arc<Mutex<Preview>>,
     project:String,
     server: Server,
@@ -393,6 +389,10 @@ struct Turn {
     queue_paused: bool,
 }
 impl Turn {
+    fn finish_provider_card(&self,id:&str,resolved:Option<Value>){
+        let mut state=self.state.lock().unwrap();
+        self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
+    }
     fn approval(&self, mut event:Value, extension:bool) {
         let unattended=extension && self.events.receiver_count()==0;
         if unattended {event["approved"]=json!(false);}
@@ -441,14 +441,16 @@ impl Turn {
             }
             Some("queue_state") => s["queue"] = event["queue"].clone(),
             Some("approval_request") => {
-                s["pendingApproval"] = event.clone();
                 provider_card(&self.server,&self.id,&event);
+                self.cards.lock().unwrap().offer(&mut s,&self.events,event);
+                return;
             }
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("done") => {
                 self.preview.lock().unwrap().finish();
                 s["phase"] = json!("idle");
                 s["pendingApproval"] = Value::Null;
+                *self.cards.lock().unwrap()=Cards::default();
             }
             _ => {}
         }
@@ -632,14 +634,14 @@ impl Turn {
                 }
                 input=rx.recv()=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
                     Some("cancel")=>{self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
-                        self.state.lock().unwrap()["pendingApproval"]=Value::Null;
+                        {let mut state=self.state.lock().unwrap();state["pendingApproval"]=Value::Null;*self.cards.lock().unwrap()=Cards::default();}
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
                     Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if let Some((hook,input))=pending.remove(id){
                         let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
-                        self.state.lock().unwrap()["pendingApproval"]=Value::Null;
-                        if msg["_extension"].is_string(){self.emit(json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));}
+                        let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));
+                        self.finish_provider_card(id,resolved);
                     }}}
                     Some("message"|"queue_send_now")=>{
                         if v["type"]=="message" {
@@ -823,8 +825,10 @@ async fn run(
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
     preview:Arc<Mutex<Preview>>,
+    cards:Arc<Mutex<Cards>>,
 ) {
     let mut turn = Turn {
+        cards,
         preview,
         id,
         cwd,
@@ -970,8 +974,8 @@ impl Turn {
                         let approved=cmd["approved"]==true;
                         let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
                         rpc.send(&json!({"id":key,"result":{"decision":decision}})).await?;
-                        self.state.lock().unwrap()["pendingApproval"]=Value::Null;
-                        if msg["_extension"].is_string(){self.emit(json!({"type":"approval_resolved","requestId":cmd["requestId"],"approved":approved,"answers":null}));}
+                        let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":cmd["requestId"].as_str().unwrap(),"approved":approved,"answers":null}));
+                        self.finish_provider_card(cmd["requestId"].as_str().unwrap(),resolved);
                     },_=>{}
                 }},
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
