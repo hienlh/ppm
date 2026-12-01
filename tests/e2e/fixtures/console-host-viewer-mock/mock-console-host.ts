@@ -17,7 +17,7 @@ import {
 } from "../../../../src/web/remote-viewer/transport/sealed-channel";
 import {
   authChallenge, encodeAudioHeader, encodeVideoHeader, enrollChallenge, enrollProofs, isValidViewerMessage,
-  normalizeEnrollCode, proofsEqual, resumeProof, transcriptHash,
+  normalizeEnrollCode, proofsEqual, resumeProof, transcriptHash, userHandleFor,
 } from "../../../../src/web/remote-viewer/transport/service-protocol";
 import { fromBase64Url, toBase64Url } from "../../../../src/web/remote-viewer/transport/webauthn";
 import { LABELS } from "../../../../src/web/remote-viewer/transport/sealed-channel-format";
@@ -206,7 +206,7 @@ class Connection {
         this.enrollRp = rp;
         return this.sendControl({
           t: "enroll-options", serviceProof: proofs.service, rpId: rp.rpId, rpName: "PPM Console Host",
-          userId: toBase64Url(new TextEncoder().encode("mock-user")), userName: "mock-host",
+          userId: await userHandleFor(this.host.serviceStatic), userName: "mock-host",
           userDisplayName: "PPM Console Host on MOCK", algs: [-7, -8], timeoutMs: 120_000,
         });
       }

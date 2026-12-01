@@ -24,7 +24,7 @@ import {
 import {
   authChallenge, decodeAudioHeader, decodePlainFrame, decodeVideoHeader, encodeHelloFrame, enrollChallenge,
   enrollProofs, isValidViewerMessage, normalizeEnrollCode, parseServiceJson, proofsEqual, resumeProof,
-  transcriptHash, verifyStaticSignature,
+  transcriptHash, userHandleFor, verifyStaticSignature,
 } from "./service-protocol";
 import type { ServicePinStore } from "./service-key-pins";
 import { createPasskey, fromBase64Url, signChallenge, type EnrollOptions, type PasskeyAssertion, type PasskeyRegistration } from "./webauthn";
@@ -34,7 +34,8 @@ export type TransportState =
   | "connecting"
   /** Keys agreed and the service proved its pinned key: a fingerprint scan opens the session. */
   | "ready-to-scan"
-  /** This device has no pin for this machine and path: an enrolment code is needed. */
+  /** No pin in this page's storage for this machine and path: enrol with a code, or scan with a
+   *  passkey enrolled elsewhere (the passkey's user handle then vouches for the machine's key). */
   | "needs-enroll"
   /** The service's key is not the one pinned: a reinstall, or someone in the middle. */
   | "key-changed"
@@ -187,25 +188,51 @@ export class ServiceTransport {
     this.setState(pin ? "ready-to-scan" : "needs-enroll");
   }
 
-  /** The fingerprint scan. Call it from a real tap: browsers give WebAuthn a user gesture only then. */
+  /**
+   * The fingerprint scan. Call it from a real tap: browsers give WebAuthn a user gesture only then.
+   *
+   * Without a pin in this page's storage (a frame inside PPM: browsers partition storage by the
+   * page around it), the passkey itself vouches for the machine: its user handle is the hash of the
+   * key the device enrolled with, and `auth` goes out only when that hash is the key in this
+   * `challenge` — whose signature over this connection's transcript was already checked, so only
+   * the holder of that key's private half got this far, and the session keys are bound to it.
+   */
   async scan(): Promise<void> {
-    if (this.state !== "ready-to-scan" || !this.th || !this.challenge) throw new Error("not ready to scan");
+    if ((this.state !== "ready-to-scan" && this.state !== "needs-enroll") || !this.th || !this.challenge) {
+      throw new Error("not ready to scan");
+    }
     if (this.now() - this.challengeAt > CHALLENGE_FRESH_MS) {
       // Too old for the service; start over. The next tap scans.
       await this.connect();
       throw new Error("The connection was idle too long. Tap again to scan.");
     }
-    const pin = this.opts.pins.get(this.opts.path, this.pinScope)!;
+    const pin = this.opts.pins.get(this.opts.path, this.pinScope);
+    const challenge = this.challenge;
+    const before = this.state;
+    const rpId = pin?.rpId ?? (this.opts.path === "direct" ? challenge.rpId : null) ?? new URL(this.opts.pageOrigin).hostname;
     this.setState("authenticating");
     const signer = this.opts.signer ?? signChallenge;
     let a: PasskeyAssertion;
     try {
-      a = await signer({ challenge: await authChallenge(this.th), rpId: pin.rpId });
+      a = await signer({ challenge: await authChallenge(this.th), rpId });
     } catch (e) {
-      this.setState("ready-to-scan", (e as Error).message);
+      this.setState(before, (e as Error).message);
       throw e;
     }
-    await this.sendPre({ t: "auth", ...a });
+    if (!pin) {
+      if (a.userHandle !== (await userHandleFor(challenge.serviceStatic))) {
+        const why = "This passkey was not enrolled with this machine's key. Enrol this device with a code.";
+        this.setState("needs-enroll", why);
+        throw new Error(why);
+      }
+      this.opts.pins.set(this.opts.path, this.pinScope, {
+        serviceStatic: challenge.serviceStatic, rpId,
+        origin: this.opts.path === "direct" ? challenge.origin ?? this.opts.pageOrigin : this.opts.pageOrigin,
+        enrolledAt: this.now(),
+      });
+    }
+    const { userHandle: _kept, ...auth } = a;
+    await this.sendPre({ t: "auth", ...auth });
   }
 
   /**
@@ -240,6 +267,13 @@ export class ServiceTransport {
       this.pendingEnroll = null;
       p.reject(new Error("The machine did not prove it knows this code. Nothing was saved."));
       return this.fail("auth-failed");
+    }
+    // The passkey's user handle must be the hash of this key, or a page without a pin could not
+    // check the machine later. Refused rather than enrolled half-usable.
+    if (msg.userId !== (await userHandleFor(this.challenge.serviceStatic))) {
+      this.pendingEnroll = null;
+      p.reject(new Error("The machine offered a passkey identity that does not match its key. Nothing was saved."));
+      return this.fail("protocol");
     }
     const creator = this.opts.creator ?? createPasskey;
     let reg: PasskeyRegistration;

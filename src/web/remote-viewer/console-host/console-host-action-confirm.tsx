@@ -1,0 +1,89 @@
+/**
+ * The fingerprint prompt for one sensitive action through PPM: on the relay path, clicking an
+ * administrator prompt, an administrator window, the lock or sign-in screen, and Ctrl+Alt+Del
+ * each need a passkey scan tied to that action. The prompt says in plain words what is being
+ * approved, because the scan is the only thing standing between a page that can talk to the
+ * relay and the machine's administrator surfaces.
+ *
+ * The direct path never asks: it is served by the console host itself, which PPM cannot change.
+ */
+import { useState } from "react";
+import { ShieldCheck, X } from "@/lib/icons";
+import { Button } from "@/components/ui/button";
+import { TEXT_BUTTON } from "@/lib/control-size";
+import { cn } from "@/lib/utils";
+import type { Path, SurfaceKind } from "../transport/sealed-channel-format";
+
+export type SensitiveActionKind = "click" | "type" | "sas";
+
+/** Surfaces where an action through PPM needs its own scan. */
+const SENSITIVE: ReadonlySet<SurfaceKind> = new Set(["uac", "elevated", "lock", "login", "cad", "secure"]);
+
+export function needsActionConfirm(path: Path, surface: SurfaceKind, kind: SensitiveActionKind): boolean {
+  if (path !== "relay") return false;
+  return kind === "sas" || SENSITIVE.has(surface);
+}
+
+const TARGET: Record<SurfaceKind, string> = {
+  uac: "the administrator prompt (UAC)",
+  elevated: "an administrator window",
+  lock: "the lock screen",
+  login: "the sign-in screen",
+  cad: "the Ctrl+Alt+Del screen",
+  secure: "the secure screen",
+  desktop: "the desktop",
+  unknown: "the screen",
+};
+
+/** What the prompt says is being approved, e.g. "Click the administrator prompt (UAC)". */
+export function sensitiveActionLabel(surface: SurfaceKind, kind: SensitiveActionKind): string {
+  if (kind === "sas") return "Press Ctrl+Alt+Del";
+  return `${kind === "click" ? "Click" : "Type into"} ${TARGET[surface]}`;
+}
+
+export interface ConsoleHostActionConfirmProps {
+  label: string;
+  onApprove: () => Promise<void>;
+  onCancel: () => void;
+  /** Phone layout: the prompt sits above the bottom toolbar instead of the middle. */
+  compact?: boolean;
+}
+
+export function ConsoleHostActionConfirm({ label, onApprove, onCancel, compact }: ConsoleHostActionConfirmProps) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const approve = async () => {
+    setBusy(true);
+    setError(null);
+    try { await onApprove(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  };
+  return (
+    <div
+      className={cn(
+        "pointer-events-auto absolute inset-x-2 z-50 mx-auto max-w-sm rounded-xl border border-border bg-panel p-3 text-sm text-text shadow-lg",
+        compact ? "bottom-[calc(env(safe-area-inset-bottom,0px)+4.5rem)]" : "top-1/2 -translate-y-1/2",
+      )}
+      role="dialog"
+      aria-label="Approve with your fingerprint"
+      data-testid="console-host-action-confirm"
+    >
+      <div className="flex items-start gap-2">
+        <ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" />
+        <div className="min-w-0 flex-1">
+          <p className="font-medium" data-testid="console-host-action-label">{label}</p>
+          <p className="mt-0.5 text-xs text-text-2">Through PPM, this needs your fingerprint or face each time.</p>
+        </div>
+        <button type="button" onClick={onCancel} aria-label="Cancel" className="flex size-6 shrink-0 items-center justify-center rounded text-text-3 hover:bg-panel-2 max-md:size-[22px]">
+          <X className="size-3.5" />
+        </button>
+      </div>
+      {error && <p className="mt-2 text-xs text-destructive" role="alert">{error}</p>}
+      <div className="mt-3 flex justify-end gap-1.5">
+        <Button variant="secondary" className={TEXT_BUTTON} onClick={onCancel} disabled={busy}>Cancel</Button>
+        <Button className={TEXT_BUTTON} onClick={() => void approve()} disabled={busy} data-testid="console-host-action-approve">
+          <ShieldCheck className="size-3.5" /> {busy ? "Waiting…" : "Scan to approve"}
+        </Button>
+      </div>
+    </div>
+  );
+}

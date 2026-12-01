@@ -71,6 +71,17 @@ export async function verifyStaticSignature(serviceStatic: string, staticSig: st
 }
 
 export const authChallenge = (th: Bytes) => sha256(labelled(LABELS.auth, th));
+
+const USER_HANDLE_LABEL = "ppm-console-host/1 user-handle";
+
+/**
+ * The passkey's `user.id`: a hash of the service's long-term key. Browsers keep passkeys apart
+ * from page storage, so this is the one record of the enrolled key that a frame inside PPM and
+ * the service's own tab both see, whichever of the two the device enrolled in.
+ */
+export async function userHandleFor(serviceStatic: string): Promise<string> {
+  return toBase64Url(await sha256(labelled(USER_HANDLE_LABEL, fromBase64Url(serviceStatic))));
+}
 export const enrollChallenge = (th: Bytes) => sha256(labelled(LABELS.enroll, th));
 
 async function hmac(key: Bytes, data: Bytes): Promise<Bytes> {

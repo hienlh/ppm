@@ -43,6 +43,9 @@ export interface PasskeyAssertion {
   authenticatorData: string;
   clientDataJSON: string;
   signature: string;
+  /** The `user.id` the passkey was created with. It holds the service key this device enrolled
+   *  with, so a page with no pin of its own can still check the machine. Never sent. */
+  userHandle?: string;
 }
 
 function rethrow(e: unknown): never {
@@ -88,6 +91,7 @@ export async function signChallenge(opts: {
     authenticatorData: toBase64Url(authenticatorData),
     clientDataJSON: toBase64Url(new Uint8Array(res.clientDataJSON)),
     signature: toBase64Url(new Uint8Array(res.signature)),
+    ...(res.userHandle ? { userHandle: toBase64Url(new Uint8Array(res.userHandle)) } : {}),
   };
 }
 

@@ -29,6 +29,8 @@ export class SoftwareAuthenticator {
   private counter = 0;
   rpId = "";
   verifyUser = true;
+  /** The `user.id` given at creation, returned with every assertion as a platform passkey does. */
+  userHandle = "";
 
   constructor(readonly origin: string) {}
 
@@ -62,6 +64,7 @@ export class SoftwareAuthenticator {
 
   create = async (opts: EnrollOptions): Promise<PasskeyRegistration> => {
     this.rpId = opts.rpId;
+    this.userHandle = opts.userId;
     const ad = await this.authData(true);
     return {
       credId: toBase64Url(this.credId),
@@ -85,6 +88,7 @@ export class SoftwareAuthenticator {
       authenticatorData: toBase64Url(ad),
       clientDataJSON: toBase64Url(cdj),
       signature: toBase64Url(rawToDer(raw)),
+      ...(this.userHandle ? { userHandle: this.userHandle } : {}),
     };
   };
 }

@@ -187,4 +187,40 @@ describe("service transport against the mock console host", () => {
     await until(() => t2.currentState === "closed");
     expect(s.closedWith()).toBe("auth-failed");
   });
+
+  test("a page with no pin of its own scans with a passkey enrolled elsewhere", async () => {
+    // Enrol in one page (its own storage), then open another whose storage is empty — a frame
+    // inside PPM, which the browser gives a separate partition.
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    t.close();
+    s.pins.clear("direct", DIRECT_ORIGIN);
+    const t2 = s.make();
+    await t2.connect();
+    await until(() => t2.currentState === "needs-enroll");
+    await t2.scan();
+    await until(() => t2.currentState === "session");
+    expect(s.pins.get("direct", DIRECT_ORIGIN)?.serviceStatic).toBe(s.host.serviceStatic);
+  });
+
+  test("without a pin, a passkey enrolled with another key is refused before anything is sent", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    t.close();
+    s.pins.clear("direct", DIRECT_ORIGIN);
+    await s.host.rotateStaticKey(); // the machine now holds another key: its user handle differs
+    const t2 = s.make();
+    await t2.connect();
+    await until(() => t2.currentState === "needs-enroll");
+    await expect(t2.scan()).rejects.toThrow("not enrolled with this machine's key");
+    expect(t2.currentState).toBe("needs-enroll");
+    expect(s.host.events.some((e) => e.kind === "auth")).toBe(false);
+    expect(s.pins.get("direct", DIRECT_ORIGIN)).toBeNull();
+  });
 });

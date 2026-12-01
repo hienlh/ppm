@@ -106,6 +106,15 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
                 : "Enter a one-time code for Remote Desktop through PPM. Get one from a Remote Desktop session over Tailscale, or from the installer."}
             </p>
             <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
+            <div className="flex flex-col gap-1 border-t border-border pt-3">
+              <p className="text-muted-foreground">
+                Already enrolled this device with this machine, in another tab or app? Scan instead. Opened inside{" "}
+                <span className="font-medium text-foreground">{hostLabel(embeddingOrigin())}</span>.
+              </p>
+              <Button variant="secondary" className={cn(TEXT_BUTTON, "self-start")} disabled={busy} onClick={() => void run(onScan)} data-testid="console-host-scan-enrolled">
+                <Fingerprint className="size-3.5" /> Scan fingerprint
+              </Button>
+            </div>
           </>
         )}
         {state === "closed" && (
@@ -116,7 +125,7 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
             </Button>
           </>
         )}
-        {(error || (state === "ready-to-scan" && detail)) && (
+        {(error || ((state === "ready-to-scan" || state === "needs-enroll") && detail)) && (
           <p className="text-destructive" role="alert" data-testid="console-host-gate-error">{error ?? detail}</p>
         )}
       </div>
