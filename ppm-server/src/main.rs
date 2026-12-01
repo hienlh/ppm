@@ -1,5 +1,6 @@
 mod mcp_http;
 mod loopback;
+mod network;
 mod group_chat;
 mod notifications;
 mod schedules;
@@ -53,6 +54,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    network:network::NetworkState,
     schedules:schedules::Scheduler,
     group_runs:group_chat::engine::Runs,
     memory_install:memory::install::Installer,
@@ -167,6 +169,7 @@ async fn run() -> storage::Result<()> {
     let minimal_mode = std::env::args().any(|a| a == "--minimal");
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
+        network:Default::default(),
         schedules:Default::default(),
         group_runs:Default::default(),
         memory_install:Default::default(),
@@ -233,6 +236,7 @@ async fn run() -> storage::Result<()> {
     let state=(*root).clone();
     state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
     let protected = Router::new()
+        .merge(network::routes())
         .merge(bootstrap::routes())
         .merge(basic::routes())
         .merge(ops::debug_crash::routes())
@@ -328,7 +332,10 @@ async fn run() -> storage::Result<()> {
         .route("/api/loopback/callback",axum::routing::post(loopback::callback))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
         .merge(ops::cli_hello::routes())
-        .route("/api/info",get(move ||async move{api::ok(json!({"version":"0.26.48","minimal_mode":minimal_mode,"device_name":null,"tunnel_active":false}))}))
+        .route("/api/info",get(|axum::extract::State(s): axum::extract::State<Server>|async move{
+            let active = s.network.tunnel_service.get_tunnel_url(&s.home).is_some();
+            api::ok(json!({"version":"0.26.48","minimal_mode":s.minimal_mode,"device_name":null,"tunnel_active":active}))
+        }))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
         .route("/ws/project/{project}/group/{id}",get(group_chat::socket::upgrade))
@@ -360,6 +367,11 @@ async fn run() -> storage::Result<()> {
     tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
+    tokio::spawn(network::tunnel_spawn::run_ghost_cleanup(
+        root.network.active_tunnels.clone(),
+        (*root.home).clone(),
+        root.network.frame_ancestors.clone(),
+    ));
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }

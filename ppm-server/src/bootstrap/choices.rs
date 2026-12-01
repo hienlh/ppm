@@ -110,7 +110,6 @@ pub fn routes() -> Router<Server> {
     Router::new()
         .route("/api/feature-intros", get(view))
         .route("/api/feature-intros/{id}/{action}", post(change))
-        .route("/api/tunnel/named/dismiss", post(dismiss))
 }
 async fn view(State(s): State<Server>) -> api::Reply {
     api::db(s, |db| {
@@ -205,15 +204,4 @@ async fn change(
         if before!=state || action=="skip"{let _=s.events.send(json!({"type":"feature-intros:changed","id":id,"change":if action=="seen-in-settings"{"seen"}else{&action},"answer":state["answer"]}).to_string());}
         Ok(api::ok(state))
     }).await
-}
-async fn dismiss(State(s): State<Server>) -> api::Reply {
-    api::db(s, |db| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut v = read(&tx, "tunnel")?;
-        v["dismissed"] = json!(true);
-        save(&tx, "tunnel", &v)?;
-        tx.commit()?;
-        Ok(api::ok(json!({"dismissed":true})))
-    })
-    .await
 }
