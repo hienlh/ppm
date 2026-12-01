@@ -29,7 +29,7 @@ pub(super) async fn stop(
     Ok(api::ok(json!({"message":"Stopped.","spec":view})))
 }
 
-async fn update(
+pub(super) async fn update(
     s: Server,
     name: String,
     slug: String,

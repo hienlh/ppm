@@ -91,6 +91,22 @@ for(const [port,home,file,sql] of [
         assert.equal("run" in JSON.parse(readFileSync(saved)),false);
     }
     console.log("PASS stop a persisted run after restart and repeat stop",port);
+    async function setChecks(checks) {
+        const response=await fetch("http://127.0.0.1:"+port+"/api/project/demo/specs/fixture/checks",{
+            method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
+            body:JSON.stringify({checks})
+        });
+        return [response.status,await response.json()];
+    }
+    assert.deepEqual(await setChecks("invalid"),[400,{ok:false,error:"checks must be standard or thorough"}]);
+    for(const value of ["thorough","standard"]){
+        const result=await setChecks(value);
+        assert.equal(result[0],200);
+        assert.equal(result[1].data.checks,value);
+        assert.deepEqual(await get("fixture"),result);
+        assert.deepEqual(await setChecks(value),result);
+    }
+    console.log("PASS change spec checks during review and preserve revision on retry",port);
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
     if(port===8303){

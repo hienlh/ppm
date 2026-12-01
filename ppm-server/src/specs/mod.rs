@@ -24,6 +24,7 @@ use std::{
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/specs/{slug}/checks", axum::routing::put(checks))
         .route("/api/project/{name}/specs/{slug}/stop", post(tasks::stop))
         .route("/api/project/{name}/specs/{slug}/tasks/{id}/reset", post(tasks::reset))
         .route("/api/project/{name}/specs/{slug}/session", post(attach))
@@ -126,6 +127,27 @@ async fn create(
     })
     .await?;
     Ok((StatusCode::CREATED, api::ok(view)))
+}
+
+async fn checks(
+    State(s): State<Server>,
+    Path((name, slug)): Path<(String, String)>,
+    raw: Bytes,
+) -> api::Reply {
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let checks = match body["checks"].as_str() {
+        Some("standard") => "standard",
+        Some("thorough") => "thorough",
+        _ => return Err(api::bad("checks must be standard or thorough")),
+    };
+    let view = tasks::update(s, name, slug, move |state| {
+        if state["checks"] == checks {
+            return false;
+        }
+        state["checks"] = json!(checks);
+        true
+    }).await?;
+    Ok(api::ok(view))
 }
 
 async fn attach(
