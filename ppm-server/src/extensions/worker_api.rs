@@ -66,6 +66,16 @@ pub fn state(db: &Connection, id: &str) -> rusqlite::Result<Value> {
     }
     Ok(result)
 }
+/// The dispatch half of `notify:send`: the host awaits the dispatcher, so it is not a `call`.
+pub fn notify_prepare(ctx: &notify::Context, p: &Value) -> crate::storage::Result<Result<crate::notifications::Payload, Value>> {
+    let db = crate::storage::open_known(&ctx.home, Some(ctx.db_id))?;
+    let id = p["extensionId"].as_str().unwrap_or("");
+    let raw: Option<String> = db
+        .query_row("SELECT manifest FROM extension_catalog WHERE id=? AND enabled=1", [id], |r| r.get(0))
+        .optional()?;
+    let manifest = raw.map(|v| serde_json::from_str(&v)).transpose()?.unwrap_or(Value::Null);
+    Ok(notify::prepare(ctx, p, &manifest))
+}
 pub fn call(ctx: &notify::Context, method: &str, p: &Value) -> crate::storage::Result<Value> {
     let mut db = crate::storage::open_known(&ctx.home, Some(ctx.db_id))?;
     let string = |i: usize| p[i].as_str().ok_or("Expected a string");
@@ -84,21 +94,6 @@ pub fn call(ctx: &notify::Context, method: &str, p: &Value) -> crate::storage::R
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(json!(all))
-        }
-        "notify:send" => {
-            let id = p[0]["extensionId"].as_str().unwrap_or("");
-            let raw: Option<String> = db
-                .query_row(
-                    "SELECT manifest FROM extension_catalog WHERE id=? AND enabled=1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let manifest = raw
-                .map(|v| serde_json::from_str(&v))
-                .transpose()?
-                .unwrap_or(Value::Null);
-            Ok(notify::send(ctx, &p[0], &manifest))
         }
         "storage:set" => {
             db.execute(

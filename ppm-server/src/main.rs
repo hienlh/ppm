@@ -1,4 +1,5 @@
 mod group_chat;
+mod notifications;
 mod memory;
 mod tasks;
 mod teams;
@@ -144,6 +145,7 @@ async fn run() -> storage::Result<()> {
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(journal::routes())
+        .merge(notifications::routes())
         .merge(teams::routes())
         .merge(tasks::routes())
         .merge(group_chat::routes())

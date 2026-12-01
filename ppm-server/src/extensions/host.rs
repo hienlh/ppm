@@ -114,6 +114,31 @@ impl Host {
                                     });
                                     continue;
                                 }
+                                if frame["method"]=="notify:send" {
+                                    let id=frame["id"].clone();
+                                    let wire=|v:Value|json!({"type":"response","id":id.clone(),"result":v});
+                                    let refused=|code:&str,message:&str|json!({"ok":false,"error":{"code":code,"message":message}});
+                                    if jobs.len()>=32 {
+                                        if write_frame(&mut stdin,&wire(refused("RATE_LIMITED","Too many notifications are waiting to be sent"))).await.is_err(){break;}
+                                        continue;
+                                    }
+                                    match super::worker_api::notify_prepare(&server,&frame["params"][0]){
+                                        Ok(Ok(payload))=>{
+                                            let runtime=server.server.upgrade();
+                                            let extension=frame["params"][0]["extensionId"].as_str().unwrap_or("").to_owned();
+                                            jobs.spawn(async move{
+                                                let result=match runtime{
+                                                    Some(s)=>super::notify::dispatch(&s,&extension,payload).await,
+                                                    None=>json!({"ok":false,"error":{"code":"BAD_REQUEST","message":"Server stopped"}}),
+                                                };
+                                                json!({"type":"response","id":id,"result":result})
+                                            });
+                                        }
+                                        Ok(Err(answer))=>{if write_frame(&mut stdin,&wire(answer)).await.is_err(){break;}}
+                                        Err(e)=>{if write_frame(&mut stdin,&json!({"type":"response","id":frame["id"],"error":e.to_string()})).await.is_err(){break;}}
+                                    }
+                                    continue;
+                                }
                                 if frame["method"]=="ai:listModels" && jobs.len()<16 {
                                     let cwd=server.home.clone();
                                     jobs.spawn(async move{

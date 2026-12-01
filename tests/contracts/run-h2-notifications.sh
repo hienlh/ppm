@@ -1,0 +1,53 @@
+#!/bin/sh
+# Paired notification contract on ports 8343 (Rust) and 8345 (TypeScript) inside a private network namespace.
+#   PPM_RS_BINARY=<dir>/ppm-server tests/contracts/run-h2-notifications.sh
+# The binary must be the private copy that `scripts/locked-cargo.sh build <dir>` made: its sha256 has to match
+# the record written beside it under the shared build/copy lock, so the tested bytes are provably this checkout's.
+set -eu
+if [ "${1:-}" != --inside-scope ]; then
+    exec systemd-run --user --scope --slice=app.slice -p CPUQuota=800% -p MemoryMax=8G -p MemorySwapMax=0 -q -- "$0" --inside-scope "$@"
+fi
+shift
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+reference=${PPM_REFERENCE:-"$repo/../ppm"}
+binary=${PPM_RS_BINARY:?set PPM_RS_BINARY to the private copy made by scripts/locked-cargo.sh build}
+record="$(dirname "$binary")/ppm-server.build"
+[ -x "$binary" ] && [ -f "$record" ] || { echo "no private binary or build record" >&2; exit 1; }
+[ "$(sha256sum <"$binary" | cut -d' ' -f1)" = "$(sed -n 's/^binary_sha256=//p' "$record")" ] || { echo "binary does not match its build record" >&2; exit 1; }
+[ "$(sed -n 's/^head=//p' "$record")" = "$(git -C "$repo" rev-parse HEAD)" ] || echo "note: build record names another HEAD (uncommitted work is covered by tree_sha256 only)" >&2
+for port in 8343 8345; do
+    if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
+done
+scratch=$(mktemp -d)
+trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
+mkdir -p "$scratch/source/scripts/converters" "$scratch/source/node_modules" "$scratch/source/dist/web" "$scratch/home" "$scratch/web"
+git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src packages package.json | tar -x -C "$scratch/source"
+echo '<!doctype html>' >"$scratch/web/index.html"
+bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp \
+    --bind "$scratch" /scratch --ro-bind "$scratch/source" /oracle \
+    --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$scratch/web" /oracle/dist/web \
+    --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
+    --ro-bind "$repo/tests/e2e" /fixtures --ro-bind "$repo/tests/contracts" /contracts --ro-bind "$repo/scripts/converters" /oracle/scripts/converters \
+    --ro-bind "$scratch/web" /app/dist/web --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages --ro-bind "$repo/scripts" /app/scripts --ro-bind "$reference/node_modules" /app/node_modules \
+    --chdir /oracle \
+    --setenv SHELL /bin/bash --setenv PPM_CONTRACT p8-notifications --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
+    --setenv PPM_RS_PORT 8343 --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
+    /bin/sh -ec '
+    bun /fixtures/fixtures/notification-peers.ts &
+    peers=$!
+    for i in $(seq 1 100); do [ -s /scratch/peers.json ] && break; sleep .05; done
+    port() { python3 -c "import json,sys;print(json.load(open(\"/scratch/peers.json\"))[sys.argv[1]][\"telegram\"])" "$1"; }
+    PPM_TELEGRAM_API_BASE=http://127.0.0.1:$(port ts) bun src/server/index.ts __serve__ 8345 127.0.0.1 >/scratch/reference.log 2>&1 &
+    old=$!
+    cd /app
+    PPM_TELEGRAM_API_BASE=http://127.0.0.1:$(port rust) /tools/ppm-server >/scratch/rust.log 2>&1 &
+    new=$!
+    trap "kill $old $new $peers 2>/dev/null || true" EXIT
+    for i in $(seq 1 100); do
+      if curl -fs http://127.0.0.1:8345/api/health >/dev/null && curl -fs http://127.0.0.1:8343/api/health >/dev/null; then break; fi
+      sleep 0.1
+    done
+    bun /contracts/p8-notifications.mjs
+  '
