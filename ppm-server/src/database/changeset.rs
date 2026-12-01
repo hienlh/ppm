@@ -1,3 +1,4 @@
+mod cascade;
 use super::*;
 use axum::{
     http::StatusCode,
@@ -62,14 +63,6 @@ fn build(db: &Connection, body: &Value) -> Result<Vec<Change>, Failure> {
         return Err(bad(
             "A changeset may hold at most 10000 changes; save in smaller batches",
         ));
-    }
-    if let Some(r) = list(body, "cascade")?.first() {
-        return Err(bad(format!(
-            "\"{}\" does not point at the rows being deleted",
-            r["table"]
-                .as_str()
-                .ok_or_else(|| bad("Every cascade entry needs a table"))?
-        )));
     }
     let columns = db
         .prepare("SELECT name, type FROM pragma_table_xinfo(?) WHERE hidden != 1")?
@@ -226,7 +219,7 @@ pub(super) async fn apply(
         db.execute_batch("PRAGMA foreign_keys=ON")?;
         let started=Instant::now();
         let tx=db.transaction()?;
-        let changes=build(&tx,&body)?;
+        let (changes,_)=cascade::prepare(&tx,&body,build(&tx,&body)?)?;
         let total=changes.len();
         let mut result=json!({"inserted":0,"updated":0,"deleted":0,"cascaded":0,"executionTimeMs":0});
         for(index,change) in changes.into_iter().enumerate(){
@@ -234,7 +227,7 @@ pub(super) async fn apply(
             for(i,v) in change.params.iter().enumerate(){stmt.raw_bind_parameter(i+1,v)?;}
             let display=stmt.expanded_sql().unwrap_or_else(||change.sql.clone());
             let failure=match stmt.raw_execute(){
-                Ok(n) if change.kind=="inserted" || n==1=>{result[change.kind]=json!(result[change.kind].as_u64().unwrap_or_default()+n as u64);continue;}
+                Ok(n) if matches!(change.kind,"inserted"|"cascaded") || n==1=>{result[change.kind]=json!(result[change.kind].as_u64().unwrap_or_default()+n as u64);continue;}
                 Ok(0)=>("The row was changed or deleted by someone else since it was loaded".into(),Some(0)),
                 Ok(n)=>(format!("The key matched {n} rows instead of one"),Some(n)),
                 Err(e)=>(e.to_string(),None),
@@ -249,4 +242,30 @@ pub(super) async fn apply(
         result["executionTimeMs"]=json!(started.elapsed().as_millis());
         Ok(api::ok(result).into_response())
     }).await
+}
+
+fn display(db: &Connection, c: &Change) -> Result<String, Failure> {
+    let mut stmt = db.prepare(&c.sql)?;
+    for (i, v) in c.params.iter().enumerate() {
+        stmt.raw_bind_parameter(i + 1, v)?;
+    }
+    Ok(stmt.expanded_sql().unwrap_or_else(|| c.sql.clone()))
+}
+
+pub(super) async fn preview(
+    State(s): State<Server>,
+    Query(q): Query<Params>,
+    Json(body): Json<Value>,
+) -> Reply {
+    with_connection(s, q, OpenFlags::SQLITE_OPEN_READ_ONLY, move |db, _| {
+        let (changes, refs) = cascade::prepare(db, &body, build(db, &body)?)?;
+        let mut lines = vec![];
+        for change in changes.iter().filter(|c| c.kind != "cascaded") {
+            lines.push(format!("{};", display(db, change)?));
+        }
+        Ok(api::ok(
+            json!({"script":lines.join("\n"),"statementCount":lines.len(),"references":refs}),
+        ))
+    })
+    .await
 }

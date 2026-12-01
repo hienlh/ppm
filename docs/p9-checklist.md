@@ -2,8 +2,8 @@
 
 Each item stays open until the paired fixtures pass after rebasing on main. HEAD c5588a7 covers SQLite file browsing, paging, CSV/JSON export, typed query results, atomic changeset rollback, standalone design preview and invalid share pages.
 
-- [ ] Database cascade discovery and application
-- [ ] Changeset preview
+- [x] Database cascade discovery and application
+- [x] Changeset preview
 - [ ] Query and edit auditing
 - [ ] Database MCP tools and approval flow
 - [ ] External database drivers (PostgreSQL, MySQL)

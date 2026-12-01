@@ -17,7 +17,7 @@ const clients=listeners.map(([port,home,file,lookup])=>{
   return async(payload,endpoint="query")=>{
     const r=await fetch("http://127.0.0.1:"+port+"/api/db/connections/file/"+endpoint+"?path="+path,{method:"POST",headers:{Authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify(endpoint==="query"?{sql:payload}:payload)});
     const body=await r.json();
-    if(body.ok){assert(Number.isFinite(body.data.executionTimeMs));delete body.data.executionTimeMs;}
+    if(body.ok && endpoint!=="changeset/preview"){assert(Number.isFinite(body.data.executionTimeMs));delete body.data.executionTimeMs;}
     return [r.status,body];
   };
 });
@@ -52,3 +52,23 @@ const [ts,rs]=await Promise.all(clients.map(run=>run("SELECT id,label FROM items
 assert.deepEqual(rs,ts);
 assert.deepEqual(rs[1].data.rows,[[1,"First"]]);
 console.log("PASS verified rows after two rolled-back changesets");
+
+for(const sql of [
+  "CREATE TABLE notes (id INTEGER PRIMARY KEY, item INTEGER REFERENCES items)",
+  "CREATE TABLE details (id INTEGER PRIMARY KEY, note INTEGER REFERENCES notes)",
+  "INSERT INTO notes VALUES(20,1)",
+  "INSERT INTO details VALUES(30,20)",
+]){
+  for(const run of clients) assert.equal((await run(sql))[0],200);
+}
+const deletion={table:"items",deletes:[{key:{id:1}}],cascade:[{table:"notes"},{table:"details"}]};
+for(const endpoint of ["changeset/preview","changeset/apply"]){
+  const [ts,rs]=await Promise.all(clients.map(run=>run(deletion,endpoint)));
+  assert.equal(ts[0],200);
+  assert.deepEqual(rs,ts);
+  if(endpoint==="changeset/preview"){
+    assert.deepEqual(rs[1].data.references.map(r=>r.table),["details","notes"]);
+    for(const run of clients)assert.deepEqual((await run("SELECT count(*) AS n FROM details"))[1].data.rows,[[1]]);
+  } else assert.equal(rs[1].data.cascaded,2);
+  console.log("PASS multi-level cascade",endpoint);
+}
