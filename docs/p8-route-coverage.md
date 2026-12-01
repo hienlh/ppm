@@ -1,8 +1,8 @@
 # P8 route coverage
 
-**Gate open.** At `644e2cb`, four card action routes returned 501 and POST on `/api/tasks/notify-manager` returned 405. The sweep probed 193 HTTP method and route pairs and verified the group WebSocket upgrade. The paired Assistant settings suite passed 85 steps per server, including undo through the settings pane routes.
+**Gate open.** The sweep at `90ac306` probed 193 HTTP method and route pairs. None returned 501. POST on `/api/tasks/notify-manager` returned 405. The group WebSocket upgraded successfully. The paired Assistant suite passed 124 steps per server, including the four card actions. The settings suite passed 85 steps per server.
 
-The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `b779de7b37ec125f8a0bc856c6e19b9a9a9016621130678dfa4c02e730f07dfa`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
+The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `c8ed86da85700e7c9258dc8d24ba3849bc083eb362d89001779fa5251cf605f2`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
 
 Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-coverage`. It exits nonzero on a 501, unexpected method rejection or HTML fallback, or a failed WebSocket upgrade.
 
@@ -22,11 +22,11 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/assistant-mcp` | POST | 401 | p8-spec-mcp, p8-route-coverage |
 | `/api/assistant-mcp` | PUT | 401 | p8-spec-mcp, p8-route-coverage |
 | `/api/assistant/cards` | GET | 200 | p8-route-coverage |
-| `/api/assistant/cards/:id/answer` | POST | 501 | p8-route-coverage |
-| `/api/assistant/cards/:id/choose` | POST | 501 | p8-route-coverage |
+| `/api/assistant/cards/:id/answer` | POST | 404 | p8-assistant, p8-route-coverage |
+| `/api/assistant/cards/:id/choose` | POST | 404 | p8-assistant, p8-route-coverage |
 | `/api/assistant/cards/:id/dismiss` | POST | 404 | p8-route-coverage |
-| `/api/assistant/cards/:id/ok` | POST | 501 | p8-route-coverage |
-| `/api/assistant/cards/:id/reply` | POST | 501 | p8-route-coverage |
+| `/api/assistant/cards/:id/ok` | POST | 404 | p8-assistant, p8-route-coverage |
+| `/api/assistant/cards/:id/reply` | POST | 404 | p8-assistant, p8-route-coverage |
 | `/api/assistant/cards/:id/restore` | POST | 404 | p8-route-coverage |
 | `/api/assistant/cards/open` | GET | 200 | p8-route-coverage |
 | `/api/assistant/main-session` | GET | 200 | p8-route-coverage |
