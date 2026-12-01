@@ -1,0 +1,701 @@
+//! The one door through which PPM starts an Assistant turn on its own (`assistant-wake-queue.ts`). Sources (watches,
+//! restart news, manager news, the digest) keep their news; the queue decides when a turn may carry it: at most
+//! `WAKE_TURNS_PER_HOUR` per Assistant session (kept across restarts), never while that session runs a turn or shows
+//! a card, never in quiet hours unless something urgent waits, and after a failed turn only once the retry delay is
+//! over. News held back goes into the next turn together. News marked `cap_exempt` (restart news) may still start a
+//! turn past the cap, alone, and counts toward it.
+//!
+//! A turn counts its news delivered only when it ends with an answer; a failed turn is reported to each source, which
+//! counts attempts and gives up its own way; one the user stopped closes the news without a retry.
+//! Everything outside is injected (`WakeDeps`): the chat engine's `ChatControl`, the lifecycle bus, the clock, quiet
+//! hours, the turn log, so the unit tests below run it with a fake clock and fake control.
+use super::telegram::ports::{ChatControl, Lifecycle, Outcome, WakeError, WakeSend};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::broadcast;
+
+pub const WAKE_TURNS_PER_HOUR: usize = 6;
+pub const WATCH_OPENER: &str = "[PPM] News about a chat you asked me to watch — details are in the context.";
+pub const NEWS_OPENER: &str = "[PPM] News from manager chats — details are in the context.";
+pub const RESTART_OPENER: &str = "[PPM] PPM restarted — details are in the context.";
+const HOUR_MS: i64 = 3_600_000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WakeItem {
+    /// Unique within its source.
+    pub key: String,
+    pub at: i64,
+    /// Starts a turn during quiet hours.
+    pub urgent: bool,
+    /// Starts a turn past the hourly cap; such a turn carries only news marked so.
+    pub cap_exempt: bool,
+    pub watch: Option<Value>,
+    pub news: Option<Value>,
+}
+
+pub trait WakeSource: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// Assistant sessions this source has news for (any id they went by).
+    fn sessions(&self) -> Vec<String>;
+    /// News waiting for this session, oldest first.
+    fn pending(&self, session_id: &str) -> Vec<WakeItem>;
+    fn delivered(&self, session_id: &str, items: &[WakeItem], text: &str);
+    /// One more failed attempt; true while the items should be tried again.
+    fn failed(&self, session_id: &str, items: &[WakeItem], why: &str) -> bool;
+    /// The user stopped the turn: the news is over.
+    fn ended(&self, session_id: &str, items: &[WakeItem], by: &str);
+    /// Called on every tick before the queue looks for news (expiries).
+    fn expire(&self) {}
+}
+
+/// Where the wake-turn times are kept across restarts (a settings row in production).
+pub trait TurnLog: Send + Sync {
+    fn load(&self) -> Option<String>;
+    fn save(&self, json: &str);
+}
+
+#[derive(Default)]
+pub struct MemoryTurnLog(Mutex<Option<String>>);
+impl TurnLog for MemoryTurnLog {
+    fn load(&self) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+    fn save(&self, json: &str) {
+        *self.0.lock().unwrap() = Some(json.to_owned());
+    }
+}
+
+pub struct WakeDeps {
+    pub control: Arc<dyn ChatControl>,
+    pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    pub provider: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    /// The id a session goes by now (`resolveMigratedSession`).
+    pub canon: Arc<dyn Fn(&str) -> String + Send + Sync>,
+    /// Quiet hours; an `Err` counts as quiet.
+    pub quiet: Arc<dyn Fn() -> Result<bool, String> + Send + Sync>,
+    pub turn_log: Arc<dyn TurnLog>,
+    /// News found the Assistant mid-turn: a `send_to_session` wait it stands in ends.
+    pub interrupt_waits: Arc<dyn Fn(&str) + Send + Sync>,
+    pub tick: Duration,
+    pub retry_delay_ms: i64,
+    pub turn_timeout_ms: i64,
+}
+
+impl WakeDeps {
+    pub fn new(control: Arc<dyn ChatControl>, now: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        Self {
+            control,
+            now,
+            provider: Arc::new(|_| None),
+            canon: Arc::new(|id| id.to_owned()),
+            quiet: Arc::new(|| Ok(false)),
+            turn_log: Arc::new(MemoryTurnLog::default()),
+            interrupt_waits: Arc::new(|_| {}),
+            tick: Duration::from_secs(30),
+            retry_delay_ms: 60_000,
+            turn_timeout_ms: 20 * 60_000,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct End {
+    outcome: Outcome,
+    final_text: Option<String>,
+    error: Option<String>,
+    cancelled_by: Option<String>,
+}
+
+struct Turn {
+    batch: Vec<(Arc<dyn WakeSource>, Vec<WakeItem>)>,
+    started_at: i64,
+    sent: bool,
+    early_end: Option<End>,
+}
+
+#[derive(Default)]
+struct State {
+    sources: Vec<Arc<dyn WakeSource>>,
+    turns: HashMap<String, Turn>,
+    times: Option<HashMap<String, Vec<i64>>>,
+    retry_at: HashMap<String, i64>,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    running: bool,
+}
+
+struct Inner {
+    deps: WakeDeps,
+    st: Mutex<State>,
+}
+
+#[derive(Clone)]
+pub struct WakeQueue(Arc<Inner>);
+
+fn first_line(text: &str, max: usize) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() > max {
+        format!("{}…", line.chars().take(max - 1).collect::<String>())
+    } else {
+        line.to_owned()
+    }
+}
+
+impl WakeQueue {
+    pub fn new(deps: WakeDeps) -> Self {
+        Self(Arc::new(Inner { deps, st: Mutex::default() }))
+    }
+
+    pub fn running(&self) -> bool {
+        self.0.st.lock().unwrap().running
+    }
+
+    pub fn add_source(&self, source: Arc<dyn WakeSource>) {
+        let mut st = self.0.st.lock().unwrap();
+        st.sources.retain(|s| s.name() != source.name());
+        st.sources.push(source);
+    }
+
+    /// Subscribes to the bus and starts the clock; calling it twice changes nothing.
+    pub fn start(&self, mut rx: broadcast::Receiver<Lifecycle>) {
+        {
+            let mut st = self.0.st.lock().unwrap();
+            if st.running {
+                return;
+            }
+            st.running = true;
+        }
+        let me = self.clone();
+        let bus = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => me.on_event(event),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+        let me = self.clone();
+        let clock = tokio::spawn(async move {
+            let mut every = tokio::time::interval(me.0.deps.tick);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                me.tick();
+            }
+        });
+        self.0.st.lock().unwrap().handles = vec![bus, clock];
+    }
+
+    pub fn stop(&self) {
+        let mut st = self.0.st.lock().unwrap();
+        st.running = false;
+        for h in st.handles.drain(..) {
+            h.abort();
+        }
+        st.turns.clear();
+    }
+
+    /// Whether a turn the queue started is running in this session now.
+    pub fn reporting(&self, session_id: &str) -> bool {
+        let id = (self.0.deps.canon)(session_id);
+        self.0.st.lock().unwrap().turns.get(&id).is_some_and(|t| t.sent)
+    }
+
+    /// The items from `source` that the running wake turn of this session carries.
+    pub fn carried_items(&self, session_id: &str, source: &str) -> Vec<WakeItem> {
+        let id = (self.0.deps.canon)(session_id);
+        let st = self.0.st.lock().unwrap();
+        match st.turns.get(&id) {
+            Some(t) if t.sent => t.batch.iter().filter(|(s, _)| s.name() == source).flat_map(|(_, i)| i.clone()).collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Looks for news once the current event has played out.
+    pub fn schedule(&self, session_id: &str) {
+        let (me, id) = (self.clone(), session_id.to_owned());
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            me.pump(&id).await;
+        });
+    }
+
+    fn times(&self, st: &mut State) {
+        if st.times.is_some() {
+            return;
+        }
+        let mut map = HashMap::new();
+        if let Some(Value::Object(raw)) = self.0.deps.turn_log.load().and_then(|r| serde_json::from_str::<Value>(&r).ok()) {
+            for (id, list) in raw {
+                if let Value::Array(list) = list {
+                    map.insert(id, list.iter().filter_map(Value::as_i64).collect());
+                }
+            }
+        }
+        st.times = Some(map);
+    }
+
+    fn save_times(&self, st: &mut State) {
+        let cutoff = (self.0.deps.now)() - HOUR_MS;
+        let out: serde_json::Map<String, Value> = st
+            .times
+            .iter()
+            .flatten()
+            .filter_map(|(id, list)| {
+                let kept: Vec<i64> = list.iter().copied().filter(|t| *t > cutoff).collect();
+                (!kept.is_empty()).then(|| (id.clone(), Value::from(kept)))
+            })
+            .collect();
+        self.0.deps.turn_log.save(&Value::Object(out).to_string());
+    }
+
+    pub async fn pump(&self, session_id: &str) {
+        let d = &self.0.deps;
+        let id = (d.canon)(session_id);
+        let (batch, now) = {
+            let mut st = self.0.st.lock().unwrap();
+            if !st.running || st.turns.contains_key(&id) {
+                return;
+            }
+            let mut batch: Vec<(Arc<dyn WakeSource>, Vec<WakeItem>)> =
+                st.sources.iter().map(|s| (s.clone(), s.pending(&id))).filter(|(_, i)| !i.is_empty()).collect();
+            if batch.is_empty() {
+                return;
+            }
+            let now = (d.now)();
+            if st.retry_at.get(&id).copied().unwrap_or(0) > now {
+                return;
+            }
+            self.times(&mut st);
+            let recent = {
+                let times = st.times.as_mut().unwrap();
+                let list = times.entry(id.clone()).or_default();
+                list.retain(|t| *t > now - HOUR_MS);
+                list.len()
+            };
+            if recent >= WAKE_TURNS_PER_HOUR {
+                // Past the cap only news exempt from it goes, alone: the rest keeps waiting for the hour to pass.
+                batch = batch
+                    .into_iter()
+                    .map(|(s, i)| (s, i.into_iter().filter(|x| x.cap_exempt).collect::<Vec<_>>()))
+                    .filter(|(_, i)| !i.is_empty())
+                    .collect();
+                if batch.is_empty() {
+                    return;
+                }
+            }
+            let urgent = batch.iter().any(|(_, i)| i.iter().any(|x| x.urgent));
+            if !urgent && (d.quiet)().unwrap_or(true) {
+                return;
+            }
+            (batch, now)
+        };
+        let live = d.control.live_state(&id);
+        if let Some(l) = &live {
+            if l.running || l.card {
+                // The turn's end brings this back; a wait would hold that end off until it ran out.
+                if l.running {
+                    (d.interrupt_waits)(&id);
+                }
+                return;
+            }
+        }
+        let items: Vec<&WakeItem> = batch.iter().flat_map(|(_, i)| i.iter()).collect();
+        let watch_events: Vec<Value> = items.iter().filter_map(|i| i.watch.clone()).collect();
+        let wake_news: Vec<Value> = items.iter().filter_map(|i| i.news.clone()).collect();
+        let opener = if !watch_events.is_empty() {
+            WATCH_OPENER
+        } else if wake_news.iter().all(|n| n["kind"] == "restart") {
+            RESTART_OPENER
+        } else {
+            NEWS_OPENER
+        };
+        let provider_id = (d.provider)(&id).or(live.and_then(|l| l.provider_id)).unwrap_or_else(|| "claude".into());
+        {
+            let mut st = self.0.st.lock().unwrap();
+            if st.turns.contains_key(&id) {
+                return;
+            }
+            st.turns.insert(id.clone(), Turn { batch: batch.clone(), started_at: now, sent: false, early_end: None });
+        }
+        let result = d.control.send_wake(WakeSend { session_id: id.clone(), opener, provider_id, watch_events, wake_news }).await;
+        let mut st = self.0.st.lock().unwrap();
+        if !st.turns.contains_key(&id) {
+            return; // stopped meanwhile
+        }
+        match result {
+            Err(WakeError::Busy) => {
+                // The turn or card in the way ends with an event that brings this back.
+                st.turns.remove(&id);
+            }
+            Err(WakeError::Other(e)) => {
+                st.turns.remove(&id);
+                drop(st);
+                self.record_failure(&id, &batch, &format!("the wake turn could not start: {e}"));
+            }
+            Ok(current) => {
+                let current = (d.canon)(&current);
+                let mut turn = st.turns.remove(&id).unwrap();
+                turn.sent = true;
+                st.times.as_mut().unwrap().entry(id.clone()).or_default().push(now);
+                self.save_times(&mut st);
+                let early = turn.early_end.take();
+                st.turns.insert(current.clone(), turn);
+                if current != id {
+                    Self::move_keys(&mut st, &id, &current);
+                }
+                if let Some(end) = early {
+                    drop(st);
+                    self.finish(&current, end);
+                }
+            }
+        }
+    }
+
+    /// Gives up on silent turns, lets sources expire news, and starts turns held back by the cap or a failure.
+    pub fn tick(&self) {
+        let d = &self.0.deps;
+        let (sources, timed_out) = {
+            let mut st = self.0.st.lock().unwrap();
+            if !st.running {
+                return;
+            }
+            let now = (d.now)();
+            let stale: Vec<String> =
+                st.turns.iter().filter(|(_, t)| t.sent && now - t.started_at >= d.turn_timeout_ms).map(|(id, _)| id.clone()).collect();
+            let timed_out: Vec<(String, Vec<(Arc<dyn WakeSource>, Vec<WakeItem>)>)> =
+                stale.into_iter().filter_map(|id| st.turns.remove(&id).map(|t| (id, t.batch))).collect();
+            (st.sources.clone(), timed_out)
+        };
+        for s in &sources {
+            s.expire();
+        }
+        for (id, batch) in timed_out {
+            self.record_failure(&id, &batch, "the wake turn never ended");
+        }
+        let mut sessions: Vec<String> = sources.iter().flat_map(|s| s.sessions()).map(|s| (d.canon)(&s)).collect();
+        sessions.sort();
+        sessions.dedup();
+        for id in sessions {
+            self.schedule(&id);
+        }
+    }
+
+    fn on_event(&self, event: Lifecycle) {
+        match event {
+            Lifecycle::ApprovalResolved { session_id, .. } => self.schedule(&(self.0.deps.canon)(&session_id)),
+            Lifecycle::TurnEnded { session_id, outcome, final_text, error, cancelled_by, .. } => {
+                let id = (self.0.deps.canon)(&session_id);
+                let end = End { outcome, final_text, error, cancelled_by };
+                let mut st = self.0.st.lock().unwrap();
+                match st.turns.get_mut(&id) {
+                    Some(t) if !t.sent => t.early_end = Some(end),
+                    Some(_) => {
+                        drop(st);
+                        self.finish(&id, end);
+                    }
+                    // A session that just went idle may have news waiting for it.
+                    None => {
+                        drop(st);
+                        self.schedule(&id);
+                    }
+                }
+            }
+            Lifecycle::Migrated { old_session_id, new_session_id } => {
+                let mut st = self.0.st.lock().unwrap();
+                Self::move_keys(&mut st, &old_session_id, &new_session_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&self, id: &str, end: End) {
+        let Some(turn) = self.0.st.lock().unwrap().turns.remove(id) else { return };
+        let text = end.final_text.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        if let (Outcome::Done, Some(text)) = (&end.outcome, text) {
+            self.0.st.lock().unwrap().retry_at.remove(id);
+            for (s, items) in &turn.batch {
+                s.delivered(id, items, text);
+            }
+        } else if let Some(by) = &end.cancelled_by {
+            self.0.st.lock().unwrap().retry_at.remove(id);
+            for (s, items) in &turn.batch {
+                s.ended(id, items, by);
+            }
+        } else {
+            let why = if end.outcome == Outcome::Done {
+                "it ended without an answer".to_owned()
+            } else {
+                format!("it {}{}", if end.outcome == Outcome::Stopped { "stopped" } else { "failed" }, end.error.as_deref().map(|e| format!(": {}", first_line(e, 200))).unwrap_or_default())
+            };
+            self.record_failure(id, &turn.batch, &format!("the wake turn did not report: {why}"));
+        }
+        self.schedule(id);
+    }
+
+    fn record_failure(&self, id: &str, batch: &[(Arc<dyn WakeSource>, Vec<WakeItem>)], why: &str) {
+        eprintln!("[assistant-wake] session={id} {why}");
+        let mut retry = false;
+        for (s, items) in batch {
+            if s.failed(id, items, why) {
+                retry = true;
+            }
+        }
+        if retry {
+            let at = (self.0.deps.now)() + self.0.deps.retry_delay_ms;
+            self.0.st.lock().unwrap().retry_at.insert(id.to_owned(), at);
+        }
+    }
+
+    fn move_keys(st: &mut State, old: &str, new: &str) {
+        if let Some(t) = st.turns.remove(old) {
+            st.turns.insert(new.to_owned(), t);
+        }
+        if let Some(times) = st.times.as_mut() {
+            if let Some(v) = times.remove(old) {
+                times.insert(new.to_owned(), v);
+            }
+        }
+        if let Some(v) = st.retry_at.remove(old) {
+            st.retry_at.insert(new.to_owned(), v);
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::assistant::telegram::ports::{BoxFut, Delivery, Live, SendRequest};
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    pub struct FakeControl {
+        pub live: Mutex<Option<Live>>,
+        pub sent: Mutex<Vec<(String, &'static str, usize, usize)>>,
+        pub next: Mutex<Option<Result<String, WakeError>>>,
+    }
+    impl ChatControl for FakeControl {
+        fn send_user_message(&self, _: SendRequest) -> BoxFut<Result<Delivery, String>> {
+            Box::pin(async { Ok(Delivery::Started) })
+        }
+        fn cancel_turn(&self, _: &str, _: &'static str) -> BoxFut<bool> {
+            Box::pin(async { false })
+        }
+        fn is_running(&self, _: &str) -> bool {
+            false
+        }
+        fn live_state(&self, _: &str) -> Option<Live> {
+            self.live.lock().unwrap().clone()
+        }
+        fn send_wake(&self, r: WakeSend) -> BoxFut<Result<String, WakeError>> {
+            self.sent.lock().unwrap().push((r.session_id.clone(), r.opener, r.watch_events.len(), r.wake_news.len()));
+            let answer = self.next.lock().unwrap().take().unwrap_or(Ok(r.session_id));
+            Box::pin(async move { answer })
+        }
+    }
+
+    #[derive(Default)]
+    pub struct FakeSource {
+        pub items: Mutex<Vec<WakeItem>>,
+        pub delivered: Mutex<Vec<(String, String)>>,
+        pub failed: Mutex<usize>,
+        pub ended: Mutex<Vec<String>>,
+        pub retry: Mutex<bool>,
+    }
+    impl FakeSource {
+        pub fn item(key: &str, urgent: bool, exempt: bool) -> WakeItem {
+            WakeItem { key: key.into(), at: 0, urgent, cap_exempt: exempt, watch: Some(serde_json::json!({"watchId":key})), news: None }
+        }
+    }
+    impl WakeSource for FakeSource {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn sessions(&self) -> Vec<String> {
+            if self.items.lock().unwrap().is_empty() { vec![] } else { vec!["a1".into()] }
+        }
+        fn pending(&self, _: &str) -> Vec<WakeItem> {
+            self.items.lock().unwrap().clone()
+        }
+        fn delivered(&self, id: &str, items: &[WakeItem], text: &str) {
+            self.items.lock().unwrap().retain(|i| !items.iter().any(|d| d.key == i.key));
+            self.delivered.lock().unwrap().push((id.into(), text.into()));
+        }
+        fn failed(&self, _: &str, _: &[WakeItem], _: &str) -> bool {
+            *self.failed.lock().unwrap() += 1;
+            *self.retry.lock().unwrap()
+        }
+        fn ended(&self, _: &str, items: &[WakeItem], by: &str) {
+            self.items.lock().unwrap().retain(|i| !items.iter().any(|d| d.key == i.key));
+            self.ended.lock().unwrap().push(by.into());
+        }
+    }
+
+    pub struct Rig {
+        pub queue: WakeQueue,
+        pub control: Arc<FakeControl>,
+        pub source: Arc<FakeSource>,
+        pub clock: Arc<AtomicI64>,
+        pub quiet: Arc<Mutex<bool>>,
+        pub waits: Arc<AtomicUsize>,
+        pub log: Arc<MemoryTurnLog>,
+        pub tx: broadcast::Sender<Lifecycle>,
+    }
+    pub fn rig_with(log: Arc<MemoryTurnLog>) -> Rig {
+        let control = Arc::new(FakeControl::default());
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let quiet = Arc::new(Mutex::new(false));
+        let waits = Arc::new(AtomicUsize::new(0));
+        let mut deps = WakeDeps::new(control.clone(), { let c = clock.clone(); Arc::new(move || c.load(Ordering::SeqCst)) });
+        let q = quiet.clone();
+        deps.quiet = Arc::new(move || Ok(*q.lock().unwrap()));
+        let w = waits.clone();
+        deps.interrupt_waits = Arc::new(move |_| { w.fetch_add(1, Ordering::SeqCst); });
+        deps.turn_log = log.clone();
+        let queue = WakeQueue::new(deps);
+        let source = Arc::new(FakeSource::default());
+        queue.add_source(source.clone());
+        let (tx, rx) = broadcast::channel(32);
+        queue.start(rx);
+        Rig { queue, control, source, clock, quiet, waits, log, tx }
+    }
+    pub fn rig() -> Rig {
+        rig_with(Arc::new(MemoryTurnLog::default()))
+    }
+    pub fn done(text: &str) -> Lifecycle {
+        Lifecycle::TurnEnded {
+            session_id: "a1".into(), outcome: Outcome::Done, final_text: Some(text.into()), error: None, cancelled_by: None,
+            turn_still_running: false, origin: Some("watch".into()), project_name: "__assistant__".into(), provider_id: "claude".into(),
+        }
+    }
+    async fn settle() {
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn news_starts_a_turn_and_an_answer_delivers_it() {
+        let r = rig();
+        r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        r.queue.pump("a1").await;
+        assert_eq!(*r.control.sent.lock().unwrap(), [("a1".to_owned(), WATCH_OPENER, 1, 0)]);
+        assert!(r.queue.reporting("a1"));
+        assert_eq!(r.queue.carried_items("a1", "fake").len(), 1);
+        r.tx.send(done("  All good.  ")).unwrap();
+        settle().await;
+        assert_eq!(*r.source.delivered.lock().unwrap(), [("a1".to_owned(), "All good.".to_owned())]);
+        assert!(!r.queue.reporting("a1"));
+        r.queue.pump("a1").await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 1, "delivered news is not told twice");
+    }
+
+    #[tokio::test]
+    async fn quiet_hours_hold_everything_but_urgent_news() {
+        let r = rig();
+        *r.quiet.lock().unwrap() = true;
+        r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        r.queue.pump("a1").await;
+        assert!(r.control.sent.lock().unwrap().is_empty());
+        r.source.items.lock().unwrap().push(FakeSource::item("w2", true, false));
+        r.queue.pump("a1").await;
+        assert_eq!(r.control.sent.lock().unwrap()[0].2, 2, "the held news goes with the urgent one");
+    }
+
+    #[tokio::test]
+    async fn the_hourly_cap_holds_news_but_exempt_news_goes_alone_and_the_cap_survives_a_restart() {
+        let r = rig();
+        for n in 0..WAKE_TURNS_PER_HOUR {
+            r.source.items.lock().unwrap().push(FakeSource::item(&format!("w{n}"), false, false));
+            r.queue.pump("a1").await;
+            r.tx.send(done("ok")).unwrap();
+            settle().await;
+        }
+        assert_eq!(r.control.sent.lock().unwrap().len(), WAKE_TURNS_PER_HOUR);
+        r.source.items.lock().unwrap().push(FakeSource::item("late", false, false));
+        r.queue.pump("a1").await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), WAKE_TURNS_PER_HOUR, "held by the cap");
+        // A restart keeps the count: a new queue on the same log is still capped.
+        let again = rig_with(r.log.clone());
+        again.clock.store(r.clock.load(Ordering::SeqCst) + 60_000, Ordering::SeqCst);
+        again.source.items.lock().unwrap().push(FakeSource::item("late", false, false));
+        again.queue.pump("a1").await;
+        assert!(again.control.sent.lock().unwrap().is_empty());
+        again.source.items.lock().unwrap().push(FakeSource::item("restart", false, true));
+        again.queue.pump("a1").await;
+        assert_eq!(again.control.sent.lock().unwrap().len(), 1, "exempt news past the cap");
+        assert_eq!(again.control.sent.lock().unwrap()[0].2, 1, "and alone");
+        // The hour passes.
+        again.clock.fetch_add(HOUR_MS + 1, Ordering::SeqCst);
+        again.tx.send(done("ok")).unwrap();
+        settle().await;
+        again.queue.pump("a1").await;
+        assert_eq!(again.control.sent.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_busy_session_waits_for_its_turn_to_end_and_its_wait_is_interrupted() {
+        let r = rig();
+        *r.control.live.lock().unwrap() = Some(Live { running: true, card: false, provider_id: None });
+        r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        r.queue.pump("a1").await;
+        assert!(r.control.sent.lock().unwrap().is_empty());
+        assert_eq!(r.waits.load(Ordering::SeqCst), 1);
+        *r.control.live.lock().unwrap() = Some(Live { running: false, card: true, provider_id: None });
+        r.queue.pump("a1").await;
+        assert!(r.control.sent.lock().unwrap().is_empty(), "a card in the way");
+        assert_eq!(r.waits.load(Ordering::SeqCst), 1, "a card does not interrupt a wait");
+        *r.control.live.lock().unwrap() = None;
+        *r.control.next.lock().unwrap() = Some(Err(WakeError::Busy));
+        r.queue.pump("a1").await;
+        assert!(!r.queue.reporting("a1"), "a refused start leaves nothing running");
+        // The turn that was in the way ends: the queue looks again by itself.
+        r.tx.send(done("ok")).unwrap();
+        settle().await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_is_retried_after_the_delay_and_a_stopped_one_is_closed() {
+        let r = rig();
+        *r.source.retry.lock().unwrap() = true;
+        r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        r.queue.pump("a1").await;
+        r.tx.send(Lifecycle::TurnEnded {
+            session_id: "a1".into(), outcome: Outcome::Failed, final_text: None, error: Some("boom".into()), cancelled_by: None,
+            turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(),
+        }).unwrap();
+        settle().await;
+        assert_eq!(*r.source.failed.lock().unwrap(), 1);
+        r.queue.pump("a1").await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 1, "inside the retry delay");
+        r.clock.fetch_add(61_000, Ordering::SeqCst);
+        r.queue.pump("a1").await;
+        assert_eq!(r.control.sent.lock().unwrap().len(), 2);
+        r.tx.send(Lifecycle::TurnEnded {
+            session_id: "a1".into(), outcome: Outcome::Stopped, final_text: None, error: None, cancelled_by: Some("user".into()),
+            turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(),
+        }).unwrap();
+        settle().await;
+        assert_eq!(*r.source.ended.lock().unwrap(), ["user"]);
+        assert_eq!(*r.source.failed.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_never_ends_is_given_up_on_and_a_renamed_session_keeps_its_turn() {
+        let r = rig();
+        r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
+        *r.control.next.lock().unwrap() = Some(Ok("a2".into()));
+        r.queue.pump("a1").await;
+        assert!(r.queue.reporting("a2") && !r.queue.reporting("a1"), "the provider renamed it while starting");
+        r.clock.fetch_add(21 * 60_000, Ordering::SeqCst);
+        r.queue.tick();
+        assert_eq!(*r.source.failed.lock().unwrap(), 1);
+        assert!(!r.queue.reporting("a2"));
+    }
+}

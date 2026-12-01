@@ -52,6 +52,39 @@ pub trait ChatControl: Send + Sync {
     fn turn_origin(&self, _session_id: &str) -> Option<String> {
         None
     }
+    /// What the chat is doing now; `None` when the session is not live or the engine cannot say.
+    fn live_state(&self, _session_id: &str) -> Option<Live> {
+        None
+    }
+    /// Starts a turn PPM chose to start on its own (origin `watch`): a fixed opener, the news in `watch_events` and
+    /// `wake_news`. Answers the session's id now (a provider may have renamed it), or `Busy` when a turn or a card is
+    /// in the way: its end brings the queue back.
+    fn send_wake(&self, _request: WakeSend) -> BoxFut<Result<String, WakeError>> {
+        Box::pin(async { Err(WakeError::Other("PPM's chat service is not running".into())) })
+    }
+}
+
+/// The part of a session's live state the wake queue reads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Live {
+    pub running: bool,
+    /// An approval card is up.
+    pub card: bool,
+    pub provider_id: Option<String>,
+}
+
+pub struct WakeSend {
+    pub session_id: String,
+    pub opener: &'static str,
+    pub provider_id: String,
+    pub watch_events: Vec<Value>,
+    pub wake_news: Vec<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WakeError {
+    Busy,
+    Other(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
