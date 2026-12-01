@@ -1,6 +1,6 @@
 //! The dispatcher every producer goes through: switch, delay, replace, "still unseen?", then the feed
 //! and each channel. Producers in other phases call [`broadcast`]; nothing here knows who they are.
-use super::{feed, ntfy, settings, telegram};
+use super::{feed, ntfy, push::service as push, settings, telegram};
 use crate::{api, Server};
 use serde_json::json;
 use std::{
@@ -84,9 +84,12 @@ pub async fn broadcast(s: &Server, kind: &str, payload: Payload, opts: Options) 
         return Outcome::Off;
     }
     let delay = config["delay_seconds"].as_u64().unwrap_or(60);
+    // The tag a device files the notification under: a newer one with the same tag replaces the older on screen.
+    let tag_key = opts.own_key.clone().or_else(|| opts.coalesce_key.clone());
+    let own_tag = opts.own_key.is_some();
     if delay == 0 {
         sent(&opts);
-        deliver(s, kind, payload).await;
+        deliver(s, kind, payload, tag_key.as_deref(), own_tag).await;
         return Outcome::Sent;
     }
     let key = opts
@@ -124,7 +127,7 @@ pub async fn broadcast(s: &Server, kind: &str, payload: Payload, opts: Options) 
         return Outcome::Seen;
     }
     sent(&opts);
-    deliver(s, kind, payload).await;
+    deliver(s, kind, payload, tag_key.as_deref(), own_tag).await;
     Outcome::Sent
 }
 
@@ -136,8 +139,7 @@ fn sent(opts: &Options) {
     }
 }
 
-/// Web Push will also need the device tag (`ppm-<session>`, or the key's for an event with no session) when it is built.
-async fn deliver(s: &Server, kind: &str, mut event: Payload) {
+async fn deliver(s: &Server, kind: &str, mut event: Payload, tag_key: Option<&str>, own_tag: bool) {
     let kind = kind.to_owned();
     let loaded = {
         let event = event.clone();
@@ -180,6 +182,30 @@ async fn deliver(s: &Server, kind: &str, mut event: Payload) {
         Err(f) => eprintln!("[notify] feed record failed: {}", f.1),
     }
     let urgent = URGENT.contains(&kind.as_str());
+    let push_part = async {
+        let (title, body) = super::format::push(&event, &device);
+        // Same tag = the newer notification replaces the older one on the device. Right for a session or a
+        // coalesce key; wrong for two events that land in the same millisecond.
+        let tag = match (tag_key, own_tag) {
+            (Some(k), true) => format!("ppm-{k}"),
+            _ if !event.session_id.is_empty() => format!("ppm-{}", event.session_id),
+            (Some(k), false) => format!("ppm-{k}"),
+            _ => format!("ppm-{kind}-{}", uuid::Uuid::new_v4()),
+        };
+        let message = push::Message {
+            title,
+            body,
+            path: super::format::payload_path(&event),
+            tag,
+            project: event.project.clone(),
+            session_id: event.session_id.clone(),
+            provider_id: event.provider_id.clone().unwrap_or_default(),
+            kind: Some(feed::kind_for_event(&kind).to_owned()),
+            urgent,
+        };
+        let r = push::send(s, &message, None).await;
+        format!("sent={} failed={} removed={}", r.sent, r.failed, r.removed)
+    };
     let telegram_part = async {
         if config["telegram"] != true {
             return "off".to_owned();
@@ -199,10 +225,10 @@ async fn deliver(s: &Server, kind: &str, mut event: Payload) {
             }
         }
     };
-    let (telegram_result, ntfy_result) = tokio::join!(telegram_part, ntfy_part);
+    let (push_result, telegram_result, ntfy_result) = tokio::join!(push_part, telegram_part, ntfy_part);
     // Never the title or the body.
     eprintln!(
-        "[notify] Notification {kind} session={} → push unavailable, telegram {telegram_result}, ntfy {ntfy_result}",
+        "[notify] Notification {kind} session={} → push {push_result}, telegram {telegram_result}, ntfy {ntfy_result}",
         if event.session_id.is_empty() { "-" } else { &event.session_id }
     );
 }

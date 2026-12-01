@@ -1,12 +1,12 @@
-//! Notifications: settings, the in-app feed, ntfy, Telegram alerts and the dispatcher that
-//! fans an event out to them. Web Push and FCM are not implemented here yet, so their routes
-//! stay answered by the catch-all 501 rather than by an invented empty success.
+//! Notifications: settings, the in-app feed, ntfy, Telegram alerts, Web Push, Firebase push for the Android
+//! app, and the dispatcher that fans an event out to them.
 mod connect;
 mod dispatcher;
 mod feed;
 mod format;
 mod http;
 mod ntfy;
+mod push;
 mod routes;
 mod settings;
 mod telegram;

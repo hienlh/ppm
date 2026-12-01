@@ -2,29 +2,27 @@
 # Every cargo invocation on the shared PC goes through here.
 #   scripts/locked-cargo.sh build <dest-dir>   build ppm-server from THIS checkout, copy that exact binary to <dest-dir>
 #   scripts/locked-cargo.sh test [cargo test args]
+#   scripts/locked-cargo.sh fetch              resolve Cargo.lock after a Cargo.toml edit (the only mode without --locked)
+# The target directory is h2's own, $HOME/.cache/ppm-rs-h2-target; results from any shared target do not qualify.
 # It takes the one build/copy lock shared by main, h1 and h2 BEFORE the capacity checks and holds it through the
 # copy, so no other checkout can rebuild the shared target (and its debug/ppm-server) between our build and our
 # copy. The lock is released when this script exits; test only the copy, never the shared target.
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd)
-target=${CARGO_TARGET_DIR:-$HOME/.cache/ppm-rs-target}
-mode=${1:?build <dest-dir> | test [args]}
+target=${CARGO_TARGET_DIR:-$HOME/.cache/ppm-rs-h2-target}
+lockdir=$HOME/.cache/ppm-rs-target   # the one lock shared by main, h1 and h2 lives here, whatever the target
+mode=${1:?build <dest-dir> | test [args] | fetch}
 shift
-mkdir -p "$target"
-exec 9>"$target/.ppm-build-copy.lock"
+mkdir -p "$target" "$lockdir"
+exec 9>"$lockdir/.ppm-build-copy.lock"
 flock 9
 
 kib() { df --output=avail -k "$1" | tail -1 | tr -d ' '; }
 [ "$(kib /home)" -ge $((20 * 1024 * 1024)) ] || { echo "/home has less than 20 GiB free" >&2; exit 1; }
 [ "$(kib /tmp)" -ge $((4 * 1024 * 1024)) ] || { echo "/tmp has less than 4 GiB free" >&2; exit 1; }
-unallocated=$(btrfs filesystem usage /home | awk '/Device unallocated:/ {print $3}')
-python3 - "$unallocated" <<'PY'
-import re, sys
-m = re.fullmatch(r"([0-9.]+)(MiB|GiB|TiB)", sys.argv[1])
-if not m: sys.exit("cannot read btrfs unallocated: " + sys.argv[1])
-gib = float(m[1]) * {"MiB": 1 / 1024, "GiB": 1, "TiB": 1024}[m[2]]
-if gib < 10: sys.exit("btrfs unallocated on /home is %.1f GiB, below 10 GiB" % gib)
-PY
+unallocated=$(btrfs filesystem usage -b /home | awk '/Device unallocated:/ {print $3}')
+case "$unallocated" in ''|*[!0-9]*) echo "cannot read btrfs unallocated bytes: '$unallocated'" >&2; exit 1 ;; esac
+[ "$unallocated" -ge 10737418240 ] || { echo "btrfs unallocated on /home is $unallocated bytes, below 10737418240" >&2; exit 1; }
 grep -q '^netconsole ' /proc/modules || { echo "netconsole is not loaded" >&2; exit 1; }
 systemctl --user is-active --quiet freeze-watch || { echo "freeze-watch is not active" >&2; exit 1; }
 
@@ -38,13 +36,14 @@ scope() {
 }
 cd "$repo"
 case "$mode" in
-test) scope cargo test -j 8 -p ppm-server "$@" ;;
+test) scope cargo test --locked -j 8 -p ppm-server "$@" ;;
+fetch) scope cargo fetch ;;
 build)
     dest=${1:?destination directory}
     mkdir -p "$dest"
     log=$(mktemp)
     trap 'rm -f "$log"' EXIT
-    scope cargo build -j 8 -p ppm-server --message-format=json-render-diagnostics >"$log"
+    scope cargo build --locked -j 8 -p ppm-server --message-format=json-render-diagnostics >"$log"
     exe=$(python3 - "$log" "$repo" <<'PY'
 import json, sys
 log, repo = sys.argv[1:]

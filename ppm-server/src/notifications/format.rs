@@ -86,7 +86,7 @@ pub fn notification_path(project: &str, session_id: &str, provider_id: Option<&s
     format!("{base}?openChat={}", encode_component(&chat(session_id)))
 }
 
-fn payload_path(p: &Payload) -> String {
+pub(super) fn payload_path(p: &Payload) -> String {
     notification_path(&p.project, &p.session_id, p.provider_id.as_deref(), p.path.as_deref())
 }
 

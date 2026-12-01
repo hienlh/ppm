@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
 import {mkdirSync,readFileSync,writeFileSync} from "node:fs";
+import {createECDH,generateKeyPairSync,randomBytes} from "node:crypto";
 
 const peers=JSON.parse(readFileSync("/scratch/peers.json","utf8"));
 const goodToken="123456789:"+"A".repeat(35);
@@ -15,7 +16,7 @@ const norm=value=>JSON.parse(JSON.stringify(value)
   .replace(/localhost:\d+/g,"localhost:PORT")
   .replace(/127\.0\.0\.1:\d+/g,"127.0.0.1:PEER")
   .replace(/(Could not reach http:\/\/127\.0\.0\.1:PEER): [^"]*"/g,'$1: <network error>"')
-  .replace(/"(createdAt|expiresAt)":\d+/g,'"$1":"T"')
+  .replace(/"(createdAt|expiresAt|lastSuccessAt)":\d+/g,'"$1":"T"')
   .replace(/start=[A-Za-z0-9_-]{16,}/g,"start=TOKEN")
   .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g,"UUID"));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -140,6 +141,19 @@ async function scenario(label,port,token,peer){
   assert.equal((await call("POST","/api/extensions/dev-link",{path:dir}))[0],201);
   await waitFor(async()=>(await call("GET","/api/extensions/notify-fixture"))[1]?.data?.activated===true,"extension activation");
   const run=async op=>(await call("POST","/api/extensions/commands/execute",{command:"notify.run",args:[op]}))[1].data.result;
+  // ppm.notify answers with the outcome when it is known inside 2 s and "queued" while delivery is still outstanding.
+  // A delivery that is not delayed is known at once on this server (Rust must say "sent"); the reference may spend
+  // longer on its first delivery (it looks for Tailscale), and then it must answer "queued" at the window, not early.
+  // Either way the answer is judged against the clock and what the peers then receive, never merely "sent or queued".
+  const notified=async(name,op)=>{
+    const began=Date.now();
+    const answer=await run(op);
+    const took=Date.now()-began;
+    assert(answer.ok,label+" "+name+" answered "+JSON.stringify(answer));
+    if(label==="rust")assert.equal(answer.result,"sent",label+" "+name+" took "+took+" ms");
+    else assert(answer.result==="sent"?took<2100:answer.result==="queued"&&took>=1900,label+" "+name+" answered "+JSON.stringify(answer)+" after "+took+" ms");
+    return answer;
+  };
   const session=(await call("POST","/api/project/tree/chat/sessions",{providerId:"claude",title:"Linked chat"}))[1].data.id;
   const frames=[];
   const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
@@ -152,12 +166,10 @@ async function scenario(label,port,token,peer){
     rec("notify off peers",await since(before));
     rec("feed after off",await call("GET","/api/notifications/feed"));
     await call("PUT","/api/notifications/settings",{events:{extension:true},delay_seconds:0});
-    // TypeScript's delivery can outlast the 2 s answer window (it probes for Tailscale first), so "sent" and
-    // "queued" are both right; what matters is what the peers receive, once the expected count has arrived.
+    // See `notified` above: the answer is judged against the clock, and the peers decide what was delivered.
     const stage=async(name,op,expect={ntfy:1,telegram:2})=>{
       const start=await mark();
-      const answer=await run(op);
-      assert(answer.ok && ["sent","queued"].includes(answer.result),label+" "+name+" answered "+JSON.stringify(answer));
+      await notified(name,op);
       await waitFor(async()=>{const now=await mark();return now.ntfy-start.ntfy>=expect.ntfy && now.telegram-start.telegram>=expect.telegram;},name+" delivery",10000);
       await sleep(400);
       const delta=await since(start);
@@ -198,10 +210,9 @@ async function scenario(label,port,token,peer){
     // Delay: a short one answers "sent" once it elapsed; a long one answers "queued" and sends in the background.
     await call("PUT","/api/notifications/settings",{delay_seconds:1});
     {
-      // A delivery that lands just after the 2 s answer window reads "queued", so either answer is right.
+      // 1 s of delay, then delivery: the outcome is known inside the 2 s window.
       const start=await mark();
-      const answer=await run({title:"slow",body:"b"});
-      assert(answer.ok && ["sent","queued"].includes(answer.result),label+" answered "+JSON.stringify(answer));
+      await notified("1 s delay",{title:"slow",body:"b"});
       await waitFor(async()=>(await mark()).ntfy>start.ntfy,"the 1 s notification");
       rec("notify delayed 1s",{ok:true});
       rec("notify delayed 1s peers",await since(start));
@@ -228,6 +239,176 @@ async function scenario(label,port,token,peer){
     await stage("notify without ntfy",{title:"unset",body:"b"},{ntfy:0,telegram:1});
     rec("settings end",await call("GET","/api/notifications/settings"));
     rec("feed end",await call("GET","/api/notifications/feed?limit=200"));
+
+    // ---- Web Push and Firebase, through the same dispatcher. The other channels are off so only push is counted.
+    await call("PUT","/api/notifications/settings",{telegram:false,ntfy:false,delay_seconds:0});
+    const pushPeer="https://127.0.0.1:"+peer.push, fcmPeer="http://127.0.0.1:"+peer.fcm;
+    const peerPost=async(url,body)=>assert.equal((await fetch(url,{method:"POST",body:JSON.stringify(body)})).status,200);
+    const pushSeen=async()=>(await fetch(pushPeer+"/__requests")).json();
+    const fcmSeen=async()=>(await fetch(fcmPeer+"/__requests")).json();
+    // Network failures read differently in each runtime; everything else a device reports is compared as it is.
+    const known=/^(\d{3}\b|Subscribed with an old key|Firebase |payload is )/;
+    const mask=v=>JSON.parse(JSON.stringify(v,(k,x)=>k==="lastError"&&typeof x==="string"&&!known.test(x)?"<network error>":x));
+    const recd=(name,v)=>rec(name,mask(v));
+    const devices=async()=>(await call("GET","/api/notifications/push"))[1].data.devices;
+    const keyOf=value=>{const raw=Buffer.from(value,"base64url");assert(raw.length===65&&raw[0]===4);return "<65-byte P-256 key>";};
+
+    const status=await call("GET","/api/notifications/push");
+    const vapidPublic=status[1].data.publicKey;
+    recd("push status empty",[status[0],{...status[1],data:{...status[1].data,publicKey:keyOf(vapidPublic)}}]);
+    assert.equal((await call("GET","/api/notifications/push"))[1].data.publicKey,vapidPublic,label+" kept its VAPID key");
+    await peerPost(pushPeer+"/__vapid",{publicKey:vapidPublic});
+
+    const receiver=createECDH("prime256v1");receiver.generateKeys();
+    const auth=randomBytes(16);
+    const p256dh=receiver.getPublicKey().toString("base64url"), authKey=auth.toString("base64url");
+    await peerPost(pushPeer+"/__register",{name:"phone",d:receiver.getPrivateKey().toString("base64url"),auth:authKey});
+    const origin="https://ppm.example";
+    const sub=(name,extra={})=>({kind:"webpush",origin,label:name,subscription:{endpoint:pushPeer+"/push/"+name,keys:{p256dh,auth:authKey}},...extra});
+    for(const [name,body,raw] of [
+      ["none",undefined,"null"],["bad json",undefined,"{"],["no subscription",{origin}],["endpoint number",{origin,subscription:{endpoint:1}}],
+      ["endpoint long",{origin,subscription:{endpoint:"https://x/"+"a".repeat(2050),keys:{p256dh,auth:authKey}}}],["endpoint junk",{origin,subscription:{endpoint:"nope",keys:{p256dh,auth:authKey}}}],
+      ["endpoint http",{origin,subscription:{endpoint:"http://x/y",keys:{p256dh,auth:authKey}}}],["p256dh missing",{origin,subscription:{endpoint:"https://x/y",keys:{auth:authKey}}}],
+      ["p256dh short",{origin,subscription:{endpoint:"https://x/y",keys:{p256dh:"AAAA",auth:authKey}}}],
+      ["p256dh compressed",{origin,subscription:{endpoint:"https://x/y",keys:{p256dh:Buffer.concat([Buffer.from([3]),Buffer.alloc(64)]).toString("base64url"),auth:authKey}}}],
+      ["auth short",{origin,subscription:{endpoint:"https://x/y",keys:{p256dh,auth:"AAAA"}}}],["auth number",{origin,subscription:{endpoint:"https://x/y",keys:{p256dh,auth:5}}}],
+      ["no origin",{subscription:sub("a").subscription}],["origin ftp",{origin:"ftp://x",subscription:sub("a").subscription}],["origin junk",{origin:"nope",subscription:sub("a").subscription}],
+      ["kind unknown",{kind:"sms",origin,subscription:sub("a").subscription}],["kind null",{kind:null,origin,subscription:sub("a").subscription}],
+      ["fcm none",{kind:"fcm"}],["fcm short",{kind:"fcm",token:"short"}],["fcm space",{kind:"fcm",token:"a token with spaces in it"}],["fcm device type",{kind:"fcm",token:"t".repeat(30),deviceId:5}],
+    ])recd("push subscribe rejected "+name,await call("POST","/api/notifications/push/subscribe",body,raw));
+    for(const [name,body,raw] of [["none",undefined,"null"],["empty",{}],["blanks",{endpoint:"",id:"",token:""}],["numbers",{id:5}],["unknown",{id:"nope"}],["unknown endpoint",{endpoint:"https://nope/x"}]])
+      recd("push unsubscribe "+name,await call("POST","/api/notifications/push/unsubscribe",body,raw));
+    recd("push test nobody",await call("POST","/api/notifications/push/test"));
+    recd("push test unknown device",await call("POST","/api/notifications/push/test",{id:"nope"}));
+    recd("push test blank id",await call("POST","/api/notifications/push/test",{id:""}));
+
+    // Subscribing: trimmed and capped labels, a refreshed endpoint keeps its row, an origin is reduced to scheme and host.
+    recd("push subscribe phone",await call("POST","/api/notifications/push/subscribe",sub("phone",{label:"  Pixel browser  ",origin:origin+"/some/page?x=1"})));
+    recd("push subscribe blank label",await call("POST","/api/notifications/push/subscribe",sub("phoneblank",{label:"   "})));
+    recd("push subscribe long label",await call("POST","/api/notifications/push/subscribe",sub("phonelong",{label:"é".repeat(100)})));
+    recd("push subscribe again",await call("POST","/api/notifications/push/subscribe",sub("phone",{label:"Pixel browser"})));
+    for(const name of ["phonegone","phonemissing","phonebusy","phonebroken","phoneredirect"])assert.equal((await call("POST","/api/notifications/push/subscribe",sub(name)))[0],200);
+    assert.equal((await call("POST","/api/notifications/push/subscribe",{...sub("down"),subscription:{endpoint:"https://127.0.0.1:1/push/down",keys:{p256dh,auth:authKey}}}))[0],200);
+    assert.equal((await call("POST","/api/notifications/push/unsubscribe",{endpoint:pushPeer+"/push/phoneblank"}))[1].data.removed,true);
+    const longId=(await devices()).find(d=>d.endpoint.endsWith("/phonelong")).id;
+    assert.equal((await call("POST","/api/notifications/push/unsubscribe",{id:longId}))[1].data.removed,true);
+    const order=(await devices()).map(d=>d.label);
+    rec("push devices newest first",order);
+
+    // One event reaches every device; the dead ones are forgotten, the failing ones say why.
+    const pushStage=async(name,op,expectedRequests)=>{
+      const before=(await pushSeen()).length;
+      await notified(name,op);
+      await waitFor(async()=>(await pushSeen()).length-before>=expectedRequests,name+" push delivery",10000);
+      await sleep(600);
+      const got=(await pushSeen()).slice(before);
+      assert.equal(got.length,expectedRequests,label+" "+name+" push requests");
+      recd(name,{ok:true});
+      recd(name+" peer",got.sort((a,b)=>a.name.localeCompare(b.name)));
+    };
+    await pushStage("push plain",{title:"hello",body:"line <b> & \"q\"",projectName:"tree"},6);
+    recd("push devices after",await devices());
+    await pushStage("push session",{title:"session",body:"b",sessionId:session},4);
+    await pushStage("push open command",{title:"open",body:"b",projectName:"tree",open:{command:"notify.open",args:["a",1]}},4);
+    await pushStage("push unicode",{title:"héllo ✓ 😀",body:"あ".repeat(1000)},4);
+
+    // The test button.
+    const phoneId=(await devices()).find(d=>d.endpoint.endsWith("/phone")).id;
+    const beforeTest=(await pushSeen()).length;
+    recd("push test one",await call("POST","/api/notifications/push/test",{id:phoneId}));
+    recd("push test one peer",(await pushSeen()).slice(beforeTest));
+    const busyId=(await devices()).find(d=>d.endpoint.endsWith("/phonebusy")).id;
+    recd("push test failing device",await call("POST","/api/notifications/push/test",{id:busyId}));
+    recd("push test all",await call("POST","/api/notifications/push/test"));
+    assert.equal((await call("POST","/api/notifications/push/subscribe",sub("phonegone")))[0],200);
+    const goneId=(await devices()).find(d=>d.endpoint.endsWith("/phonegone")).id;
+    recd("push test dead device",await call("POST","/api/notifications/push/test",{id:goneId}));
+    recd("push test dead device again",await call("POST","/api/notifications/push/test",{id:goneId}));
+
+    // A device subscribed with another VAPID key is skipped, not sent to.
+    {
+      const home=label==="rust"?[process.env.PPM_RS_HOME,"ppm-rs.db","settings"]:[process.env.PPM_HOME,"ppm.db","config"];
+      const db=new Database(home[0]+"/"+home[1]);
+      const row=db.query("SELECT value FROM "+home[2]+" WHERE key='web_push_subscriptions'").get();
+      const list=JSON.parse(row.value);
+      list.find(d=>d.endpoint.endsWith("/phone")).vapidKey="old";
+      db.query("UPDATE "+home[2]+" SET value=?1 WHERE key='web_push_subscriptions'").run(JSON.stringify(list));
+      db.close();
+      const before=(await pushSeen()).length;
+      recd("push old key test",await call("POST","/api/notifications/push/test",{id:phoneId}));
+      recd("push old key device",(await devices()).find(d=>d.id===phoneId));
+      assert.equal((await pushSeen()).length,before,label+" sent to a device with an old key");
+    }
+    for(const d of await devices())assert.equal((await call("POST","/api/notifications/push/unsubscribe",{id:d.id}))[1].data.removed,true);
+
+    // ---- Firebase for the Android app.
+    recd("fcm status empty",await call("GET","/api/notifications/fcm"));
+    const gs=(project,pkg="dev.ohmyoops.ppm")=>({project_info:{project_id:project,project_number:"4242",storage_bucket:project+".appspot.com"},client:[{client_info:{mobilesdk_app_id:"1:4242:android:abc",android_client_info:{package_name:pkg}},api_key:[{current_key:"AIza-public"}]}]});
+    const pair=generateKeyPairSync("rsa",{modulusLength:2048});
+    const pem=pair.privateKey.export({type:"pkcs8",format:"pem"});
+    await peerPost(fcmPeer+"/__config",{publicKeyPem:pair.publicKey.export({type:"spki",format:"pem"})});
+    const account=(extra={})=>({type:"service_account",project_id:"proj-1",client_email:"ppm@proj-1.example",private_key:pem,private_key_id:"kid-1",...extra});
+    for(const [name,body,raw] of [
+      ["none",undefined,"null"],["bad json",undefined,"{"],["empty",{}],["array",[]],["only google",{googleServices:gs("proj-1")}],["only account",{serviceAccount:account()}],
+      ["google text bad",{googleServices:"{",serviceAccount:account()}],["google number",{googleServices:3,serviceAccount:account()}],["google null",{googleServices:null}],["account null",{serviceAccount:null}],
+      ["google huge",{googleServices:"x".repeat(262145),serviceAccount:account()}],["google no project",{googleServices:{},serviceAccount:account()}],["wrong package",{googleServices:gs("proj-1","other.app"),serviceAccount:account()}],
+      ["account type",{googleServices:gs("proj-1"),serviceAccount:account({type:"user"})}],["account no email",{googleServices:gs("proj-1"),serviceAccount:account({client_email:" "})}],
+      ["account bad key",{googleServices:gs("proj-1"),serviceAccount:account({private_key:"nope"})}],["account rsa pem",{googleServices:gs("proj-1"),serviceAccount:account({private_key:pem.replace("PRIVATE KEY","RSA PRIVATE KEY")})}],
+      ["different projects",{googleServices:gs("proj-2"),serviceAccount:account()}],
+    ])recd("fcm rejected "+name,await call("PUT","/api/notifications/fcm",body,raw));
+    recd("fcm save objects",await call("PUT","/api/notifications/fcm",{googleServices:gs("proj-1"),serviceAccount:account()}));
+    recd("fcm save text",await call("PUT","/api/notifications/fcm",{googleServices:JSON.stringify(gs("proj-1")),serviceAccount:JSON.stringify(account({private_key:pem.replace(/\n/g,"\\n")}))}));
+    recd("fcm get",await call("GET","/api/notifications/fcm"));
+    recd("fcm keep account",await call("PUT","/api/notifications/fcm",{googleServices:gs("proj-1")}));
+    recd("fcm keep google",await call("PUT","/api/notifications/fcm",{serviceAccount:account()}));
+    recd("fcm mismatch with saved",await call("PUT","/api/notifications/fcm",{googleServices:gs("proj-9")}));
+
+    const fcmToken=name=>name+"-"+"t".repeat(40);
+    const fcmNames=["ok","gone","badtoken","badother","down","mixed"];
+    for(const name of fcmNames)assert.equal((await call("POST","/api/notifications/push/subscribe",{kind:"fcm",token:fcmToken(name),label:name==="ok"?"  Pixel 7 ":undefined,origin:name==="ok"?"https://ppm.example/x":undefined}))[0],200);
+    const phone=(await devices()).find(d=>d.label==="Pixel 7");
+    recd("fcm devices",await devices());
+    recd("fcm resubscribe replaces",await call("POST","/api/notifications/push/subscribe",{kind:"fcm",token:fcmToken("ok")+"2",deviceId:phone.id,label:"Pixel 7",origin:"https://ppm.example"}));
+    assert.equal((await devices()).length,fcmNames.length,label+" kept one row per device");
+    const fcmStage=async(name,op,expectedSends,expectedTokens)=>{
+      const before=(await fcmSeen()).sends.length, tokensBefore=(await fcmSeen()).tokens.length;
+      await notified(name,op);
+      await waitFor(async()=>(await fcmSeen()).sends.length-before>=expectedSends,name+" firebase delivery",10000);
+      await sleep(600);
+      const seen=await fcmSeen();
+      assert.equal(seen.sends.length-before,expectedSends,label+" "+name+" sends");
+      assert.equal(seen.tokens.length-tokensBefore,expectedTokens,label+" "+name+" sign-ins");
+      recd(name,{ok:true});
+      recd(name+" sends",seen.sends.slice(before).sort((a,b)=>a.token.localeCompare(b.token)));
+      recd(name+" sign-ins",seen.tokens.slice(tokensBefore));
+    };
+    await fcmStage("fcm plain",{title:"hello",body:"b",projectName:"tree"},6,1);
+    recd("fcm devices after",await devices());
+    await fcmStage("fcm cached sign-in",{title:"again",body:"b"},4,0);
+    await fcmStage("fcm cut data",{title:"あ".repeat(120),body:"あ".repeat(1000),sessionId:session},4,0);
+    recd("fcm test one",await call("POST","/api/notifications/push/test",{id:(await devices()).find(d=>d.label==="Pixel 7").id}));
+    recd("fcm test failing",await call("POST","/api/notifications/push/test",{id:(await devices()).find(d=>d.lastError==="Firebase answered 503 UNAVAILABLE").id}));
+    // A rejected access token is dropped, and the next send signs in again.
+    await fetch(fcmPeer+"/__revoke");
+    await fcmStage("fcm after revoke",{title:"revoked",body:"b"},4,0);
+    await fcmStage("fcm signs in again",{title:"again",body:"b"},4,1);
+    // A short-lived token is renewed on every send; a refused sign-in is reported without the reason.
+    recd("fcm short-lived account",await call("PUT","/api/notifications/fcm",{serviceAccount:account({client_email:"short@proj-1.example"})}));
+    await fcmStage("fcm short one",{title:"s1",body:"b"},4,1);
+    await fcmStage("fcm short two",{title:"s2",body:"b"},4,1);
+    recd("fcm denied account",await call("PUT","/api/notifications/fcm",{serviceAccount:account({client_email:"denied@proj-1.example"})}));
+    {
+      const before=(await fcmSeen()).tokens.length;
+      assert((await run({title:"denied",body:"b"})).ok);
+      await waitFor(async()=>(await fcmSeen()).tokens.length>before,"the refused sign-in",10000);
+      await sleep(600);
+      recd("fcm denied devices",await devices());
+    }
+    recd("fcm forget project",await call("DELETE","/api/notifications/fcm"));
+    recd("fcm status after forget",await call("GET","/api/notifications/fcm"));
+    recd("fcm test unconfigured",await call("POST","/api/notifications/push/test",{id:(await devices())[0].id}));
+    recd("fcm devices remain",await devices());
+    await call("PUT","/api/notifications/settings",{telegram:true,ntfy:true});
   }finally{ws.close();}
   return log;
 }

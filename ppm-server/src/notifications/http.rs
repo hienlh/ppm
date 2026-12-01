@@ -36,6 +36,25 @@ pub async fn request(
     body: Option<&str>,
     timeout_seconds: u64,
 ) -> Result<Reply, String> {
+    send(method, url, headers, body.map(|b| Body::Text(b)), timeout_seconds, true).await
+}
+
+pub enum Body<'a> {
+    Text(&'a str),
+    /// Raw bytes, which a curl config line cannot hold: they go through a private temporary file.
+    Bytes(&'a [u8]),
+}
+
+/// A push service answers a push itself, so its redirects are never followed (`follow` false): a redirect would
+/// re-send the body to an address nothing ever checked.
+pub async fn send(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<Body<'_>>,
+    timeout_seconds: u64,
+    follow: bool,
+) -> Result<Reply, String> {
     let mut config = format!("request = {}\nurl = {}\n", quote(method)?, quote(url)?);
     for (name, value) in headers {
         if value.contains(['\r', '\n', '\0']) || name.contains(['\r', '\n', '\0', ':']) {
@@ -43,9 +62,19 @@ pub async fn request(
         }
         config.push_str(&format!("header = {}\n", quote(&format!("{name}: {value}"))?));
     }
-    if let Some(body) = body {
-        config.push_str(&format!("data-raw = {}\n", quote(body)?));
+    let mut file = None;
+    match body {
+        Some(Body::Text(text)) => config.push_str(&format!("data-raw = {}\n", quote(text)?)),
+        Some(Body::Bytes(bytes)) => {
+            use std::io::Write;
+            let mut f = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+            f.write_all(bytes).map_err(|e| e.to_string())?;
+            config.push_str(&format!("data-binary = {}\n", quote(&format!("@{}", f.path().display()))?));
+            file = Some(f);
+        }
+        None => {}
     }
+    let redirects: &[&str] = if follow { &["--location", "--max-redirs", "5"] } else { &[] };
     let mut child = Command::new("curl")
         .args([
             "-q",
@@ -53,9 +82,6 @@ pub async fn request(
             "--show-error",
             "--proto",
             "=http,https",
-            "--location",
-            "--max-redirs",
-            "5",
             "--max-time",
             &timeout_seconds.to_string(),
             "--max-filesize",
@@ -65,6 +91,7 @@ pub async fn request(
             "--config",
             "-",
         ])
+        .args(redirects)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -78,6 +105,7 @@ pub async fn request(
         .map_err(|e| e.to_string())?;
     drop(stdin);
     let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    drop(file);
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         let said = said.trim().trim_start_matches("curl: ");

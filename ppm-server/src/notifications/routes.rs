@@ -1,4 +1,4 @@
-use super::{connect, feed, ntfy, settings, telegram};
+use super::{connect, feed, ntfy, push::{fcm, service, store}, settings, telegram};
 use crate::{api, Server};
 use axum::{
     body::Bytes,
@@ -17,6 +17,11 @@ pub fn routes() -> Router<Server> {
         .route("/api/notifications/feed/read-all", post(read_all))
         .route("/api/notifications/feed/{id}/read", post(|s: State<Server>, p: Path<String>| set_read(s, p, true)))
         .route("/api/notifications/feed/{id}/unread", post(|s: State<Server>, p: Path<String>| set_read(s, p, false)))
+        .route("/api/notifications/push", get(get_push))
+        .route("/api/notifications/push/subscribe", post(subscribe))
+        .route("/api/notifications/push/unsubscribe", post(unsubscribe))
+        .route("/api/notifications/push/test", post(test_push))
+        .route("/api/notifications/fcm", get(get_fcm).put(put_fcm).delete(delete_fcm))
         .route("/api/notifications/ntfy", get(get_ntfy).put(put_ntfy).delete(delete_ntfy))
         .route("/api/notifications/ntfy/test", post(test_ntfy))
         .route("/api/notifications/telegram", get(get_telegram))
@@ -248,4 +253,138 @@ mod tests {
         assert!(js_number("").is_nan());
         assert_eq!(js_number("1.5").fract(), 0.5);
     }
+}
+
+async fn get_push(State(s): State<Server>) -> api::Reply {
+    api::db(s, |db| {
+        let keys = store::vapid(db).map_err(|e| fail(500, e))?;
+        let devices: Vec<Value> = store::list(db).iter().map(service::device_info).collect();
+        Ok(api::ok(json!({"publicKey":keys.public_key,"devices":devices})))
+    })
+    .await
+}
+
+/// Only an http(s) origin, normalised; anything else is refused.
+fn page_origin(value: &Value) -> Option<String> {
+    let url = url::Url::parse(value.as_str()?).ok()?;
+    matches!(url.scheme(), "https" | "http").then(|| url.origin().ascii_serialization())
+}
+
+fn label_of(b: &Value, fallback: &str) -> String {
+    let label = service::clip(b["label"].as_str().unwrap_or("").trim(), 80);
+    if label.is_empty() { fallback.to_owned() } else { label }
+}
+
+async fn subscribe(State(s): State<Server>, raw: Bytes) -> api::Reply {
+    let b = body(&raw);
+    if b["kind"] == "fcm" {
+        // The PPM Android app: a registration token instead of a browser subscription. Its origin is optional.
+        let input = service::parse_fcm(&b).map_err(api::bad)?;
+        let (label, origin) = (label_of(&b, "Android"), page_origin(&b["origin"]).unwrap_or_default());
+        return api::db(s, move |db| {
+            let row = store::upsert_fcm(db, store::NewFcm { token: &input.token, label: &label, origin: &origin, replace_id: input.device_id.as_deref() })?;
+            eprintln!("[web-push] Firebase device saved: \"{}\" id={}", row.label, row.id);
+            Ok(api::ok(service::device_info(&store::Sub::Fcm(row))))
+        })
+        .await;
+    }
+    if b.get("kind").is_some_and(|k| k != "webpush") {
+        return Err(api::bad("Unknown push kind"));
+    }
+    let input = service::parse_subscription(&b["subscription"]).map_err(api::bad)?;
+    // Where a click on the notification should open PPM again: the page the user is on.
+    let origin = page_origin(&b["origin"]).ok_or_else(|| api::bad("Missing page origin"))?;
+    let label = label_of(&b, "Browser");
+    api::db(s, move |db| {
+        let keys = store::vapid(db).map_err(|e| fail(500, e))?;
+        let row = store::upsert_web(db, store::NewWeb { endpoint: &input.endpoint, p256dh: &input.p256dh, auth: &input.auth, label: &label, origin: &origin, vapid_key: &keys.public_key })?;
+        eprintln!("[web-push] Subscription saved: device \"{}\" id={}", row.label, row.id);
+        Ok(api::ok(service::device_info(&store::Sub::Web(row))))
+    })
+    .await
+}
+
+async fn unsubscribe(State(s): State<Server>, raw: Bytes) -> api::Reply {
+    let b = body(&raw);
+    let pick = |k: &str| b[k].as_str().map(str::to_owned);
+    let (endpoint, id, token) = (pick("endpoint"), pick("id"), pick("token"));
+    if [&endpoint, &id, &token].iter().all(|v| v.as_deref().is_none_or(str::is_empty)) {
+        return Err(api::bad("Pass an endpoint, a token or a device id"));
+    }
+    api::db(s, move |db| {
+        let removed = store::remove(db, store::Match { id: id.as_deref(), endpoint: endpoint.as_deref(), token: token.as_deref() })?;
+        if removed {
+            eprintln!("[web-push] Subscription removed on request{}", id.as_deref().filter(|i| !i.is_empty()).map(|i| format!(": id={i}")).unwrap_or_default());
+        }
+        Ok(api::ok(json!({"removed":removed})))
+    })
+    .await
+}
+
+async fn test_push(State(s): State<Server>, raw: Bytes) -> api::Reply {
+    let b = body(&raw);
+    let id = b["id"].as_str().filter(|i| !i.is_empty()).map(str::to_owned);
+    let device = {
+        let id = id.clone();
+        api::db(s.clone(), move |db| {
+            let devices = store::list(db);
+            if id.as_deref().is_some_and(|i| !devices.iter().any(|d| d.id() == i)) {
+                return Err(fail(404, "Unknown device"));
+            }
+            Ok(super::device_name(db))
+        })
+        .await?
+    };
+    let message = service::Message {
+        title: format!("Test · {device}"),
+        body: "Push notifications from PPM are working.".into(),
+        path: "/".into(),
+        tag: "ppm-test".into(),
+        project: String::new(),
+        session_id: String::new(),
+        provider_id: String::new(),
+        kind: None,
+        urgent: false,
+    };
+    let result = service::send(&s, &message, id.as_deref()).await;
+    if result.sent == 0 {
+        let reason = match &id {
+            Some(i) => {
+                let i = i.clone();
+                api::db(s, move |db| Ok(store::list(db).iter().find(|d| d.id() == i).and_then(|d| d.last_error().map(str::to_owned)))).await?
+            }
+            None => None,
+        };
+        let message = reason.unwrap_or_else(|| {
+            if result.removed > 0 { "That browser is no longer subscribed. Turn push on again there." } else { "No browser has push turned on." }.into()
+        });
+        return Err(fail(502, message));
+    }
+    Ok(api::ok(result.to_value()))
+}
+
+/// Firebase for the Android app. The answer is the app's public client config only: nothing from the service
+/// account ever leaves the server.
+async fn get_fcm(State(s): State<Server>) -> api::Reply {
+    api::db(s, |db| Ok(api::ok(fcm::status(fcm::load(db).as_ref())))).await
+}
+
+/// Save `google-services.json` and the service-account key; a file left out keeps the saved one.
+async fn put_fcm(State(s): State<Server>, raw: Bytes) -> api::Reply {
+    let b = body(&raw);
+    api::db(s, move |db| {
+        let checked = fcm::validate_update(&b, fcm::load(db).as_ref()).map_err(api::bad)?;
+        fcm::save(db, &checked)?;
+        Ok(api::ok(fcm::status(Some(&checked))))
+    })
+    .await
+}
+
+/// Forget the project. Android devices stay listed, and get push again once it is set up.
+async fn delete_fcm(State(s): State<Server>) -> api::Reply {
+    api::db(s, |db| {
+        fcm::clear(db)?;
+        Ok(api::ok(fcm::status(None)))
+    })
+    .await
 }
