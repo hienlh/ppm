@@ -236,7 +236,10 @@ pub(crate) async fn session_login(
 ) -> Result<Option<(String,String)>, api::Failure> {
     use rusqlite::OptionalExtension;
     let key = session.clone();
+    let home = s.home.clone();
+    let counts = s.account_retries.clone();
     let (mut bound,managed)=api::db(s.clone(),move|db|{
+        if provider=="claude"{claude_accounts::clear_expired_cooldowns(db,&home,&counts)?;}
         let id:Option<String>=db.query_row("SELECT account FROM managed_session_accounts WHERE provider=? AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?2),?2)",rusqlite::params![provider,key],|r|r.get(0)).optional()?;
         let rows=store::all(db,provider)?;
         let mut bound=id.filter(|id|rows.iter().any(|a|a["id"]==id.as_str() && a["status"]=="active" && a["reauthRequired"]!=true));
