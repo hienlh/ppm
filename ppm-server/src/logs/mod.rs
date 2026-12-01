@@ -1,20 +1,25 @@
 //! The Logs window's server side (`routes/logs.ts` + `services/logs/`): the log records with their filters, and the old bug report's
 //! tail at `/api/logs/recent`. Every route is behind the login. Reads are GETs on purpose (the access log keeps those at DEBUG).
 pub mod browser;
+pub mod fingerprint;
 pub mod index;
+pub mod issues;
 pub mod jsutil;
+pub mod redact;
+pub mod report;
 pub mod store;
 
 use crate::{
-    api::{db, ok, Failure, Reply},
+    api::{bad, db, ok, Failure, Reply},
     basic::{appearance::js_trim, system_procs::redact_secrets},
     session_trace::js_number,
     Server,
 };
 use axum::{
-    extract::{RawQuery, State},
+    body::Bytes,
+    extract::{Path as UrlPath, RawQuery, State},
     http::StatusCode,
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use regex::Regex;
@@ -27,6 +32,110 @@ pub fn routes() -> Router<Server> {
         .route("/api/logs", get(query))
         .route("/api/logs/around", get(around))
         .route("/api/logs/recent", get(recent))
+        .route("/api/logs/issues", get(issues_list))
+        .route("/api/logs/issues/summary", get(issues_summary))
+        .route("/api/logs/issues/analyze", post(issues_analyze))
+        .route("/api/logs/issues/auto", post(issues_auto))
+        .route("/api/logs/issues/undismiss-all", post(issues_undismiss_all))
+        .route("/api/logs/issues/{id}/dismiss", post(issue_dismiss))
+        .route("/api/logs/issues/{id}/undismiss", post(issue_undismiss))
+        .route("/api/logs/report/draft", post(report_draft))
+        .route("/api/logs/environment", get(environment))
+        .route("/api/logs/github/labels", get(github_labels))
+        .route("/api/logs/github/duplicates", get(github_duplicates))
+}
+
+fn blocking_failure(e: tokio::task::JoinError) -> Failure {
+    Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+/// `await c.req.json().catch(() => fallback)`.
+fn json_or(body: &Bytes, fallback: Value) -> Value {
+    serde_json::from_slice(body).unwrap_or(fallback)
+}
+
+async fn issues_list(State(s): State<Server>) -> Reply {
+    issues::init(&s.events);
+    let home = s.home.clone();
+    tokio::task::spawn_blocking(move || ok(issues::get_issues(&home))).await.map_err(blocking_failure)
+}
+
+async fn issues_summary(State(s): State<Server>) -> Reply {
+    issues::init(&s.events);
+    let home = s.home.clone();
+    tokio::task::spawn_blocking(move || ok(issues::get_summary(&home))).await.map_err(blocking_failure)
+}
+
+/// Starts a run and answers at once; the window hears the result as `logs:issues-changed`.
+async fn issues_analyze(State(s): State<Server>, body: Bytes) -> Reply {
+    issues::init(&s.events);
+    let full = json_or(&body, json!({}))["full"] == true;
+    let home = (*s.home).clone();
+    tokio::task::spawn_blocking(move || issues::start_analyze(home, full)).await.map_err(blocking_failure)?;
+    Ok(ok(json!({"started": true})))
+}
+
+async fn issues_auto(State(s): State<Server>, body: Bytes) -> Reply {
+    issues::init(&s.events);
+    let Some(on) = json_or(&body, json!({}))["on"].as_bool() else { return Err(bad("on must be true or false")) };
+    let home = s.home.clone();
+    tokio::task::spawn_blocking(move || issues::set_auto(&home, on)).await.map_err(blocking_failure)?;
+    Ok(ok(json!({"auto": on})))
+}
+
+async fn issues_undismiss_all(State(s): State<Server>) -> Reply {
+    issues::init(&s.events);
+    let home = s.home.clone();
+    tokio::task::spawn_blocking(move || issues::undismiss_all(&home)).await.map_err(blocking_failure)?;
+    Ok(ok(json!({})))
+}
+
+async fn dismiss(s: Server, id: String, dismissed: bool) -> Reply {
+    issues::init(&s.events);
+    let home = s.home.clone();
+    let found = tokio::task::spawn_blocking(move || issues::set_dismissed(&home, &id, dismissed)).await.map_err(blocking_failure)?;
+    if found {
+        Ok(ok(json!({})))
+    } else {
+        Err(Failure(StatusCode::NOT_FOUND, "No such issue".into()))
+    }
+}
+
+async fn issue_dismiss(State(s): State<Server>, UrlPath(id): UrlPath<String>) -> Reply {
+    dismiss(s, id, true).await
+}
+
+async fn issue_undismiss(State(s): State<Server>, UrlPath(id): UrlPath<String>) -> Reply {
+    dismiss(s, id, false).await
+}
+
+async fn report_draft(State(s): State<Server>, body: Bytes) -> Reply {
+    let req = match report::parse_draft_request(&json_or(&body, Value::Null)) {
+        Ok(req) => req,
+        Err(message) => return Err(bad(message)),
+    };
+    match report::draft_with_claude(&s.home, &req).await {
+        Ok(draft) => Ok(ok(draft)),
+        Err(message) => Err(Failure(StatusCode::BAD_GATEWAY, message)),
+    }
+}
+
+async fn environment(State(s): State<Server>) -> Reply {
+    let home = s.home.clone();
+    let tunnel = db(s, |c| Ok(crate::basic::settings_store::get(c, "tunnel")?)).await?;
+    Ok(ok(report::environment(&home, tunnel.as_ref()).await))
+}
+
+async fn github_labels() -> Reply {
+    Ok(ok(json!(report::repo_labels().await)))
+}
+
+async fn github_duplicates(RawQuery(raw): RawQuery) -> Reply {
+    let q = first_params(raw).remove("q").unwrap_or_default();
+    match report::search_duplicates(&q).await {
+        Ok(found) => Ok(ok(found)),
+        Err(message) => Err(Failure(StatusCode::BAD_GATEWAY, message)),
+    }
 }
 
 /// The first value of each parameter, decoded the way a URL query is (`+` is a space).

@@ -11,14 +11,6 @@
     "deferred": true
   },
   {
-    "route": "/api/logs/issues/summary",
-    "phase": 10,
-    "data": {
-      "likelyBugs": 0,
-      "running": true
-    }
-  },
-  {
     "route": "/api/upgrade",
     "phase": 10,
     "data": {
