@@ -1,4 +1,5 @@
 mod assets;
+mod info;
 pub(crate) mod links;
 use crate::Server;
 use axum::{
@@ -96,6 +97,7 @@ pub(crate) async fn protect_shell(req: Request, next: Next) -> Response {
 pub fn routes() -> Router<Server> {
     let guest = Router::new()
         .route("/{code}", axum::routing::get(page).fallback(invalid_page))
+        .route("/{code}/info", axum::routing::get(info::get))
         .route("/{code}/f/{*asset}", axum::routing::get(assets::get))
         .route("/", any(invalid_page))
         .fallback(invalid_page);

@@ -38,12 +38,17 @@ for(const [port,home,file,lookup] of [
   const history=path+"/designs/sample/.design/history/"+version;
   mkdirSync(history+"/files",{recursive:true});
   writeFileSync(history+"/meta.json",JSON.stringify({id:version,createdAt:"2026-12-01T00:00:00.000Z",reason:"manual",fileCount:1,bytes:2,treeHash:"a".repeat(64)}));
-  writeFileSync(history+"/files/design.json","{}");
+  writeFileSync(history+"/files/design.json",JSON.stringify({title:"Pinned Deck",kind:"slides",variants:[{file:"second.html",label:" Deck  two "},{file:"missing.html"},{file:"index.html",label:"Intro"}]}));
+  writeFileSync(history+"/files/second.html","<p>Second</p>");
   const share=await post("/api/project/studio/designs/sample/shares",{version,expiresAt:null});
   const shareBody=await share.json();
   assert.equal(share.status,201,JSON.stringify(shareBody));
   const link=shareBody.data.link.path;
   shells.push(async () => {
+    const info=await fetch(base+link+"/info");
+    assert.equal(info.status,200);
+    const details=(await info.json()).data;
+    assert.deepEqual(details,{linkId:shareBody.data.link.id,versionId:version,versionCreatedAt:"2026-12-01T00:00:00.000Z",expiresAt:null,slug:"sample",title:"Pinned Deck",kind:"slides",entry:"index.html",variants:[{file:"index.html",label:"Intro"},{file:"second.html",label:"Deck two"}]});
     const r=await fetch(base+link);
     assert.equal(r.status,200);
     const html=await r.text();
@@ -81,6 +86,9 @@ for(const [port,home,file,lookup] of [
     assert.equal(revoked.data.link.status,"revoked");
     assert.equal(revoked.data.link.path,null);
     assert.equal((await fetch(base+fresh.path)).status,404);
+    const closed=await fetch(base+fresh.path+"/info");
+    assert.equal(closed.status,404);
+    assert.deepEqual(await closed.json(),{ok:false,error:"This link is no longer valid"});
     const refusals=[];
     for(const [body,expected] of [[{newCode:true},409],[{revoke:false},400],[{},400]]) {
       const [status,data]=await patch(body);

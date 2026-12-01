@@ -137,7 +137,7 @@ pub(super) async fn get(
     req: Request,
 ) -> Response {
     let mut result = match links::resolve(s.clone(), code.clone()).await {
-        Some(pin) => serve(s, pin, &code, &path, req)
+        Some(pin) => serve(s, pin.pin, &code, &path, req)
             .await
             .unwrap_or_else(IntoResponse::into_response),
         None if path.to_ascii_lowercase().ends_with(".html")

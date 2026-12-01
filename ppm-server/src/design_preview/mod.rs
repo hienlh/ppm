@@ -57,7 +57,7 @@ pub(crate) fn slug_ok(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
-fn safe_entry(s: &str) -> bool {
+pub(crate) fn safe_entry(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     s.len() <= 200
         && (lower.ends_with(".html") || lower.ends_with(".htm"))

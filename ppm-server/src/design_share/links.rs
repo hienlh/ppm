@@ -66,7 +66,7 @@ pub(super) fn schema(db: &Connection) -> Result<(), Failure> {
 fn refusal(status: StatusCode, msg: &str, code: &str) -> Response {
     (status, Json(json!({"ok":false,"error":msg,"code":code}))).into_response()
 }
-fn read_json(root: &Project, name: &str, max: u64) -> Option<Value> {
+pub(super) fn read_json(root: &Project, name: &str, max: u64) -> Option<Value> {
     let f = root.file(name).ok()?;
     if f.metadata().ok()?.len() > max {
         return None;
@@ -124,7 +124,8 @@ fn pin(s: &Server, project: &str, slug: &str, id: &str) -> Option<Pin> {
         created,
     })
 }
-pub(super) async fn resolve(s: Server, token: String) -> Option<Pin> {
+pub(super) struct Resolved { pub pin: Pin, pub id:String, pub version:String, pub expiry:Option<i64> }
+pub(super) async fn resolve(s: Server, token: String) -> Option<Resolved> {
     if token.len() != 43
         || !token
             .bytes()
@@ -134,10 +135,10 @@ pub(super) async fn resolve(s: Server, token: String) -> Option<Pin> {
     }
     let state = s.clone();
     api::db(s,move|db|{schema(db)?;
-        let row=db.query_row("SELECT l.id,l.code_version,l.project_path,l.slug,l.snapshot_id FROM design_share_links l WHERE l.code_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND EXISTS(SELECT 1 FROM projects p WHERE p.path=l.project_path)",params![hash(&token),now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?;
-        let Some((id,v,path,slug,version))=row else{return Ok(None)};
+        let row=db.query_row("SELECT l.id,l.code_version,l.project_path,l.slug,l.snapshot_id,l.expires_at FROM design_share_links l WHERE l.code_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND EXISTS(SELECT 1 FROM projects p WHERE p.path=l.project_path)",params![hash(&token),now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
+        let Some((id,v,path,slug,version,expiry))=row else{return Ok(None)};
         if code(&state,&id,v)?!=token{return Ok(None);}
-        Ok(pin(&state,&path,&slug,&version))
+        Ok(pin(&state,&path,&slug,&version).map(|pin| Resolved{pin,id,version,expiry}))
     }).await.ok().flatten()
 }
 
