@@ -75,6 +75,12 @@ fn session_project(db: &rusqlite::Connection, session: &str) -> Result<Option<Li
         .map(|path| Listed { name, path }))
 }
 
+/// The session's project as it is now (`sessionProject` in the reference), for the tools that work on a project's own data.
+pub(super) async fn project_of(s: &Server, session: &str) -> Result<Option<Listed>, Failure> {
+    let session = session.to_owned();
+    api::db(s.clone(), move |db| session_project(db, &session)).await
+}
+
 async fn resolve(s: &Server, session: &str, path: &Value, folder: bool) -> Result<Result<Target, String>, Failure> {
     let (server, session, path) = (s.clone(), session.to_owned(), path.clone());
     {

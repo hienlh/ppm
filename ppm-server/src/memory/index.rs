@@ -11,6 +11,12 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// `đ`/`Đ` to `d`/`D`: FTS's `remove_diacritics` leaves `đ` alone (it is a letter, not a `d` with a mark), so "đồng bộ" would never
+/// meet "dong bo" without it. Applied to indexed text and to queries (`fold` in `memory-index.ts`).
+pub(super) fn fold(text: &str) -> String {
+    text.replace('đ', "d").replace('Đ', "D")
+}
+
 pub(super) fn parse<'a>(text: &'a str, id: &str) -> (Value, &'a str) {
     let text = text.trim_start_matches('\u{feff}');
     let mut fields = serde_json::json!({});
@@ -85,35 +91,23 @@ fn scan(tx: &Transaction<'_>, dir: &Path, key: &str) -> Result<()> {
         else {
             continue;
         };
-        let file = match fs::File::options()
-            .read(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            continue;
-        }
+        let Some((file, meta)) = super::bounded::open_regular(&path)? else { continue };
         let mtime = meta.modified()?.duration_since(UNIX_EPOCH)?.as_secs_f64() * 1000.;
         let had = known.remove(id);
         if had.is_some_and(|(_, m, n)| m == mtime && n == meta.len()) {
             continue;
         }
-        const LIMIT: u64 = 50 * 1024 * 1024;
-        if meta.len() > LIMIT {
-            return Err("Memory file exceeds 50 MiB".into());
-        }
-        let mut text = String::new();
-        file.take(LIMIT + 1).read_to_string(&mut text)?;
-        if text.len() as u64 > LIMIT {
-            return Err("Memory file exceeds 50 MiB".into());
-        }
+        let text = match super::bounded::read_bounded(file, &meta) {
+            Ok(text) => text,
+            // A file over the limit is left out of the index (and a row it had goes): one hand-placed giant must not fail every search.
+            Err(e) if e.to_string() == super::bounded::TOO_BIG => {
+                if let Some(old) = had {
+                    known.insert(id.to_owned(), old);
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let (record, body) = parse(&text, id);
         let revision = format!("{:x}", Sha256::digest(text.as_bytes()))[..12].to_owned();
         let scope = if key == "global" { "global" } else { "project" };
@@ -123,9 +117,9 @@ fn scan(tx: &Transaction<'_>, dir: &Path, key: &str) -> Result<()> {
             "INSERT INTO memories_fts(rowid,name,description,body) VALUES(?,?,?,?)",
             params![
                 rid,
-                record["name"].as_str(),
-                record["description"].as_str(),
-                body
+                fold(record["name"].as_str().unwrap_or("")),
+                fold(record["description"].as_str().unwrap_or("")),
+                fold(body)
             ],
         )?;
     }

@@ -1,0 +1,355 @@
+//! The memory tools of the tab-tools server (`memory-tools.ts` of the pinned reference): `memory_search`, `memory_read`,
+//! `memory_write` and `memory_forget`, on the session's project store and the global one; a chat with no project reaches the global
+//! store only. Search answers compact rows, never bodies; a read is cut at `MEMORY_READ_CHARS` with the offset of the rest; a write
+//! goes through the store's one write path (redaction, revision check, imported memories refused). Every failure is an MCP error
+//! result, so nothing that failed reads like success.
+use super::open::project_of;
+use crate::{
+    api::Failure,
+    mcp_http::text_result,
+    memory::{
+        search,
+        store::{self, Error, Record},
+    },
+    Server,
+};
+use serde_json::{json, Value};
+
+const DEFAULT_SEARCH_LIMIT: i64 = 10;
+const MAX_SEARCH_LIMIT: i64 = 25;
+/// Characters of a memory's body one `memory_read` returns.
+const READ_CHARS: usize = 8_000;
+const MAX_QUERY_CHARS: usize = 500;
+/// Weak results listed when nothing matches clearly.
+const WEAK_SHOWN: usize = 3;
+const MAX_NAME_CHARS: usize = 200;
+const MAX_DESCRIPTION_CHARS: usize = 1_000;
+const NO_PROJECT: &str = "This chat has no project, so only the global memory store (scope \"global\") is available.";
+
+pub(crate) const TOOLS: [&str; 4] = ["memory_search", "memory_read", "memory_write", "memory_forget"];
+
+type Refusal = String;
+
+/// JS `String.length`.
+fn js_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// A whole number the way `Number.isInteger` sees a JSON value.
+fn int(v: &Value) -> Option<i64> {
+    let n = v.as_f64()?;
+    (n.fract() == 0.0 && n.abs() < 9e15).then_some(n as i64)
+}
+
+fn one_line(s: &str) -> String {
+    static BREAKS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\s*[\r\n]+\s*").unwrap());
+    BREAKS.replace_all(s, " ").trim().to_owned()
+}
+
+/// `Number.prototype.toFixed(2)`: a tie rounds up, where Rust's formatter rounds to even.
+fn fixed2(x: f64) -> String {
+    let scaled = x * 100.0;
+    if (scaled - scaled.floor()) == 0.5 {
+        return format!("{:.2}", (scaled.floor() + 1.0) / 100.0);
+    }
+    format!("{x:.2}")
+}
+
+fn scope_arg(args: &Value) -> Result<Option<&'static str>, Refusal> {
+    match &args["scope"] {
+        Value::Null => Ok(None),
+        Value::String(s) if s == "project" => Ok(Some("project")),
+        Value::String(s) if s == "global" => Ok(Some("global")),
+        _ => Err("`scope` must be \"project\" or \"global\".".into()),
+    }
+}
+
+fn id_arg(args: &Value, required: bool) -> Result<Option<String>, Refusal> {
+    match &args["id"] {
+        Value::Null => {
+            if required {
+                return Err("`id` is required: the memory's id, as memory_search gave it.".into());
+            }
+            Ok(None)
+        }
+        Value::String(s) if !s.trim().is_empty() => Ok(Some(s.trim().to_owned())),
+        _ => Err("`id` must be a memory id.".into()),
+    }
+}
+
+fn stores_for(scope: Option<&'static str>, project: Option<&str>) -> Result<Vec<&'static str>, Refusal> {
+    if scope == Some("project") && project.is_none() {
+        return Err(NO_PROJECT.into());
+    }
+    Ok(match scope {
+        Some(s) => vec![s],
+        None if project.is_some() => vec!["project", "global"],
+        None => vec!["global"],
+    })
+}
+
+fn where_(scope: Option<&str>, project: Option<&str>) -> String {
+    match (scope, project) {
+        (Some(s), _) => format!("the {s} store"),
+        (None, Some(_)) => "this project's store or the global one".into(),
+        (None, None) => "the global store".into(),
+    }
+}
+
+fn store_refusal(tool: &str, e: Error) -> Refusal {
+    match e {
+        Error::Revision(m, current) => format!("{m} Current revision: {current}."),
+        Error::Io(m) => format!("{tool} failed: {m}"),
+        other => other.message().to_owned(),
+    }
+}
+
+fn find(root: &std::path::Path, id: &str, scope: Option<&'static str>, project: Option<&str>) -> Result<Option<Record>, Error> {
+    for s in stores_for(scope, project).map_err(Error::Invalid)? {
+        if let Some(record) = store::read(root, id, s, project)? {
+            return Ok(Some(record));
+        }
+    }
+    Ok(None)
+}
+
+fn search_tool(root: &std::path::Path, ai: &Value, project: Option<&str>, args: &Value) -> Result<Value, Refusal> {
+    let query = args["query"].as_str().map(str::trim).unwrap_or("");
+    if query.is_empty() || js_len(query) > MAX_QUERY_CHARS {
+        return Err(format!("`query` must be 1 to {MAX_QUERY_CHARS} characters."));
+    }
+    let mut limit = DEFAULT_SEARCH_LIMIT;
+    if !args["limit"].is_null() {
+        limit = int(&args["limit"]).filter(|n| (1..=MAX_SEARCH_LIMIT).contains(n)).ok_or_else(|| format!("`limit` must be a whole number from 1 to {MAX_SEARCH_LIMIT}."))?;
+    }
+    let mut scope = "all";
+    if !args["scope"].is_null() {
+        scope = match args["scope"].as_str() {
+            Some(s @ ("project" | "global" | "all")) => s,
+            _ => return Err("`scope` must be \"project\", \"global\" or \"all\".".into()),
+        };
+    }
+    if project.is_none() {
+        if scope == "project" {
+            return Err(NO_PROJECT.into());
+        }
+        scope = "global";
+    }
+    // ppm-rs answers by keywords only: an embedding source the settings name is not used here (docs/deviations.md).
+    let reason = if matches!(ai["memory"]["embedding"]["source"].as_str(), None | Some("off")) {
+        "no embedding source is configured"
+    } else {
+        "embedding is not used by this server"
+    };
+    let hits = search::find(root, project, query, scope, limit as usize).map_err(|e| format!("memory_search failed: {e}"))?;
+    let mut lines = vec![format!("Search mode: keywords only ({reason}).")];
+    let shown_query: String = one_line(query).chars().take(80).collect();
+    if hits.is_empty() {
+        lines.push(format!("No memory matches \"{shown_query}\"."));
+        return Ok(text_result(&lines.join("\n"), false));
+    }
+    let row = |h: &search::Hit| format!("- {} · {} · {} · {} · {} — {}", h.id, h.scope, h.source, fixed2(h.score), one_line(&h.name), one_line(&h.description));
+    // Only results that hold the query's words are answers; the rest are whatever ranked next, and listed as such.
+    let strong: Vec<_> = hits.iter().filter(|h| h.strong).collect();
+    if !strong.is_empty() {
+        lines.push("Memories (id · scope · source · score · name — description):".into());
+        lines.extend(strong.into_iter().map(row));
+    } else {
+        lines.push(format!("No memory clearly matches \"{shown_query}\". The closest, probably unrelated (id · scope · source · score · name — description):"));
+        lines.extend(hits.iter().take(WEAK_SHOWN).map(row));
+    }
+    lines.push("Read one with memory_read(id, scope).".into());
+    Ok(text_result(&lines.join("\n"), false))
+}
+
+fn read_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Result<Value, Refusal> {
+    let id = id_arg(args, true)?.unwrap();
+    let scope = scope_arg(args)?;
+    let mut offset = 0usize;
+    if !args["offset"].is_null() {
+        offset = int(&args["offset"]).filter(|n| *n >= 0).ok_or("`offset` must be a whole number from 0.")? as usize;
+    }
+    stores_for(scope, project)?;
+    let Some(record) = find(root, &id, scope, project).map_err(|e| store_refusal("memory_read", e))? else {
+        return Ok(text_result(&format!("No memory \"{id}\" in {}.", where_(scope, project)), true));
+    };
+    let body: Vec<u16> = record.body.encode_utf16().collect();
+    let total = body.len();
+    if offset > 0 && offset >= total {
+        return Ok(text_result(&format!("`offset` {offset} is past the end: the body has {total} characters."), true));
+    }
+    let end = total.min(offset + READ_CHARS);
+    let mut head = vec![
+        format!("id: {}", record.id),
+        format!("scope: {}", record.scope),
+        format!("revision: {}", record.revision),
+        format!("name: {}", record.name),
+        format!("description: {}", record.description),
+        format!("type: {}", record.ty),
+        format!("source: {}", record.source),
+        format!("created: {}", record.created),
+        format!("updated: {}", record.updated),
+    ];
+    if record.archived {
+        head.push("archived: true".into());
+    }
+    if let Some(origin) = record.origin.as_deref().filter(|o| !o.is_empty()) {
+        head.push(format!("origin: {origin}"));
+    }
+    let mut parts = vec!["---".to_owned()];
+    parts.extend(head);
+    parts.push("---".into());
+    parts.push(String::from_utf16_lossy(&body[offset..end]));
+    if offset > 0 || end < total {
+        parts.push(String::new());
+        parts.push(format!("[Characters {offset}–{end} of {total}.]"));
+    }
+    if end < total {
+        parts.push(format!("[The body goes on: call memory_read with offset {end} to read the rest.]"));
+    }
+    Ok(text_result(&parts.join("\n"), false))
+}
+
+fn write_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Result<(Value, Option<&'static str>), Refusal> {
+    let id = id_arg(args, false)?;
+    let asked = scope_arg(args)?;
+    let name = args["name"].as_str().map(str::trim).unwrap_or("");
+    if name.is_empty() || js_len(name) > MAX_NAME_CHARS {
+        return Err(format!("`name` must be 1 to {MAX_NAME_CHARS} characters."));
+    }
+    let Some(description) = args["description"].as_str().filter(|d| js_len(d) <= MAX_DESCRIPTION_CHARS) else {
+        return Err(format!("`description` must be a line of at most {MAX_DESCRIPTION_CHARS} characters."));
+    };
+    let Some(ty) = args["type"].as_str().filter(|t| store::TYPES.contains(t)) else {
+        return Err(format!("`type` must be one of {}.", store::TYPES.join(", ")));
+    };
+    let Some(body) = args["body"].as_str().filter(|b| !b.trim().is_empty()) else {
+        return Err("`body` must not be empty.".into());
+    };
+    if !args["revision"].is_null() && !args["revision"].is_string() {
+        return Err("`revision` must be the revision memory_read answered.".into());
+    }
+    let scope: &'static str = match &id {
+        None => {
+            if asked == Some("project") && project.is_none() {
+                return Err(NO_PROJECT.into());
+            }
+            asked.unwrap_or(if project.is_some() { "project" } else { "global" })
+        }
+        Some(id) => match find(root, id, asked, project).map_err(|e| store_refusal("memory_write", e))? {
+            Some(existing) => existing.scope,
+            None => return Ok((text_result(&format!("No memory \"{id}\" in {}. Omit the id to create one.", where_(asked, project)), true), None)),
+        },
+    };
+    let input = store::Input { id: id.as_deref(), scope, project_path: project, name, description: &one_line(description), ty, body };
+    let (record, redacted, created) = store::write_tool(root, &input, args["revision"].as_str()).map_err(|e| store_refusal("memory_write", e))?;
+    Ok((
+        text_result(
+            &format!(
+                "{} memory {} ({scope}) at revision {}; {redacted} secret{} redacted.",
+                if created { "Created" } else { "Updated" },
+                record.id,
+                record.revision,
+                if redacted == 1 { "" } else { "s" }
+            ),
+            false,
+        ),
+        Some(scope),
+    ))
+}
+
+fn forget_tool(root: &std::path::Path, project: Option<&str>, args: &Value) -> Result<(Value, Option<&'static str>), Refusal> {
+    let id = id_arg(args, true)?.unwrap();
+    let asked = scope_arg(args)?;
+    let Some(existing) = find(root, &id, asked, project).map_err(|e| store_refusal("memory_forget", e))? else {
+        return Ok((text_result(&format!("No memory \"{id}\" in {}.", where_(asked, project)), true), None));
+    };
+    let record = store::archive_tool(root, &id, existing.scope, project).map_err(|e| store_refusal("memory_forget", e))?;
+    Ok((
+        text_result(&format!("Archived memory {} ({}): it no longer appears in lists or searches, and its file is kept.", record.id, existing.scope), false),
+        Some(existing.scope),
+    ))
+}
+
+/// One memory tool call. A refusal is an error result with the reference's wording.
+pub(super) async fn call(s: &Server, session: &str, ai: &Value, tool: &str, args: &Value) -> Result<Value, Failure> {
+    let project = project_of(s, session).await?.map(|p| p.path);
+    let root = crate::storage::data_home().map_err(|e| Failure(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("PPM memory is unavailable right now: {e}")))?.join("memory");
+    let (tool_name, ai, args, project_path) = (tool.to_owned(), ai.clone(), args.clone(), project.clone());
+    let done = tokio::task::spawn_blocking(move || -> Result<(Value, Option<&'static str>), Refusal> {
+        let project = project_path.as_deref();
+        match tool_name.as_str() {
+            "memory_search" => search_tool(&root, &ai, project, &args).map(|v| (v, None)),
+            "memory_read" => read_tool(&root, project, &args).map(|v| (v, None)),
+            "memory_write" => write_tool(&root, project, &args),
+            "memory_forget" => forget_tool(&root, project, &args),
+            other => Ok((text_result(&format!("Unknown tool: {other}"), true), None)),
+        }
+    })
+    .await
+    .map_err(|e| Failure(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(match done {
+        Err(message) => text_result(&message, true),
+        Ok((result, changed)) => {
+            // After a successful write or forget: the browser's memory views refresh.
+            if let Some(scope) = changed {
+                let _ = s.events.send(json!({"type": "memory:changed", "projectPath": project.as_deref().unwrap_or(""), "scopes": [scope]}).to_string());
+            }
+            result
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+    fn text(v: &Value) -> String {
+        v["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn tofixed_rounds_a_tie_up_like_javascript() {
+        assert_eq!((fixed2(0.125), fixed2(1.0), fixed2(0.5), fixed2(0.3333)), ("0.13".into(), "1.00".into(), "0.50".into(), "0.33".into()));
+    }
+
+    #[test]
+    fn a_chat_without_a_project_reaches_only_the_global_store() {
+        let r = root();
+        let w = write_tool(r.path(), None, &json!({"name":"Pref","description":"d","type":"user","body":"b"})).unwrap();
+        assert!(text(&w.0).contains("(global)") && w.1 == Some("global"));
+        assert_eq!(write_tool(r.path(), None, &json!({"scope":"project","name":"x","description":"d","type":"user","body":"b"})).unwrap_err(), NO_PROJECT);
+        assert_eq!(search_tool(r.path(), &json!({}), None, &json!({"query":"x","scope":"project"})).unwrap_err(), NO_PROJECT);
+        assert_eq!(read_tool(r.path(), None, &json!({"id":"m-x","scope":"project"})).unwrap_err(), NO_PROJECT);
+    }
+
+    #[test]
+    fn a_read_is_cut_at_the_limit_with_the_offset_of_the_rest_and_an_update_needs_the_revision() {
+        let r = root();
+        let body = "é".repeat(READ_CHARS + 5);
+        let created = write_tool(r.path(), Some("/work/app"), &json!({"name":"Long","description":"a\nb","type":"project","body":body})).unwrap().0;
+        let id = text(&created).split_whitespace().nth(2).unwrap().to_owned();
+        let first = text(&read_tool(r.path(), Some("/work/app"), &json!({"id":id})).unwrap());
+        assert!(first.contains("description: a b") && first.contains(&format!("[Characters 0–{READ_CHARS} of {}.]", READ_CHARS + 5)), "{first}");
+        assert!(first.contains(&format!("call memory_read with offset {READ_CHARS}")));
+        let rest = text(&read_tool(r.path(), Some("/work/app"), &json!({"id":id,"offset":READ_CHARS})).unwrap());
+        assert!(rest.contains("é\n\n[Characters") || rest.contains("ééééé"), "{rest}");
+        assert_eq!(text(&read_tool(r.path(), Some("/work/app"), &json!({"id":id,"offset":READ_CHARS + 9})).unwrap()), format!("`offset` {} is past the end: the body has {} characters.", READ_CHARS + 9, READ_CHARS + 5));
+        let stale = write_tool(r.path(), Some("/work/app"), &json!({"id":id,"revision":"aaaaaaaaaaaa","name":"L","description":"d","type":"project","body":"new"})).unwrap_err();
+        assert!(stale.contains("not aaaaaaaaaaaa") && stale.contains("Current revision: "), "{stale}");
+    }
+
+    #[test]
+    fn a_forgotten_memory_is_archived_and_a_missing_one_says_where_it_looked() {
+        let r = root();
+        let created = write_tool(r.path(), None, &json!({"name":"N","description":"d","type":"user","body":"b"})).unwrap().0;
+        let id = text(&created).split_whitespace().nth(2).unwrap().to_owned();
+        let gone = forget_tool(r.path(), None, &json!({"id":id})).unwrap();
+        assert!(text(&gone.0).starts_with(&format!("Archived memory {id} (global)")) && gone.1 == Some("global"));
+        let missing = forget_tool(r.path(), Some("/p"), &json!({"id":"m-nope"})).unwrap();
+        assert_eq!((text(&missing.0).as_str(), missing.0["isError"].as_bool(), missing.1), ("No memory \"m-nope\" in this project's store or the global one.", Some(true), None));
+    }
+}

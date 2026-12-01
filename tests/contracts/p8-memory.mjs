@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { mkdirSync,writeFileSync,readFileSync,existsSync,unlinkSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
+// The harness picks the ports (PPM_RS_PORT for ppm-rs, two above for the reference); 8303 when it does not.
+const RS_PORT = Number(process.env.PPM_RS_PORT || 8303);
 for (const [port, home, file, query] of [
-    [8305, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
-    [8303, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+    [RS_PORT + 2, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+    [RS_PORT, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
 ]) {
     assert.ok(home.startsWith("/scratch/"));
     const db = new Database(home+"/"+file,{readonly:true});
@@ -23,7 +25,7 @@ for (const [port, home, file, query] of [
     const expected = [200,{ok:true,data:{enabled:false,embedding:{source:"off",has_api_key:true,api_model:"fixture-model"}}}];
     assert.deepEqual(await settings({enabled:false,embedding:{source:"off",api_key:marker,api_model:" fixture-model "}}),expected);
     assert.deepEqual(await settings({embedding:{api_key:" "}}),expected);
-    if(port===8303){
+    if(port===RS_PORT){
         for(const [method,patch] of [["GET",undefined],["PUT",{memory:{embedding:{api_key:"replacement"}}}],["PUT",{memory:null}]]){
             const [status,body]=await request("settings/ai",method,patch);
             assert.equal(status,200);
@@ -44,7 +46,7 @@ for (const [port, home, file, query] of [
         reason:"No embedding source is set; search uses full text only",vectors:0,total:0,running:false,
         install:{state:"not-installed"}});
     console.log("PASS fresh memory status and public embedding metadata",port);
-    if(port===8303){
+    if(port===RS_PORT){
         const dir=home+"/memory/global";
         mkdirSync(dir,{recursive:true});
         writeFileSync(dir+"/fixture.md","---\nname: Fixture\n---\nsearchable marker\n");
@@ -101,7 +103,7 @@ for (const [port, home, file, query] of [
     const remove = () => request("memory/embedding/install","DELETE");
     assert.deepEqual(await remove(),[200,{ok:true,data:{state:"not-installed"}}]);
     assert.equal(existsSync(localDir),false);
-    if(port===8303){
+    if(port===RS_PORT){
         const started=await request("memory/embedding/install","POST");
         assert.equal(started[1].data.state,"installing");
         const deadline=Date.now()+10000;
@@ -170,7 +172,7 @@ for (const [port, home, file, query] of [
     assert.equal((await projectStatus()).counts.global,0);
     console.log("PASS shared Codex summary import and archive",port);
     const codexHome="/scratch/home/.codex";
-    const generation=port===8303?2:1;
+    const generation=port===RS_PORT?2:1;
     const statePath=codexHome+"/state_"+generation+".sqlite";
     const stagePath=codexHome+"/memories_v2_"+generation+".sqlite";
     const stateDb=new Database(statePath,{create:true});

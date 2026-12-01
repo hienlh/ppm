@@ -1,12 +1,20 @@
 mod embedding;
 pub(crate) mod status;
+mod bounded;
 mod index;
+pub(crate) mod store;
+pub(crate) mod search;
 mod sync;
 mod redact;
 pub mod install;
 use crate::{api, chat::prepare, Server};
 use axum::{body::Bytes, extract::State, routing::put, Router};
 use serde_json::{json, Value};
+
+/// Text with anything shaped like a credential replaced (`redactSecrets`), for the other stores PPM writes chat text into.
+pub(crate) fn redact_secrets(text: &str) -> String {
+    redact::clean(text).0
+}
 
 pub fn routes() -> Router<Server> {
     Router::new().route("/api/memory/sync",axum::routing::post(sync::run)).route("/api/memory/status",axum::routing::get(status::read)).route("/api/memory/settings", put(update))

@@ -51,5 +51,168 @@
       "readOnlyHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "memory_search",
+    "title": "Search PPM memory",
+    "description": "Search the memories PPM keeps for this project and for every project, shared by Claude, Codex and Antigravity. Call it before you start work that may repeat something learned earlier (a preference of the user, a convention, a trap of this codebase), and when the chat's memory list says more were not listed. Answers one compact row per memory (id, scope, source, score, name, description); read the body with memory_read.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "What you are looking for, in words or by meaning."
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "project",
+            "global",
+            "all"
+          ],
+          "description": "Which store to search (default all)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 25,
+          "description": "Rows to return (default 10)."
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "memory_read",
+    "title": "Read a PPM memory",
+    "description": "Read one memory: its frontmatter, its revision and its body. Call it when a memory's name or description in the memory list or a search looks relevant, before acting on it. A body longer than 8000 characters comes in parts: the answer names the offset to read the rest. Pass the revision it gives to memory_write to update the memory.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The memory's id, as memory_search or the chat's memory list gave it."
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "project",
+            "global"
+          ],
+          "description": "Which store: this project's memories, or the ones shared by every project. Omitted: this project's, then the shared one."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Character of the body to start at (default 0)."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "memory_write",
+    "title": "Save a PPM memory",
+    "description": "Save something worth knowing in a later chat, whichever AI runs it: a preference or correction from the user, a decision, a non-obvious fact about this project. Without an id it creates a memory (this project's by default; scope global for what holds in every project). With an id it replaces that memory, and only at the revision memory_read gave you. Memories copied from Claude, Codex or Antigravity cannot be changed: save a new one instead. Credentials are replaced with [REDACTED] before the file is written.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The memory to update. Omit it to create one."
+        },
+        "revision": {
+          "type": "string",
+          "description": "The revision memory_read answered; required with an id."
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "project",
+            "global"
+          ],
+          "description": "Which store: this project's memories, or the ones shared by every project. Omitted: this project's, then the shared one."
+        },
+        "name": {
+          "type": "string",
+          "description": "A short title."
+        },
+        "description": {
+          "type": "string",
+          "description": "One line saying when this memory matters; it is what lists and searches show."
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "user",
+            "feedback",
+            "project",
+            "reference"
+          ],
+          "description": "user: about the user; feedback: how to work; project: about this work; reference: where to find things."
+        },
+        "body": {
+          "type": "string",
+          "description": "The memory itself, in Markdown."
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "type",
+        "body"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "memory_forget",
+    "title": "Forget a PPM memory",
+    "description": "Archive a memory that is wrong or no longer holds, so it stops appearing in lists and searches. Call it when the user says something you remember is no longer true. Its file is kept. Memories copied from another provider cannot be forgotten here.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The memory's id, as memory_search or the chat's memory list gave it."
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "project",
+            "global"
+          ],
+          "description": "Which store: this project's memories, or the ones shared by every project. Omitted: this project's, then the shared one."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
   }
 ]
