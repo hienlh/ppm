@@ -772,38 +772,142 @@ fn same_dir(a: &str, b: &str) -> bool {
     resolved(a) == resolved(b)
 }
 
-/// Rollout files examined by name or header in one lookup: a bound on what a lookup may read.
+/// Header reads from disk one lookup may make while it looks for a rollout by its `session_meta.id`; what it did not get to is read
+/// by the next lookup, because every header read is kept.
 const MAX_HEADER_PROBES: usize = 5_000;
 /// Most bytes one header read looks at (`session_meta` measures 22–27 KB).
 const HEADER_READ_BYTES: u64 = 128 * 1024;
+/// A folder's file list is walked again once it is this old; a lookup that found nothing walks again unless a walk finished after the
+/// lookup began (concurrent lookups share it), so a rollout created just before the call is never missed.
+const LISTING_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Every `rollout-*.jsonl` under `root`, in path order.
-fn all_rollouts(root: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = ignore::WalkBuilder::new(root)
+struct FileStat {
+    path: PathBuf,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+struct Listing {
+    at: std::time::Instant,
+    files: Vec<FileStat>,
+}
+
+/// What a rollout's `session_meta` said: its id and its cwd, when it said them.
+#[derive(Clone)]
+struct Meta {
+    id: Option<String>,
+    cwd: Option<String>,
+}
+
+struct Cached {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    meta: Option<Meta>,
+}
+
+#[derive(Default)]
+struct Inner {
+    listings: HashMap<PathBuf, Listing>,
+    headers: HashMap<PathBuf, Cached>,
+}
+
+/// The rollouts of the sessions folders and what each one's header says, kept by path, size and mtime: a lookup reads a header only
+/// when the file is new or changed, and concurrent lookups share one walk and one set of reads (they queue on the lock).
+#[derive(Default)]
+pub(crate) struct HeaderIndex {
+    inner: std::sync::Mutex<Inner>,
+    /// Header reads from disk, for tests that count them.
+    reads: std::sync::atomic::AtomicUsize,
+    walks: std::sync::atomic::AtomicUsize,
+}
+
+fn walk_rollouts(root: &Path) -> Vec<FileStat> {
+    let mut files: Vec<FileStat> = ignore::WalkBuilder::new(root)
         .standard_filters(false)
         .follow_links(false)
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && e.file_name().to_str().is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl")))
-        .map(|e| e.into_path())
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            Some(FileStat { path: e.into_path(), size: meta.len(), modified: meta.modified().ok() })
+        })
         .collect();
-    found.sort();
-    found
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
 }
 
-fn in_project(file: &Path, project_path: &str) -> Option<Value> {
-    let header = header_of(file)?;
-    header["cwd"].as_str().is_some_and(|cwd| same_dir(cwd, project_path)).then_some(header)
-}
-
-/// Where a thread's rollout is for a chat in `project_path`: in an account home's sessions first, then the default sessions folder.
-/// In each folder a file named for the thread comes first; failing that, a rollout whose `session_meta.id` is the thread (its file
-/// name may carry another id), read from its header, at most `MAX_HEADER_PROBES` files a lookup. Only a rollout whose own
-/// `session_meta` records the project's folder as its `cwd` is ever returned.
-pub(crate) fn owned_rollout(ppm_home: &Path, default_root: Option<PathBuf>, project_path: &str, thread_id: &str) -> Option<PathBuf> {
-    if uuid::Uuid::parse_str(thread_id).is_err() {
-        return None;
+impl HeaderIndex {
+    fn refresh(&self, inner: &mut Inner, root: &Path, not_before: std::time::Instant) {
+        if inner.listings.get(root).is_some_and(|l| l.at >= not_before) {
+            return;
+        }
+        self.walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let files = walk_rollouts(root);
+        let present: HashSet<&PathBuf> = files.iter().map(|f| &f.path).collect();
+        inner.headers.retain(|path, _| !path.starts_with(root) || present.contains(path));
+        inner.listings.insert(root.to_owned(), Listing { at: std::time::Instant::now(), files });
     }
+
+    /// The header of one listed file: from the cache when its size and mtime are unchanged, else read; `fresh` counts a read.
+    fn meta(&self, inner: &mut Inner, file: &FileStat, fresh: &mut usize) -> Option<Meta> {
+        if let Some(c) = inner.headers.get(&file.path) {
+            if c.size == file.size && c.modified == file.modified {
+                return c.meta.clone();
+            }
+        }
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *fresh += 1;
+        let meta = header_of(&file.path).map(|h| Meta { id: h["id"].as_str().map(str::to_owned), cwd: h["cwd"].as_str().map(str::to_owned) });
+        inner.headers.insert(file.path.clone(), Cached { size: file.size, modified: file.modified, meta: meta.clone() });
+        meta
+    }
+
+    /// One pass over `roots` in order: in each, a rollout named for the thread whose cwd is the project's, else one whose
+    /// `session_meta.id` is the thread (its name may carry another id). At most `budget` headers are read from disk for the by-id
+    /// part, over all passes of one lookup; an exhausted budget ends that part only, a later folder's named rollout is still looked for.
+    fn pass(&self, inner: &mut Inner, roots: &[PathBuf], project_path: &str, thread_id: &str, budget: usize, spent: &mut usize, not_before: std::time::Instant) -> Option<PathBuf> {
+        let suffix = format!("-{thread_id}.jsonl");
+        for root in roots {
+            self.refresh(inner, root, not_before);
+            let files: Vec<(PathBuf, u64, Option<std::time::SystemTime>)> = inner.listings[root].files.iter().map(|f| (f.path.clone(), f.size, f.modified)).collect();
+            let stat = |p: &PathBuf, size, modified| FileStat { path: p.clone(), size, modified };
+            let named = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suffix));
+            let mut ignored = 0usize;
+            for (path, size, modified) in files.iter().filter(|(p, _, _)| named(p)) {
+                let meta = self.meta(inner, &stat(path, *size, *modified), &mut ignored);
+                if meta.and_then(|m| m.cwd).is_some_and(|cwd| same_dir(&cwd, project_path)) {
+                    return Some(path.clone());
+                }
+            }
+            for (path, size, modified) in files.iter().filter(|(p, _, _)| !named(p)) {
+                let cached = inner.headers.get(path).is_some_and(|c| c.size == *size && c.modified == *modified);
+                if !cached && *spent >= budget {
+                    continue;
+                }
+                let meta = self.meta(inner, &stat(path, *size, *modified), spent);
+                if meta.is_some_and(|m| m.id.as_deref() == Some(thread_id) && m.cwd.is_some_and(|cwd| same_dir(&cwd, project_path))) {
+                    return Some(path.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn lookup(&self, roots: &[PathBuf], project_path: &str, thread_id: &str, budget: usize) -> Option<PathBuf> {
+        let began = std::time::Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spent = 0usize;
+        let recent = began.checked_sub(LISTING_TTL).unwrap_or(began);
+        self.pass(&mut inner, roots, project_path, thread_id, budget, &mut spent, recent)
+            .or_else(|| self.pass(&mut inner, roots, project_path, thread_id, budget, &mut spent, began))
+    }
+}
+
+static HEADERS: LazyLock<HeaderIndex> = LazyLock::new(HeaderIndex::default);
+
+/// The folders a thread's rollout may be in, in the order they are looked at: each account home's sessions, then the default folder.
+fn sessions_roots(ppm_home: &Path, default_root: Option<PathBuf>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = vec![];
     if let Ok(entries) = std::fs::read_dir(ppm_home.join("codex-accounts")) {
         let mut homes: Vec<PathBuf> = entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path().join("sessions")).collect();
@@ -811,27 +915,16 @@ pub(crate) fn owned_rollout(ppm_home: &Path, default_root: Option<PathBuf>, proj
         roots.extend(homes);
     }
     roots.extend(default_root);
-    let mut probes = 0usize;
-    for root in roots {
-        let files = all_rollouts(&root);
-        let suffix = format!("-{thread_id}.jsonl");
-        let (named, others): (Vec<&PathBuf>, Vec<&PathBuf>) = files.iter().partition(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suffix)));
-        for file in named {
-            if in_project(file, project_path).is_some() {
-                return Some(file.clone());
-            }
-        }
-        for file in others {
-            probes += 1;
-            if probes > MAX_HEADER_PROBES {
-                return None;
-            }
-            if in_project(file, project_path).is_some_and(|h| h["id"] == thread_id) {
-                return Some(file.clone());
-            }
-        }
+    roots
+}
+
+/// Where a thread's rollout is for a chat in `project_path`. Only a rollout whose own `session_meta` records the project's folder as
+/// its `cwd` is ever returned.
+pub(crate) fn owned_rollout(ppm_home: &Path, default_root: Option<PathBuf>, project_path: &str, thread_id: &str) -> Option<PathBuf> {
+    if uuid::Uuid::parse_str(thread_id).is_err() {
+        return None;
     }
-    None
+    HEADERS.lookup(&sessions_roots(ppm_home, default_root), project_path, thread_id, MAX_HEADER_PROBES)
 }
 
 /// The default sessions folder: `$CODEX_HOME/sessions` or `~/.codex/sessions`, never one inside PPM's own folder.
@@ -955,5 +1048,105 @@ mod tests {
         let home = root.join("ppm");
         assert_eq!(owned_rollout(&home, Some(root.clone()), "/proj/app", thread), Some(misnamed.clone()));
         assert_eq!(owned_rollout(&home, Some(root.clone()), "/proj/other", thread), None);
+    }
+
+    // ---- the header index: reads counted, not timed
+
+    const THREAD: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tt-index-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A rollout under `root` whose `session_meta` says `id` and `cwd`; `uuid` is what its file name carries.
+    fn put(root: &Path, uuid: &str, id: &str, cwd: &str) -> PathBuf {
+        let path = root.join(format!("2026/12/01/rollout-2026-12-01T10-00-00-{uuid}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("{}\n", json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}))).unwrap();
+        path
+    }
+
+    fn filler(root: &Path, n: usize) {
+        for i in 0..n {
+            put(root, &format!("00000000-0000-4000-8000-{i:012}"), &format!("00000000-0000-4000-8000-{i:012}"), "/proj/app");
+        }
+    }
+
+    fn reads(index: &HeaderIndex) -> usize {
+        index.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_cold_lookup_reads_each_header_once_and_a_warm_miss_reads_none() {
+        let root = scratch("cold");
+        filler(&root, 20);
+        let index = HeaderIndex::default();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), None);
+        assert_eq!(reads(&index), 20);
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), None);
+        assert_eq!(reads(&index), 20, "a miss over unchanged files reads nothing");
+        let hit = put(&root, THREAD, THREAD, "/proj/app");
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), Some(hit));
+        assert_eq!(reads(&index), 21, "only the new file was read");
+    }
+
+    #[test]
+    fn a_changed_file_is_read_again_and_nothing_else_is() {
+        let root = scratch("changed");
+        filler(&root, 10);
+        let moving = put(&root, "99999999-2222-4333-8444-555555555555", "99999999-2222-4333-8444-555555555555", "/proj/other");
+        let index = HeaderIndex::default();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), None);
+        assert_eq!(reads(&index), 11);
+        // The file now says it is the thread's, in the project: its size changed, so it is read again.
+        std::fs::write(&moving, format!("{}\n", json!({"type":"session_meta","payload":{"id":THREAD,"cwd":"/proj/app","extra":"padding"}}))).unwrap();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), Some(moving));
+        assert_eq!(reads(&index), 12, "exactly the changed file");
+    }
+
+    #[test]
+    fn concurrent_lookups_share_one_pass_of_reads() {
+        let root = scratch("concurrent");
+        filler(&root, 30);
+        let index = std::sync::Arc::new(HeaderIndex::default());
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (index, root) = (index.clone(), root.clone());
+                std::thread::spawn(move || index.lookup(&[root], "/proj/app", THREAD, 5_000))
+            })
+            .collect();
+        assert!(handles.into_iter().all(|h| h.join().unwrap().is_none()));
+        assert_eq!(reads(&index), 30, "eight callers, one set of reads");
+        assert_eq!(index.walks.load(std::sync::atomic::Ordering::Relaxed), 1, "and one walk");
+    }
+
+    #[test]
+    fn a_later_roots_named_rollout_is_found_after_an_earlier_root_spends_the_budget() {
+        let (first, second) = (scratch("first"), scratch("second"));
+        filler(&first, 12);
+        let hit = put(&second, THREAD, THREAD, "/proj/app");
+        let index = HeaderIndex::default();
+        assert_eq!(index.lookup(&[first.clone(), second.clone()], "/proj/app", THREAD, 5), Some(hit));
+        assert_eq!(reads(&index), 6, "five headers of the first root, then the named file");
+    }
+
+    #[test]
+    fn the_budget_is_spent_across_lookups_so_the_rest_is_read_next_time() {
+        let root = scratch("budget");
+        filler(&root, 12);
+        let hit = put(&root, "99999999-2222-4333-8444-555555555555", THREAD, "/proj/app");
+        let index = HeaderIndex::default();
+        let mut found = None;
+        for _ in 0..4 {
+            found = index.lookup(&[root.clone()], "/proj/app", THREAD, 5);
+            if found.is_some() {
+                break;
+            }
+        }
+        assert_eq!(found, Some(hit));
+        assert!(reads(&index) <= 13, "no header is read twice");
     }
 }
