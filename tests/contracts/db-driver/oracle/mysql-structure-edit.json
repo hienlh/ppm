@@ -244,6 +244,690 @@
       }
     },
     {
+      "label": "rw live model",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/structure?table=ddl_sample_rw"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "seq",
+                "nullable": true,
+                "onUpdate": null,
+                "type": "int"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "note",
+                "nullable": true,
+                "onUpdate": null,
+                "type": "text"
+              }
+            ],
+            "comment": null,
+            "engine": "InnoDB",
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "table",
+            "name": "ddl_sample_rw",
+            "primaryKey": null,
+            "references": [],
+            "rowKey": [],
+            "rowKeyIsRowid": false,
+            "schema": "<db>",
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw preview add secondary index",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "alter",
+            "base": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ]
+            },
+            "current": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ],
+              "indexes": [
+                {
+                  "id": "new-index",
+                  "name": "ix_ddl_sample_rw",
+                  "columns": [
+                    {
+                      "columnId": "c:seq",
+                      "expression": null,
+                      "descending": true
+                    }
+                  ],
+                  "unique": false,
+                  "method": null,
+                  "where": null
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "CREATE INDEX `ix_ddl_sample_rw` ON `<db>`.`ddl_sample_rw` (`seq` DESC);",
+            "statements": [
+              {
+                "sql": "CREATE INDEX `ix_ddl_sample_rw` ON `<db>`.`ddl_sample_rw` (`seq` DESC);"
+              }
+            ],
+            "transactional": false,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply add secondary index",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "alter",
+            "base": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ]
+            },
+            "current": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ],
+              "indexes": [
+                {
+                  "id": "new-index",
+                  "name": "ix_ddl_sample_rw",
+                  "columns": [
+                    {
+                      "columnId": "c:seq",
+                      "expression": null,
+                      "descending": true
+                    }
+                  ],
+                  "unique": false,
+                  "method": null,
+                  "where": null
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply remove secondary index",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "alter",
+            "base": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ],
+              "indexes": [
+                {
+                  "id": "ix:ix_ddl_sample_rw",
+                  "name": "ix_ddl_sample_rw",
+                  "columns": [
+                    {
+                      "columnId": "c:seq",
+                      "expression": null,
+                      "descending": true
+                    }
+                  ],
+                  "unique": false,
+                  "method": null,
+                  "where": null
+                }
+              ]
+            },
+            "current": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw preview unchanged model",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "alter",
+            "base": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ]
+            },
+            "current": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "",
+            "statements": [],
+            "transactional": false,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw preview add column from live model",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "alter",
+            "base": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ]
+            },
+            "current": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "new",
+                  "name": "extra",
+                  "type": "INTEGER"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "ALTER TABLE `<db>`.`ddl_sample_rw` ADD COLUMN `extra` INTEGER NULL;",
+            "statements": [
+              {
+                "sql": "ALTER TABLE `<db>`.`ddl_sample_rw` ADD COLUMN `extra` INTEGER NULL;"
+              }
+            ],
+            "transactional": false,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply add column from live model",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "alter",
+            "base": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ]
+            },
+            "current": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "new",
+                  "name": "extra",
+                  "type": "INTEGER"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply reject stale base model",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "alter",
+            "base": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                }
+              ]
+            },
+            "current": {
+              "name": "ddl_sample_rw",
+              "schema": "%DB%",
+              "engine": "InnoDB",
+              "columns": [
+                {
+                  "id": "c:seq",
+                  "name": "seq",
+                  "type": "int",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "c:note",
+                  "name": "note",
+                  "type": "text",
+                  "notNull": false,
+                  "autoIncrement": false,
+                  "defaultValue": null,
+                  "comment": null,
+                  "collation": null
+                },
+                {
+                  "id": "new",
+                  "name": "extra",
+                  "type": "INTEGER"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "error": "<db>.ddl_sample_rw has changed since the editor read it. Reload the structure and make the change again.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "rw apply remove extra column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "drop-column",
+            "table": "ddl_sample_rw",
+            "column": "extra"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
       "label": "rw preview missing table",
       "request": {
         "method": "POST",

@@ -1,9 +1,11 @@
 use super::super::grid::Dialect;
 use serde_json::Value;
 
+#[derive(Default)]
 pub(super) struct Plan {
     pub statements: Vec<String>,
     pub warnings: Vec<String>,
+    pub rebuild: Option<String>,
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> &'a str {
@@ -22,6 +24,7 @@ pub(super) fn table_command(
     let mut plan = Plan {
         statements: Vec::new(),
         warnings: Vec::new(),
+        rebuild: None,
     };
     let mut children = Vec::new();
     for fk in live["references"].as_array().into_iter().flatten() {
