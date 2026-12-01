@@ -741,10 +741,10 @@ impl Turn {
         // emit(done) already updates the reconnect snapshot. Live clients also need the transition.
         let _=self.events.send(json!({"type":"phase_changed","phase":"idle"}));
     }
-    async fn record_provider_stop(&self,id:&str,message:&str,subtype:Option<&str>)->io::Result<()> {
+    async fn record_provider_stop(&self,message:&str,subtype:Option<&str>)->io::Result<()> {
         let mut stop=json!({"message":message,"at":jiff::Timestamp::now().as_millisecond()});
         if let Some(subtype)=subtype {stop["subtype"]=json!(subtype);}
-        let id=id.to_owned();let raw=stop.to_string();
+        let id=self.id.clone();let raw=stop.to_string();
         api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_turn_stops VALUES (?,?)",[id,raw])?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
         self.state.lock().unwrap()["turnStop"]=stop.clone();
         self.emit(json!({"type":"turn_stop","stop":stop}));
@@ -1025,7 +1025,7 @@ impl Turn {
                                 if matches!(failure, Failure::Overloaded) && f["type"]=="assistant" { continue 'frames; }
                                 let mut done=json!({"type":"done","sessionId":self.id});
                                 if !(matches!(failure,Failure::Transient) && f["type"]=="result") {done["resultSubtype"]=json!("error_during_execution");}
-                                self.record_provider_stop(&self.id,&message,done["resultSubtype"].as_str()).await?;
+                                self.record_provider_stop(&message,done["resultSubtype"].as_str()).await?;
                                 self.claude_done(done);return Ok(()) }
                             }
                         }
@@ -1143,7 +1143,7 @@ impl Turn {
                                 message.push_str("\n\nHint: Authentication failed. Try re-adding your account in Settings → Accounts.");
                             }
                             self.emit(json!({"type":"error","message":message}));
-                            self.record_provider_stop(&self.id,&message,Some(subtype)).await?;
+                            self.record_provider_stop(&message,Some(subtype)).await?;
                         }
                         if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                         self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));
@@ -1366,7 +1366,7 @@ impl Turn {
                         "thread/tokenUsage/updated"=>{usage=super::codex_usage::turn(p,msg["model"].as_str().or(response["model"].as_str()).unwrap_or(""));}
                         "item/started"|"item/completed"=>if let Some(ev)=super::codex_events::item_event(method,&p["item"]){self.emit(ev);},
                         "item/agentMessage/delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
-                        "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.last_error=Some(err.into());self.emit(json!({"type":"error","message":err}));self.record_provider_stop(&canonical,err,Some("success")).await?;}
+                        "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.last_error=Some(err.into());self.emit(json!({"type":"error","message":err}));self.record_provider_stop(err,Some("success")).await?;}
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
@@ -1376,7 +1376,7 @@ impl Turn {
                                 if let Some(message)=crate::accounts::retry::codex_rejection(&self.server,id,p).await.map_err(|e|io::Error::other(e.1))? {
                                     self.last_error=Some(message.clone());
                                     self.emit(json!({"type":"error","message":message}));
-                                    self.record_provider_stop(&canonical,&message,Some("error_during_execution")).await?;
+                                    self.record_provider_stop(&message,Some("error_during_execution")).await?;
                                     self.emit(json!({"type":"done","sessionId":canonical,"resultSubtype":"error_during_execution"}));
                                     break;
                                 }
