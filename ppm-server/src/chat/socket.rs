@@ -17,7 +17,8 @@ use std::{
 use tokio::sync::{broadcast, mpsc};
 
 fn assistant_tool_allowed(name: &Value) -> bool {
-    matches!(name.as_str(), Some("ToolSearch" | "TodoWrite" | "mcp__ppm-assistant__projects_list"))
+    matches!(name.as_str(), Some("ToolSearch" | "TodoWrite" | "mcp__ppm-assistant__projects_list"
+        | "mcp__ppm-assistant__settings_get" | "mcp__ppm-assistant__settings_history"))
 }
 
 #[derive(Clone, Default)]

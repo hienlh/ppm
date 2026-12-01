@@ -76,6 +76,14 @@ for (const [port,home,file,query] of [
   await turn(assistant.data.id,"RUN: touch "+marker,"__assistant__",f=>{asked.push(f.tool);return false;});
   assert.deepEqual(asked,["Bash"]);
   assert.equal(existsSync(marker),false);
+  const enable=await fetch(base+"/api/assistant/settings",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({settings_tools:true})});
+  assert.equal(enable.status,200);
+  const settingsChat=await post("project/__assistant__/chat/sessions",{assistant:true,providerId:"claude",title:"Settings tools"});
+  const approvals=[];
+  const reads=await turn(settingsChat.data.id,"ASSISTANT: settings","__assistant__",f=>{approvals.push(f.tool);return false;});
+  assert.deepEqual(approvals,[]);
+  assert.ok(reads.some(r=>r.includes("fixture.unknown") && r.includes("No such setting")),JSON.stringify(reads));
+  assert.ok(reads.some(r=>r.includes("changes")),JSON.stringify(reads));
   console.log("PASS Assistant scoped project listing and login token refusal",port);
   console.log("PASS Claude Specs MCP creation, status, duplicate binding and missing task",port);
 }

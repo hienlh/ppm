@@ -24,7 +24,7 @@ impl Access{
     }
     pub(crate) fn path(&self)->&str{self.file.path().to_str().unwrap()}
     pub(crate) fn configure(&self,cmd:&mut tokio::process::Command){cmd.env("PPM_ASSISTANT_MCP_TOKEN",&self.token);}
-    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
+    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list","settings_get","settings_history"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
 }
 impl Drop for Access{fn drop(&mut self){self.store.0.lock().unwrap().remove(&self.token);}}
 
@@ -42,13 +42,30 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
     let result=match msg["method"].as_str(){
         Some("initialize")=>json!({"protocolVersion":match p["protocolVersion"].as_str(){Some(v@("2025-03-26"|"2024-11-05"))=>v,_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ppm-assistant","version":"1.0.0"}}),
         Some("ping")=>json!({}),
-        Some("tools/list")=>json!({"tools":[{"name":"projects_list","title":"List PPM projects","description":"List the projects registered in PPM, with their folders. Every other tool takes one of these names.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]}),
+        Some("tools/list")=>{
+            let mut tools=vec![json!({"name":"projects_list","title":"List PPM projects","description":"List the projects registered in PPM, with their folders. Every other tool takes one of these names.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}})];
+            if api::db(s, |db| Ok(settings_tools::tools_on(db))).await.unwrap_or(false) {
+                let settings: Vec<Value> = serde_json::from_str(include_str!("settings-read-tools.json")).expect("settings tool definitions");
+                tools.extend(settings);
+            }
+            json!({"tools":tools})
+        }
+        Some("tools/call") if matches!(p["name"].as_str(),Some("settings_get"|"settings_history"))=>{
+            let args=p["arguments"].clone();
+            let history=p["name"]=="settings_history";
+            match api::db(s,move|db|Ok(if !settings_tools::tools_on(db){Err(settings_tools::OFF.to_owned())}
+                else if history{settings_tools::history(db,&args)}else{settings_tools::get(db,&args)})).await {
+                Ok(Ok(value))=>text_result(&bounded_json(value,history.then_some("changes")),false),
+                Ok(Err(error))=>text_result(&error,true),
+                Err(_)=>return Json(err(id,-32603,"Internal error")).into_response(),
+            }
+        }
         Some("tools/call") if p["name"]=="projects_list"=>{
             match api::db(s,|db|{
                 let mut st=db.prepare("SELECT name,path FROM projects WHERE name!='__assistant__' ORDER BY sort_order,rowid")?;
                 let projects=st.query_map([],|r|Ok(json!({"name":r.get::<_,String>(0)?,"path":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(projects)
-            }).await{Ok(projects)=>text_result(&project_text(projects),false),Err(_)=>return Json(err(id,-32603,"Internal error")).into_response()}
+            }).await{Ok(projects)=>text_result(&bounded_json(json!({"projects":projects}),Some("projects")),false),Err(_)=>return Json(err(id,-32603,"Internal error")).into_response()}
         }
         Some("tools/call")=>return Json(err(id,-32602,&format!("Unknown tool: {}",p["name"].as_str().unwrap_or("undefined").chars().take(60).collect::<String>()))).into_response(),
         _=>return Json(err(id,-32601,"Method not found")).into_response(),
@@ -56,16 +73,21 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
 
-fn project_text(mut projects:Vec<Value>)->String{
+fn bounded_json(mut value:Value, list_key:Option<&str>)->String{
     use serde::Serialize;
-    let total=projects.len();
+    const MAX:usize=48*1024;
+    let total=list_key.and_then(|key|value[key].as_array()).map_or(0,Vec::len);
     loop {
-        let mut value=json!({"projects":projects});
-        if total!=projects.len(){value["omitted"]=json!(format!("{} more left out to keep this answer small; narrow the request to see them",total-projects.len()));}
         let mut buffer=Vec::new();
         let formatter=serde_json::ser::PrettyFormatter::with_indent(b" ");
         value.serialize(&mut serde_json::Serializer::with_formatter(&mut buffer,formatter)).expect("serializing JSON into a vector");
-        if buffer.len()<=48*1024{return String::from_utf8(buffer).expect("JSON is UTF-8");}
-        projects.truncate(projects.len()*4/5);
+        if buffer.len()<=MAX{return String::from_utf8(buffer).expect("JSON is UTF-8");}
+        if let Some(items)=list_key.and_then(|key|value.get_mut(key)).and_then(Value::as_array_mut).filter(|items|!items.is_empty()){
+            items.truncate(items.len()*4/5);
+            let omitted=total-items.len();
+            value["omitted"]=json!(format!("{omitted} more left out to keep this answer small; narrow the request to see them"));
+        }else{
+            return format!("{}\n… [answer cut at {MAX} bytes; narrow the request]",String::from_utf8_lossy(&buffer[..MAX-120]));
+        }
     }
 }
