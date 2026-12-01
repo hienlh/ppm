@@ -27,13 +27,47 @@ pub(super) async fn list(State(s): State<Server>) -> api::Reply {
     .await
 }
 
-async fn choose(s: Server, consume: bool) -> api::Reply {
+/// A cooldown that has run out puts the account back to active, as the reference does whenever it
+/// picks an account; one whose expired token cannot be renewed is switched off instead.
+pub(super) fn clear_expired_cooldowns(db: &rusqlite::Connection, home: &std::path::Path) -> Result<(), api::Failure> {
+    let now = chrono::Utc::now().timestamp();
+    for mut a in store::all(db, "claude")? {
+        if a["status"] != "cooldown" || a["cooldownUntil"].as_i64().is_none_or(|t| t > now) {
+            continue;
+        }
+        let id = a["id"].as_str().unwrap_or_default().to_owned();
+        let renewable = store::tokens(db, home, "claude", &id)?
+            .is_some_and(|t| t["refreshToken"].as_str().is_some_and(|r| !r.is_empty()));
+        if !renewable && a["expiresAt"].as_i64().is_some_and(|t| t < now) {
+            a["status"] = json!("disabled");
+        } else {
+            a["status"] = json!("active");
+            a["cooldownUntil"] = Value::Null;
+        }
+        store::update(db, "claude", &a)?;
+    }
+    Ok(())
+}
+
+/// Round-robin takes the first candidate after the account handed out last, in the full account
+/// order (`order`, every id), else the first candidate: the last one may itself be excluded or out
+/// of room by now, so its place among the candidates says nothing.
+fn round_robin(order: &[Value], last: Option<&Value>, candidates: &[Value]) -> usize {
+    let at = |id: &Value| order.iter().position(|o| o == id);
+    let last = last.and_then(at);
+    candidates.iter().position(|a| at(&a["id"]) > last).unwrap_or(0)
+}
+
+async fn choose(s: Server, consume: bool, exclude: Vec<String>) -> api::Reply {
     let home = s.home.clone();
     api::db(s,move |db| {
+        if consume { clear_expired_cooldowns(db, &home)?; }
         let now=chrono::Utc::now().timestamp();
         let cooldown=settings_store::get(db,"account_cooldown_enabled")?==Some(json!(true));
         let mut rows=store::all(db,"claude")?;
+        let order:Vec<Value>=rows.iter().map(|a|a["id"].clone()).collect();
         rows.retain(|a| a["status"]=="active" || (a["status"]=="cooldown" && (!cooldown || a["cooldownUntil"].as_i64().unwrap_or(0)<=now)));
+        rows.retain(|a| !exclude.iter().any(|id| a["id"]==id.as_str()));
         let mut ranked=Vec::new();
         for a in rows{
             let id=a["id"].as_str().unwrap_or_default();
@@ -51,9 +85,7 @@ async fn choose(s: Server, consume: bool) -> api::Reply {
         let strategy=settings_store::get(db,"account_strategy")?.unwrap_or(json!("round-robin"));
         if strategy=="lowest-usage"{ranked.sort_by(|a,b|b.2.total_cmp(&a.2));}
         let rows:Vec<_>=ranked.into_iter().map(|(a,_,_)|a).collect();
-        let index=if strategy=="round-robin" && !rows.is_empty() {
-            rows.iter().position(|a| Some(&a["id"])==cursor.as_ref()).map_or(0,|i|(i+1)%rows.len())
-        } else {0};
+        let index=if strategy=="round-robin" {round_robin(&order,cursor.as_ref(),&rows)} else {0};
         let Some(a)=rows.get(index) else{return Ok(api::ok(Value::Null))};
         if consume {
             if strategy=="round-robin"{settings_store::put(db,"account_round_robin_last",&a["id"])?;}
@@ -63,10 +95,14 @@ async fn choose(s: Server, consume: bool) -> api::Reply {
     }).await
 }
 pub(super) async fn active(State(s): State<Server>) -> api::Reply {
-    choose(s, false).await
+    choose(s, false, Vec::new()).await
 }
 pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
-    choose(s, true).await
+    choose(s, true, Vec::new()).await
+}
+/// The strategy's pick among the accounts not in `exclude`, consumed like `pick`: null when none is left.
+pub(super) async fn pick_excluding(s: Server, exclude: Vec<String>) -> Result<Value, api::Failure> {
+    Ok(choose(s, true, exclude).await?.0["data"].clone())
 }
 
 async fn verify(token: &str) -> Value {
@@ -247,4 +283,28 @@ pub(super) async fn patch(
         Ok(api::ok(record.unwrap_or_default()))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_robin;
+    use serde_json::{json, Value};
+
+    fn rows(ids: &[&str]) -> Vec<Value> {
+        ids.iter().map(|id| json!({ "id": id })).collect()
+    }
+
+    #[test]
+    fn round_robin_follows_the_full_account_order() {
+        let order: Vec<Value> = ["a", "b", "c"].iter().map(|id| json!(id)).collect();
+        // The usual turn: the account after the last one.
+        assert_eq!(round_robin(&order, Some(&json!("a")), &rows(&["a", "b", "c"])), 1);
+        // Wraps to the first after the last account.
+        assert_eq!(round_robin(&order, Some(&json!("c")), &rows(&["a", "b", "c"])), 0);
+        // The last one was refused and excluded: the next after it in full order, not the first.
+        assert_eq!(round_robin(&order, Some(&json!("b")), &rows(&["a", "c"])), 1);
+        // A deleted or unset cursor starts from the first candidate.
+        assert_eq!(round_robin(&order, Some(&json!("gone")), &rows(&["b", "c"])), 0);
+        assert_eq!(round_robin(&order, None, &rows(&["c"])), 0);
+    }
 }
