@@ -386,7 +386,10 @@ fn scope_params(q: &Params, scope: &grid::Scope) -> serde_json::Map<String, Valu
         p.insert("database".into(), d);
     }
     p.insert("table".into(), json!(scope.table));
-    p.insert("schema".into(), json!(scope.schema));
+    // An absent schema is left out, as `JSON.stringify` leaves out an undefined one.
+    if let Some(schema) = &scope.schema {
+        p.insert("schema".into(), json!(schema));
+    }
     p
 }
 

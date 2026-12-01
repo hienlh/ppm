@@ -403,7 +403,9 @@ fn changeset_params(q: &Params, cs: &ValidChangeset) -> Value {
         p.insert("database".into(), d);
     }
     p.insert("table".into(), json!(cs.table));
-    p.insert("schema".into(), json!(cs.schema));
+    if let Some(schema) = &cs.schema {
+        p.insert("schema".into(), json!(schema));
+    }
     p.insert("inserts".into(), json!(cs.inserts.len()));
     p.insert("updates".into(), json!(cs.updates.len()));
     p.insert("deletes".into(), json!(cs.deletes.len()));
