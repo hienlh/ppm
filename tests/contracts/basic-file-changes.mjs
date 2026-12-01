@@ -3,7 +3,8 @@
 // needs the reference's line diff is not paired: it is asserted to answer 501 on ppm-rs alone (the "gap" checks at the end).
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, utimesSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { compare, compareIds, compareSides, call, check, finish, maskPaths, HOMES } from "/contracts/basic-lib.mjs";
 
 const roots = { ts: "/scratch/basic-fc/ts/p", rs: "/scratch/basic-fc/rs/p" };
@@ -168,21 +169,41 @@ const gapIds = await make("p", "Gap");
 const gapId = gapIds.rs;
 mkdirSync(home("rs") + "/" + gapId, { recursive: true });
 writeFileSync(home("rs") + "/" + gapId + "/" + sha(roots.rs + "/a.txt") + ".json", JSON.stringify({ path: roots.rs + "/a.txt", existed: true, content: "zero\n", capturedAt: new Date().toISOString() }));
-await gap("a list with a kept 'before'", "POST", "", {});
-await gap("a diff of a file with a kept 'before'", "GET", "/diff?path=a.txt");
+for (const side of ["ts", "rs"]) {
+  const dir = home(side) + "/" + gapIds[side];
+  const path = roots[side] + "/a.txt";
+  mkdirSync(dir, {recursive:true});
+  writeFileSync(dir + "/" + sha(path) + ".json", JSON.stringify({path, existed:true, content:"zero\n", capturedAt:"2026-01-01T00:00:00Z"}));
+  utimesSync(path, 1700000000, 1700000000);
+}
+await ask("list compares with the captured file", gapIds, "", "POST", {});
+await ask("diff includes the captured and current text", gapIds, "/diff?path=a.txt", "GET");
 await gap("an answer on a file with a kept 'before'", "POST", "/answer", { answer: "keep", files: [{ path: "a.txt", version: "x" }] });
-await gap("reviewed on a file with a kept 'before'", "POST", "/reviewed", { files: [{ path: "a.txt", version: "x" }], reviewed: true });
+await ask("review rejects a stale version",gapIds,"/reviewed","POST",{files:[{path:"a.txt",version:"x"}],reviewed:true});
+await ask("review marks the shown version",gapIds,"/reviewed","POST",{files:[{path:"a.txt",version:"8:1700000000000"}],reviewed:true});
+await ask("reviewed blocks are kept",gapIds,"/diff?path=a.txt","GET");
+for (const root of Object.values(roots)) {
+  writeFileSync(root + "/a.txt","three\n");
+  utimesSync(root + "/a.txt",1700000001,1700000001);
+}
+await ask("subsequent edit compares against the review mark",gapIds,"/diff?path=a.txt","GET");
 mkdirSync(home("rs") + "/" + gapId + "/undo", { recursive: true });
 writeFileSync(home("rs") + "/" + gapId + "/undo/00000000-0000-4000-8000-0000000000aa.json", "{}");
 await gap("an undo whose journal exists", "POST", "/undo", { undoId: "00000000-0000-4000-8000-0000000000aa" });
 {
-  // a path inside a git repository would be compared with HEAD
-  const gitRoot = "/scratch/basic-fc/rs/gitp";
-  mkdirSync(gitRoot + "/.git", { recursive: true });
-  writeFileSync(gitRoot + "/f.txt", "x\n");
-  const add = await call("rs", "/api/projects", "POST", { path: gitRoot, name: "gitp" });
-  const id = (await call("rs", "/api/project/gitp/chat/sessions", "POST", { providerId: "claude", title: "G" })).body.data.id;
-  const r = await call("rs", "/api/project/gitp/chat/sessions/" + id + "/file-changes", "POST", { paths: ["f.txt"] });
-  check("gap: a path inside a git repository -> 501", add.status === 201 && r.status === 501, { add: add.status, status: r.status });
+  for (const root of Object.values(roots)) {
+    const git = (...args) => execFileSync("/usr/bin/git", ["-C",root,...args], {stdio:"pipe"});
+    git("init","--quiet");
+    writeFileSync(root + "/tracked.txt","before\r\n");
+    git("add","tracked.txt");
+    git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--quiet","-m","fixture");
+    writeFileSync(root + "/tracked.txt","after\r\n");
+    utimesSync(root + "/tracked.txt",1700000000,1700000000);
+  }
+  await ask("diff compares a tracked file against HEAD", gapIds, "/diff?path=tracked.txt","GET");
+  for (const side of ["ts","rs"]) {
+    const r = await call(side,P + gapIds[side] + "/file-changes/diff?path=tracked.txt");
+    check(side + " returns both Git versions", r.status === 200 && r.body.data.original === "before\r\n" && r.body.data.modified === "after\r\n",r);
+  }
 }
 finish("basic-file-changes");

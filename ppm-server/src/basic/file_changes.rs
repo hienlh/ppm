@@ -28,6 +28,7 @@ const MAX_ANCESTORS: usize = 20;
 const CRASH: &str = "\0crash";
 const ANSWER_ERROR: &str = "answer must be keep, open or revert, and files must name each file's path and version";
 mod turn_calls;
+mod comparison;
 
 pub fn routes() -> Router<Server> {
     const B: &str = "/api/project/{name}/chat/sessions/{id}/file-changes";
@@ -170,6 +171,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 
 async fn list(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
@@ -177,13 +179,17 @@ async fn list(State(server): State<Server>, Path((name, id)): Path<(String, Stri
             let mut seen = std::collections::HashSet::new();
             let mut candidates = recorded_paths(&s);
             candidates.extend(strings(body.get("paths")));
+            let reader = crate::files::project::Project::system(&home,guard)?;
+            let mut files = Vec::new();
             for raw in candidates.iter().filter(|p| !p.is_empty()) {
                 let path = resolve_in(&s.project_path, raw);
                 if seen.insert(path.clone()) {
-                    changed(&s, &path)?;
+                    if let Ok(Some(change)) = comparison::compare(&s,&reader,&path,false) {
+                        files.push(change);
+                    }
                 }
             }
-            Ok(json!({"files":[]}))
+            Ok(json!({"files":files}))
         })
         .await,
     )
@@ -191,15 +197,15 @@ async fn list(State(server): State<Server>, Path((name, id)): Path<(String, Stri
 
 async fn diff(State(server): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
             let query = super::query_first(raw.as_deref());
             let Some(path) = query.get("path").filter(|p| !p.is_empty()) else { return Err(bad("path is required")) };
-            if !changed(&s, &resolve_in(&s.project_path, path))? {
-                return Err(Failure(StatusCode::NOT_FOUND, "This session has no change to that file".into()));
-            }
-            Err(unsupported())
+            let reader = crate::files::project::Project::system(&home,guard)?;
+            comparison::compare(&s,&reader,&resolve_in(&s.project_path,path),true)?
+                .ok_or_else(|| Failure(StatusCode::NOT_FOUND,"This session has no change to that file".into()))
         })
         .await,
     )
@@ -215,11 +221,15 @@ fn clear_mark(s: &Session, path: &str) -> bool {
     if mark.get("cleared").is_some_and(|c| !c.is_null() && c != &Value::Bool(false)) {
         return false;
     }
-    let dir = s.home.join("session-baselines").join(&s.id).join("reviewed");
-    let file = dir.join(record_name(path));
     let record = json!({"path":path,"existed":false,"cleared":true,"markedAt":now()});
-    let tmp = dir.join(format!("{}.{}.tmp", record_name(path), std::process::id()));
-    std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&tmp, record.to_string()).is_ok() && std::fs::rename(&tmp, &file).is_ok()
+    write_mark(s,path,&record)
+}
+
+fn write_mark(s: &Session,path: &str,record: &Value) -> bool {
+    let dir = s.home.join("session-baselines").join(&s.id).join("reviewed");
+    if std::fs::create_dir_all(&dir).is_err() { return false; }
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir) else { return false };
+    serde_json::to_writer(&mut tmp,record).is_ok() && tmp.persist(dir.join(record_name(path))).is_ok()
 }
 
 fn has_record_in(s: &Session, id: &str, path: &str) -> Option<Value> {
@@ -230,6 +240,7 @@ fn has_record_in(s: &Session, id: &str, path: &str) -> Option<Value> {
 
 async fn reviewed(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
@@ -237,16 +248,17 @@ async fn reviewed(State(server): State<Server>, Path((name, id)): Path<(String, 
             let (Some(Value::Array(files)), Some(Value::Bool(mark))) = (body.get("files"), body.get("reviewed")) else {
                 return Err(bad("files and reviewed are required"));
             };
-            let named: Vec<&str> = files
+            let reader = crate::files::project::Project::system(&home,guard)?;
+            let named: Vec<_> = files
                 .iter()
                 .filter_map(|f| {
                     let (path, version) = (f.get("path")?.as_str()?, f.get("version")?);
-                    (version.is_string() && !path.is_empty()).then_some(path)
+                    (!path.is_empty()).then_some((path,version.as_str()?))
                 })
                 .take(MAX_PATHS)
                 .collect();
             let (mut updated, mut stale) = (Vec::new(), Vec::new());
-            for raw in named {
+            for (raw,version) in named {
                 let path = resolve_in(&s.project_path, raw).to_string_lossy().into_owned();
                 if !*mark {
                     if clear_mark(&s, &path) {
@@ -254,8 +266,11 @@ async fn reviewed(State(server): State<Server>, Path((name, id)): Path<(String, 
                     }
                     continue;
                 }
-                changed(&s, FsPath::new(&path))?;
-                stale.push(path);
+                let mut record = Value::Null;
+                let compared = comparison::evaluate(&s,&reader,FsPath::new(&path),false,Some(&mut record));
+                if compared.ok().flatten().is_some_and(|v| v["version"] == version) && write_mark(&s,&path,&record) {
+                    updated.push(path);
+                } else { stale.push(path); }
             }
             Ok(json!({"updated":updated,"stale":stale}))
         })
