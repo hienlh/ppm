@@ -12,7 +12,7 @@ for port in 8303 8305; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p8-route-coverage|p8-assistant|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
+case "$suite" in p1-p7-route-coverage|p8-route-coverage|p8-assistant|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
 test -f "$repo/dist/web/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
@@ -22,6 +22,11 @@ git -C "$reference" archive b22b8718a85105537545ea20077409a2586a75a9 src package
 if [ "$suite" = p8-route-coverage ]; then
     # Hono has flattened all mounted child routers here, including routes registered in loops.
     sed -i '/^app.route("\/", staticRoutes);/a await Bun.write("/scratch/route-inventory.json", JSON.stringify(app.routes.map(({method,path}) => ({method,path}))));' "$scratch/source/src/server/index.ts"
+fi
+if [ "$suite" = p1-p7-route-coverage ]; then
+    # The same dump, taken just before the listener opens so every later registration is in it too.
+    sed -i '/^  const server = listenOrExit(/i (await import("node:fs")).writeFileSync("/scratch/route-inventory.json", JSON.stringify(app.routes.map(({method,path}) => ({method,path}))));' "$scratch/source/src/server/index.ts"
+    grep -q route-inventory "$scratch/source/src/server/index.ts"
 fi
 set --
 if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- --ro-bind "$(command -v node)" /tools/node; fi
@@ -54,7 +59,7 @@ fi
   --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
   --ro-bind "$repo/tests/e2e" /fixtures --ro-bind "$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude" /tools/claude --ro-bind "$repo/scripts/converters" /oracle/scripts/converters --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
   --setenv SHELL /bin/bash --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
-  --setenv PPM_RS_PORT 8303 --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
+  --setenv PPM_RS_PORT 8303 --setenv PPM_REF_PORT 8305 --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
   "$@" /bin/sh -ec '
     if [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p1-ui-new ]; then
       python3 /contracts/p6-app-server.py --serve &
@@ -109,6 +114,21 @@ fi
     if [ "$PPM_CONTRACT" = p1-ui-new ]; then
       PPM_UI_NEW_CHAT=1 bun /contracts/p1-ui.mjs
       exit
+    fi
+    if [ "$PPM_CONTRACT" = p1-p7-route-coverage ]; then
+      rc=0
+      # Proof of isolation, printed from inside the namespace.
+      echo "ISOLATION interfaces=$(awk "NR>2{print \$1}" /proc/net/dev | tr -d : | tr "\n" " ") home-dirs=[$(ls -A /home 2>/dev/null | tr "\n" " ")] real-ppm-dirs=[$(ls -d /home/*/.ppm* /root/.ppm* 2>/dev/null | tr "\n" " ")] pids=$(ls /proc | grep -c "^[0-9]") uid=$(id -u)"
+      echo "ISOLATION listeners=$(awk "NR>1 && \$4==\"0A\"{print \$2}" /proc/net/tcp | tr "\n" " ")"
+      bun "/contracts/$PPM_CONTRACT.mjs" || rc=$?
+      # Crash check on the Rust process itself, after the sweep and the capacity bursts.
+      if kill -0 "$new" 2>/dev/null; then
+        echo "RUST-PROCESS alive pid=$new threads=$(ls /proc/$new/task | wc -l) fds=$(ls /proc/$new/fd | wc -l) children=$(cat /proc/$new/task/*/children | wc -w)"
+        grep -E "VmHWM|VmRSS" /proc/$new/status | tr "\n" " "; echo
+      else echo "RUST-PROCESS DEAD"; rc=1; fi
+      echo "RUST-PANICS $(grep -c panicked /scratch/rust.log || true)"
+      echo "RUST-LOG-BYTES $(wc -c < /scratch/rust.log)"
+      exit $rc
     fi
     bun "/contracts/$PPM_CONTRACT.mjs"
     if [ "$PPM_CONTRACT" = p8-card-files ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
