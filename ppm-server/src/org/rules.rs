@@ -1,3 +1,6 @@
+mod diff;
+mod layer;
+mod subjects;
 use super::*;
 
 fn checked_id(db: &Connection, kind: &str, id: &str) -> Result<String, Failure> {
@@ -30,12 +33,43 @@ pub(super) async fn history(
     State(s): State<Server>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Reply {
+    api::db(s, move |db| {
+        require(db)?;
+        let kind = q.get("kind").map(String::as_str).unwrap_or("");
+        let id = checked_id(db, kind, q.get("id").map(String::as_str).unwrap_or(""))?;
+        Ok(api::ok(json!({"history":history_rows(db,kind,&id)?})))
+    })
+    .await
+}
+
+fn history_rows(db: &Connection, kind: &str, id: &str) -> Result<Vec<Value>, Failure> {
+    let mut stmt=db.prepare("SELECT id,text,change,actor,at FROM org_rules_history WHERE scope_kind=? AND scope_id=? ORDER BY at DESC,id DESC LIMIT 100")?;
+    let entries=stmt.query_map(params![kind,id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"scope":{"kind":kind,"id":id},"text":r.get::<_,String>(1)?,"change":r.get::<_,String>(2)?,"actor":r.get::<_,String>(3)?,"at":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(entries)
+}
+
+pub(super) async fn detail(
+    State(s): State<Server>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Reply {
     api::db(s,move|db|{
         require(db)?;
         let kind=q.get("kind").map(String::as_str).unwrap_or("");
         let id=checked_id(db,kind,q.get("id").map(String::as_str).unwrap_or(""))?;
-        let mut stmt=db.prepare("SELECT id,text,change,actor,at FROM org_rules_history WHERE scope_kind=? AND scope_id=? ORDER BY at DESC,id DESC LIMIT 100")?;
-        let entries=stmt.query_map(params![kind,id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"scope":{"kind":kind,"id":id},"text":r.get::<_,String>(1)?,"change":r.get::<_,String>(2)?,"actor":r.get::<_,String>(3)?,"at":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(api::ok(json!({"history":entries})))
+        let all=subjects::agents(db)?;
+        let assistant=crate::assistant::sessions::main_id(db)?;
+        let mut names=Vec::new();
+        let mut children=0;
+        for agent in &all {
+            let receives=|child|subjects::scopes(agent,&all,assistant.as_deref(),child).iter().any(|(k,i)|*k==kind && i==&id);
+            if receives(false){names.push(layer::chat_label(db,&agent.id)?);}
+            if receives(true){
+                let project=project_name(db,&agent.key)?;
+                if let Some(original)=crate::collab::original(db,&project,&agent.id)?{
+                    children+=crate::collab::children(db,&project,&original)?.iter().filter(|(_,i)|!all.iter().any(|a| &a.id==i)).count();
+                }
+            }
+        }
+        Ok(api::ok(json!({"detail":{"layer":layer::view(db,kind,&id)?,"history":history_rows(db,kind,&id)?,"receivers":{"agents":names.len(),"childChats":children,"names":names}}})))
     }).await
 }

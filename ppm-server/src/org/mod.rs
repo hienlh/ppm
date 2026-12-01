@@ -20,6 +20,7 @@ mod view;
 pub fn routes() -> Router<Server> {
     Router::new()
         .merge(members::routes())
+        .route("/api/org/rules/layer", get(rules::detail))
         .route("/api/org/rules/history", get(rules::history))
         .route("/api/org", get(chart).post(|| async { (StatusCode::NOT_FOUND, "404 Not Found") }))
         .route("/api/org/settings", put(settings))

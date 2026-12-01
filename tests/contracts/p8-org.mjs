@@ -34,7 +34,13 @@ for(const [port,home,file,sql] of [
   for (const query of ["","?kind=global","?kind=global&id=no","?kind=self&id=missing","?kind=dept&id=missing","?kind=reports&id=missing"]) await api("GET",history+query);
   const scratch=new Database(home+"/"+file);
   for (const text of ["older","newer"]) scratch.query("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES('global','*',?,'user_edit','user',10)").run(text);
+  scratch.query("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,proposed,pending_hash,updated_at) VALUES('global','*',?,?,?,?,10)").run("# Purpose\nCheck input","Check input\nRecord it","Record it\nAsk first","held-global");
   scratch.close();
+  const ruleDetail=(await api("GET","org/rules/layer?kind=global&id=*"))[1].detail;
+  assert.deepEqual(ruleDetail.layer.held.added,["Ask first"]);
+  assert.deepEqual(ruleDetail.layer.held.removed,["Check input"]);
+  assert.deepEqual(ruleDetail.layer.added,["Record it"]);
+  assert.deepEqual(ruleDetail.receivers,{agents:0,childChats:0,names:[]});
   assert.deepEqual((await api("GET",history+"?kind=global&id=*"))[1].history.map(h=>h.text),["newer","older"]);
   const [status,{department}]=await api("POST","org/departments",base);
   assert.equal(status,201);assert.equal(department.name,"R&D Team");
