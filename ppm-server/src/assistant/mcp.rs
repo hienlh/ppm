@@ -24,7 +24,7 @@ impl Access{
     }
     pub(crate) fn path(&self)->&str{self.file.path().to_str().unwrap()}
     pub(crate) fn configure(&self,cmd:&mut tokio::process::Command){cmd.env("PPM_ASSISTANT_MCP_TOKEN",&self.token);}
-    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list","project_add","schedules_list","schedule_get","schedule_save","schedule_delete","schedule_run_now","project_update","project_remove","settings_get","settings_set","settings_history","settings_undo"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
+    pub(crate) fn config(&self)->Value{json!({"url":self.url,"bearer_token_env_var":"PPM_ASSISTANT_MCP_TOKEN","enabled_tools":["projects_list","project_add","schedules_list","schedule_get","schedule_save","schedule_delete","schedule_run_now","project_update","project_remove","ui_get_state","ui_open_tab","ui_focus_tab","ui_switch_project","ui_move_tab","settings_get","settings_set","settings_history","settings_undo"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})}
 }
 impl Drop for Access{fn drop(&mut self){self.store.0.lock().unwrap().remove(&self.token);}}
 
@@ -51,6 +51,8 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
             tools.extend(schedules);
             let projects: Vec<Value> = serde_json::from_str(include_str!("project-tools.json")).expect("project tool definitions");
             tools.extend(projects);
+            let ui: Vec<Value> = serde_json::from_str(include_str!("ui-tools.json")).expect("ui tool definitions");
+            tools.extend(ui);
             if api::db(s, |db| Ok(settings_tools::tools_on(db))).await.unwrap_or(false) {
                 let settings: Vec<Value> = serde_json::from_str(include_str!("settings-tools.json")).expect("settings tool definitions");
                 tools.extend(settings);
@@ -74,6 +76,10 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
                 Err(super::settings_write::Refusal::Text(error))=>text_result(&error,true),
                 Err(super::settings_write::Refusal::NotApproved(value))=>text_result(&bounded_json(value,None),true),
             }
+        }
+        Some("tools/call") if p["name"].as_str().is_some_and(|n|super::ui_tools::UI_TOOLS.contains(&n))=>{
+            // A round trip to the device chatting in this session; it answers `no-device` at once when there is none.
+            super::ui_tools::call(&s,&super::ui_env::LiveEnv{s:s.clone()},&caller,p["name"].as_str().unwrap_or_default(),&p["arguments"]).await
         }
         Some("tools/call") if matches!(p["name"].as_str(),Some("project_add"|"project_update"|"project_remove"))=>{
             // Held open until the user answers the card (or Full mode answers it), however long that takes.
@@ -104,7 +110,7 @@ pub(crate) async fn handle(State(s):State<Server>,req:Request)->Response{
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
 
-fn bounded_json(mut value:Value, list_key:Option<&str>)->String{
+pub(super) fn bounded_json(mut value:Value, list_key:Option<&str>)->String{
     use serde::Serialize;
     const MAX:usize=48*1024;
     let total=list_key.and_then(|key|value[key].as_array()).map_or(0,Vec::len);

@@ -233,6 +233,7 @@ fn describe(db: &Connection) -> Result<String, Failure> {
 }
 
 mod server_query;
+pub(crate) use server_query::catalog_reader;
 mod server_write;
 mod approval;
 mod run;
