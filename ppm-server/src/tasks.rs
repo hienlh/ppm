@@ -5,6 +5,8 @@ mod history;
 mod input;
 mod lifecycle;
 mod list;
+mod wake;
+mod wake_budget;
 mod write;
 use crate::{api, Server};
 use axum::{
@@ -43,6 +45,10 @@ pub fn routes() -> Router<Server> {
             axum::routing::post(write::start_chat),
         )
         .route("/api/tasks/link-states", get(detail::links))
+        .route(
+            "/api/tasks/notify-manager",
+            axum::routing::post(wake::notify_manager),
+        )
         .route("/api/tasks/{id}/history", get(history::read))
         .route(
             "/api/tasks/history/{id}/undo",
