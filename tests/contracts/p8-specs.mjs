@@ -154,6 +154,24 @@ for(const [port,home,file,sql] of [
     console.log("PASS spec handoff delivered the exact task to the bound chat",port);
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
+    const runAll=(body)=>post("project/demo/specs/fixture-2/run",body);
+    const [runStatus,handed]=await runAll({});
+    assert.equal(runStatus,200,JSON.stringify(handed));
+    assert.equal(handed.data.message,"The tasks were handed to the spec's chat.");
+    const [waveStatus,wave]=await runAll({mode:"sessions",providerId:"claude"});
+    assert.equal(waveStatus,200,JSON.stringify(wave));
+    assert.equal(wave.data.message,"Running from wave 1.");
+    let child;
+    for(let n=0;n<100 && !child;n++){
+        const current=(await get("fixture-2"))[1].data;
+        child=current.tasks[0].run?.sessionId;
+        if(!child)await Bun.sleep(20);
+    }
+    assert.ok(child && child!==driver);
+    const [,stopped]=await post("project/demo/specs/fixture-2/stop",{});
+    assert.equal(stopped.data.spec.tasks[0].status,"todo");
+    assert.equal(stopped.data.spec.runLive,false);
+    assert.equal(stopped.data.spec.run.active,false);
     const startTask=()=>post("project/demo/specs/fixture-2/tasks/1/start",{});
     const [startedStatus,started]=await startTask();
     assert.equal(startedStatus,200,JSON.stringify(started));

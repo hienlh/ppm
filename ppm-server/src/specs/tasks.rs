@@ -66,6 +66,10 @@ pub(super) async fn stop(
     State(s): State<Server>,
     Path((name, slug)): Path<(String, String)>,
 ) -> api::Reply {
+    if scheduler::stop(&s,&name,&slug).await {
+        let view=read::detail(s,name,slug).await?;
+        return Ok(api::ok(json!({"message":"Stopped. Tasks that were running are back to not started.","spec":view})));
+    }
     let view = update(s, name, slug, |state| {
         state.as_object_mut().unwrap().remove("run");
         true

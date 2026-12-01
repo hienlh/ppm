@@ -4,7 +4,7 @@ import { evaluateSpec, type GateDocs } from "./spec-gates.ts";
 import { phaseFileName, SPECS_DIR, type SpecPhase, type SpecState } from "../../src/shared/spec-types.ts";
 import type {SpecView} from "../../src/shared/spec-view.ts";
 
-function toView(state: SpecState, docs: GateDocs, runs: string[] = [], taskRuns:Record<string,unknown> = {}) {
+function toView(state: SpecState, docs: GateDocs, runs: string[] = [], taskRuns:Record<string,unknown> = {}, runLive=false) {
   const ev = evaluateSpec(docs, state, { drawingHash: null });
   const waveOf = new Map<string, number>();
   ev.waves.waves.forEach((w, i) => w.forEach((id) => waveOf.set(id, i)));
@@ -44,7 +44,7 @@ function toView(state: SpecState, docs: GateDocs, runs: string[] = [], taskRuns:
     baseline: state.baseline ?? null, baselineRunning: runs.includes("baseline"),
     suite: state.suite ?? null, suiteRunning: runs.includes("suite"),
     run: state.run ?? null,
-    runLive: false,
+    runLive,
     sessionId: state.sessionId ?? null,
     changeRequests: state.changeRequests ?? [],
     updatedAt: state.updatedAt,
@@ -155,6 +155,18 @@ function runReport(input: {command:string,output:string,exitCode:number|null,tim
   const output=input.output.length>12000 ? input.output.slice(0,4000)+"\n…\n"+input.output.slice(-8000) : input.output;
   return {verdict,record:{at:new Date().toISOString(),command:input.command,outcome,failing,passed,failed,weak,output,durationMs:input.durationMs}};
 }
+export function runAllMessage(view: Pick<SpecView, "checks">): string {
+  const steps = view.checks === "thorough"
+    ? "task_start, write the task's tests, task_red, write the code, task_green"
+    : "task_start, do the work, task_done with a one-line summary";
+  return [
+    "Run all: run every open task of this spec, here in this chat, in tasks.md order — wave by wave, a task only once its _Deps:_ are done.",
+    `Hand each task to a subagent of its own (your Agent tool) with the task's full text and this spec's rules; the subagent does ${steps}, then reports back.`,
+    "Tasks of one wave that share no _Files:_ may run as parallel subagents. Check each result before moving on, and stop to tell me when a task fails twice or needs a decision of mine.",
+    "If you have no subagent tool, do the tasks yourself, one at a time. Do not open new PPM chats for them (spec_run_sessions) unless I ask for that.",
+  ].join("\n");
+}
+
 const input = await Bun.stdin.json();
 const result = Array.isArray(input)
   ? input.map(({state,docs})=>summary(toView(state,docs))).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
@@ -162,7 +174,8 @@ const result = Array.isArray(input)
   : input.format === "tick" ? tickTask(input.state,input.docs,input.task)
   : input.format === "done" ? finishTask(input.state,input.docs,input.task)
   : input.format === "start" ? evaluateSpec(input.docs,input.state,{drawingHash:null}).canStartTask(input.task)
+  : input.format === "runAllMessage" ? runAllMessage(input.view)
   : input.format === "approvalMessage" ? approvalMessage(input.view,input.phase)
   : ["submit","approve"].includes(input.format) ? submission(input.state,input.docs,input.phase,input.format === "approve")
-  : input.format === "status" ? formatSpecStatus(toView(input.state,input.docs,input.runs,input.taskRuns) as SpecView) : toView(input.state,input.docs,input.runs,input.taskRuns);
+  : input.format === "status" ? formatSpecStatus(toView(input.state,input.docs,input.runs,input.taskRuns,input.runLive) as SpecView) : toView(input.state,input.docs,input.runs,input.taskRuns,input.runLive);
 await Bun.write(Bun.stdout, JSON.stringify(result));

@@ -145,6 +145,7 @@ async fn call(
     let finish = tool == "task_done";
     let suite=tool=="suite_check";
     let test=match tool {"task_red"=>Some("red"),"task_green"=>Some("green"),_=>None};
+    let schedule=tool=="spec_run_sessions";
     let runner=s.clone();
     let data=api::db(s.clone(),move|db|{
         let path=api::project_path(db,&project)?;
@@ -159,6 +160,11 @@ async fn call(
             let first=&v["phases"][v["order"][0].as_str().unwrap()]["file"];
             Ok(text_result(&format!("Spec \"{title}\" started in {}/ ({}, checks: {}). Next: write {} — the template is already there.",v["folder"].as_str().unwrap(),v["kind"].as_str().unwrap(),v["checks"].as_str().unwrap(),first.as_str().unwrap()),false))
         }else if let Some((slug,task))=bound{
+            if schedule {
+                if task.is_some(){return Ok(text_result("A task chat does not start a run; the spec's own chat does.",true));}
+                let codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?1 OR thread_id=?1)",[&session],|r|r.get::<_,bool>(0))?;
+                return Ok(json!({"runProject":project,"slug":slug,"provider":if codex{"codex"}else{"claude"}}));
+            }
             if suite {return Ok(json!({"suiteProject":project,"slug":slug}));}
             if start || finish || test.is_some() {
                 let requested=field(&args,"task");
@@ -199,6 +205,10 @@ async fn call(
             Ok(input)
         }else{Ok(text_result("This chat is not in Spec mode. Start a spec with spec_create when the user asks for one.",true))}
     }).await?;
+    if let Some(name)=data["runProject"].as_str() {
+        let result=scheduler::start(runner,name.into(),data["slug"].as_str().unwrap().into(),data["provider"].as_str().unwrap().into(),String::new()).await?;
+        return Ok(text_result(&format!("{} PPM opens a chat per task and finishes them wave by wave; the Spec pane shows each one. Wait for the run instead of working on the tasks here.",result["message"].as_str().unwrap()),false));
+    }
     if let Some(name)=data["testProject"].as_str(){
         let value=testing::task_check(runner,name.into(),data["slug"].as_str().unwrap().into(),data["id"].as_str().unwrap().into(),data["kind"].as_str().unwrap().into()).await?;
         return Ok(text_result(value["message"].as_str().unwrap(),false));

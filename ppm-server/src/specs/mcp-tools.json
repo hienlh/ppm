@@ -190,5 +190,19 @@
       "readOnlyHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "spec_run_sessions",
+    "title": "Run the tasks in new chats",
+    "description": "Only when the user asks for the tasks to run in new or separate chats: PPM opens a chat of its own for each open task, up to three at a time, wave by wave, and runs them while this chat waits. Never call it on your own — by default you run the tasks here, one subagent per task. Refused from a task chat.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
   }
 ]

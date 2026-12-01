@@ -3,6 +3,7 @@ mod read;
 mod tasks;
 pub(crate) mod testing;
 mod submit;
+pub(crate) mod scheduler;
 use crate::{
     api::{self, Failure},
     files::project::Project,
@@ -36,6 +37,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/project/{name}/specs/{slug}/tasks/{id}/run", post(tasks::run))
         .route("/api/project/{name}/specs/{slug}/request-changes/{phase}", post(request_changes))
         .route("/api/project/{name}/specs/{slug}/checks", axum::routing::put(checks))
+        .route("/api/project/{name}/specs/{slug}/run",post(scheduler::run))
         .route("/api/project/{name}/specs/{slug}/stop", post(tasks::stop))
         .route("/api/project/{name}/specs/{slug}/tasks/{id}/reset", post(tasks::reset))
         .route("/api/project/{name}/specs/{slug}/session", post(attach))
