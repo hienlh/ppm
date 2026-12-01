@@ -197,6 +197,7 @@ pub(super) fn script(
         Ok(())
     })();
     db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    let reached_commit = execute.is_ok();
     let result = execute.and_then(|_| db.execute_batch("COMMIT").map_err(Into::into));
     if result.is_err() && !db.is_autocommit() {
         db.execute_batch("ROLLBACK")?;
@@ -205,7 +206,9 @@ pub(super) fn script(
         if !write {
             return e.1;
         }
-        let cause = if mismatch {
+        let cause = if reached_commit {
+            format!("COMMIT failed ({})", e.1)
+        } else if mismatch {
             e.1
         } else {
             let n = parts.len() + 1;
@@ -276,4 +279,31 @@ pub(super) fn script(
         text.push_str(part);
     }
     Ok(text_result(text.trim_end(), err.is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_failure_rolls_back_all_approved_statements() {
+        let home = tempfile::tempdir().unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+        ).unwrap();
+        let report = script(
+            &mut db, home.path(), 1, "scratch",
+            "INSERT INTO parent VALUES(1); INSERT INTO child VALUES(2)",
+            true, 100, Some(2), "",
+        ).map_err(|failure| failure.1).unwrap();
+        assert_eq!(report["isError"], true);
+        assert!(report["content"][0]["text"].as_str().unwrap().contains("COMMIT failed"));
+        assert!(db.is_autocommit());
+        let rows: i64 = db.query_row(
+            "SELECT (SELECT count(*) FROM parent) + (SELECT count(*) FROM child)", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(rows, 0);
+    }
 }
