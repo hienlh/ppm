@@ -1,8 +1,7 @@
 use crate::{api, Server};
 use axum::{
-    body::to_bytes,
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
@@ -52,31 +51,13 @@ impl Drop for Access {
         self.tokens.0.lock().unwrap().remove(&self.token);
     }
 }
-fn err(id: &Value, code: i32, message: &str) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
-}
-fn text_result(text: &str, failed: bool) -> Value {
-    let mut v = json!({"content":[{"type":"text","text":text}]});
-    if failed {
-        v["isError"] = json!(true);
-    }
-    v
-}
+use crate::mcp_http::{bearer, err, message, text_result};
+
 pub async fn handle(State(s): State<Server>, req: Request) -> Response {
-    if req.headers().get("origin").is_some_and(|v| !v.is_empty()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"Browser requests are not accepted"})),
-        )
-            .into_response();
-    }
-    let token = req
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(k, _)| k.eq_ignore_ascii_case("bearer"))
-        .map(|(_, v)| v);
+    let token = match bearer(&req) {
+        Ok(token) => token,
+        Err(response) => return response,
+    };
     let binding = token.and_then(|v| s.ext_tokens.0.lock().unwrap().get(v).cloned());
     let Some((session, owner, origin)) = binding else {
         return (
@@ -85,41 +66,11 @@ pub async fn handle(State(s): State<Server>, req: Request) -> Response {
         )
             .into_response();
     };
-    if req.method() == Method::DELETE {
-        return StatusCode::NO_CONTENT.into_response();
-    }
-    if req.method() != Method::POST {
-        return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "POST, DELETE")]).into_response();
-    }
-    let Ok(bytes) = to_bytes(req.into_body(), 65536).await else {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(err(&Value::Null, -32600, "Request too large")),
-        )
-            .into_response();
+    let msg = match message(req).await {
+        Ok(message) => message,
+        Err(response) => return response,
     };
-    let Ok(msg) = serde_json::from_slice::<Value>(&bytes) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(err(&Value::Null, -32700, "Parse error")),
-        )
-            .into_response();
-    };
-    if msg["jsonrpc"] != "2.0" || !msg["method"].is_string() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(err(
-                &Value::Null,
-                -32600,
-                "Expected one JSON-RPC 2.0 message",
-            )),
-        )
-            .into_response();
-    }
     let id = &msg["id"];
-    if id.is_null() {
-        return StatusCode::ACCEPTED.into_response();
-    }
     let p = &msg["params"];
     let result = match msg["method"].as_str().unwrap() {
         "initialize" => {

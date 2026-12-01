@@ -1,3 +1,4 @@
+mod mcp_http;
 mod group_chat;
 mod notifications;
 mod memory;
