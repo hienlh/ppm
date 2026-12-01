@@ -279,7 +279,7 @@ Any signed-in user may connect; only these five commands exist.
 | Request | Response |
 |---|---|
 | `{"cmd":"hello"}` | `{"ok":true,"coreVersion","uiVersion","protocolVersion":1,"minProtocol":1,"relay":bool}` |
-| `{"cmd":"status"}` | `{"ok":true,"mode":"test"\|"real","expiresAt","runEndsAt","direct":{"listening","url"},"relay":{"enabled","pipe"},"session":{"path","since"}\|null,"lockout":{"direct","relay"}}` (no secrets) |
+| `{"cmd":"status"}` | `{"ok":true,"mode":"test"\|"real","expiresAt","runEndsAt","direct":{"listening","url"},"relay":{"enabled","pipe"},"session":{"path","since"}\|null,"tunnel":{"hostname","rights":"user"\|"full"}\|null,"lockout":{"direct","relay","tunnel"}}` (no secrets) |
 | `{"cmd":"off"}` | `{"ok":true}`, then the service stops |
 | `{"cmd":"stage-ui","dir":"C:\\…"}` / `{"cmd":"stage-core","dir":"C:\\…"}` | `{"ok":true,"kind":"ui","version"}`. `dir` is a local folder (`X:\…`, no `\\` paths) holding `manifest.json` (`name`, `version`, `minProtocol`, `files[]` with `path`, `size`, `sha256`), `manifest.json.minisig` (minisign signature of the manifest by a release key) and the listed files, nothing else. The service reads it as the user who asked, checks the signature first, refuses a version not newer than the installed one, and serves a staged viewer package at once. `stage-core` (package name `ppm-console-host`, must carry `ppm-console-host.exe`) answers `{"ok":true,"kind":"core","version"}`, then the service ends its run and its launcher starts the new core, going back to the previous one by itself after three quick failures; refused when the service does not run under the launcher |
 

@@ -346,6 +346,8 @@ mod tests {
                 session: None,
                 locked_direct: false,
                 locked_relay: false,
+                tunnel: None,
+                locked_tunnel: false,
             })
         })
     }

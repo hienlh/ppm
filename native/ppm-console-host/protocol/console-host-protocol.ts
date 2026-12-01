@@ -231,6 +231,8 @@ export type ControlResponse =
       direct: { listening: boolean; url: string | null };
       relay: { enabled: boolean; pipe: string };
       session: { path: Path; since: number } | null;
-      lockout: { direct: boolean; relay: boolean };
+      /** The tunnel door when an administrator set one up: `user` rights unless given `full`. */
+      tunnel: { hostname: string; rights: "user" | "full" } | null;
+      lockout: { direct: boolean; relay: boolean; tunnel: boolean };
     }
   | { ok: true };

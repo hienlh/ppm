@@ -30,6 +30,9 @@ pub struct Facts {
     pub session: Option<(Path, u64)>,
     pub locked_direct: bool,
     pub locked_relay: bool,
+    /// The tunnel door's hostname and whether it has full rights, when one is set up.
+    pub tunnel: Option<(String, bool)>,
+    pub locked_tunnel: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +106,8 @@ pub fn answer(line: &str, facts: impl FnOnce() -> Facts) -> Answer {
                 "direct": {"listening": f.direct_listening, "url": f.direct_url},
                 "relay": {"enabled": f.relay_enabled, "pipe": f.relay_pipe},
                 "session": session,
-                "lockout": {"direct": f.locked_direct, "relay": f.locked_relay},
+                "tunnel": f.tunnel.as_ref().map(|(host, full)| json!({"hostname": host, "rights": if *full { "full" } else { "user" }})),
+                "lockout": {"direct": f.locked_direct, "relay": f.locked_relay, "tunnel": f.locked_tunnel},
             });
             if let Some(e) = f.expires_at_ms {
                 v["expiresAt"] = json!(e);
@@ -143,6 +147,8 @@ mod tests {
             session: Some((Path::Relay, 1_700_000_000_000)),
             locked_direct: false,
             locked_relay: true,
+            tunnel: Some(("console.example.com".into(), false)),
+            locked_tunnel: false,
         }
     }
 
@@ -162,7 +168,8 @@ mod tests {
         assert_eq!(s["mode"], "real");
         assert_eq!(s["direct"], json!({"listening": true, "url": "https://hien-pc.tail1234.ts.net:8444"}));
         assert_eq!(s["session"], json!({"path": "relay", "since": 1_700_000_000_000u64}));
-        assert_eq!(s["lockout"], json!({"direct": false, "relay": true}));
+        assert_eq!(s["lockout"], json!({"direct": false, "relay": true, "tunnel": false}));
+        assert_eq!(s["tunnel"], json!({"hostname": "console.example.com", "rights": "user"}));
         assert!(s.get("expiresAt").is_none() && s.get("runEndsAt").is_none(), "a real install has neither");
         let mut test = facts();
         test.real = false;
