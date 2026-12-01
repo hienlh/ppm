@@ -171,7 +171,9 @@ async fn run_one(o: &Options, control: &Arc<Control>, session: &mut QuerySession
     };
     match outcome {
         Err(e) => {
-            let message = if stopped == Some("timeout") {
+            let message = if e.refusal {
+                if e.message == super::readonly::READONLY_MESSAGE { e.message.clone() } else { format!("Connection is readonly — the database refused a write: {}", e.message) }
+            } else if stopped == Some("timeout") {
                 format!("Stopped after the connection's query timeout ({} s): {}", seconds(o.timeout_ms.unwrap_or(0)), e.message)
             } else {
                 e.message.clone()

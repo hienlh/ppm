@@ -110,7 +110,7 @@ impl Stopper {
 }
 
 enum Inner {
-    Pg { client: tokio_postgres::Client, notices: Notices, cancel: Canceller },
+    Pg { client: tokio_postgres::Client, notices: Notices, cancel: Canceller, tx: TxState },
     My { conn: mysql_async::Conn, cfg: Cfg, select_limit: u64 },
 }
 
@@ -268,6 +268,46 @@ fn main_verb_after_ctes(code: &str) -> Option<String> {
     None
 }
 
+/// Where a PostgreSQL session stands in a transaction, which the driver does not report. A COMMIT of a transaction that a failed
+/// statement aborted is answered `ROLLBACK`, so the tag has to know.
+#[derive(Default)]
+struct TxState {
+    open: bool,
+    aborted: bool,
+}
+
+impl TxState {
+    /// `command` is the answered statement's tag when it succeeded.
+    fn after(&mut self, text: &str, command: Option<&mut Option<String>>) {
+        let code = sqlsplit::sql_code(text, Dialect::Postgres, LexOptions::default()).to_ascii_uppercase();
+        let words: Vec<&str> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+        let first = words.first().copied().unwrap_or("");
+        let begins = matches!(first, "BEGIN" | "START");
+        let ends = matches!(first, "COMMIT" | "END" | "ROLLBACK" | "ABORT") && !(first == "ROLLBACK" && words.contains(&"TO"));
+        let rolls_back_to = first == "ROLLBACK" && words.contains(&"TO");
+        match command {
+            None => {
+                if self.open {
+                    self.aborted = true;
+                }
+            }
+            Some(tag) => {
+                if begins {
+                    self.open = true;
+                } else if ends {
+                    if self.aborted && matches!(first, "COMMIT" | "END") {
+                        *tag = Some("ROLLBACK".to_string());
+                    }
+                    self.open = false;
+                    self.aborted = false;
+                } else if rolls_back_to {
+                    self.aborted = false;
+                }
+            }
+        }
+    }
+}
+
 fn write_command(tag: &str) -> bool {
     matches!(tag, "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY")
 }
@@ -286,7 +326,7 @@ impl QuerySession {
         let running = Arc::new(AtomicBool::new(false));
         if postgres {
             let (client, extras) = driver::connect_pg_session(cfg, readonly).await?;
-            Ok(Self { inner: Inner::Pg { client, notices: extras.notices, cancel: extras.cancel }, readonly, running, split: LexOptions::default() })
+            Ok(Self { inner: Inner::Pg { client, notices: extras.notices, cancel: extras.cancel, tx: TxState::default() }, readonly, running, split: LexOptions::default() })
         } else {
             let mut conn = driver::connect_my_session(cfg, readonly).await?;
             // This session's own sql_mode decides how it reads a backslash in a string.
@@ -317,7 +357,11 @@ impl QuerySession {
         }
         self.running.store(true, Ordering::SeqCst);
         let out = match &mut self.inner {
-            Inner::Pg { client, notices, .. } => pg_statement(client, notices, self.readonly, text, max_rows).await,
+            Inner::Pg { client, notices, tx, .. } => {
+                let mut out = pg_statement(client, notices, self.readonly, text, max_rows).await;
+                tx.after(text, out.as_mut().map(|o| &mut o.command).ok());
+                out
+            }
             Inner::My { conn, select_limit, .. } => my_statement(conn, select_limit, self.readonly, text, max_rows, self.split).await,
         };
         self.running.store(false, Ordering::SeqCst);
