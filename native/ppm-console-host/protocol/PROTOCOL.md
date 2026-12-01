@@ -134,7 +134,7 @@ each time; 20 in a day turns that path off until an admin turns it back on. The 
 Whole handshake budget: 120 s. At most 4 handshakes in flight per path; more → plain `bye{reason:"busy"}`.
 A wrong `version` counts toward the short block only, never toward turning the path off for the day. Before
 sign-in, frames over 16 KiB are refused (on the relay pipe, from the record header, before the body is read).
-An administrator clears a lockout with `ppm-console-host-spike.exe reopen <direct|relay>` (admin pipe).
+An administrator clears a lockout with `ppm-console-host.exe reopen <direct|relay>` (admin pipe).
 
 ## 3. Session
 
@@ -142,13 +142,18 @@ An administrator clears a lockout with `ppm-console-host-spike.exe reopen <direc
 and answers `blocked{reason:"view-only"}` until the viewer sends `control{enabled:true}`. Releases
 (key-up, button-up, `release-all`) always pass, so nothing stays held down.
 
-**Both paths reach the same surfaces; the relay confirms each sensitive action.** The relay clicks and
-types on sign-in, lock, UAC and elevated windows and sends `sas`, like the direct path, but only inside a
-confirmation window (section 3.1). `capped` is always `false`; `needs-direct` stays in the protocol unused.
+**The relay acts with the signed-in user's rights.** Both paths see every surface. On the relay, input
+and `sas` on a **sensitive** surface (`login`, `lock`, `uac`, `secure`, `elevated`) are dropped with
+`blocked{reason:"needs-direct", surface}`; on the normal desktop, a relay click or key that lands on an
+admin window is refused where it is injected and reported as `blocked{reason:"needs-direct",
+surface:"elevated"}`. Releases always pass. `confirm-begin` on the relay is answered
+`blocked{reason:"needs-direct"}` and `caps.confirm` is `false`. Acting on sensitive surfaces is the direct
+path's job: Tailscale, or the service's own address (D19). `capped` is always `false`.
 
-### 3.1 Confirming an action on the relay
+### 3.1 Confirming an action on the relay (not offered)
 
-On the relay (`caps.confirm: true`), input and `sas` on a **sensitive** surface (`login`, `lock`, `uac`,
+Kept in the protocol and in the service, switched off (`caps.confirm: false`): no current service sends
+`confirm-challenge`. When a service offers it (`caps.confirm: true`), input and `sas` on a **sensitive** surface (`login`, `lock`, `uac`,
 `secure`, `elevated`) are dropped with `blocked{reason:"needs-confirm", surface}` unless a confirmation for
 that surface is open. Releases always pass. The direct path never asks.
 
@@ -189,7 +194,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `clipboard{text}` | Paste into the host, ≤ 1 MB, normal desktop only |
 | `clipboard-pull` | Ask for the host clipboard (answered by `clipboard{text}`) |
 | `privacy{on}` | Black screen at the machine |
-| `ack{seq}` | Last video `seq` drawn; drives congestion control |
+| `ack{seq}` | Last video `seq` drawn; drives congestion control (see How the service sends video). A viewer that never acks is never treated as congested |
 | `keyframe` | Ask for a keyframe (decoder reset) |
 | `ping{n}` | Answered by `pong{n}` |
 | `enroll-code-request` | Direct sessions only: get a relay enrollment code |
@@ -203,7 +208,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `session{sessionId, path, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `expiresAt` = Unix ms of the 8-hour cap |
 | `displays{displays, display}` | The display list changed |
 | `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
-| `blocked{reason, surface}` | `reason` ∈ needs-confirm, view-only, rate-limited, not-desktop, unsupported (needs-direct is reserved, unused) |
+| `blocked{reason, surface}` | `reason` ∈ needs-direct (relay on a sensitive surface or an admin window), view-only, rate-limited, not-desktop, unsupported; needs-confirm only from a service with `caps.confirm: true` |
 | `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}` | State actually in force |
 | `clipboard{text}` | Answer to `clipboard-pull` |
 | `stats{fps, kbps, encoder, width, height, queueMs, dropped}` | About once a second |
@@ -223,6 +228,20 @@ or display changed, reset the decoder) · `display u16` (index into `displays`) 
 (service monotonic µs) · `width u16` · `height u16` · `reserved u32 = 0`. H.264 payload is **one complete
 Annex-B access unit** (all slices of the picture); a key frame carries SPS/PPS. Configure WebCodecs with
 `optimizeForLatency`.
+
+#### How the service sends video
+
+- `caps.codecs` lists what may arrive (`["h264","jpeg"]` on the service). H.264 is the normal case;
+  if the machine's encoder fails the service switches to JPEG for good and the header's `codec` says
+  so, picture by picture. `stats.encoder` names what is encoding (the GPU's MFT, Microsoft's software
+  MFT, or `jpeg`).
+- The stream starts on a key frame, and the picture carrying `reset` is always a key frame. An
+  unchanged screen sends nothing; the viewer keeps its last picture. `keyframe` gets one at once.
+- A session starts on the `balanced` tier (shown in `session.quality`). `quality` changes the
+  bitrate and frame rate while running; the resolution is always the display's own.
+- Congestion: once the viewer's oldest undrawn picture has been more than 1 s old for 1 s, the
+  service sends nothing until the viewer catches up (oldest undrawn under 300 ms), then restarts on a
+  fresh key frame. Shorter delays drop nothing. Skipped pictures are counted in `stats.dropped`.
 
 Audio header, 16 bytes: `codec u8` (1 = Opus, 48 kHz) · `channels u8` · `reserved u16 = 0` · `seq u32` ·
 `tsUs u64`, then one Opus packet (20 ms), no container. Decode with WebCodecs `AudioDecoder`.
@@ -251,14 +270,15 @@ Any signed-in user may connect; only these five commands exist.
 | `{"cmd":"off"}` | `{"ok":true}`, then the service stops |
 | `{"cmd":"stage-ui", …}` / `{"cmd":"stage-core", …}` | Signed package; format fixed when that part is built |
 
-Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now; `stage-*` will be added
-without changing them.
+Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now; until signed packages are
+verified, `stage-*` is answered with `ok:false`. `uiVersion` is absent while the service serves no UI package.
+A bare `off` line (earlier clients) still turns the service off. `ppm-console-host.exe status` prints both answers.
 
 **Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,
 `{"cmd":"enroll-code","path":"direct|relay"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
 `{"cmd":"reopen","path":"direct|relay"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`), only when the
 caller is an elevated administrator (the DACL admits SYSTEM and Administrators; the service also impersonates the
-caller and checks). Used by the installer and `ppm-console-host-spike.exe enroll-code <direct|relay>`. PPM has no
+caller and checks). Used by the installer and `ppm-console-host.exe enroll-code <direct|relay>`. PPM has no
 reason to open it.
 
 ## 7. Developer mode (for the viewer's and PPM's end-to-end tests)
@@ -268,7 +288,7 @@ no Tailscale, nothing installed. Input is **printed, never injected** into the d
 
 ```
 cargo build --release          (in native/ppm-console-host)
-target\release\ppm-console-host-spike.exe dev --state <empty temp folder> [options]
+target\release\ppm-console-host.exe dev --state <empty temp folder> [options]
 ```
 
 | Option | Default | Meaning |
@@ -280,6 +300,7 @@ target\release\ppm-console-host-spike.exe dev --state <empty temp folder> [optio
 | `--cert <pem> --key <pem>` | none | TLS instead of plain HTTP |
 | `--screen synthetic\|desktop` | synthetic | 640x360 test pattern (a coloured band per surface, a moving block), or your own desktop by GDI |
 | `--surface <kind>` | desktop | Starting surface: desktop, login, lock, uac, elevated, secure |
+| `--codec h264\|jpeg` | h264 | Pictures as real H.264 from this PC's encoder (JPEG if it fails), or JPEG only for a viewer that does not decode H.264 yet |
 
 - **Origin and passkeys.** Without TLS the page is `http://localhost:<port>`. `localhost` is a secure
   context, so WebAuthn (with Chromium's virtual authenticator) and WebCrypto work, with **rpId

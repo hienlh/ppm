@@ -100,7 +100,7 @@ export type ByeReason =
   | "locked-out" | "busy" | "version" | "timeout" | "relay-disabled" | "wrong-user";
 
 export type SurfaceKind = "desktop" | "login" | "lock" | "uac" | "cad" | "elevated" | "secure" | "unknown";
-/** `needs-direct` is reserved and never sent. */
+/** `needs-direct`: the relay on a sensitive surface or an admin window (act on it over the direct path). `needs-confirm`: only when `caps.confirm` is true. */
 export type BlockedReason = "needs-confirm" | "needs-direct" | "view-only" | "rate-limited" | "not-desktop" | "unsupported";
 
 export interface ConsoleDisplay {
@@ -121,7 +121,7 @@ export interface ConsoleCaps {
   privacy: boolean;
   sas: boolean;
   enrollCode: boolean;
-  /** Sensitive surfaces need a passkey confirmation per action (the relay). */
+  /** Whether this service offers per-action passkey confirmations on the relay. `false` on every current service: the relay never acts on sensitive surfaces (`blocked{needs-direct}`). */
   confirm: boolean;
 }
 

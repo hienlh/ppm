@@ -7,9 +7,9 @@
 //   embedded     — inside a page of another origin (PPM's role): `ready` to the parent within 3 s,
 //                  the embedding origin named beside the scan button, no input while the parent
 //                  covers the frame, files handed to the parent;
-//   relay path   — the same viewer pointed at the relay door: H.264 decoded by WebCodecs, the same
-//                  surfaces as the direct path, each sensitive action approved with its own fingerprint
-//                  (the prompt names the action and advises Tailscale for PINs and passwords);
+//   relay path   — the same viewer pointed at the relay door: H.264 decoded by WebCodecs, every
+//                  surface visible, but sign-in, lock, UAC and admin surfaces refused with a notice
+//                  pointing to Tailscale or the machine's own address (needs-direct);
 //   button sizes — 28px with text on desktop, 26px on a phone.
 // Screenshots go to $PPM_CONSOLE_HOST_SHOTS (default plans/reports/console-host-B-261201).
 //
@@ -242,23 +242,17 @@ try {
     await surface("relay", "uac");
     await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
     const relayInputs = await presses("relay");
-    check("relay: a fingerprint approval is offered on the administrator prompt", !!(await until(() => page.locator('[data-testid="console-host-approve-action"]').count(), 5000)));
     await page.locator('[data-testid="remote-desktop-canvas"]').click();
-    const prompt = await until(() => page.locator('[data-testid="console-host-action-confirm"]').count(), 5000);
-    check("relay: an unapproved click is held and the prompt appears", !!prompt && (await presses("relay")) === relayInputs);
-    if (prompt) {
-      const label = await page.locator('[data-testid="console-host-action-label"]').innerText();
-      check("relay: the prompt names the action", label === "Click the administrator prompt (UAC)", label);
-      check("relay: the prompt advises Tailscale for a PIN or password", (await page.locator('[data-testid="console-host-action-advice"]').innerText()).includes("Tailscale"));
-      await shot(page, "desktop-1440-relay-uac-confirm");
-      await page.locator('[data-testid="console-host-action-approve"]').click();
-      check("relay: the fingerprint opens a confirmation", !!(await until(async () => (await count("relay", "confirmed")) >= 1, 10_000)));
-    }
-    await page.locator('[data-testid="remote-desktop-canvas"]').click();
-    check("relay: after approval the administrator prompt can be clicked", !!(await until(async () => (await presses("relay")) > relayInputs)));
+    const refused = await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000);
+    check("relay: an administrator prompt cannot be clicked through PPM", !!refused && (await presses("relay")) === relayInputs);
+    check("relay: the notice says to use Tailscale or the machine's own address",
+      refused ? (await page.locator('[data-testid="console-host-blocked"]').innerText()).includes("Through PPM you can only watch this screen") : false);
+    check("relay: no fingerprint prompt (the service offers no confirmation)", (await page.locator('[data-testid="console-host-action-confirm"]').count()) === 0
+      && (await page.locator('[data-testid="console-host-approve-action"]').count()) === 0);
+    await shot(page, "desktop-1440-relay-uac-needs-direct");
     await page.locator('[data-testid="console-host-sas"]').click();
-    check("relay: Ctrl+Alt+Del works inside the confirmation window", !!(await until(async () => (await count("relay", "sas")) >= 1)));
-    await shot(page, "desktop-1440-relay-uac-approved");
+    await sleep(500);
+    check("relay: Ctrl+Alt+Del on the administrator prompt is refused too", (await count("relay", "sas")) === 0);
     await surface("relay", "desktop");
     await context.close();
   }
@@ -300,19 +294,9 @@ try {
     const relayBefore = await presses("relay");
     const b2 = await page.locator('[data-testid="remote-desktop-mobile-stage-container"]').boundingBox();
     await page.touchscreen.tap(b2.x + b2.width / 2, b2.y + b2.height / 2);
-    check("phone relay: a tap on the lock screen asks for a fingerprint", !!(await until(() => page.locator('[data-testid="console-host-action-confirm"]').count(), 5000)));
-    check("phone relay: the approve button is 26px", (await height(page, "console-host-action-approve")) === 26, `${await height(page, "console-host-action-approve")}px`);
-    await shot(page, "phone-390-relay-lock-confirm");
-    const confirmedBefore = await count("relay", "confirmed");
-    await page.locator('[data-testid="console-host-action-approve"]').tap();
-    await until(async () => (await count("relay", "confirmed")) > confirmedBefore, 10_000);
-    await page.touchscreen.tap(b2.x + b2.width / 2, b2.y + b2.height / 2);
-    const usable = await until(async () => (await presses("relay")) > relayBefore);
-    const why = usable ? "" : `confirmed ${await count("relay", "confirmed") - confirmedBefore}, prompt ${await page.locator('[data-testid="console-host-action-confirm"]').count()}, `
-      + `error ${await page.locator('[data-testid="console-host-action-confirm"] [role="alert"]').innerText().catch(() => "-")}, `
-      + `events ${JSON.stringify((await events("relay")).slice(-4).map((e) => e.kind + (e.detail?.why ? ":" + e.detail.why : "")))}`;
-    check("phone relay: after approval the lock screen can be used", !!usable, why);
-    await shot(page, "phone-390-relay-lock-approved");
+    check("phone relay: a tap on the lock screen is refused with the notice",
+      !!(await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000)) && (await presses("relay")) === relayBefore);
+    await shot(page, "phone-390-relay-lock-needs-direct");
     await context.close();
   }
 } catch (e) {

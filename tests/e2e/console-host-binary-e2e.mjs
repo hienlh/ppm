@@ -3,10 +3,11 @@
 // The binary runs as a normal user, prints every input instead of injecting it, and serves the
 // built viewer package (`native/ppm-console-host/ui`) on http://localhost:<port> (rpId localhost).
 // A small bridge (fixtures/console-host-viewer-mock/relay-pipe-bridge.ts) plays PPM's relay over
-// the developer pipe. Short cases only: enrol, scan, Control, needs-confirm, confirm — on both paths.
+// the developer pipe. Short cases: enrol, scan, Control, H.264, quality; the relay refuses the
+// administrator prompt with needs-direct.
 //
 //   $env:PPM_PLAYWRIGHT_MODULE = "<playwright-core>/index.mjs"; $env:PPM_PLAYWRIGHT_CHANNEL = "chrome"
-//   $env:PPM_CONSOLE_HOST_EXE = "<core worktree>\native\ppm-console-host\target\release\ppm-console-host-spike.exe"
+//   $env:PPM_CONSOLE_HOST_EXE = "<core worktree>\native\ppm-console-host\target\release\ppm-console-host.exe"
 //   node tests/e2e/console-host-binary-e2e.mjs
 // Run with node, not bun (Playwright's launch hangs under Bun). Prints every PID it starts and stops
 // them by PID.
@@ -178,21 +179,18 @@ try {
   check("relay: the desktop is clicked without a confirmation", !!(await until(() => inputs("desktop") > relayDesktop)));
   surface("uac");
   await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
+  const uacBefore = inputs("uac");
   await canvas().click();
-  const prompt = await until(() => page.locator('[data-testid="console-host-action-confirm"]').count(), 8000);
-  // The binary prints the release too (releases always pass) without saying press or release, so
-  // what is compared is the count before and after the approval.
-  check("relay: needs-confirm on the administrator prompt opens the fingerprint prompt", !!prompt);
-  const uacBeforeApproval = inputs("uac");
-  if (prompt) {
-    check("relay: the prompt names the action", (await page.locator('[data-testid="console-host-action-label"]').innerText()) === "Click the administrator prompt (UAC)");
-    await shot("relay-uac-confirm");
-    await page.locator('[data-testid="console-host-action-approve"]').click();
-    check("relay: the fingerprint is accepted by the console host", !!(await until(async () => (await page.locator('[data-testid="console-host-action-confirm"]').count()) === 0, 15_000)));
-  }
-  await canvas().click();
-  check("relay: after confirming, the administrator prompt is clicked", !!(await until(() => inputs("uac") >= uacBeforeApproval + 2)), `${inputs("uac") - uacBeforeApproval} button events after approval`);
-  await shot("relay-uac-approved");
+  const refused = await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 8000);
+  check("relay: the console host refuses the administrator prompt with needs-direct", !!refused);
+  check("relay: the notice says to use Tailscale or the machine's own address",
+    refused ? (await page.locator('[data-testid="console-host-blocked"]').innerText()).includes("Through PPM you can only watch this screen") : false);
+  check("relay: no fingerprint prompt", (await page.locator('[data-testid="console-host-action-confirm"]').count()) === 0);
+  await shot("relay-uac-needs-direct");
+  // The binary prints releases too (they always pass) without saying press or release: at most the
+  // release of that click may appear, never its press.
+  await sleep(800);
+  check("relay: no press reached the administrator prompt", inputs("uac") - uacBefore <= 1, `${inputs("uac") - uacBefore} button events`);
 } catch (e) {
   failures++;
   log(`\n[FAIL] unexpected: ${e.stack ?? e}`);
