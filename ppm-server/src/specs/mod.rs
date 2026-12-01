@@ -23,6 +23,7 @@ use std::{
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/specs/{slug}/session", post(attach))
         .route("/api/project/{name}/specs", post(create).get(read::list))
         .route(
             "/api/project/{name}/specs/{slug}",
@@ -122,6 +123,53 @@ async fn create(
     })
     .await?;
     Ok((StatusCode::CREATED, api::ok(view)))
+}
+
+async fn attach(
+    State(s): State<Server>,
+    Path((name, slug)): Path<(String, String)>,
+    raw: Bytes,
+) -> api::Reply {
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let session: String = field(&body, "sessionId").chars().take(200).collect();
+    if session.is_empty() {
+        return Err(api::bad("sessionId is required"));
+    }
+    let result = api::db(s.clone(), move |db| {
+        let path = api::project_path(db, &name)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut input = read::load(&s, &name, &path, &slug)?;
+        let state_dir = state_dir(&s, &path);
+        fs::create_dir_all(&state_dir).map_err(internal)?;
+        let target = state_dir.join(format!("{slug}.json"));
+        let mut previous = match File::open(&target) {
+            Ok(mut source) => {
+                let mut backup = tempfile::NamedTempFile::new_in(&state_dir).map_err(internal)?;
+                std::io::copy(&mut source, &mut backup).map_err(internal)?;
+                Some(backup)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(internal(e)),
+        };
+        input["state"]["sessionId"] = json!(session);
+        input["state"]["updatedAt"] = json!(format!("{:.3}", jiff::Timestamp::now()));
+        let mut temp = tempfile::NamedTempFile::new_in(&state_dir).map_err(internal)?;
+        serde_json::to_writer(&mut temp, &input["state"]).map_err(internal)?;
+        let view = tokio::runtime::Handle::current().block_on(read::view(input))?;
+        tx.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,NULL) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=NULL", rusqlite::params![session, name, slug])?;
+        temp.persist(&target).map_err(internal)?;
+        if let Err(e) = tx.commit() {
+            if let Some(backup) = previous.take() {
+                backup.persist(&target).map_err(internal)?;
+            } else {
+                fs::remove_file(&target).map_err(internal)?;
+            }
+            return Err(e.into());
+        }
+        let _ = s.events.send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
+        Ok(view)
+    }).await?;
+    Ok(api::ok(result))
 }
 
 fn create_in_project(

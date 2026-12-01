@@ -57,6 +57,14 @@ for(const [port,home,file,sql] of [
     const summaries=(await index.json()).data.map(({updatedAt,...v})=>v).sort((a,b)=>a.slug.localeCompare(b.slug));
     assert.equal(summaries.length,5);
     if(port===8305)reference.push(summaries);else assert.deepEqual(summaries,reference.at(-1));
+    const attach = body => post("project/demo/specs/fixture/session",body);
+    assert.deepEqual(await attach({sessionId:"  "}),[400,{ok:false,error:"sessionId is required"}]);
+    const attached=await attach({sessionId:"  attached-driver  "});
+    assert.equal(attached[0],200);
+    assert.equal(attached[1].data.sessionId,"attached-driver");
+    assert.deepEqual(await get("fixture"),attached);
+    assert.deepEqual(await get("by-session/attached-driver"),[200,{ok:true,data:{slug:"fixture",taskId:null,providerId:null}}]);
+    console.log("PASS attach driver and resolve persisted binding",port);
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
     if(port===8303){
