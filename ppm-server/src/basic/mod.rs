@@ -14,6 +14,7 @@ pub mod chat_search;
 pub mod chat_send;
 pub mod chat_status;
 pub mod cors;
+pub mod file_changes;
 pub mod json_error;
 pub mod mcp_auth;
 pub mod jsonl_parse;
@@ -43,6 +44,7 @@ pub fn routes() -> axum::Router<crate::Server> {
         .merge(chat_search::routes())
         .merge(chat_send::routes())
         .merge(chat_status::routes())
+        .merge(file_changes::routes())
         .merge(approvals::routes())
         .merge(turn_usage::routes())
         .merge(appearance::routes())
