@@ -152,18 +152,10 @@ fn create_in_project(
         _ => "feature",
     };
     let design_first = kind != "bugfix" && field(&b, "workflow") == "design-first";
-    let (first, workflow, order) = if design_first {
-        (
-            "design",
-            "design-first",
-            ["design", "requirements", "tasks"],
-        )
+    let (first, workflow) = if design_first {
+        ("design", "design-first")
     } else {
-        (
-            "requirements",
-            "requirements-first",
-            ["requirements", "design", "tasks"],
-        )
+        ("requirements", "requirements-first")
     };
     let checks = if field(&b, "checks") == "thorough" {
         "thorough"
@@ -196,13 +188,12 @@ fn create_in_project(
         created: Vec::new(),
         committed: false,
     };
-    let folder = format!("specs/{slug}");
     let now = format!("{:.3}", jiff::Timestamp::now());
     let mut state = json!({"version":1,"slug":slug,"title":title,"kind":kind,"workflow":workflow,"checks":checks,"createdAt":now,"updatedAt":now,"approvals":{},"tasks":{}});
     if !session.is_empty() {
         state["sessionId"] = json!(session);
     }
-    let mut phases = json!({});
+    let mut docs = json!({});
     for phase in ["requirements", "design", "tasks"] {
         let file = if phase == "requirements" && kind == "bugfix" {
             "bugfix"
@@ -233,14 +224,10 @@ fn create_in_project(
         } else {
             None
         };
-        phases[phase] = json!({"status":if present{"draft"}else{"missing"},"file":format!("{folder}/{file}.md"),"text":text,"issues":[],"submitted":false,"approveBlocked":if phase==first{None}else{Some(format!("Approve {first} first (it is draft)."))}});
+        docs[phase] = json!(text);
     }
-    let quick = kind == "quick";
-    let tasks = if quick {
-        json!([{"id":"1","title":"<first task>","line":11,"optional":false,"status":"todo","done":false,"next":"blocked","blockedReason":format!("Tasks start once every phase is approved; {first} is not."),"wave":0,"requirements":["1.1"],"deps":[],"files":["<files>"],"tests":["<test file>"],"noTest":null,"screen":null,"children":[],"run":null,"testing":null}])
-    } else {
-        json!([])
-    };
+    let view = tokio::runtime::Handle::current()
+        .block_on(read::view(json!({"state": state, "docs": docs})))?;
     let mut temp = tempfile::NamedTempFile::new_in(&state_dir).map_err(internal)?;
     serde_json::to_writer(&mut temp, &state).map_err(internal)?;
     temp.persist(state_dir.join(format!("{slug}.json")))
@@ -256,9 +243,7 @@ fn create_in_project(
     let _ = s
         .events
         .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
-    Ok(
-        json!({"slug":slug,"title":title,"kind":kind,"workflow":workflow,"checks":checks,"folder":folder,"current":first,"order":order,"phases":phases,"needsDrawing":false,"drawing":"not-needed","designSlug":null,"testCommand":if design_first||quick{json!({"task":"bun test {files}","suite":"bun test"})}else{Value::Null},"waves":{"waves":if quick{json!([["1"]])}else{json!([])},"moved":[],"optional":[],"issues":[]},"tasks":tasks,"approvals":{},"baseline":null,"baselineRunning":false,"suite":null,"suiteRunning":false,"run":null,"runLive":false,"sessionId":state["sessionId"],"changeRequests":[],"updatedAt":now}),
-    )
+    Ok(view)
 }
 
 struct Reservation<'a> {
