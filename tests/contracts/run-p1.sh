@@ -14,8 +14,9 @@ for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in basic-*|p1-p7-route-coverage|p8-route-coverage|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots) ;; *) exit 2;; esac
-test -f "$repo/dist/web/index.html"
+case "$suite" in basic-*|p1-p7-route-coverage|p8-route-coverage|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments) ;; *) exit 2;; esac
+dist=${PPM_WEB_DIST:-"$repo/dist/web"}
+test -f "$dist/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
@@ -52,7 +53,7 @@ if [ "$suite" = p1-ui-new ] || [ "$suite" = p7-extensions ]; then
     set -- "$@" --ro-bind "${PLAYWRIGHT_DIR:?}" /playwright --ro-bind "${CHROMIUM_DIR:?}" /chrome --setenv PLAYWRIGHT_MODULE /playwright/index.mjs --setenv CHROME /chrome/chrome
 fi
 if [ "$suite" = p7-extensions ] || [ "$suite" = p7-http ]; then
-    set -- "$@" --ro-bind "$repo/dist/web" /app/dist/web --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages --ro-bind "$repo/scripts" /app/scripts --ro-bind "$repo/node_modules" /app/node_modules
+    set -- "$@" --ro-bind "$dist" /app/dist/web --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages --ro-bind "$repo/scripts" /app/scripts --ro-bind "$repo/node_modules" /app/node_modules
 fi
 if [ "$suite" = p7-lsp ]; then
     set -- "$@" --ro-bind "$repo/ppm-server/src/lsp/servers.json" /registry.json
@@ -61,7 +62,7 @@ fi
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
   --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp \
   --bind "$scratch" /scratch --ro-bind "$scratch/source" /oracle \
-  --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$repo/dist/web" /oracle/dist/web \
+  --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$dist" /oracle/dist/web \
   --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
   --ro-bind "$repo/tests/e2e" /fixtures --ro-bind "$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude" /tools/claude --ro-bind "$repo/scripts/converters" /oracle/scripts/converters --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
   --setenv SHELL /bin/bash --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \

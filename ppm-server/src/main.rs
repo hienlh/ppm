@@ -29,6 +29,7 @@ mod git;
 mod import;
 mod storage;
 mod protected;
+mod design_comments;
 mod design_share;
 mod design_shots;
 mod design_preview;
@@ -76,6 +77,7 @@ pub struct Server {
     players:files::media::Players,
     previews:files::preview::Sessions,
     design_previews:design_preview::Tokens,
+    design_comments:design_comments::State,
     share_limits:design_share::limits::Limits,
     downloads:files::system::Downloads,
     indexes: files::index::Cache,
@@ -170,6 +172,7 @@ async fn run() -> storage::Result<()> {
         players:Default::default(),
         previews:Default::default(),
         design_previews:Default::default(),
+        design_comments:Default::default(),
         share_limits:Default::default(),
         downloads:Default::default(),
         indexes: Default::default(),
@@ -184,6 +187,7 @@ async fn run() -> storage::Result<()> {
         .merge(bootstrap::routes())
         .merge(basic::routes())
         .merge(database::routes())
+        .merge(design_comments::owner::routes())
         .route("/api/project/{name}/designs/{slug}/history",get(design_share::restore::list))
         .route("/api/project/{name}/designs/{slug}/history/{id}/restore",axum::routing::post(design_share::restore::apply))
         .route("/api/design-shots/{name}",get(design_shots::content))

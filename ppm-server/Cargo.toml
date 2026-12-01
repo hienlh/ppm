@@ -19,6 +19,8 @@ rustix = { version = "1", features = ["fs", "process"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mime_guess = "2"
 lol_html = "3.0.1"
+html5ever = "0.39"
+markup5ever_rcdom = "0.39"
 icu_collator = "2"
 icu_normalizer = "2"
 jiff = "0.2"

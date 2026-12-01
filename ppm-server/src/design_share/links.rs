@@ -59,7 +59,7 @@ fn code(s: &Server, id: &str, v: i64) -> Result<String, Failure> {
 fn hash(code: &str) -> String {
     format!("{:x}", Sha256::digest(code.as_bytes()))
 }
-pub(super) fn schema(db: &Connection) -> Result<(), Failure> {
+pub(crate) fn schema(db: &Connection) -> Result<(), Failure> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS design_share_links(id TEXT PRIMARY KEY,code_hash TEXT NOT NULL UNIQUE,code_version INTEGER NOT NULL,project_path TEXT NOT NULL,slug TEXT NOT NULL,snapshot_id TEXT NOT NULL,label TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,expires_at INTEGER,revoked_at INTEGER)")?;
     Ok(())
 }
@@ -73,14 +73,15 @@ pub(super) fn read_json(root: &Project, name: &str, max: u64) -> Option<Value> {
     }
     serde_json::from_reader(f.take(max)).ok()
 }
-pub(super) struct Pin {
+#[derive(Clone)]
+pub(crate) struct Pin {
     pub designs: PathBuf,
     pub slug: String,
     pub files: PathBuf,
     pub system: String,
     pub created: String,
 }
-pub(super) fn pin(s: &Server, project: &str, slug: &str, id: &str) -> Option<Pin> {
+pub(crate) fn pin(s: &Server, project: &str, slug: &str, id: &str) -> Option<Pin> {
     if !slug_ok(slug)
         || !regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
             .ok()?
@@ -124,8 +125,36 @@ pub(super) fn pin(s: &Server, project: &str, slug: &str, id: &str) -> Option<Pin
         created,
     })
 }
-pub(super) struct Resolved { pub pin: Pin, pub id:String, pub version:String, pub expiry:Option<i64> }
-pub(super) async fn resolve(s: Server, token: String) -> Option<Resolved> {
+/// A share link as the routes under `/s` use it. The reviewer comment routes also need the
+/// design folder and the link row's code, to recheck inside a design lock that it still opens.
+#[derive(Clone)]
+pub(crate) struct Resolved {
+    pub pin: Pin,
+    pub id: String,
+    pub version: String,
+    pub expiry: Option<i64>,
+    pub project_path: String,
+    pub slug: String,
+    pub design_dir: PathBuf,
+    pub code_version: i64,
+    pub code_hash: String,
+}
+pub(crate) struct Row {
+    pub code_hash: String,
+    pub code_version: i64,
+    pub project_path: String,
+    pub snapshot_id: String,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+pub(crate) fn row_by_id(db: &Connection, id: &str) -> rusqlite::Result<Option<Row>> {
+    schema(db).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.1.into()))?;
+    db.query_row("SELECT code_hash,code_version,project_path,snapshot_id,expires_at,revoked_at FROM design_share_links WHERE id=?",[id],|r|Ok(Row{code_hash:r.get(0)?,code_version:r.get(1)?,project_path:r.get(2)?,snapshot_id:r.get(3)?,expires_at:r.get(4)?,revoked_at:r.get(5)?})).optional()
+}
+pub(crate) fn project_registered(db: &Connection, path: &str) -> bool {
+    db.query_row("SELECT 1 FROM projects WHERE path=?",[path],|_|Ok(())).optional().ok().flatten().is_some()
+}
+pub(crate) async fn resolve(s: Server, token: String) -> Option<Resolved> {
     if token.len() != 43
         || !token
             .bytes()
@@ -135,10 +164,11 @@ pub(super) async fn resolve(s: Server, token: String) -> Option<Resolved> {
     }
     let state = s.clone();
     api::db(s,move|db|{schema(db)?;
-        let row=db.query_row("SELECT l.id,l.code_version,l.project_path,l.slug,l.snapshot_id,l.expires_at FROM design_share_links l WHERE l.code_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND EXISTS(SELECT 1 FROM projects p WHERE p.path=l.project_path)",params![hash(&token),now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<i64>>(5)?))).optional()?;
-        let Some((id,v,path,slug,version,expiry))=row else{return Ok(None)};
+        let row=db.query_row("SELECT l.id,l.code_version,l.project_path,l.slug,l.snapshot_id,l.expires_at,l.code_hash FROM design_share_links l WHERE l.code_hash=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND EXISTS(SELECT 1 FROM projects p WHERE p.path=l.project_path)",params![hash(&token),now()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?))).optional()?;
+        let Some((id,v,path,slug,version,expiry,code_hash))=row else{return Ok(None)};
         if code(&state,&id,v)?!=token{return Ok(None);}
-        Ok(pin(&state,&path,&slug,&version).map(|pin| Resolved{pin,id,version,expiry}))
+        let Ok(design_dir)=crate::design_comments::resolve_design_dir(&state,&path,&slug) else{return Ok(None)};
+        Ok(pin(&state,&path,&slug,&version).map(|pin| Resolved{pin,id,version,expiry,project_path:path,slug,design_dir,code_version:v,code_hash}))
     }).await.ok().flatten()
 }
 

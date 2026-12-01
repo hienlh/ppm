@@ -16,7 +16,7 @@ use axum::{
 
 const INVALID_PAGE_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
-async fn invalid_page() -> Response {
+pub(crate) async fn invalid_page() -> Response {
     (
         StatusCode::NOT_FOUND,
         [
@@ -109,6 +109,7 @@ pub fn routes() -> Router<Server> {
         .route("/{code}", axum::routing::get(page).fallback(invalid_page))
         .route("/{code}/info", axum::routing::get(info::get))
         .route("/{code}/f/{*asset}", axum::routing::get(assets::get))
+        .merge(crate::design_comments::guest::routes())
         .route("/", any(invalid_page))
         .fallback(invalid_page);
     Router::new()
