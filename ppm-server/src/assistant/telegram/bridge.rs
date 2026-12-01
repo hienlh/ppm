@@ -10,6 +10,7 @@ use super::{
     backend::{Backend, ServerBackend},
     binding, bots,
     buttons::Codes,
+    card_followups::{live_chat_link, CardFollowups, Deps as FollowupDeps},
     card_relay::{live_detail, LiveActions, LiveDeps, LiveStore, Relay, SystemClock},
     card_replies::CardReplies,
     client::Client,
@@ -23,7 +24,10 @@ use super::{
 };
 use crate::{
     api,
-    assistant::card_outbound::{CardOutbound, Sink},
+    assistant::{
+        card_followup::{self, CardFollowupSink},
+        card_outbound::{CardOutbound, Sink},
+    },
     notifications::telegram as telegram_api,
     Server,
 };
@@ -51,6 +55,8 @@ struct Running {
     server: Option<Server>,
     /// The cards' outbound gate and the sink it shows them on; absent without a server.
     outbound: Option<(Arc<CardOutbound>, Arc<dyn Sink>)>,
+    /// Where the manager's answers to card replies go while the bridge runs; absent without a server.
+    followups: Option<Arc<dyn CardFollowupSink>>,
 }
 
 static RUN: LazyLock<Mutex<Option<Running>>> = LazyLock::new(Default::default);
@@ -225,7 +231,29 @@ fn start_with(parts: Parts, s: Option<&Server>) {
         gate.catch_up();
         (gate, relay)
     });
-    *RUN.lock().unwrap() = Some(Running { token, poller, queue, inbound, state: store, codes, client, loop_handle, mirror, server: s.cloned(), outbound });
+    // The manager's answer to a reply on a card goes back under that card's message. Replies are followed from here on,
+    // whether or not the main process started the tracker itself.
+    let followups = s.map(|s| {
+        let (link_server, detail_server) = (s.clone(), s.clone());
+        let (quiet, sendable) = (backend.clone(), backend.clone());
+        let sink: Arc<dyn CardFollowupSink> = Arc::new(CardFollowups::new(FollowupDeps {
+            queue: queue.clone(),
+            refs: Arc::new(LiveStore(s.clone())),
+            chat_link: Arc::new(move |card, session| live_chat_link(&link_server, card, session)),
+            // Nothing tells this build whether the user is at PPM yet: an answer always rings.
+            in_ppm: Arc::new(|| false),
+            detail_of: Arc::new(move |card| live_detail(&detail_server, card)),
+            quiet: Arc::new(move || quiet.in_quiet_hours()),
+            can_send: Arc::new(move |chat| sendable.reachable_chat_ids().iter().any(|c| c == chat)),
+            now: Arc::new(|| jiff::Timestamp::now().as_millisecond()),
+            // No card is threaded under the user's reply in this build: a new card is always named in a pointer line.
+            threaded_in: Arc::new(|_, _| false),
+        }));
+        card_followup::attach_sink(sink.clone());
+        card_followup::ensure_started(s.clone());
+        sink
+    });
+    *RUN.lock().unwrap() = Some(Running { token, poller, queue, inbound, state: store, codes, client, loop_handle, mirror, server: s.cloned(), outbound, followups });
 }
 
 pub async fn stop() {
@@ -233,6 +261,7 @@ pub async fn stop() {
     if let Some((gate, sink)) = &run.outbound {
         gate.detach(Some(sink));
     }
+    card_followup::detach_sink(run.followups.as_ref());
     run.inbound.stop();
     run.poller.stop();
     run.queue.stop();

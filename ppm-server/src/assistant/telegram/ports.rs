@@ -113,6 +113,8 @@ pub struct Live {
     /// An approval card is up.
     pub card: bool,
     pub provider_id: Option<String>,
+    /// The id of the latest turn the session opened, kept past its end; `None` when unknown.
+    pub turn_id: Option<String>,
 }
 
 pub struct WakeSend {

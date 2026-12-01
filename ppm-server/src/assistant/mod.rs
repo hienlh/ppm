@@ -5,6 +5,7 @@ pub(crate) mod card_actions;
 pub(crate) mod card_forward;
 pub(crate) mod card_live;
 pub(crate) mod card_outbound;
+pub(crate) mod card_followup;
 pub(crate) mod card_followup_tracker;
 mod followup_golden;
 pub(crate) mod forward_blocks;

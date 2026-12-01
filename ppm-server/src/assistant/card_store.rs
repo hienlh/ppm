@@ -114,6 +114,23 @@ pub fn amend_answer(db: &Connection, id: &str, patch: &Value, now: i64) -> rusql
 /// with the counts, and — when the waiting counts moved — the manager list again, whose rows carry each project's count.
 /// The card listeners hear it as `change`.
 pub async fn announce(s: &Server, card: &Value, waiting_moved: bool, change: &'static str) {
+    announce_screens(s, card, waiting_moved).await;
+    let _ = changes().send(CardChange { card: card.clone(), change });
+}
+
+/// Puts the manager's answer to a reply under a card that no longer waits — answered by that reply, or closed before it and
+/// replied to anyway. A card with no answer (a done report) gets the follow-up alone: no answer is made up for it. False for
+/// an open card or one that is gone.
+pub fn set_follow_up(db: &Connection, id: &str, follow_up: &Value, now: i64) -> rusqlite::Result<bool> {
+    Ok(db.execute(
+        "UPDATE assistant_cards SET answer_json=json_set(COALESCE(answer_json,'{}'),'$.followUp',json(?)),updated_at=? WHERE id=? AND status!='open'",
+        params![follow_up.to_string(), now, id],
+    )? > 0)
+}
+
+/// What `announce` tells every PPM screen, without the card listeners: a follow-up changes nothing about whether the card
+/// waits, and its Telegram copies were answered in place by the follow-up itself.
+pub async fn announce_screens(s: &Server, card: &Value, waiting_moved: bool) {
     let counts = crate::api::db(s.clone(), {
         let s = s.clone();
         move |db| {
@@ -131,7 +148,6 @@ pub async fn announce(s: &Server, card: &Value, waiting_moved: bool, change: &'s
             let _ = events.send(json!({"type":"assistant:managers_changed","managers":list}).to_string());
         }
     }
-    let _ = changes().send(CardChange { card: card.clone(), change });
 }
 
 pub(crate) fn failure(e: rusqlite::Error) -> Failure {
