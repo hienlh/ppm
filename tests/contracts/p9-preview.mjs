@@ -4,6 +4,7 @@ import {Database} from "bun:sqlite";
 const clients=[];
 const printers=[];
 const guests=[];
+const canvases=[];
 for(const [port,home,file,lookup] of [
   [process.env.PPM_TS_PORT,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
   [process.env.PPM_RS_PORT,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
@@ -44,6 +45,21 @@ for(const [port,home,file,lookup] of [
     if(kitIsDesign)writeFileSync(path+"/designs/kit/design.json","{}");
     const r=await fetch(base+link+"/f/"+tail);
     return [r.status,r.headers.get("content-type")==="application/json"?await r.json():await r.text()];
+  });
+  canvases.push(async()=>{
+    writeFileSync(path+"/designs/sample/index.html",'<html><head><link rel="stylesheet" href="page.css"></head><body>🎨<p>Hi</p></body></html>');
+    const body={projectName:"studio",slug:"sample",purpose:"canvas"};
+    const response=await post("/api/design-preview",body);
+    assert.equal(response.status,200);
+    const cap=(await response.json()).data;
+    const r=await fetch(base+cap.url+"?n=abcdefghijklmnop");
+    const html=await r.text();
+    const refreshed=await post("/api/design-preview",{...body,token:cap.token});
+    const updated=(await refreshed.json()).data;
+    assert.equal(updated.token,cap.token);
+    assert.equal(updated.rotated,false);
+    assert(updated.expiresAt>=cap.expiresAt);
+    return [r.status,r.headers.get("x-ppm-instrumented"),r.headers.get("x-ppm-gen"),new Bun.CryptoHasher("sha256").update(html).digest("hex")];
   });
   printers.push(async(kind)=>{
     writeFileSync(path+"/designs/sample/design.json",JSON.stringify({kind,title:"Sample",entry:"index.html"}));
@@ -90,3 +106,8 @@ for(const [asset,status,kitIsDesign] of [
   assert.deepEqual(rs,ts);
   console.log("PASS guest",asset,status);
 }
+
+const [canvasTs,canvasRs]=await Promise.all(canvases.map(run=>run()));
+assert.equal(canvasTs[1],"1");
+assert.deepEqual(canvasRs,canvasTs);
+console.log("PASS instrumented canvas bytes, CSS generations and refresh");

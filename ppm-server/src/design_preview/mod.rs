@@ -1,3 +1,4 @@
+mod canvas;
 use crate::{
     api::{self, bad, Failure, Reply},
     files::{
@@ -29,6 +30,10 @@ struct Cap {
     slug: String,
     expires: u64,
     print: bool,
+    canvas: bool,
+    hard: u64,
+    previous: Option<String>,
+    next: Option<String>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Tokens(Arc<Mutex<VecDeque<Cap>>>);
@@ -90,13 +95,29 @@ pub(crate) async fn mint(State(s): State<Server>, Json(body): Json<Value>) -> Re
         if selected!=entry && !(safe_entry(selected) && manifest["variants"].as_array().is_some_and(|vs|vs.iter().any(|v|v["file"]==selected)) && project.file(selected).is_ok()){
             return Err(missing("That page is not a variant of this design"));
         }
-        if body["purpose"]=="canvas"{return Err(Failure(StatusCode::NOT_IMPLEMENTED,"This preview purpose is unavailable".into()));}
-        if body.get("token").is_some(){return Err(bad("Only a canvas preview can be refreshed"));}
-        let cap=Cap{token:uuid::Uuid::new_v4().to_string(),dir,slug:slug.into(),expires:now()+600000,print:body["purpose"]=="print"};
-        let data=json!({"url":format!("/api/design-preview/content/{}/{slug}/{selected}",cap.token),"token":cap.token,"expiresAt":cap.expires,"rotated":false});
+        let canvas=body["purpose"]=="canvas";
+        let at=now();
+        let ttl=if canvas{1800000}else{600000};
         let mut tokens=state.design_previews.0.lock().unwrap();
-        tokens.retain(|c|c.expires>now());
-        if tokens.len()>=128 {tokens.pop_front();}
+        tokens.retain(|c|c.expires>at);
+        let mut previous=None;
+        if let Some(token)=body["token"].as_str(){
+            if !canvas{return Err(bad("Only a canvas preview can be refreshed"));}
+            let cur=tokens.iter_mut().find(|c|c.token==token).ok_or_else(||missing("Preview expired; mint a new one"))?;
+            if !cur.canvas||cur.dir!=dir{return Err(Failure(StatusCode::FORBIDDEN,"This token belongs to another preview".into()));}
+            cur.expires=(at+ttl).min(cur.hard);
+            let keep=cur.hard>at+3600000;
+            let old=cur.clone();
+            if let Some(p)=tokens.iter_mut().find(|c|Some(&c.token)==old.previous.as_ref()){p.expires=(at+ttl).min(p.hard);}
+            let reply=|c:&Cap,rotated:bool|api::ok(json!({"url":format!("/api/design-preview/content/{}/{slug}/{selected}",c.token),"token":c.token,"expiresAt":c.expires,"rotated":rotated}));
+            if keep{return Ok(reply(&old,false));}
+            if let Some(next)=tokens.iter_mut().find(|c|Some(&c.token)==old.next.as_ref()){next.expires=(at+ttl).min(next.hard);return Ok(reply(next,true));}
+            previous=Some(token.to_owned());
+        }
+        let cap=Cap{token:uuid::Uuid::new_v4().to_string(),dir,slug:slug.into(),expires:at+ttl,hard:at+if canvas{28800000}else{ttl},print:body["purpose"]=="print",canvas,previous:previous.clone(),next:None};
+        if let Some(old)=tokens.iter_mut().find(|c|Some(&c.token)==previous.as_ref()){old.next=Some(cap.token.clone());}
+        let data=json!({"url":format!("/api/design-preview/content/{}/{slug}/{selected}",cap.token),"token":cap.token,"expiresAt":cap.expires,"rotated":previous.is_some()});
+        if tokens.len()>=128 {if let Some(i)=tokens.iter().position(|c|Some(&c.token)!=previous.as_ref()){tokens.remove(i);}}
         tokens.push_back(cap);
         Ok(api::ok(data))
     }).await
@@ -139,7 +160,7 @@ pub(crate) async fn content(
         .cloned();
     let mut res = match cap {
         None => expired(&asset, q.get("n")),
-        Some(cap) => serve(s, cap, asset, req)
+        Some(cap) => serve(s, cap, asset, q.get("n").cloned(), req)
             .await
             .unwrap_or_else(IntoResponse::into_response),
     };
@@ -149,7 +170,13 @@ pub(crate) async fn content(
     );
     res
 }
-async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Response, Failure> {
+async fn serve(
+    s: Server,
+    cap: Cap,
+    asset: String,
+    nonce: Option<String>,
+    req: Request,
+) -> Result<Response, Failure> {
     let host = req
         .headers()
         .get("host")
@@ -196,7 +223,7 @@ async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Respo
         return Err(denied());
     }
     let name = rel.to_owned();
-    let (file, ext, slides) = tokio::task::spawn_blocking(move || {
+    let (file, ext, slides, root) = tokio::task::spawn_blocking(move || {
         let root =
             Project::open(cap.dir.clone(), &s.home, &cap.slug, s.protected.clone())?.confined();
         let asset_root = Project::open(base.clone(), &s.home, &name, s.protected)?.confined();
@@ -218,6 +245,7 @@ async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Respo
                 .unwrap_or("")
                 .to_ascii_lowercase(),
             slides,
+            root,
         ))
     })
     .await
@@ -249,6 +277,28 @@ async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Respo
         let gen = format!("{:x}", Sha256::digest(text.as_bytes()));
         let mut r = if ext == "css" {
             ([("content-type", "text/css; charset=utf-8")], bytes).into_response()
+        } else if cap.canvas {
+            let nonce = nonce
+                .as_deref()
+                .filter(|s| {
+                    (16..=64).contains(&s.len())
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                })
+                .unwrap_or("");
+            let (html, instrumented) = canvas::render(
+                &text,
+                std::str::from_utf8(&bytes).is_ok(),
+                nonce,
+                &gen[..16],
+                rel,
+                &root,
+            );
+            (
+                [("x-ppm-instrumented", if instrumented { "1" } else { "0" })],
+                Html(html),
+            )
+                .into_response()
         } else {
             (
                 [("x-ppm-instrumented", "0")],
