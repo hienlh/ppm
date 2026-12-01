@@ -1,8 +1,8 @@
 # P8 route coverage
 
-**Gate open.** The sweep at `90ac306` probed 193 HTTP method and route pairs. None returned 501. POST on `/api/tasks/notify-manager` returned 405. The group WebSocket upgraded successfully. The paired Assistant suite passed 124 steps per server, including the four card actions. The settings suite passed 85 steps per server.
+**Route sweep passed at `0bce40b`.** All 193 HTTP method and route pairs have a named fixture. None returned 501, 405 or an unexpected HTML response. The group WebSocket upgraded. The paired suites matched 124 Assistant steps, 85 settings steps and 17 notify-manager steps per server. The P8 feature gate remains open in [the checklist](p8-checklist.md).
 
-The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `c8ed86da85700e7c9258dc8d24ba3849bc083eb362d89001779fa5251cf605f2`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
+The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `799de1bb4fde7b936ae5a0fb1beda369b53926c1338dfb25514fabbabbea767c`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
 
 Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-coverage`. It exits nonzero on a 501, unexpected method rejection or HTML fallback, or a failed WebSocket upgrade.
 
