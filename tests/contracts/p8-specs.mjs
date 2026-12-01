@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {mkdirSync,existsSync,readFileSync} from "node:fs";
+import {mkdirSync,existsSync,readFileSync,writeFileSync} from "node:fs";
 import {Database} from "bun:sqlite";
 const reference=[];
 for(const [port,home,file,sql] of [
@@ -16,6 +16,10 @@ for(const [port,home,file,sql] of [
         return [r.status,await r.json()];
     }
     assert.equal((await post("projects",{name:"demo",path:project}))[0],201);
+    async function get(slug){
+        const r=await fetch("http://127.0.0.1:"+port+"/api/project/demo/specs/"+slug,{headers:{Authorization:"Bearer "+token}});
+        return [r.status,await r.json()];
+    }
     const create=b=>post("project/demo/specs",b);
     const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/global?token="+encodeURIComponent(token));
     await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
@@ -28,6 +32,7 @@ for(const [port,home,file,sql] of [
         const {updatedAt,...view}=r.data;
         assert.match(updatedAt,/^\d{4}-.*\.\d{3}Z$/);
         assert.equal(view.slug,i===0?"fixture":"fixture-"+(i+1));
+        assert.deepEqual(await get(view.slug),[200,r]);
         if(port===8305)reference.push(view);else assert.deepEqual(view,reference[i]);
         for(let n=0;n<100&&!events.length;n++) await Bun.sleep(10);
         assert.deepEqual(events.shift(),{type:"spec:changed",projectName:"demo",slug:view.slug});
@@ -39,6 +44,19 @@ for(const [port,home,file,sql] of [
     assert.deepEqual(await lookup.json(),{ok:true,data:{slug:"bound",taskId:null,providerId:null}});
     assert.deepEqual(await create({title:"Another",sessionId}),[409,{ok:false,error:'This chat already drives the spec "bound"'}]);
     console.log("PASS spec driver binding and duplicate rejection",port);
+    writeFileSync(project+"/specs/fixture/requirements.md","# Edited requirements\n\nUI: yes\n");
+    const [editedStatus,edited]=await get("fixture");
+    assert.equal(editedStatus,200,JSON.stringify(edited));
+    assert.equal(edited.data.phases.requirements.status,"invalid");
+    const {updatedAt:stamp,...editedView}=edited.data;
+    if(port===8305)reference.push(editedView);else assert.deepEqual(editedView,reference[4]);
+    assert.deepEqual(await get("absent"),[404,{ok:false,error:"Spec not found: absent"}]);
+    console.log("PASS re-read edited documents and evaluate their current review gates",port);
+    const index=await fetch("http://127.0.0.1:"+port+"/api/project/demo/specs",{headers:{Authorization:"Bearer "+token}});
+    assert.equal(index.status,200);
+    const summaries=(await index.json()).data.map(({updatedAt,...v})=>v).sort((a,b)=>a.slug.localeCompare(b.slug));
+    assert.equal(summaries.length,5);
+    if(port===8305)reference.push(summaries);else assert.deepEqual(summaries,reference.at(-1));
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
     if(port===8303){

@@ -1,3 +1,4 @@
+mod read;
 use crate::{
     api::{self, Failure},
     files::project::Project,
@@ -21,7 +22,12 @@ use std::{
 };
 
 pub fn routes() -> Router<Server> {
-    Router::new().route("/api/project/{name}/specs", post(create))
+    Router::new()
+        .route("/api/project/{name}/specs", post(create).get(read::list))
+        .route(
+            "/api/project/{name}/specs/{slug}",
+            axum::routing::get(read::get),
+        )
 }
 fn internal(e: impl std::fmt::Display) -> Failure {
     Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -165,10 +171,7 @@ fn create_in_project(
         "standard"
     };
     let session: String = field(&b, "sessionId").chars().take(200).collect();
-    let state_dir = s
-        .home
-        .join("specs")
-        .join(&format!("{:x}", Sha256::digest(path.as_bytes()))[..16]);
+    let state_dir = state_dir(s, path);
     fs::create_dir_all(&state_dir).map_err(internal)?;
     let binding = if session.is_empty() {
         None
@@ -275,4 +278,10 @@ impl Drop for Reservation<'_> {
         }
         let _ = rustix::fs::unlinkat(self.parent, self.slug, rustix::fs::AtFlags::REMOVEDIR);
     }
+}
+
+fn state_dir(s: &Server, path: &str) -> PathBuf {
+    s.home
+        .join("specs")
+        .join(&format!("{:x}", Sha256::digest(path.as_bytes()))[..16])
 }

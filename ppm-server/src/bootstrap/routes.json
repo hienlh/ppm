@@ -5,11 +5,6 @@
     "data": []
   },
   {
-    "route": "/api/project/{name}/specs",
-    "phase": 8,
-    "data": []
-  },
-  {
     "route": "/api/project/{name}/designs",
     "phase": 9,
     "data": {
