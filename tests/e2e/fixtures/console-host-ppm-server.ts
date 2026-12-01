@@ -175,6 +175,14 @@ const server = Bun.serve<SocketData>({
       return Response.json({ mode, directOrigin });
     }
     if (url.pathname === "/__ch-test/counts") return Response.json(counts);
+    // The relay-through-PPM test page (`fixtures/console-host-relay-page`), when one was built.
+    const relayPageDir = process.env.PPM_CH_RELAY_PAGE_DIR;
+    if (relayPageDir && (url.pathname === "/relay" || url.pathname.startsWith("/relay/"))) {
+      const rel = url.pathname.slice("/relay/".length) || "index.html";
+      if (rel.includes("..") || rel.includes("\\")) return new Response("Not Found", { status: 404 });
+      const file = Bun.file(join(relayPageDir, rel));
+      return (await file.exists()) ? new Response(file) : new Response("Not Found", { status: 404 });
+    }
     if (url.pathname === "/__ch-test/downloads") {
       return Response.json(readdirSync(downloads).map((name) => ({ name, text: readFileSync(join(downloads, name), "utf8") })));
     }
