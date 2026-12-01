@@ -1,3 +1,5 @@
+pub(super) mod write;
+mod managed_file;
 pub(super) mod merged;
 mod sentinels;
 mod diff;

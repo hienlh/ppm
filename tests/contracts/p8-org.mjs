@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 let reference;
@@ -18,7 +18,7 @@ for(const [port,home,file,sql] of [
   const api=async (method,route,body)=>{
     const response=await fetch("http://127.0.0.1:"+port+"/api/"+route,{method,headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
     const result=await response.json();
-    const normalized=JSON.parse(JSON.stringify(result,(k,v)=>["createdAt","updatedAt","archivedAt"].includes(k) && v!==null ? "<"+k+">" : k==="childCounts"?Object.fromEntries(Object.entries(v).map(([id,n])=>[norm(id),n])):v===path?"<project>":norm(v)));
+    const normalized=JSON.parse(JSON.stringify(result,(k,v)=>["at","createdAt","updatedAt","archivedAt"].includes(k) && v!==null ? "<"+k+">" : k==="childCounts"?Object.fromEntries(Object.entries(v).map(([id,n])=>[norm(id),n])):v===path?"<project>":norm(v)));
     steps.push([method,route.replace(/[0-9a-f-]{36}/g,"<id>"),response.status,normalized]);
     return [response.status,result.data];
   };
@@ -45,6 +45,22 @@ for(const [port,home,file,sql] of [
   const merged=(await api("GET","org/rules/merged?project=org-fixture"))[1].view;
   assert.equal(merged.lines,2);assert.equal(merged.bytes,Buffer.byteLength(merged.text));
   assert.deepEqual((await api("GET",history+"?kind=global&id=*"))[1].history.map(h=>h.text),["newer","older"]);
+  const scope={kind:"global",id:"*"};
+  const decision="org/rules/layer/decision";
+  assert.equal((await api("POST",decision,{...scope,action:"approve",hash:"stale"}))[0],409);
+  const approved=(await api("POST",decision,{...scope,action:"approve",hash:"held-global"}))[1].layer;
+  assert.equal(approved.accepted,"Record it\nAsk first");
+  assert.equal(approved.held,null);
+  const saved=(await api("PUT","org/rules/layer",{...scope,text:"Verify changes"}))[1].layer;
+  assert.equal(saved.lastChange.change,"user_edit");
+  assert.equal(saved.accepted,"Verify changes");
+  assert.equal((await api("PUT","org/rules/layer",{...scope,text:"x".repeat(4097)}))[0],400);
+  const heldDb=new Database(home+"/"+file);
+  heldDb.query("UPDATE org_rules SET proposed='Later',pending_hash='second' WHERE scope_kind='global'").run();
+  heldDb.close();
+  const kept=(await api("POST",decision,{...scope,action:"revert",hash:"second"}))[1].layer;
+  assert.equal(kept.accepted,saved.accepted);
+  assert.equal(kept.lastChange.change,"declined");
   const [status,{department}]=await api("POST","org/departments",base);
   assert.equal(status,201);assert.equal(department.name,"R&D Team");
   const route="org/departments/"+department.id;
@@ -82,6 +98,12 @@ for(const [port,home,file,sql] of [
   assert.equal(tree.children[0].parentSessionId,lead);
   const dep=(await api("POST","org/departments",{...base,headSessionId:lead}))[1].department;
   await api("PATCH",member(child),{departmentId:dep.id});
+  const inherited=(await api("GET","org/rules/merged?session="+child))[1].view;
+  assert.deepEqual(inherited.layers.map(l=>l.scope.kind),["global","project","dept","reports","self"]);
+  const workerView=(await api("GET","org/rules/merged?session="+worker))[1].view;
+  assert.equal(workerView.subject.kind,"child");
+  const receivers=(await api("GET","org/rules/layer?kind=reports&id="+lead))[1].detail.receivers;
+  assert.deepEqual(receivers,{agents:1,childChats:1,names:["Reviewer"]});
   await api("POST",member(lead)+"/archive",{});
   assert.equal((await api("GET","org"))[1].projects[0].departments[0].headSessionId,null);
   await api("POST",member(lead)+"/restore",{});
@@ -89,6 +111,13 @@ for(const [port,home,file,sql] of [
   await api("DELETE","org/departments/"+dep.id);
   assert.equal((await api("GET","org"))[1].projects[0].members[0].departmentId,null);
   await api("DELETE",member(child));
+  const managed=new Database(home+"/"+file);
+  managed.query("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?,?,?,'claude','user',10)").run(path,path,lead);
+  managed.close();
+  const managedLayer=(await api("PUT","org/rules/layer",{kind:"project",id:path,text:"Review the release."}))[1].layer;
+  assert.equal(managedLayer.accepted,"Review the release.");
+  assert.equal(readFileSync(path+"/.ppm/manager.md","utf8"),managedLayer.accepted);
+  assert.ok(readFileSync(path+"/.ppm/.gitignore","utf8").includes("/manager.md"));
   if(reference)assert.deepEqual(steps,reference);else reference=steps;
   console.log("PASS Org settings and department lifecycle",port,steps.length);
 }

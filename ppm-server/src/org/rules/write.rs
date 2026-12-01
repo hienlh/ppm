@@ -1,0 +1,91 @@
+use super::*;
+use sha2::{Digest, Sha256};
+
+fn limits(db: &Connection, kind: &str, id: &str, text: &str, base: &str) -> Result<(), Failure> {
+    let kb = |n: usize| format!("{:.1} KB", n as f64 / 1024.0);
+    if text.len() > 4096 && text.len() > base.len() {
+        return Err(api::bad(format!(
+            "A layer of rules holds at most 4.0 KB; this one is {}. Shorten it.",
+            kb(text.len())
+        )));
+    }
+    let all = subjects::agents(db)?;
+    let assistant = crate::assistant::sessions::main_id(db)?;
+    for agent in &all {
+        for child in [false, true] {
+            let scopes = subjects::scopes(agent, &all, assistant.as_deref(), child);
+            let Some(index) = scopes.iter().position(|(k, i)| *k == kind && i == id) else {
+                continue;
+            };
+            let mut layers = scopes
+                .iter()
+                .map(|(k, i)| layer::view(db, k, i))
+                .collect::<Result<Vec<_>, _>>()?;
+            let old = merged::compose(&layers).len();
+            layers[index]["approved"] = json!(text.trim());
+            layers[index]["lines"] = json!(layer::count_lines(text));
+            layers[index]["added"] = json!([]);
+            let new = merged::compose(&layers).len();
+            if new > 16384 && new > old {
+                let mut name = layer::chat_label(db, &agent.id)?;
+                if child {
+                    name = format!("a chat {name} starts");
+                }
+                return Err(api::bad(format!("{name} would be sent {} of rules, over the 16.0 KB one chat receives. Shorten this layer or another one that applies to it.",kb(new))));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::org) async fn save(State(s): State<Server>, raw: Bytes) -> Reply {
+    apply(s, body(&raw)?, false).await
+}
+pub(in crate::org) async fn decide(State(s): State<Server>, raw: Bytes) -> Reply {
+    apply(s, body(&raw)?, true).await
+}
+
+async fn apply(s: Server, input: Value, decision: bool) -> Reply {
+    api::db(s,move|db|{
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        require(&tx)?;
+        let kind=input["kind"].as_str().unwrap_or("");
+        let id=checked_id(&tx,kind,input["id"].as_str().unwrap_or(""))?;
+        let before=layer::view(&tx,kind,&id)?;
+        let base=before["accepted"].as_str().unwrap_or_default();
+        let managed=kind=="project" && tx.query_row("SELECT EXISTS(SELECT 1 FROM manager_chats WHERE project_key=?)",[&id],|r|r.get::<_,bool>(0))?;
+        let (change,text)=if decision{
+            let action=input["action"].as_str().filter(|s|matches!(*s,"approve"|"revert")).ok_or_else(||api::bad("action must be approve or revert"))?;
+            let hash=input["hash"].as_str().filter(|s|!s.is_empty()).ok_or_else(||api::bad("hash is required"))?;
+            let held=&before["held"];
+            let text=held["proposed"].as_str().filter(|_|held["hash"]==hash).ok_or_else(||if managed{api::bad("That rules change is no longer waiting")}else{conflict("That rules change is no longer waiting")})?;
+            if action=="approve" && hash.starts_with("b:"){
+                let digest=Sha256::digest(format!("{kind}/{id}\0{base}\0{text}").as_bytes());
+                if hash!=format!("b:{digest:x}"){
+                    let message="The rules changed after this was proposed, so approving it would undo that change. Keep the rules as they are and have it proposed again.";
+                    return Err(if managed{api::bad(message)}else{conflict(message)});
+                }
+            }
+            (if action=="approve"{"approved"}else{"declined"},text)
+        }else{("user_edit",input["text"].as_str().ok_or_else(||api::bad("text is required"))?)};
+        if change!="declined"{limits(&tx,kind,&id,text,base)?;}
+        let now=jiff::Timestamp::now().as_millisecond();
+        if managed {
+            managed_file::update(&id,if change=="declined"{base}else{text},change)?;
+        }
+        if change=="declined" {
+            tx.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,approved_at,updated_at) SELECT 'project',project_key,rules_approved,rules_accepted,rules_approved_at,?2 FROM manager_chats WHERE project_key=?1 AND ?3='project' ON CONFLICT DO NOTHING",params![id,now,kind])?;
+            tx.execute("UPDATE org_rules SET pending_hash=NULL,proposed=NULL,updated_at=?3 WHERE scope_kind=?1 AND scope_id=?2",params![kind,id,now])?;
+        }else{
+            tx.execute("INSERT INTO org_rules(scope_kind,scope_id,approved,accepted,approved_at,updated_at) VALUES(?1,?2,?3,?3,?4,?4) ON CONFLICT(scope_kind,scope_id) DO UPDATE SET approved=excluded.approved,accepted=excluded.accepted,approved_at=excluded.approved_at,updated_at=excluded.updated_at,pending_hash=NULL,proposed=NULL",params![kind,id,text,now])?;
+        }
+        if managed {
+            tx.execute("UPDATE manager_chats SET (rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)=(SELECT approved,accepted,proposed,pending_hash,approved_at FROM org_rules WHERE scope_kind='project' AND scope_id=?1) WHERE project_key=?1",[&id])?;
+        }
+        tx.execute("INSERT INTO org_rules_history(scope_kind,scope_id,text,change,actor,at) VALUES(?,?,?,?,'user',?)",params![kind,id,text,change,now])?;
+        tx.execute("DELETE FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 AND id NOT IN (SELECT id FROM org_rules_history WHERE scope_kind=?1 AND scope_id=?2 ORDER BY at DESC,id DESC LIMIT 200)",params![kind,id])?;
+        let result=layer::view(&tx,kind,&id)?;
+        tx.commit()?;
+        Ok(api::ok(json!({"layer":result})))
+    }).await
+}
