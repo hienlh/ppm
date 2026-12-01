@@ -11,6 +11,8 @@ for(const [port,home,file,sql] of [
   const root=mkdtempSync("/tmp/paired-controls-");
   async function post(path,body){const r=await fetch("http://127.0.0.1:"+port+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});assert(r.ok);return (await r.json()).data;}
   await post("/api/projects",{name:"controls",path:root});
+  const settings=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({ppm_tools:{session_status:true}})});
+  assert.equal(settings.status,200);
   for(const scenario of ["decline","allow","routing","specs","steer","cancel","queue","death"]){
     const {id}=await post("/api/project/controls/chat/sessions",{providerId:"codex",title:scenario});
     const addr="ws://127.0.0.1:"+port+"/ws/project/controls/chat/"+id+"?providerId=codex&token="+encodeURIComponent(token);
@@ -85,7 +87,7 @@ for(const [port,home,file,sql] of [
       assert.equal(existsSync(root+"/fixture-marker"),scenario==="allow");
       if(scenario==="allow")assert.equal(readFileSync(root+"/fixture-marker","utf8"),"x");
     }
-    if(scenario==="specs")assert(seen.flat().some(f=>f.type==="text" && f.content==="spec tools verified"));
+    if(scenario==="specs")assert(seen.flat().some(f=>f.type==="text" && f.content==="spec tools verified"),JSON.stringify(seen.flat().filter(f=>f.type==="text").map(f=>f.content)));
     if(scenario==="routing"){
       const response=await fetch("http://127.0.0.1:"+port+"/api/project/controls/chat/usage?providerId=codex&refresh=1",{headers:{Authorization:"Bearer "+token}});
       const {data}=await response.json();assert.equal(data.fiveHour,0.25);assert.equal(data.sevenDay,0.5);

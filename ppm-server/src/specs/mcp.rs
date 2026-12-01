@@ -17,24 +17,32 @@ pub(crate) struct Access {
     tokens: Tokens,
     token: String,
     url: String,
+    sessions_token: String,
+    sessions_url: String,
+    sessions_store: Tokens,
     file: tempfile::NamedTempFile,
 }
 impl Access {
-    pub(crate) fn new(s: &Server, project: &str, session: &str) -> io::Result<Self> {
+    pub(crate) fn new(s: &Server, project: &str, session: &str, sessions_on:bool) -> io::Result<Self> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
         let url = format!("http://127.0.0.1:{port}/api/specs-mcp");
+        let sessions_token = uuid::Uuid::new_v4().simple().to_string();
+        let sessions_url = format!("http://127.0.0.1:{port}/api/sessions-mcp");
         let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
-        serde_json::to_writer(
-            &mut file,
-            &json!({"mcpServers":{"ppm-specs":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}}),
-        )?;
+        let mut config=json!({"mcpServers":{"ppm-specs":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}});
+        if sessions_on {
+            config["mcpServers"]["ppm-sessions"]=json!({"type":"http","url":sessions_url,"headers":{"Authorization":format!("Bearer {sessions_token}")}});
+        }
+        serde_json::to_writer(&mut file,&config)?;
         let mut store = s.spec_tokens.0.lock().unwrap();
         if store.len() >= 256 {
             return Err(io::Error::other("Too many active spec MCP sessions"));
         }
         store.insert(token.clone(), (project.into(), session.into()));
+        if sessions_on {s.sessions_tokens.0.lock().unwrap().insert(sessions_token.clone(), (project.into(), session.into()));}
         Ok(Self {
+            sessions_token, sessions_url, sessions_store:s.sessions_tokens.clone(),
             tokens: s.spec_tokens.clone(),
             token,
             url,
@@ -42,6 +50,7 @@ impl Access {
         })
     }
     pub(crate) fn configure_child(&self, cmd: &mut tokio::process::Command) {
+        cmd.env("PPM_SESSIONS_MCP_TOKEN", &self.sessions_token);
         cmd.env("PPM_SPECS_MCP_TOKEN", &self.token);
     }
     pub(crate) fn thread_config(&self) -> Value {
@@ -50,22 +59,33 @@ impl Access {
         json!({"url":self.url,"bearer_token_env_var":"PPM_SPECS_MCP_TOKEN","enabled_tools":names,
                "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
+    pub(crate) fn sessions_config(&self) -> Value {
+        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
+    }
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
     }
 }
 impl Drop for Access {
     fn drop(&mut self) {
+        self.sessions_store.0.lock().unwrap().remove(&self.sessions_token);
         self.tokens.0.lock().unwrap().remove(&self.token);
     }
 }
 
 pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
+    endpoint(s,req,false).await
+}
+pub(crate) async fn sessions(State(s): State<Server>, req: Request) -> Response {
+    endpoint(s,req,true).await
+}
+async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
     let token = match bearer(&req) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let binding = token.and_then(|t| s.spec_tokens.0.lock().unwrap().get(t).cloned());
+    let store=if sessions { &s.sessions_tokens } else { &s.spec_tokens };
+    let binding = token.and_then(|t| store.0.lock().unwrap().get(t).cloned());
     let Some((project, session)) = binding else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -81,11 +101,11 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
     let params = &msg["params"];
     let result = match msg["method"].as_str().unwrap() {
         "initialize" => {
-            json!({"protocolVersion":match params["protocolVersion"].as_str(){Some(v@("2025-03-26"|"2024-11-05"))=>v,_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ppm-specs","version":"1.0.0"}})
+            json!({"protocolVersion":match params["protocolVersion"].as_str(){Some(v@("2025-03-26"|"2024-11-05"))=>v,_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":if sessions {"ppm-sessions"}else{"ppm-specs"},"version":"1.0.0"}})
         }
         "ping" => json!({}),
         method @ ("tools/list" | "tools/call") => {
-            let defs: Vec<Value> = serde_json::from_str(include_str!("mcp-tools.json")).unwrap();
+            let defs: Vec<Value> = serde_json::from_str(if sessions {include_str!("../collab/tools.json")} else {include_str!("mcp-tools.json")}).unwrap();
             let settings = api::db(s.clone(), |db| {
                 let raw: Option<String> = db
                     .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
@@ -100,8 +120,9 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
             let Ok(ai) = settings else {
                 return Json(err(id, -32603, "Internal error")).into_response();
             };
+            let enabled=|name:&str| if sessions {crate::collab::enabled(&ai)} else {ai["ppm_tools"][name]!=false};
             if method == "tools/list" {
-                json!({"tools":defs.iter().filter(|d|ai["ppm_tools"][d["name"].as_str().unwrap()]!=false).collect::<Vec<_>>()})
+                json!({"tools":defs.iter().filter(|d|enabled(d["name"].as_str().unwrap())).collect::<Vec<_>>()})
             } else {
                 let tool = params["name"].as_str().unwrap_or("undefined");
                 if !defs.iter().any(|d| d["name"] == tool) {
@@ -115,10 +136,12 @@ pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
                     ))
                     .into_response();
                 }
-                if ai["ppm_tools"][tool] == false {
+                if !enabled(tool) {
                     text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
                 } else {
-                    match call(s, project, session, tool, params["arguments"].clone()).await {
+                    let args=params["arguments"].clone();
+                    let result=if sessions {crate::collab::status(s,project,session,args).await} else {call(s,project,session,tool,args).await};
+                    match result {
                         Ok(v) => v,
                         Err(Failure(status, reason)) if status.is_client_error() => {
                             text_result(&reason, true)

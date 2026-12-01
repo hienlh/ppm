@@ -1,0 +1,25 @@
+[
+  {
+    "name": "session_status",
+    "title": "Check on PPM sessions",
+    "description": "Report on sessions of this project: whether each is running, idle or waiting on the user, its title, AI and model, who created it, the opening of its last answer, and how many of its messages to you arrived outside a wait. Without session_ids it reports the sessions linked to yours (created by you, your creator, and those you exchanged messages with); for the PPM Assistant, every project's manager chat. Use it to check progress instead of waiting, or before messaging a session.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "description": "Sessions to report on; your linked sessions by default."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  }
+]

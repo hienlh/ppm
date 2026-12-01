@@ -241,7 +241,7 @@ impl Turn {
         let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
         let id=self.id.clone();
         let project=self.project.clone();
-        let (provider,recovery_on,design,binding)=api::db(self.server.clone(),move|db|{
+        let (provider,recovery_on,design,binding,sessions_on)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
             db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
             let owner:String=db.query_row("SELECT project FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
@@ -254,7 +254,7 @@ impl Turn {
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let raw:Option<String>=db.query_row("SELECT binding FROM extension_sessions WHERE id=? AND bindable AND NOT closed",[&id],|r|r.get(0)).optional()?;
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
-            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding))
+            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,crate::collab::enabled(&ai)))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
@@ -314,7 +314,7 @@ impl Turn {
             Some(crate::extensions::mcp::Access::new(&self.server,&self.id,binding["extensionId"].as_str().ok_or_else(||io::Error::other("Invalid extension binding"))?,if msg["_extension"].is_string(){"extension"}else{"ws"})?)
         }else{None};
         let spec_access = if !restricted && !design && binding.is_null() {
-            Some(crate::specs::mcp::Access::new(&self.server,&self.project,&self.id)?)
+            Some(crate::specs::mcp::Access::new(&self.server,&self.project,&self.id,sessions_on)?)
         } else { None };
         if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
@@ -589,13 +589,13 @@ impl Turn {
     async fn execute_codex(&mut self,msg:Value,accepted:bool,rx:&mut mpsc::Receiver<Value>)->io::Result<()> {
         use rusqlite::OptionalExtension;
         let id=self.id.clone();let project=self.project.clone();
-        let (mode,thread,design,extension)=api::db(self.server.clone(),move|db|{
+        let (mode,thread,design,extension,sessions_on)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project=?2)",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension))
+            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,crate::collab::enabled(&ai)))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
@@ -606,9 +606,10 @@ impl Turn {
         if !accepted && !self.accept(&msg).await? {return Ok(());}
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let spec_access = if !design && !extension && self.project != "__assistant__" {
-            Some(crate::specs::mcp::Access::new(&self.server, &self.project, &self.id)?)
+            Some(crate::specs::mcp::Access::new(&self.server, &self.project, &self.id,sessions_on)?)
         } else { None };
         if let Some(access) = &spec_access {
+            if sessions_on {params["config"]["mcp_servers.ppm_sessions"] = access.sessions_config();}
             params["config"]["mcp_servers.ppm_specs"] = access.thread_config();
         }
         let mut rpc=crate::codex::Client::open_with_specs(&self.cwd,spec_access.as_ref()).await?;

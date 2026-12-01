@@ -80,3 +80,77 @@ async fn stop_children(
     })
     .await
 }
+
+#[derive(Clone, Default)]
+pub(crate) struct Calls(
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>>,
+);
+impl Calls {
+    fn take(&self, caller: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut entries = self.0.lock().unwrap();
+        entries.retain(|_, v| {
+            v.retain(|t| now.duration_since(*t).as_secs() < 60);
+            !v.is_empty()
+        });
+        let times = entries.entry(caller.to_owned()).or_default();
+        if times.len() >= 30 {
+            return false;
+        }
+        times.push(now);
+        true
+    }
+}
+pub(crate) async fn status(
+    s: Server,
+    project: String,
+    caller: String,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, Failure> {
+    use crate::mcp_http::text_result;
+    if !s.collab_calls.take(&caller) {
+        return Ok(text_result(
+            "At most 30 session tool calls a minute; wait a little before the next.",
+            true,
+        ));
+    }
+    api::db(s.clone(),move|db|{
+        let mut ids=Vec::new();
+        if args["session_ids"].is_null(){
+            let mut q=db.prepare("SELECT parent FROM chat_spawns WHERE child=?1 UNION ALL SELECT child FROM chat_spawns WHERE parent=?1 UNION ALL SELECT CASE WHEN first=?1 THEN second ELSE first END FROM chat_pairs WHERE first=?1 OR second=?1")?;
+            for row in q.query_map([&caller],|r|r.get::<_,String>(0))? {let id=row?; if !ids.contains(&id){ids.push(id)} if ids.len()==20{break}}
+        }else if let Some(raw)=args["session_ids"].as_array().filter(|v|v.len()<=20 && v.iter().all(|x|x.is_string())){
+            for v in raw{let id=v.as_str().unwrap().to_owned(); if !ids.contains(&id){ids.push(id)}}
+        }else{return Ok(text_result("`session_ids` must list at most 20 session ids.",true))}
+        let mut sessions=Vec::new();
+        let mut errors=Vec::new();
+        for raw in ids{
+            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,c.id IS NOT NULL,t.title FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE s.id=?1 OR c.thread_id=?1",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
+            let reason=match session {
+                _ if !valid(&raw)=>"`session_id` is not a session id.",
+                None=>"No PPM session with that id is known in this project. Sessions PPM did not open (one running in a terminal, say) cannot be messaged.",
+                Some((ref orig,_,_,_,_)) if orig==&caller=>"That is your own session; a session cannot message itself.",
+                Some((_,_,ref owner,_,_)) if owner!=&project=>"That session belongs to another project; the session tools reach your own project only.",
+                Some((orig,id,_,codex,title))=>{
+                    let (parent,depth)=db.query_row("WITH RECURSIVE ancestry(id,n) AS (SELECT ?1,0 UNION ALL SELECT p.parent,n+1 FROM ancestry a JOIN chat_spawns p ON p.child=a.id WHERE n<64) SELECT (SELECT coalesce(c.thread_id,a.id) FROM ancestry a LEFT JOIN codex_sessions c ON c.id=a.id WHERE n=1),max(n) FROM ancestry",[&orig],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?)))?;
+                    let phase=s.chats.phase(&project,&orig);
+                    sessions.push(json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":if codex{"codex"}else{"claude"},"model":null,"phase":phase["phase"],"waitingFor":null,"spawnedBy":parent,"depth":depth,"lastAssistantText":null,"unreadReplies":0,"updatedAt":null}));
+                    continue
+                }
+            };
+            errors.push(format!("{}: {reason}",raw.chars().take(64).collect::<String>()));
+        }
+        let failed=sessions.is_empty() && !errors.is_empty();
+        let mut result=json!({"sessions":sessions});
+        if !errors.is_empty(){result["errors"]=json!(errors);}
+        Ok(text_result(&serde_json::to_string_pretty(&result)?,failed))
+    }).await
+}
+
+pub(crate) fn enabled(ai:&serde_json::Value)->bool{
+    let switches=&ai["ppm_tools"];
+    switches["session_status"].as_bool().unwrap_or_else(||{
+        let intros:Vec<serde_json::Value>=serde_json::from_str(include_str!("../bootstrap/intros.json")).unwrap();
+        intros.iter().filter_map(|i|i["tools"].as_array()).find(|tools|tools.iter().any(|x|x=="session_status")).is_some_and(|tools|tools.iter().filter_map(|v|v.as_str()).any(|name|switches[name]==true))
+    })
+}

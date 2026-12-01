@@ -45,6 +45,8 @@ pub struct Server {
     lsp_install:std::sync::Arc<tokio::sync::Mutex<()>>,
     languages:lsp::catalog::Running,
     extension_changes:std::sync::Arc<tokio::sync::Mutex<()>>,
+    collab_calls:collab::Calls,
+    sessions_tokens:specs::mcp::Tokens,
     spec_tokens:specs::mcp::Tokens,
     spec_runs:specs::testing::Runs,
     spec_schedulers:specs::scheduler::Controllers,
@@ -129,6 +131,8 @@ async fn run() -> storage::Result<()> {
         lsp_install:Default::default(),
         languages:Default::default(),
         extension_changes:Default::default(),
+        collab_calls:Default::default(),
+        sessions_tokens:Default::default(),
         spec_tokens:Default::default(),
         spec_runs:Default::default(),
         spec_schedulers:Default::default(),
@@ -210,6 +214,7 @@ async fn run() -> storage::Result<()> {
             api::protect,
         ));
     let app=protected
+        .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))

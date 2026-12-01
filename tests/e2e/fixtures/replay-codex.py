@@ -70,6 +70,29 @@ for line in sys.stdin:
             assert server["bearer_token_env_var"] == "PPM_SPECS_MCP_TOKEN"
             assert {"spec_create","spec_status"} <= set(server["enabled_tools"])
             headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["PPM_SPECS_MCP_TOKEN"]}
+            try:
+                sessions=config["mcp_servers.ppm_sessions"]
+                assert "session_status" in sessions["enabled_tools"]
+                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
+                for arguments, expected_error in [({},False),({"session_ids":["bad!"]},True),({"session_ids":[thread]},True)]:
+                    message={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_status","arguments":arguments}}
+                    wire=json.dumps(message).encode()
+                    req=urllib.request.Request(sessions["url"],data=wire,headers=session_headers)
+                    with urllib.request.urlopen(req,timeout=5) as response:
+                        result=json.load(response)["result"]
+                        assert bool(result.get("isError")) == expected_error
+                        assert json.loads(result["content"][0]["text"])["sessions"] == []
+                try:
+                    urllib.request.urlopen(urllib.request.Request(sessions["url"],data=wire,headers=headers),timeout=5)
+                    raise AssertionError("sessions endpoint accepted a specs token")
+                except urllib.error.HTTPError as error:
+                    assert error.code==401
+            except Exception as error:
+                import traceback
+                failure=traceback.extract_tb(error.__traceback__)[-1]
+                notice("item/agentMessage/delta",{"delta":f"session fixture failed at {failure.lineno}: {type(error).__name__}","itemId":"a","turnId":turn})
+                done()
+                continue
             for tool,args,expected in [("spec_create",{"title":"Codex plan"},"started in specs/codex-plan/"),("spec_status",{},"Phase: requirements."),("spec_submit",{"phase":"requirements"},"requirements is submitted"),("task_start",{"task":"1"},"Tasks start once every phase is approved"),("task_done",{"task":"1"},"is not running"),("suite_check",{},"There is no approved suite command"),("task_red",{"task":"1"},"there is no red step"),("task_green",{"task":"1"},"not waiting for its green check"),("spec_run_sessions",{},"Approve requirements first.")]:
                 body={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}
                 req=urllib.request.Request(server["url"],data=json.dumps(body).encode(),headers=headers)
