@@ -1,8 +1,8 @@
 # P8 route coverage
 
-**Gate open.** The sweep at `98dbaa6` found 6 responses with status 501 across 193 HTTP method and route pairs. PUT on `/api/assistant/settings` and POST on `/api/tasks/notify-manager` returned 405. The group WebSocket upgraded successfully.
+**Gate open.** At `644e2cb`, four card action routes returned 501 and POST on `/api/tasks/notify-manager` returned 405. The sweep probed 193 HTTP method and route pairs and verified the group WebSocket upgrade. The paired Assistant settings suite passed 85 steps per server, including undo through the settings pane routes.
 
-The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `62fbb88394bd6b3b340c352f5bd4ea69f04c507de42dc4bab4b9357e25bf4911`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
+The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `b779de7b37ec125f8a0bc856c6e19b9a9a9016621130678dfa4c02e730f07dfa`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
 
 Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-coverage`. It exits nonzero on a 501, unexpected method rejection or HTML fallback, or a failed WebSocket upgrade.
 
