@@ -1,11 +1,13 @@
 use super::*;
 use axum::extract::Query;
+use axum::Json;
 use std::collections::HashMap;
 
 pub(super) fn routes() -> Router<Server> {
     Router::new().route("/api/assistant/managers/{project}/check", get(check))
         .route("/api/assistant/managers", get(list))
         .route("/api/assistant/managers/{project}", patch(update).put(assign).delete(remove))
+        .route("/api/assistant/managers/{project}/create", axum::routing::post(create))
         .route("/api/assistant/managers/{project}/rules",get(read_rules).put(save_rules))
         .route("/api/assistant/managers/{project}/rules/decision",axum::routing::post(decide_rules))
         .route("/api/assistant/managers/{project}/spec-actions",get(actions))
@@ -140,10 +142,34 @@ pub(crate) fn current_or_retired_project(db: &Connection, project: &str) -> Resu
 async fn assign(State(s): State<Server>, Path(project): Path<String>, raw: Bytes) -> Reply {
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let id = valid_id(body["sessionId"].as_str())?.to_owned();
+    set_manager(s,project,Some(id),String::new()).await
+}
+
+async fn create(State(s): State<Server>, Path(project): Path<String>, raw: Bytes) -> Result<(StatusCode,Json<Value>),Failure> {
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let title=match body.get("title"){
+        None=>"",
+        Some(value)=>value.as_str().map(str::trim).filter(|s|s.encode_utf16().count()<=200)
+            .ok_or_else(||api::bad("title must be text of at most 200 characters"))?,
+    };
+    let title=if title.is_empty(){format!("QL {project}")}else{title.to_owned()};
+    Ok((StatusCode::CREATED,set_manager(s,project,None,title).await?))
+}
+
+async fn set_manager(s: Server, project: String, existing: Option<String>, title: String) -> Reply {
     api::db(s.clone(), move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let key = project_path(&tx, &project)?;
-        validate_chat(&tx, &project, &id)?;
+        let (id,mode)=if let Some(id)=existing {
+            validate_chat(&tx, &project, &id)?;
+            (id,None)
+        }else{
+            let mode:String=tx.query_row("SELECT coalesce((SELECT json_extract(value,'$.manager_default_mode') FROM settings WHERE key='assistant'),'default')",[],|r|r.get(0))?;
+            let (id,_)=crate::chat::sessions::insert_session(&tx,&project,&title,false)?;
+            tx.execute("INSERT INTO session_titles(session_id,title) VALUES(?,?)",params![id,title])?;
+            tx.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,?)",params![id,mode])?;
+            (id,Some(mode))
+        };
         let previous: Option<String> = tx.query_row(
             "SELECT session_id FROM manager_chats WHERE project_key=?", [&key], |r| r.get(0)
         ).optional()?;
@@ -170,7 +196,9 @@ async fn assign(State(s): State<Server>, Path(project): Path<String>, raw: Bytes
         let managers=summaries(&tx,&s)?;
         tx.commit()?;
         announce(&s,&project,managers);
-        Ok(api::ok(json!({"sessionId":id,"replaced":previous.filter(|old|old!=&id)})))
+        let mut result=json!({"sessionId":id,"replaced":previous.filter(|old|old!=&id)});
+        if let Some(mode)=mode{result["providerId"]=json!("claude");result["permissionMode"]=json!(mode);}
+        Ok(api::ok(result))
     }).await
 }
 

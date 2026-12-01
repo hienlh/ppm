@@ -182,6 +182,17 @@ for (const [port,home,file,query] of [
   const retired=new Database(home+"/"+file,{readonly:true});
   assert.deepEqual(retired.query("SELECT digest,telegram_detail FROM manager_project_settings WHERE project_key=?").get(folder),{digest:0,telegram_detail:"title"});
   retired.close();
+  assert.equal((await request("POST",managerRoute+"/create",{title:7})).ok,false);
+  const createdManager=(await request("POST",managerRoute+"/create",{})).data;
+  assert.equal(transcript.at(-1)[2],201);
+  assert.ok(createdManager.sessionId);
+  assert.equal(createdManager.replaced,null);
+  transcript.at(-1)[3].data.sessionId="<created>";
+  const createdList=(await request("GET","managers")).data.managers;
+  assert.equal(createdList[0].title,"QL managed");
+  assert.equal(createdList[0].digest,false);
+  transcript.at(-1)[3].data.managers[0].sessionId="<created>";
+  transcript.at(-1)[3].data.managers[0].projectPath="<folder>";
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant",port,transcript.length,"steps");
