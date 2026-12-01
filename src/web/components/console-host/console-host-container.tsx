@@ -10,7 +10,7 @@
  *
  * The frame is only ever told its size (`fit`); everything a person does happens inside it.
  */
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Loader2, MonitorX, RotateCw, ExternalLink } from "@/lib/icons";
 import { Button } from "@/components/ui/button";
 import { TEXT_BUTTON } from "@/lib/control-size";
@@ -19,6 +19,8 @@ import { useConsoleHostPath } from "./use-console-host-path";
 import { FRAME_ALLOW, FRAME_SANDBOX, fitMessage } from "./console-host-frame-messages";
 import type { PathChoiceReason } from "./console-host-path-choice";
 import { ConsoleHostRelayView } from "./console-host-relay-view";
+import { ConsoleHostBar } from "./console-host-bar";
+import { parseFrameFileMessage, sendFilesToMachine } from "./console-host-file-actions";
 
 const BLOCKED_TEXT: Partial<Record<PathChoiceReason, string>> = {
   "relay-off":
@@ -36,6 +38,20 @@ export function ConsoleHostContainer({ legacy }: { legacy: ReactNode }) {
   const choice = state.phase === "decided" ? state.choice : null;
   const showFrame = choice?.path === "direct";
   const origin = state.status?.directOrigin;
+  const [filesOpen, setFilesOpen] = useState(false);
+
+  // Files the framed page hands up (dropped, picked, or "fetch copied files"): PPM moves them
+  // with the user's rights. Only from the frame PPM made, at the service's origin.
+  useEffect(() => {
+    if (!showFrame || !origin) return;
+    const onMessage = (ev: MessageEvent) => {
+      const req = parseFrameFileMessage(ev, origin, frameRef.current?.contentWindow);
+      if (req?.kind === "drop") void sendFilesToMachine(req.files);
+      else if (req?.kind === "pull") setFilesOpen(true);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [showFrame, origin]);
 
   // The box's size is the one thing the frame accepts from PPM.
   useEffect(() => {
@@ -52,10 +68,24 @@ export function ConsoleHostContainer({ legacy }: { legacy: ReactNode }) {
   }, [showFrame, origin]);
 
   if (choice?.path === "legacy") return <>{legacy}</>;
-  if (choice?.path === "relay") return <ConsoleHostRelayView />;
+  const bar = choice?.path === "direct" || choice?.path === "relay"
+    ? <ConsoleHostBar label={choice.path === "direct" ? "Over Tailscale" : "Through PPM"} filesOpen={filesOpen} onFilesOpenChange={setFilesOpen} />
+    : null;
+  if (choice?.path === "relay") {
+    return (
+      <div className="flex h-full w-full flex-col bg-black" data-testid="console-host-shell">
+        {bar}
+        <div className="min-h-0 flex-1">
+          <ConsoleHostRelayView files={{ onSendFiles: (f) => void sendFilesToMachine(f), onPullCopiedFiles: () => setFilesOpen(true) }} />
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div ref={boxRef} className="relative h-full w-full bg-black" data-testid="console-host-container" data-path={choice?.path ?? "checking"}>
+    <div className="flex h-full w-full flex-col bg-black" data-testid="console-host-shell">
+    {bar}
+    <div ref={boxRef} className="relative min-h-0 w-full flex-1 bg-black" data-testid="console-host-container" data-path={choice?.path ?? "checking"}>
       {state.frameUrl && (
         <iframe
           ref={frameRef}
@@ -97,6 +127,7 @@ export function ConsoleHostContainer({ legacy }: { legacy: ReactNode }) {
           </Button>
         </Panel>
       )}
+    </div>
     </div>
   );
 }

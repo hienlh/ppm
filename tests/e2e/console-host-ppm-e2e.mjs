@@ -100,6 +100,7 @@ try {
       const want = mobile ? 26 : 28;
       const switchOff = section.getByRole("button", { name: "Switch off" });
       assert.equal(Math.round((await switchOff.boundingBox()).height), want, "Switch off height");
+      assert.equal(Math.round((await section.getByRole("button", { name: "Restart machine" }).boundingBox()).height), want, "Restart machine height");
       const offBefore = (await counts()).off;
       await switchOff.click();
       assert.equal((await counts()).off, offBefore, "nothing sent before the confirmation");
@@ -196,6 +197,50 @@ try {
       assert.equal(gone, 4404, "no service: 4404");
       const c = await counts();
       pass(`relay: no service closes 4404 (stand-in saw ${c.relayConnections} relay connection(s), ${c.relayRecords} record(s))`);
+
+      // ---- Files and restart, PPM's side, while the service's page is framed ------------------
+      await setMode("on-direct");
+      await openWindow();
+      await page.locator('[data-testid="console-host-container"][data-path="direct"]').waitFor({ timeout: 10000 });
+      const bar = page.locator('[data-testid="console-host-bar"]');
+      assert.equal(await bar.textContent().then((t) => t.includes("Over Tailscale")), true, "the bar names the path");
+      const frameHandle = await page.locator('[data-testid="console-host-frame"]').elementHandle();
+      const inFrame = await frameHandle.contentFrame();
+      await inFrame.evaluate(() => parent.postMessage({ type: "ppm-file-drop", files: [new File(["sent through PPM"], "báo cáo.txt")] }, "*"));
+      let landed = [];
+      for (let i = 0; i < 50 && landed.length === 0; i++) { landed = await (await fetch(`${harness.api}/__ch-test/downloads`)).json(); if (!landed.length) await page.waitForTimeout(100); }
+      assert.deepEqual(landed, [{ name: "báo cáo.txt", text: "sent through PPM" }]);
+      // A look-alike from the PPM page itself (not the frame) writes nothing.
+      await page.evaluate(() => window.postMessage({ type: "ppm-file-drop", files: [new File(["x"], "forged.txt")] }, "*"));
+      await page.waitForTimeout(500);
+      assert.equal((await (await fetch(`${harness.api}/__ch-test/downloads`)).json()).length, 1, "a forged drop writes nothing");
+      pass("a file dropped in the service's page lands in Downloads (Vietnamese name kept); a look-alike from elsewhere is ignored");
+
+      await inFrame.evaluate(() => parent.postMessage({ type: "ppm-file-pull" }, "*"));
+      const copied = page.locator('[data-testid="console-host-copied-files"]');
+      await copied.waitFor({ timeout: 5000 });
+      await copied.getByText(/Only Windows machines are supported|Nothing copied/).waitFor({ timeout: 10000 });
+      await shot(page, "window-copied-files-1440");
+      await page.keyboard.press("Escape");
+      pass("fetch copied files opens PPM's list (this Linux run has no clipboard file list)");
+
+      const more = page.locator('[data-testid="console-host-more"]');
+      assert.equal(Math.round((await more.boundingBox()).height), 24, "… button height");
+      await more.click();
+      await page.locator('[data-testid="console-host-restart"]').click();
+      const notes = page.locator('[data-testid="console-host-restart-notes"]');
+      await notes.waitFor({ timeout: 5000 });
+      assert.ok((await notes.textContent()).includes("stays off until someone signs in"));
+      await shot(page, "window-restart-confirm-1440");
+      await page.getByRole("button", { name: "Cancel" }).click();
+      pass("… → Restart asks first and says PPM stays off until someone signs in");
+
+      const restartAs = (headers) => fetch(`${harness.api}/api/console-host/restart-machine`, {
+        method: "POST", headers: { ...auth, "Content-Type": "application/json", ...headers }, body: JSON.stringify({ confirm: true }),
+      }).then((r) => r.status);
+      assert.equal(await restartAs({ "X-PPM-AI-Chat": "1", Origin: harness.api }), 403, "from an AI chat");
+      assert.equal(await restartAs({}), 403, "with no page Origin");
+      pass("restart is refused from an AI chat and from a script with no page Origin");
 
       const o = await overview();
       assert.ok(o.paths.counts.legacy >= 1 && o.paths.counts.direct >= 1 && o.paths.counts.blocked >= 1, JSON.stringify(o.paths));

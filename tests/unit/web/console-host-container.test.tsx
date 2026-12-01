@@ -62,6 +62,20 @@ describe("frame messages", () => {
   });
 });
 
+describe("file requests from the frame", () => {
+  it("are taken only from the frame PPM made, at the service's origin", async () => {
+    const { parseFrameFileMessage } = await import("../../../src/web/components/console-host/console-host-file-actions");
+    const win = {};
+    const file = new File(["x"], "a.txt");
+    expect(parseFrameFileMessage({ origin: ORIGIN, source: win, data: { type: "ppm-file-drop", files: [file] } }, ORIGIN, win)).toEqual({ kind: "drop", files: [file] });
+    expect(parseFrameFileMessage({ origin: ORIGIN, source: win, data: { type: "ppm-file-pull" } }, ORIGIN, win)).toEqual({ kind: "pull" });
+    expect(parseFrameFileMessage({ origin: "https://evil.example", source: win, data: { type: "ppm-file-pull" } }, ORIGIN, win)).toBeNull();
+    expect(parseFrameFileMessage({ origin: ORIGIN, source: {}, data: { type: "ppm-file-drop", files: [file] } }, ORIGIN, win)).toBeNull();
+    expect(parseFrameFileMessage({ origin: ORIGIN, source: win, data: { type: "ppm-file-drop", files: ["not a file"] } }, ORIGIN, win)).toBeNull();
+    expect(parseFrameFileMessage({ origin: ORIGIN, source: win, data: { type: "ppm-file-drop" } }, ORIGIN, win)).toBeNull();
+  });
+});
+
 describe("relay address", () => {
   it("is the page's own PPM, wss on HTTPS, with PPM's token", async () => {
     const { consoleHostRelayUrl } = await import("../../../src/web/components/console-host/console-host-relay-url");

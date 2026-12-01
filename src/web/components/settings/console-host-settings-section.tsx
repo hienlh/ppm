@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api-client";
 import { TEXT_BUTTON } from "@/lib/control-size";
 import type { ConsoleHostOpenPath, ConsoleHostOverview } from "../../../shared/console-host";
+import { RestartMachineDialog } from "../console-host/console-host-machine-dialogs";
 
 const PATH_LABEL: Record<ConsoleHostOpenPath, string> = {
   direct: "Tailscale (in PPM)",
@@ -44,6 +45,7 @@ export function ConsoleHostSettingsSection() {
   const [loadError, setLoadError] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [restartOpen, setRestartOpen] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -118,10 +120,18 @@ export function ConsoleHostSettingsSection() {
                 </Button>
               </>
             ) : (
-              <Button variant="outline" className={TEXT_BUTTON} onClick={() => setConfirming(true)}>
-                <Power className="size-3.5" />Switch off
-              </Button>
+              <>
+                {/* Only while the service runs: it is what lets Remote Desktop reach the sign-in
+                    screen after the restart, with PPM itself down until someone signs in. */}
+                <Button variant="outline" className={TEXT_BUTTON} onClick={() => setRestartOpen(true)} data-testid="console-host-settings-restart">
+                  <Power className="size-3.5" />Restart machine
+                </Button>
+                <Button variant="outline" className={TEXT_BUTTON} onClick={() => setConfirming(true)}>
+                  <Power className="size-3.5" />Switch off
+                </Button>
+              </>
             )}
+            <RestartMachineDialog open={restartOpen} onClose={() => setRestartOpen(false)} />
           </div>
         )}
       </div>

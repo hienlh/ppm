@@ -23,6 +23,10 @@ export const CONSOLE_HOST_FRAME_MESSAGE = "ppm-console-host";
 export interface ConsoleHostFrameReady { type: typeof CONSOLE_HOST_FRAME_MESSAGE; event: "ready" }
 /** PPM → frame: the box's size in CSS pixels. The only message the frame accepts. */
 export interface ConsoleHostFrameFit { type: typeof CONSOLE_HOST_FRAME_MESSAGE; event: "fit"; width: number; height: number }
+/** Frame → PPM: files the person dropped or picked, to save in this machine's Downloads (`files: File[]`). */
+export const CONSOLE_HOST_FILE_DROP_MESSAGE = "ppm-file-drop";
+/** Frame → PPM: the person asked for the files copied on this machine. */
+export const CONSOLE_HOST_FILE_PULL_MESSAGE = "ppm-file-pull";
 /** Path of the service's page meant for a frame, under its HTTPS origin. */
 export const CONSOLE_HOST_EMBED_PATH = "/embed";
 /** How long the service's page has to say `ready` before PPM tries the relay. */

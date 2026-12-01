@@ -14,7 +14,7 @@
  * refuses to exist without it. The HTTPS page uses a throwaway self-signed certificate made
  * with `openssl` for 127.0.0.1; the browser context ignores certificate errors.
  */
-import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import net from "node:net";
 import { join, resolve } from "node:path";
 
@@ -42,6 +42,11 @@ const externalPipes = process.env.PPM_CH_EXTERNAL_PIPES?.trim();
 const pipePrefix = externalPipes
   || (process.platform === "win32" ? String.raw`\\.\pipe\ppm-e2e-console-host-${process.pid}` : join(ppmHome, "ch"));
 process.env.PPM_CONSOLE_HOST_TEST_PIPES = pipePrefix;
+
+// Where a file sent from the viewer lands: the scratch home's Downloads, which every platform's
+// known-folder lookup falls back to.
+const downloads = join(sandboxHome, "Downloads");
+mkdirSync(downloads, { recursive: true });
 
 const { configService } = await import("../../../src/services/config.service");
 configService.load();
@@ -170,6 +175,9 @@ const server = Bun.serve<SocketData>({
       return Response.json({ mode, directOrigin });
     }
     if (url.pathname === "/__ch-test/counts") return Response.json(counts);
+    if (url.pathname === "/__ch-test/downloads") {
+      return Response.json(readdirSync(downloads).map((name) => ({ name, text: readFileSync(join(downloads, name), "utf8") })));
+    }
     if (url.pathname === "/ws/health") return instance.upgrade(req, { data: { type: "health" } }) ? undefined : new Response("no", { status: 400 });
     if (url.pathname === "/ws/console-host-relay") {
       const refusal = consoleHostRelayUpgradeRefusal(url);
