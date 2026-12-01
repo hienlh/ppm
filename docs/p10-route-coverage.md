@@ -1,5 +1,7 @@
 # P10 account route coverage
 
+The terminal detach regression reproduced before the fix with `SHELL=/bin/zsh`. The PTY killer sent only SIGHUP, leaving the interactive child alive past the five-second test timeout. Expiry now gives the shell 500 ms to exit, then sends SIGKILL through its original pidfd. With `SHELL` unset (the server defaults to zsh), all 466 server tests passed in the isolated fixture namespace.
+
 The paired fixture enumerates the pinned TypeScript route declarations at `b22b8718` and sends an authenticated request to each listener. Both listeners returned the status shown for all 40 requests. Requests for account-specific routes use an unknown fixture ID. Enrollment and transfer scenarios in the same suite exercise successful requests separately.
 
 | Method | Route | Paired status | Fixture |
