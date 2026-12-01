@@ -157,6 +157,7 @@ pub(crate) async fn call(
             project.clone(),
             to.original.clone(),
             &delivery,
+            &from.original,
             body,
             &to.mode,
             None,
@@ -193,7 +194,7 @@ pub(crate) async fn call(
         ),
         None => None,
     };
-    let view = super::status(s, project, from.original, json!({"session_ids":[to.id]})).await?;
+    let view = super::status(s, project, from.original, json!({"session_ids":[to.id]}),reply.is_some()).await?;
     let status: Value = serde_json::from_str(view["content"][0]["text"].as_str().unwrap_or("{}"))?;
     let mut result = json!({"delivered":delivered,"status":status["sessions"][0]});
     if let Some(reply) = reply {

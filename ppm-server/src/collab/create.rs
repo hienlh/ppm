@@ -172,6 +172,7 @@ pub(super) async fn call(
         project.clone(),
         child.clone(),
         &delivery,
+        &parent.original,
         message,
         &parent.mode,
         model,
@@ -188,7 +189,7 @@ pub(super) async fn call(
         ),
         None => None,
     };
-    let view = super::status(s, project, parent.original, json!({"session_ids":[child]})).await?;
+    let view = super::status(s, project, parent.original, json!({"session_ids":[child]}),reply.is_some()).await?;
     let data: Value = serde_json::from_str(view["content"][0]["text"].as_str().unwrap_or("{}"))?;
     let mut result = json!({"sessionId":child,"title":title,"providerId":provider,"model":model,"status":data["sessions"][0]});
     if let Some(reply) = reply {

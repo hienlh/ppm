@@ -63,7 +63,15 @@ for line in sys.stdin:
             notice("item/agentMessage/delta",{"delta":"recovered","itemId":"b","turnId":turn})
             done()
         elif "paired new child" in scenario and "<ppm-from-session-v1>" in scenario:
+            import urllib.request
+            metadata=scenario.split("<ppm-from-session-v1>")[-1].split("</ppm-from-session-v1>")[0].strip().splitlines()
+            parent=json.loads(metadata[-1])["sessionId"]
+            sessions=config["mcp_servers.ppm_sessions"]
+            req=urllib.request.Request(sessions["url"],data=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_to_session","arguments":{"session_id":parent,"message":"paired child reply"}}}).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]})
             (Path.cwd()/"spawned-thread").write_text(thread)
+            with urllib.request.urlopen(req,timeout=5) as response:
+                sent=json.loads(json.load(response)["result"]["content"][0]["text"])
+                assert sent["delivered"]=="inserted"
             notice("item/agentMessage/delta",{"delta":"child receipt","itemId":"c","turnId":turn})
             done()
         elif "paired collab delivery" in scenario and "<ppm-from-session-v1>" in scenario:
@@ -150,7 +158,7 @@ for line in sys.stdin:
                     child=json.loads(output["content"][0]["text"])
                     assert child["title"]=="Fixture child" and child["providerId"]=="codex"
                     assert child["status"]["spawnedBy"]==thread and child["status"]["depth"]==1
-                    assert child["reply"]["reason"]=="turn_ended_without_reply"
+                    assert child["reply"]["replied"] and child["reply"]["text"]=="paired child reply"
                     assert child["status"]["sessionId"]==(Path.cwd()/"spawned-thread").read_text()
                 try:
                     urllib.request.urlopen(urllib.request.Request(sessions["url"],data=wire,headers=headers),timeout=5)

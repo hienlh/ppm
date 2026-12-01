@@ -1,3 +1,4 @@
+pub(crate) mod unread;
 pub(crate) use create::SpawnSlots;
 mod create;
 mod send;
@@ -132,13 +133,14 @@ pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, arg
             true,
         ));
     }
-    if tool!="session_status" {let Some(_slot)=s.collab_slots.acquire(&caller) else{return Ok(text_result("At most 3 session tool calls may run at once; wait for one to finish.",true))};if tool=="create_session"{create::call(s,project,caller,args).await}else{send::call(s,project,caller,args).await}} else {status(s,project,caller,args).await}
+    if tool!="session_status" {let Some(_slot)=s.collab_slots.acquire(&caller) else{return Ok(text_result("At most 3 session tool calls may run at once; wait for one to finish.",true))};if tool=="create_session"{create::call(s,project,caller,args).await}else{send::call(s,project,caller,args).await}} else {status(s,project,caller,args,true).await}
 }
 pub(crate) async fn status(
     s: Server,
     project: String,
     caller: String,
     args: serde_json::Value,
+    consume:bool,
 ) -> Result<serde_json::Value, Failure> {
     use crate::mcp_http::text_result;
     api::db(s.clone(),move|db|{
@@ -161,7 +163,7 @@ pub(crate) async fn status(
                 Some((orig,id,_,codex,title))=>{
                     let (parent,depth)=db.query_row("WITH RECURSIVE ancestry(id,n) AS (SELECT ?1,0 UNION ALL SELECT p.parent,n+1 FROM ancestry a JOIN chat_spawns p ON p.child=a.id WHERE n<64) SELECT (SELECT coalesce(c.thread_id,a.id) FROM ancestry a LEFT JOIN codex_sessions c ON c.id=a.id WHERE n=1),max(n) FROM ancestry",[&orig],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?)))?;
                     let phase=s.chats.collab_status(&project,&orig);
-                    sessions.push(json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":if codex{"codex"}else{"claude"},"model":phase["model"],"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":0,"updatedAt":phase["updatedAt"]}));
+                    sessions.push(json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":if codex{"codex"}else{"claude"},"model":phase["model"],"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]}));
                     continue
                 }
             };

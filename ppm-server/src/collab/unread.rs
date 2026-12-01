@@ -1,0 +1,31 @@
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+#[derive(Clone, Default)]
+pub(crate) struct Unread(Arc<Mutex<VecDeque<(String, String, String)>>>);
+impl Unread {
+    pub(crate) fn add(&self, from: &str, to: &str, message: &str) {
+        let mut entries = self.0.lock().unwrap();
+        if entries.len() >= 5000 {
+            entries.pop_front();
+        }
+        entries.push_back((from.to_owned(), to.to_owned(), message.to_owned()));
+    }
+    pub(crate) fn taken(&self, message: &str) {
+        self.0.lock().unwrap().retain(|(_, _, id)| id != message);
+    }
+    pub(crate) fn count(&self, from: &str, to: &str, consume: bool) -> usize {
+        let mut entries = self.0.lock().unwrap();
+        let mut count = 0;
+        entries.retain(|(sender, recipient, _)| {
+            if sender == from && recipient == to {
+                count += 1;
+                !consume
+            } else {
+                true
+            }
+        });
+        count
+    }
+}

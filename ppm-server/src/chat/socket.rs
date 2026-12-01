@@ -140,9 +140,12 @@ pub(crate) async fn send_project_turn(s:Server,project:String,session:String,tex
     handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text})).map_err(|e|api::bad(e.to_string()))
 }
 
-pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
-    let handle=open_session(s,project,id,false,true).await?;
-    handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"_collabExpectedMode":expected_mode})).map_err(|e|api::bad(e.to_string()))
+pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,sender:&str,body:String,expected_mode:&str,model:Option<&str>)->Result<bool,api::Failure>{
+    let handle=open_session(s.clone(),project,id.clone(),false,true).await?;
+    s.collab_unread.add(sender,&id,delivery);
+    let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"_collabExpectedMode":expected_mode})).map_err(|e|api::bad(e.to_string()));
+    if result.is_err(){s.collab_unread.taken(delivery)}
+    result
 }
 async fn open_session(s:Server,project:String,session:String,requested_codex:bool,ordinary_existing:bool)->Result<Handle,api::Failure>{
     let project_name=project.clone();
@@ -635,6 +638,7 @@ async fn run(
 
         if msg["type"] == "message" {
             let delivery=msg["clientMessageId"].as_str().unwrap_or("").to_owned();
+            turn.server.collab_unread.taken(&delivery);
             let owner=msg["_extension"].as_str().map(str::to_owned);
             let budget=msg["timeoutMs"].as_u64().unwrap_or(1_800_000);
             let execute=async{if codex {turn.execute_codex(msg,accepted,&mut rx).await} else {turn.execute(msg,accepted,&mut rx).await}};
