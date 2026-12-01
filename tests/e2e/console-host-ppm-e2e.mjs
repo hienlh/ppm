@@ -114,6 +114,45 @@ try {
       await page.waitForTimeout(300);
       assert.equal((await counts()).off, offBefore + 1, "off reached the service once");
       pass(`Switch off asks first, then reaches the service once; buttons ${want}px`);
+
+      if (mobile) {
+        // The phone's Remote Desktop sheet sits in the same box as the desktop window.
+        const openSheet = () => page.evaluate(async () => {
+          const s = (await import("/components/remote-desktop/use-remote-desktop-mobile-open-state.ts")).useRemoteDesktopMobileOpenState;
+          s.getState().close();
+          await new Promise((r) => setTimeout(r, 100));
+          s.getState().open();
+        });
+        // A fresh page, so the Switch off toast above does not cover PPM's strip in the pictures.
+        await page.reload();
+        await page.waitForFunction(async () => !!(await import("/stores/panel-store.ts")).usePanelStore);
+        await setMode("absent");
+        await openSheet();
+        await page.locator('[data-testid="remote-desktop-mobile-sheet"] [data-testid="remote-desktop-warning-gate"]').waitFor({ timeout: 15000 });
+        await shot(page, "phone-old-path-390");
+        pass("phone: service absent, the old viewer opens in the sheet");
+
+        await setMode("on-direct");
+        await openSheet();
+        await page.locator('[data-testid="remote-desktop-mobile-sheet"] [data-testid="console-host-container"][data-path="direct"]').waitFor({ timeout: 10000 });
+        await page.frameLocator('[data-testid="console-host-frame"]').getByText(/^box \d+ x \d+$/).waitFor({ timeout: 10000 });
+        const close = page.locator('[data-testid="console-host-close"]');
+        assert.equal(Math.round((await close.boundingBox()).height), 22, "close button height on a phone");
+        assert.equal(Math.round((await page.locator('[data-testid="console-host-more"]').boundingBox()).height), 22, "… height on a phone");
+        await shot(page, "phone-service-page-390");
+        await close.click();
+        await page.locator('[data-testid="remote-desktop-mobile-sheet"]').waitFor({ state: "detached", timeout: 5000 });
+        pass("phone: the service's page fills the sheet; PPM's strip closes it; icon buttons 22px");
+
+        await setMode("on-no-direct");
+        await openSheet();
+        await page.locator('[data-testid="remote-desktop-mobile-sheet"] [data-testid="console-host-container"][data-path="blocked"]').waitFor({ timeout: 10000 });
+        await shot(page, "phone-blocked-390");
+        assert.equal(await page.locator('[data-testid="console-host-more"]').count(), 0, "no … menu before a session can open");
+        await page.locator('[data-testid="console-host-close"]').click();
+        await page.locator('[data-testid="remote-desktop-mobile-sheet"]').waitFor({ state: "detached", timeout: 5000 });
+        pass("phone: service on but no way in from this page, explained in the sheet, which still closes");
+      }
     } finally {
       await context.close();
     }

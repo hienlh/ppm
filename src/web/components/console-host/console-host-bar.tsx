@@ -13,8 +13,10 @@ import { ICON_CONTROL_SIZE } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { CopiedFilesDialog, RestartMachineDialog } from "./console-host-machine-dialogs";
 
-export function ConsoleHostBar({ label, filesOpen, onFilesOpenChange, onClose }: {
+export function ConsoleHostBar({ label, menu, filesOpen, onFilesOpenChange, onClose }: {
   label: string;
+  /** The "…" menu, once a session can be opened (files and restart make no sense before that). */
+  menu: boolean;
   /** Lifted so the framed page's "fetch copied files" button can open the same list. */
   filesOpen: boolean;
   onFilesOpenChange: (open: boolean) => void;
@@ -25,7 +27,7 @@ export function ConsoleHostBar({ label, filesOpen, onFilesOpenChange, onClose }:
   return (
     <div className="flex h-7 shrink-0 items-center pt-[env(safe-area-inset-top,0px)] box-content gap-2 border-b border-white/10 bg-neutral-900 px-2 text-[11.5px] text-white/80" data-testid="console-host-bar">
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      <DropdownMenu>
+      {menu && <DropdownMenu>
         <DropdownMenuTrigger
           aria-label="More"
           data-testid="console-host-more"
@@ -41,7 +43,7 @@ export function ConsoleHostBar({ label, filesOpen, onFilesOpenChange, onClose }:
             <Power className="size-4" />Restart this machine…
           </DropdownMenuItem>
         </DropdownMenuContent>
-      </DropdownMenu>
+      </DropdownMenu>}
       {onClose && (
         <button
           type="button"

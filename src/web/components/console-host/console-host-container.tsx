@@ -67,9 +67,19 @@ export function ConsoleHostContainer({ legacy, onClose }: { legacy: ReactNode; o
   }, [showFrame, origin]);
 
   if (choice?.path === "legacy") return <>{legacy}</>;
-  const bar = choice?.path === "direct" || choice?.path === "relay"
-    ? <ConsoleHostBar label={choice.path === "direct" ? "Over Tailscale" : "Through PPM"} filesOpen={filesOpen} onFilesOpenChange={setFilesOpen} onClose={onClose} />
-    : null;
+  // Always there outside the old path: on a phone it holds the only way to close the sheet.
+  const label = choice?.path === "direct" ? "Over Tailscale"
+    : choice?.path === "relay" ? "Through PPM"
+    : choice ? "Remote Desktop" : "Connecting…";
+  const bar = (
+    <ConsoleHostBar
+      label={label}
+      menu={choice?.path === "direct" || choice?.path === "relay"}
+      filesOpen={filesOpen}
+      onFilesOpenChange={setFilesOpen}
+      onClose={onClose}
+    />
+  );
   if (choice?.path === "relay") {
     return (
       <div className="flex h-full w-full flex-col bg-black" data-testid="console-host-shell">
