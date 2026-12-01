@@ -262,3 +262,4 @@ for(const [i,client] of clients.entries()){
     for(const id of enrolled)await client(base+"/"+id,"DELETE",undefined,true);
   }
 }
+await (await import("./account-retry.mjs")).retries(clients,listeners.map(v=>v[0]));

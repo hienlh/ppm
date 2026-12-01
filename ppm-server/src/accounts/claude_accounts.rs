@@ -37,6 +37,7 @@ async fn choose(s: Server, consume: bool) -> api::Reply {
         let mut ranked=Vec::new();
         for a in rows{
             let id=a["id"].as_str().unwrap_or_default();
+            if settings_store::get(db,&format!("claude_limit_until/{id}"))?.and_then(|v|v.as_i64()).unwrap_or(0)>now{continue}
             if a["reauthRequired"]==true{continue}
             if a["expiresAt"].as_i64().is_some_and(|t|t<now) && store::tokens(db,&home,"claude",id)?.is_some_and(|v|v["refreshToken"].as_str().is_none_or(str::is_empty)){continue}
             let u=super::claude_usage::latest(db,id)?;

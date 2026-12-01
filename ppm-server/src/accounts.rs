@@ -13,6 +13,7 @@ mod claude_usage;
 pub(crate) mod codex_accounts;
 pub(crate) mod oauth;
 mod store;
+pub(crate) mod retry;
 
 fn valid_strategy(value: &Value) -> bool {
     matches!(
@@ -231,7 +232,7 @@ pub(crate) async fn session_login(
     s: Server,
     session: String,
     provider: &'static str,
-) -> Result<Option<String>, api::Failure> {
+) -> Result<Option<(String,String)>, api::Failure> {
     use rusqlite::OptionalExtension;
     let key = session.clone();
     let (mut bound,managed)=api::db(s.clone(),move|db|{
@@ -241,7 +242,8 @@ pub(crate) async fn session_login(
         if provider=="claude"{
             if let Some(id)=&bound{
                 let usage=claude_usage::latest(db,id)?;
-                if usage["session"]["utilization"].as_f64().unwrap_or(0.)>=0.95 || usage["weekly"]["utilization"].as_f64().unwrap_or(0.)>=1.{bound=None;}
+                let parked=settings_store::get(db,&format!("claude_limit_until/{id}"))?.and_then(|v|v.as_i64()).unwrap_or(0)>chrono::Utc::now().timestamp();
+                if parked || usage["session"]["utilization"].as_f64().unwrap_or(0.)>=0.95 || usage["weekly"]["utilization"].as_f64().unwrap_or(0.)>=1.{bound=None;}
             }
         }
         Ok((bound,!rows.is_empty()))
@@ -273,12 +275,12 @@ pub(crate) async fn session_login(
         } else {
             store::account(db, provider, &id)?.unwrap_or_default()["home"].clone()
         };
-        Ok(Some(
+        Ok(Some((id,
             value
                 .as_str()
                 .ok_or_else(|| api::bad("Account login is unavailable."))?
                 .to_owned(),
-        ))
+        )))
     })
     .await
 }

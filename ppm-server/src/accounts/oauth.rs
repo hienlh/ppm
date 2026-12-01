@@ -255,6 +255,10 @@ pub(super) async fn callback(
     redirect(format!("{host}/#/settings/accounts?{query}"))
 }
 pub(super) async fn refresh(s: Server, id: String, force: bool) -> Result<(), api::Failure> {
+    refresh_if_current(s, id, force, None).await
+}
+
+pub(super) async fn refresh_if_current(s: Server, id: String, force: bool, rejected: Option<&str>) -> Result<(), api::Failure> {
     let _guard=s.account_oauth.operation("refresh",&id).lock_owned().await;
     let home = s.home.clone();
     let lookup = id.clone();
@@ -266,6 +270,14 @@ pub(super) async fn refresh(s: Server, id: String, force: bool) -> Result<(), ap
         ))
     })
     .await?;
+    if let Some(token) = rejected {
+        if a["status"] != "active" {
+            return Err(api::bad("Account unavailable"));
+        }
+        if t["accessToken"].as_str().is_some_and(|current| current != token) {
+            return Ok(());
+        }
+    }
     let old = t["refreshToken"]
         .as_str()
         .filter(|v| !v.is_empty())
