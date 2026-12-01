@@ -478,6 +478,20 @@ await runPaired("AI tab tools",async kit=>{
   for(const r of codexRoots){mkdirSync(r+"/2026/12/01",{recursive:true});writeFileSync(rolloutFile(r,OTHER),ro("session_meta",{id:OTHER,cwd:root+"/other",timestamp:"2026-12-01T10:00:00.000Z"})+said("elsewhere")+answered("x"));}
   const cxReader5=await session();
   await sessHist("a Codex rollout of another project",cxReader5,[["list_session_turns",{session_id:OTHER}],["read_session_turns",{session_id:OTHER,from_turn:1,to_turn:1}]]);
+  // The cwd may be written with `..`; a rollout's file name may carry another UUID than its session_meta id (found by its header);
+  // and a misnamed rollout of another project is still not this project's.
+  const putNamed=(file,text)=>{for(const r of codexRoots){mkdirSync(r+"/2026/12/01",{recursive:true});writeFileSync(r+"/2026/12/01/"+file,text);}};
+  const metaAt=(id,cwd)=>ro("session_meta",{id,cwd,timestamp:"2026-12-01T10:00:00.000Z"});
+  const DOTS=CX+"6",MISNAMED=CX+"7",MISOTHER=CX+"8";
+  putNamed("rollout-2026-12-01T10-00-00-"+DOTS+".jsonl",metaAt(DOTS,root+"/other/../app")+started("turn-dots0001")+said("cwd with dots")+answered("found")+finished("turn-dots0001"));
+  putNamed("rollout-2026-12-01T10-00-00-eeeeeeee-0000-4000-8000-000000000001.jsonl",metaAt(MISNAMED,root+"/app")+started("turn-misn0001")+said("misnamed file")+answered("found by header")+finished("turn-misn0001"));
+  putNamed("rollout-2026-12-01T10-00-00-eeeeeeee-0000-4000-8000-000000000002.jsonl",metaAt(MISOTHER,root+"/other")+started("turn-miso0001")+said("someone else")+answered("never shown")+finished("turn-miso0001"));
+  const cxReader6=await session();
+  await sessHist("Codex rollouts found by a cwd with dots, a header id and refused for another project",cxReader6,[
+    ["list_session_turns",{session_id:DOTS}],["read_session_turns",{session_id:DOTS,from_turn:1,to_turn:1}],
+    ["list_session_turns",{session_id:MISNAMED}],["read_session_turns",{session_id:MISNAMED,from_turn:1,to_turn:1}],
+    ["list_session_turns",{session_id:MISOTHER}],["read_session_turns",{session_id:MISOTHER,from_turn:1,to_turn:1}],
+  ]);
   // A rollout that moves under the reader: a same-size rewrite of a named turn and of an implicit one, then an append.
   const CXM=CX+"4";
   const cxMoving=(tid,prompt,answer="first answer")=>cmeta(CXM)+started(tid)+said(prompt)+answered(answer)+finished(tid)+said("tail prompt")+answered("tail answer");

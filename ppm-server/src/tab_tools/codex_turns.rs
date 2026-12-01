@@ -735,7 +735,7 @@ pub(crate) fn rollout_messages(lines: &[String]) -> Vec<Value> {
 // ---- which rollout a session is
 
 fn header_of(path: &Path) -> Option<Value> {
-    let mut reader = BufReader::new(std::io::Read::take(File::open(path).ok()?, 2 * 1024 * 1024));
+    let mut reader = BufReader::new(std::io::Read::take(File::open(path).ok()?, HEADER_READ_BYTES));
     let mut line = String::new();
     for _ in 0..8 {
         line.clear();
@@ -751,27 +751,55 @@ fn header_of(path: &Path) -> Option<Value> {
     None
 }
 
-fn same_dir(a: &str, b: &str) -> bool {
-    a.parse::<PathBuf>().ok().zip(b.parse::<PathBuf>().ok()).is_some_and(|(a, b)| a.components().eq(b.components()))
+/// A path as `path.resolve` leaves it: `.` dropped, `..` applied, no trailing separator.
+fn resolved(p: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in Path::new(p).components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
-/// The rollouts of one thread under `root`, named for it.
-fn named_rollouts(root: &Path, thread_id: &str) -> Vec<PathBuf> {
-    let suffix = format!("-{thread_id}.jsonl");
+fn same_dir(a: &str, b: &str) -> bool {
+    resolved(a) == resolved(b)
+}
+
+/// Rollout files examined by name or header in one lookup: a bound on what a lookup may read.
+const MAX_HEADER_PROBES: usize = 5_000;
+/// Most bytes one header read looks at (`session_meta` measures 22–27 KB).
+const HEADER_READ_BYTES: u64 = 128 * 1024;
+
+/// Every `rollout-*.jsonl` under `root`, in path order.
+fn all_rollouts(root: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = ignore::WalkBuilder::new(root)
         .standard_filters(false)
         .follow_links(false)
         .build()
         .flatten()
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && e.file_name().to_str().is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&suffix)))
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && e.file_name().to_str().is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl")))
         .map(|e| e.into_path())
         .collect();
     found.sort();
     found
 }
 
-/// Where a thread's rollout is for a chat in `project_path`: in an account home's sessions first, then the default sessions folder,
-/// and only a rollout whose own `session_meta` records that folder as its `cwd` — one for another project is never returned.
+fn in_project(file: &Path, project_path: &str) -> Option<Value> {
+    let header = header_of(file)?;
+    header["cwd"].as_str().is_some_and(|cwd| same_dir(cwd, project_path)).then_some(header)
+}
+
+/// Where a thread's rollout is for a chat in `project_path`: in an account home's sessions first, then the default sessions folder.
+/// In each folder a file named for the thread comes first; failing that, a rollout whose `session_meta.id` is the thread (its file
+/// name may carry another id), read from its header, at most `MAX_HEADER_PROBES` files a lookup. Only a rollout whose own
+/// `session_meta` records the project's folder as its `cwd` is ever returned.
 pub(crate) fn owned_rollout(ppm_home: &Path, default_root: Option<PathBuf>, project_path: &str, thread_id: &str) -> Option<PathBuf> {
     if uuid::Uuid::parse_str(thread_id).is_err() {
         return None;
@@ -783,10 +811,23 @@ pub(crate) fn owned_rollout(ppm_home: &Path, default_root: Option<PathBuf>, proj
         roots.extend(homes);
     }
     roots.extend(default_root);
+    let mut probes = 0usize;
     for root in roots {
-        for file in named_rollouts(&root, thread_id) {
-            if header_of(&file).and_then(|h| h["cwd"].as_str().map(str::to_owned)).is_some_and(|cwd| same_dir(&cwd, project_path)) {
-                return Some(file);
+        let files = all_rollouts(&root);
+        let suffix = format!("-{thread_id}.jsonl");
+        let (named, others): (Vec<&PathBuf>, Vec<&PathBuf>) = files.iter().partition(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(&suffix)));
+        for file in named {
+            if in_project(file, project_path).is_some() {
+                return Some(file.clone());
+            }
+        }
+        for file in others {
+            probes += 1;
+            if probes > MAX_HEADER_PROBES {
+                return None;
+            }
+            if in_project(file, project_path).is_some_and(|h| h["id"] == thread_id) {
+                return Some(file.clone());
             }
         }
     }
@@ -899,5 +940,20 @@ mod tests {
         assert_eq!(out[1]["events"][0]["tool"], "PowerShell");
         assert_eq!(out[1]["events"][1]["isError"], true);
         assert_eq!(out.iter().filter(|m| m["synthetic"] == true).count(), 1);
+    }
+
+    #[test]
+    fn a_cwd_with_dot_dot_is_the_same_folder_and_a_header_id_finds_a_misnamed_rollout() {
+        assert!(same_dir("/a/other/../app", "/a/app/"));
+        assert!(!same_dir("/a/app2", "/a/app"));
+        let root = std::env::temp_dir().join(format!("tt-owned-{}", std::process::id()));
+        let thread = "11111111-2222-4333-8444-555555555555";
+        let misnamed = root.join("2026/12/01/rollout-2026-12-01T10-00-00-99999999-2222-4333-8444-555555555555.jsonl");
+        std::fs::create_dir_all(misnamed.parent().unwrap()).unwrap();
+        let meta = |cwd: &str| format!("{}\n", json!({"type":"session_meta","payload":{"id":thread,"cwd":cwd}}));
+        std::fs::write(&misnamed, meta("/proj/x/../app")).unwrap();
+        let home = root.join("ppm");
+        assert_eq!(owned_rollout(&home, Some(root.clone()), "/proj/app", thread), Some(misnamed.clone()));
+        assert_eq!(owned_rollout(&home, Some(root.clone()), "/proj/other", thread), None);
     }
 }
