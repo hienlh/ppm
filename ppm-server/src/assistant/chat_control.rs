@@ -66,6 +66,20 @@ fn forwarded_content(request: &DeliverWords) -> Result<String, String> {
 }
 
 impl ChatControl for Control {
+    fn send_wake(&self, request: WakeSend) -> BoxFut<Result<String, WakeError>> {
+        let server = self.0.clone();
+        Box::pin(async move {
+            let context = super::wake_context::render(&request.watch_events, &request.wake_news)
+                .ok_or_else(|| WakeError::Other("No wake notices".into()))?;
+            let chat = socket::open_assistant(server.clone(), request.session_id.clone(), request.provider_id == "codex")
+                .await.map_err(|e| WakeError::Other(e.1))?;
+            chat.submit_wake(json!({
+                "type":"message", "clientMessageId":uuid::Uuid::new_v4().to_string(),
+                "content":request.opener, "_watchTurn":true, "_wakeContext":context
+            })).await?;
+            Ok(server.chats.assistant_canonical(&request.session_id))
+        })
+    }
     fn turn_origin(&self, session_id: &str) -> Option<String> {
         self.0.chats.turn_origin("__assistant__", session_id)
             .map(|origin| origin.channel().to_owned())

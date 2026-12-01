@@ -316,6 +316,7 @@ async fn run() -> storage::Result<()> {
     );
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());
+    assistant::telegram::bridge::sync(&root, false).await;
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));

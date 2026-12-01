@@ -306,6 +306,7 @@ fn stop_on_signals(s: Server) {
         };
         let trigger = tokio::select! { _ = term.recv() => "SIGTERM", _ = int.recv() => "SIGINT" };
         record_clean_stop(&s, trigger);
+        super::telegram::bridge::stop().await;
         stop();
         std::process::exit(0);
     });
