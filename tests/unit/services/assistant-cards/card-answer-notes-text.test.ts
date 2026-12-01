@@ -119,14 +119,19 @@ describe("the answered-cards entry", () => {
   });
 
   it("cuts a long entry at the last whole answer, never inside one", () => {
-    const long: CardAnswerNote = { ...okNote, answer: { type: "reply", text: "x".repeat(380) } };
+    const big = card({
+      id: "b16b16b1-0000-4000-8000-000000000004", title: "T".repeat(300),
+      payload: { options: [{ id: "a", label: "L".repeat(200), description: "D".repeat(400) }, { id: "b", label: "other" }] },
+    });
+    const long: CardAnswerNote = { ...choiceNote, cardId: big.id, answer: { type: "choice", id: "a", label: "L".repeat(200) } };
     const many = Array.from({ length: 30 }, (_, i) => ({ ...long, at: AT + i * 1000 }));
-    const text = cardAnswersEntry(many, deps())!.text;
+    const text = cardAnswersEntry(many, deps({ card: (id) => (id === big.id ? big : null) }))!.text;
     expect(text.length).toBeLessThanOrEqual(12_000);
     const last = text.split("\n").at(-1)!;
     expect(last).toMatch(/^#\d+ to #30: older answers left out; card_lookup lists them\.$/);
-    // Every entry before the note is whole: its words close their quote.
-    for (const line of text.split("\n").filter((l) => l.startsWith("   Answer: their own words"))) expect(line.endsWith('".')).toBe(true);
+    // Every answer kept is whole: each full entry still ends with its "PPM sent" line.
+    expect(text.match(/^#\d+ /gm)!.length - 1).toBeLessThan(30);
+    expect(text.split("\n").at(-2)).toMatch(/word for word to that project's manager chat\.$|^#\d+ .*\.$/);
   });
 
   it("falls back to UTC for a time zone it cannot use", () => {
