@@ -15,10 +15,11 @@ const clients = listeners.map(([port, home, file, query]) => {
   const db = new Database(join(home,file), {readonly:true});
   const {token} = db.query(query).get();
   db.close();
-  return async (path,method,body,login) => {
+  const request = async (path,method,body,login) => {
     const r=await fetch('http://127.0.0.1:'+port+path,{method,headers:{'Content-Type':'application/json',...(login?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body)});
     return [r.status,await r.json()];
   };
+  return Object.assign(request,{password:token});
 });
 const failures=[];
 async function compare(path,method='GET',body,login=true,normalize=v=>v) {
@@ -69,7 +70,31 @@ async function lifecycle(call) {
 const [expected,actual]=await Promise.all(clients.map(lifecycle));
 assert.deepEqual(actual,expected);
 console.log("PASS manual Claude enrollment, rotation, park, re-add, rename, verify and deletion");
-for (const route of ["/api/accounts/import","/api/accounts/export","/api/accounts/test-export","/api/codex-accounts/import"]) {
-  assert.equal((await clients[1](route,"POST",{},true))[0],501);
+for(const provider of ["accounts","codex-accounts"]){
+  const base="/api/"+provider;
+  await compare(base+"/import","POST",{});
+  await compare(base+"/import","POST",{data:"invalid"});
+  await compare(base+"/import","POST",{data:"invalid",password:"fixture-backup"});
+  await compare(base+"/export","POST",{password:"fixture-backup"});
+  const exports=await Promise.all(clients.map(async c=>{
+    if(provider==="accounts") assert.equal((await c(base,"POST",{apiKey:"fixture-alice"},true))[0],200);
+    const [status,blob]=await c(base+"/export","POST",{ppmPassword:c.password,password:"fixture-backup"},true);
+    assert.equal(status,200);
+    assert.equal(blob.kdf,"scrypt");
+    assert.equal(blob.version,1);
+    return JSON.stringify(blob);
+  }));
+  for(const [i,c] of clients.entries()){
+    const send=(password)=>c(base+"/import","POST",{data:exports[1-i],password},true);
+    assert.equal((await send("wrong"))[1].error,"Wrong password or corrupted backup");
+    if(provider==="accounts"){
+      const account=(await c(base,"GET",undefined,true))[1].data[0];
+      await c(base+"/"+account.id,"DELETE",undefined,true);
+    }
+    const [status,result]=await send("fixture-backup");
+    assert.equal(status,200);
+    assert.equal(result.data.imported,provider==="accounts"?1:0);
+  }
 }
-console.log("PASS credential management fails explicitly on Rust");
+assert.deepEqual(failures,[]);
+console.log("PASS encrypted backups cross-import in both directions; wrong passwords refused");

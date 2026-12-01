@@ -8,6 +8,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 mod claude_accounts;
+mod backup;
 mod store;
 
 fn valid_strategy(value: &Value) -> bool {
@@ -70,7 +71,9 @@ async fn update_settings(State(s): State<Server>, Json(body): Json<Value>) -> ap
 async fn codex_list(State(s): State<Server>) -> api::Reply {
     api::db(s, |db| {
         let strategy = settings_store::get(db, "codex_strategy")?.unwrap_or(json!("round-robin"));
-        Ok(api::ok(json!({"accounts":[],"strategy":strategy})))
+        let mut accounts=store::all(db,"codex")?;
+        for a in &mut accounts {a["signedOut"]=json!(false);}
+        Ok(api::ok(json!({"accounts":accounts,"strategy":strategy})))
     })
     .await
 }
@@ -117,6 +120,9 @@ pub fn routes() -> Router<Server> {
             axum::routing::patch(claude_accounts::patch).delete(claude_accounts::delete),
         )
         .route("/{id}/verify", post(claude_accounts::verify_saved))
+        .route("/export", post(backup::export))
+        .route("/import", post(backup::import))
+        .route("/test-export", post(backup::test_export))
         .route("/usage", get(list))
         .route("/{id}/usage", get(no_snapshot))
         .route("/{id}/usage-history", get(list))
@@ -124,6 +130,8 @@ pub fn routes() -> Router<Server> {
         .method_not_allowed_fallback(unavailable);
     let codex = Router::new()
         .route("/", get(codex_list))
+        .route("/export", post(backup::export))
+        .route("/import", post(backup::import))
         .route("/strategy", axum::routing::put(codex_strategy))
         .route("/usage", get(no_snapshot))
         .route("/pick", post(no_binding))

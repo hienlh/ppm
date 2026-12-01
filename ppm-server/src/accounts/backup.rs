@@ -1,0 +1,242 @@
+use super::store;
+use crate::{api, database::ppm_password, Server};
+use axum::{
+    extract::{OriginalUri, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use openssl::{
+    pkcs5::scrypt,
+    rand::rand_bytes,
+    symm::{decrypt_aead, encrypt_aead, Cipher},
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::Path,
+};
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn unhex(value: &Value) -> Result<Vec<u8>, api::Failure> {
+    let text = value.as_str().unwrap_or_default();
+    if text.len() % 2 != 0 || !text.is_ascii() {
+        return Err(api::bad("Invalid backup format"));
+    }
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|c| {
+            u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16)
+                .map_err(|_| api::bad("Invalid backup format"))
+        })
+        .collect()
+}
+fn key(password: &str, salt: &[u8]) -> Result<[u8; 32], api::Failure> {
+    let mut key = [0; 32];
+    scrypt(
+        password.as_bytes(),
+        salt,
+        16384,
+        8,
+        1,
+        32 * 1024 * 1024,
+        &mut key,
+    )
+    .map_err(|e| api::bad(e.to_string()))?;
+    Ok(key)
+}
+fn seal(data: &Value, password: &str) -> Result<Value, api::Failure> {
+    let (mut salt, mut iv, mut tag) = ([0; 32], [0; 12], [0; 16]);
+    rand_bytes(&mut salt)
+        .and_then(|_| rand_bytes(&mut iv))
+        .map_err(|e| api::bad(e.to_string()))?;
+    let ct = encrypt_aead(
+        Cipher::aes_256_gcm(),
+        &key(password, &salt)?,
+        Some(&iv),
+        &[],
+        data.to_string().as_bytes(),
+        &mut tag,
+    )
+    .map_err(|e| api::bad(e.to_string()))?;
+    Ok(
+        json!({"version":1,"kdf":"scrypt","salt":hex(&salt),"iv":hex(&iv),"authTag":hex(&tag),"ciphertext":STANDARD.encode(ct)}),
+    )
+}
+fn open(data: &str, password: &str) -> Result<Value, api::Failure> {
+    let blob: Value = serde_json::from_str(data).map_err(|_| api::bad("Invalid backup format"))?;
+    if blob["version"] != 1 || blob["kdf"] != "scrypt" {
+        return Err(api::bad("Unsupported backup version"));
+    }
+    let (iv, tag) = (unhex(&blob["iv"])?, unhex(&blob["authTag"])?);
+    if iv.len() != 12 || tag.len() != 16 {
+        return Err(api::bad("Invalid backup format"));
+    }
+    let ct = STANDARD
+        .decode(blob["ciphertext"].as_str().unwrap_or_default())
+        .map_err(|_| api::bad("Invalid backup format"))?;
+    let data = decrypt_aead(
+        Cipher::aes_256_gcm(),
+        &key(password, &unhex(&blob["salt"])?)?,
+        Some(&iv),
+        &[],
+        &ct,
+        &tag,
+    )
+    .map_err(|_| api::bad("Wrong password or corrupted backup"))?;
+    serde_json::from_slice(&data).map_err(|_| api::bad("Invalid backup format"))
+}
+fn guard(s: &Server, body: &Value) -> Result<(), api::Failure> {
+    if let Some((code, reason)) = ppm_password::refusal(body.get("ppmPassword"), &s.token.get()) {
+        return Err(api::Failure(
+            StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN),
+            reason,
+        ));
+    }
+    Ok(())
+}
+fn provider(uri: &OriginalUri) -> &'static str {
+    if uri.0.path().starts_with("/api/codex-accounts/") {
+        "codex"
+    } else {
+        "claude"
+    }
+}
+fn selected(
+    db: &rusqlite::Connection,
+    provider: &str,
+    ids: &Value,
+) -> Result<Vec<Value>, api::Failure> {
+    if let Some(ids) = ids.as_array().filter(|v| !v.is_empty()) {
+        let mut rows = Vec::new();
+        for id in ids.iter().filter_map(Value::as_str) {
+            if let Some(a) = store::account(db, provider, id)? {
+                rows.push(a)
+            }
+        }
+        Ok(rows)
+    } else {
+        store::all(db, provider)
+    }
+}
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && std::path::Path::new(id)
+            .file_name()
+            .and_then(|n| n.to_str())
+            == Some(id)
+}
+fn codex_home(home: &Path, id: &str) -> Result<std::path::PathBuf, api::Failure> {
+    if !safe_id(id) {
+        return Err(api::bad("Invalid account id"));
+    }
+    Ok(home.join("codex-accounts").join(id))
+}
+fn portable(a: &Value, t: &Value, refresh: bool) -> Value {
+    json!({"id":a["id"],"label":a["label"],"email":a["email"],"access_token":t["accessToken"],"refresh_token":if refresh{t["refreshToken"].clone()}else{json!("")},"expires_at":a["expiresAt"],"status":a["status"],"cooldown_until":a["cooldownUntil"],"priority":a["priority"],"total_requests":a["totalRequests"],"last_used_at":a["lastUsedAt"],"created_at":a["createdAt"],"profile_json":a.get("profileData").filter(|v|!v.is_null()).map(Value::to_string),"granted_at":a["grantedAt"],"refresh_expires_at":a["refreshExpiresAt"],"reauth_required":i32::from(a["reauthRequired"]==true),"last_refresh_attempt_at":null})
+}
+pub(super) async fn export(
+    State(s): State<Server>,
+    uri: OriginalUri,
+    Json(body): Json<Value>,
+) -> Result<Response, api::Failure> {
+    guard(&s, &body)?;
+    let password = body["password"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| api::bad("Password required"))?
+        .to_owned();
+    let provider = provider(&uri);
+    let home = s.home.clone();
+    api::db(s,move|db|{
+        let mut rows=Vec::new();
+        for a in selected(db,provider,&body["accountIds"])?{
+            let id=a["id"].as_str().unwrap_or_default();
+            let t=store::tokens(db,&home,provider,id)?.unwrap_or_default();
+            if provider=="claude"{rows.push(portable(&a,&t,body["includeRefreshToken"]==true))}else{
+                rows.push(json!({"id":id,"label":a["label"],"type":a["type"],"planType":a["planType"],"dailyGuardEnabled":a["dailyGuardEnabled"],"authJson":fs::read_to_string(codex_home(&home,id)?.join("auth.json")).ok(),"creds":t}));
+            }
+        }
+        let (data,filename)=if provider=="claude"{(json!(rows),"ppm-accounts-backup.json")}else{(json!({"magic":"ppm-codex-accounts-backup","accounts":rows}),"ppm-codex-accounts-backup.json")};
+        Ok(([(header::CONTENT_TYPE,"application/json".to_string()),(header::CONTENT_DISPOSITION,format!("attachment; filename={filename}"))],seal(&data,&password)?.to_string()).into_response())
+    }).await
+}
+pub(super) async fn test_export(State(s): State<Server>, Json(body): Json<Value>) -> api::Reply {
+    guard(&s, &body)?;
+    if body["accountIds"].as_array().is_none_or(Vec::is_empty) {
+        return Err(api::bad("accountIds required"));
+    }
+    let home = s.home.clone();
+    api::db(s,move|db|{
+        let mut rows=Vec::new();
+        for a in selected(db,"claude",&body["accountIds"])?{
+            let t=store::tokens(db,&home,"claude",a["id"].as_str().unwrap_or_default())?.unwrap_or_default();
+            let token=&t["accessToken"];
+            let short=format!("{}...",token.as_str().unwrap_or_default().chars().take(20).collect::<String>());
+            rows.push(json!({"id":a["id"],"label":a["label"],"email":a["email"],"preExportToken":short,"preExportTokenFull":token,"exportedToken":short,"exportedTokenFull":token,"postExportToken":short,"postExportTokenFull":token,"preExportExpires":a["expiresAt"],"exportedExpires":a["expiresAt"],"postExportExpires":a["expiresAt"],"tokenChanged":false}));
+        }
+        Ok(api::ok(json!(rows)))
+    }).await
+}
+pub(super) async fn import(
+    State(s): State<Server>,
+    uri: OriginalUri,
+    Json(body): Json<Value>,
+) -> api::Reply {
+    let data = body["data"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| api::bad("Backup data required"))?
+        .to_owned();
+    let password = body["password"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| api::bad("Password required"))?
+        .to_owned();
+    let provider = provider(&uri);
+    let home = s.home.clone();
+    api::db(s,move |db|{
+        let payload=open(&data,&password)?;
+        let mut imported=0;
+        let mut skipped=0;
+        if provider=="codex" {
+            let rows=payload["accounts"].as_array().ok_or_else(||api::bad("Invalid codex backup format"))?;
+            for row in rows{
+                let id=row["id"].as_str().unwrap_or_default();
+                if !safe_id(id) || row["type"].as_str().is_none() || store::account(db,provider,id)?.is_some(){skipped+=1;continue}
+                let dir=codex_home(&home,id)?;
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e|api::bad(e.to_string()))?;
+                if let Some(raw)=row["authJson"].as_str().filter(|v|!v.is_empty()){
+                    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(dir.join("auth.json")).and_then(|mut f|f.write_all(raw.as_bytes())).map_err(|e|api::bad(e.to_string()))?;
+                }
+                let a=json!({"id":id,"label":row["label"].as_str().filter(|v|!v.is_empty()).unwrap_or("Imported"),"type":row["type"],"home":dir,"planType":row["planType"],"dailyGuardEnabled":row["dailyGuardEnabled"]!=false,"status":"active","addedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
+                store::save(db,&home,provider,&a,&row["creds"])?;
+                imported+=1;
+            }
+            return Ok(api::ok(json!({"imported":imported,"skipped":skipped})))
+        }
+        let rows=payload.as_array().ok_or_else(||api::bad("Invalid backup format"))?;
+        for row in rows{
+            let Some(id)=row["id"].as_str().filter(|v|!v.is_empty())else{continue};
+            let Some(access)=row["access_token"].as_str().filter(|v|!v.is_empty())else{continue};
+            let refresh=row["refresh_token"].as_str().unwrap_or_default();
+            let existing=store::all(db,provider)?.into_iter().find(|a|a["id"]==id || (row["email"].is_string()&&a["email"]==row["email"]));
+            let a=if let Some(mut a)=existing{
+                if refresh.is_empty(){continue}
+                a["expiresAt"]=row["expires_at"].clone();
+                if a["status"]!="disabled"{a["status"]=json!("active")}
+                a
+            }else{
+                json!({"id":id,"label":row["label"],"email":row["email"],"expiresAt":row["expires_at"],"status":match row["status"].as_str(){Some("cooldown")=>"cooldown",Some("disabled")=>"disabled",_=>"active"},"cooldownUntil":row["cooldown_until"],"priority":row["priority"].as_i64().unwrap_or(0),"totalRequests":row["total_requests"].as_i64().unwrap_or(0),"lastUsedAt":row["last_used_at"],"profileData":row["profile_json"].as_str().and_then(|v|serde_json::from_str::<Value>(v).ok()),"createdAt":chrono::Utc::now().timestamp(),"grantedAt":row["granted_at"],"refreshExpiresAt":row["refresh_expires_at"],"reauthRequired":false})
+            };
+            store::save(db,&home,provider,&a,&json!({"accessToken":access,"refreshToken":refresh}))?;
+            imported+=1;
+        }
+        Ok(api::ok(json!({"imported":imported,"refreshed":0})))
+    }).await
+}
