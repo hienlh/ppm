@@ -1,8 +1,8 @@
 # P8 route coverage
 
-**Gate open.** The sweep at `b00dcd4` found 25 responses with status 501 across 193 HTTP method and route pairs. PUT on `/api/assistant/settings` and POST on `/api/tasks/notify-manager` returned 405. The group WebSocket upgraded successfully.
+**Gate open.** The sweep at `b41c609` found 17 responses with status 501 across 193 HTTP method and route pairs. PUT on `/api/assistant/settings` and POST on `/api/tasks/notify-manager` returned 405. The group WebSocket upgraded successfully.
 
-The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `4c827c4d1fc646c97c56670ba5f7e2a3e9a27132b620d9e1b56483828c399f5f`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
+The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `799db796308272c38b166e5c73dabd8c94970a5c7586dfc39528d31be2188881`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
 
 Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-coverage`. It exits nonzero on a 501, unexpected method rejection or HTML fallback, or a failed WebSocket upgrade.
 
@@ -31,15 +31,15 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/assistant/cards/open` | GET | 501 | p8-route-coverage |
 | `/api/assistant/main-session` | GET | 200 | p8-route-coverage |
 | `/api/assistant/main-session` | PUT | 400 | p8-route-coverage |
-| `/api/assistant/managers` | GET | 501 | p8-route-coverage |
-| `/api/assistant/managers/:project` | DELETE | 501 | p8-route-coverage |
-| `/api/assistant/managers/:project` | PATCH | 501 | p8-route-coverage |
-| `/api/assistant/managers/:project` | PUT | 501 | p8-route-coverage |
+| `/api/assistant/managers` | GET | 200 | p8-route-coverage |
+| `/api/assistant/managers/:project` | DELETE | 404 | p8-route-coverage |
+| `/api/assistant/managers/:project` | PATCH | 404 | p8-route-coverage |
+| `/api/assistant/managers/:project` | PUT | 400 | p8-route-coverage |
 | `/api/assistant/managers/:project/check` | GET | 400 | p8-route-coverage |
-| `/api/assistant/managers/:project/create` | POST | 501 | p8-route-coverage |
-| `/api/assistant/managers/:project/rules` | GET | 501 | p8-route-coverage |
-| `/api/assistant/managers/:project/rules` | PUT | 501 | p8-route-coverage |
-| `/api/assistant/managers/:project/rules/decision` | POST | 501 | p8-route-coverage |
+| `/api/assistant/managers/:project/create` | POST | 404 | p8-route-coverage |
+| `/api/assistant/managers/:project/rules` | GET | 404 | p8-route-coverage |
+| `/api/assistant/managers/:project/rules` | PUT | 400 | p8-route-coverage |
+| `/api/assistant/managers/:project/rules/decision` | POST | 400 | p8-route-coverage |
 | `/api/assistant/managers/:project/spec-actions` | GET | 404 | p8-route-coverage |
 | `/api/assistant/managers/:project/spec-actions/:id/undo` | POST | 404 | p8-route-coverage |
 | `/api/assistant/notes` | GET | 200 | p8-route-coverage |
