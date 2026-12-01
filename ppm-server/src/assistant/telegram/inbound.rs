@@ -13,8 +13,9 @@ use super::{
     backend::{Backend, Bound},
     buttons::{Codes, Take},
     client::{Client, SendOptions},
+    card_replies::{CardPress, CardReplies, CardReplyMessage, Say},
     commands::{self, Ctx},
-    photos::{fetch_photo, DEFAULT_CAP},
+    photos::{fetch_photo, Cap, DEFAULT_CAP},
     ports::{self, BoxFut, Delivery, Image, SendRequest},
     redact::redact_for_telegram,
     send_queue::{send_message_task, Message, SendQueue, SendTaskOptions},
@@ -44,6 +45,8 @@ pub enum Action {
     Voice { id: String, send: bool },
     /// "Turn on voice messages" under the reply to one sent while the feature was off.
     VoiceEnable,
+    /// OK, one of a card's choices, or Send anyway, on one of the Assistant's cards.
+    Card(CardPress),
 }
 
 struct Pending {
@@ -82,6 +85,8 @@ pub struct Deps {
     pub scale: fn(Duration) -> Duration,
     /// Voice messages (Whisper + clean-up); `NoVoice` when this build has no pipeline.
     pub voice: Arc<dyn VoiceDeps>,
+    /// The Assistant's cards: buttons on them, and replies to their messages.
+    pub cards: Arc<CardReplies>,
 }
 
 pub struct Inbound {
@@ -429,7 +434,18 @@ impl Inbound {
             }
         }
 
+        // A reply to one of the Assistant's cards answers that card, word for word, and is never merged into a gathered
+        // message. One sent while PPM was off is not: it is asked about below like any other.
         let has_photo = m["photo"].as_array().is_some_and(|p| !p.is_empty());
+        if let Some(replied) = m["reply_to_message"]["message_id"].as_i64() {
+            let recent = (self.deps.now_ms)() - m["date"].as_i64().unwrap_or(0) * 1000 <= BACKLOG_AGE_MS;
+            if recent && self.deps.cards.is_card_message(chat, replied).await {
+                self.flush(chat).await;
+                if self.answer_card(chat, m, replied, from.is_some(), has_photo).await {
+                    return false;
+                }
+            }
+        }
         let mut image = None;
         if has_photo {
             match fetch_photo(&self.deps.client, m["photo"].as_array().unwrap(), DEFAULT_CAP).await {
@@ -487,6 +503,41 @@ impl Inbound {
             .abort_handle(),
         );
         true
+    }
+
+    /// A reply to a card, its photo (one; an album is not gathered) fetched under the card reply's own cap. True when the
+    /// card took it or the user was told why not; false when the card could not be found after all.
+    async fn answer_card(self: &Arc<Self>, chat: &str, m: &Value, replied: i64, not_the_users: bool, has_photo: bool) -> bool {
+        use super::super::card_images::{MAX_REPLY_IMAGE_BASE64_CHARS, REPLY_IMAGE_SIZE_TEXT};
+        let text = m["text"].as_str().or(m["caption"].as_str()).unwrap_or("");
+        let mut images = vec![];
+        // A forwarded photo is refused along with its words, so it is not downloaded first.
+        if has_photo && !not_the_users {
+            let cap = Cap { max_bytes: (MAX_REPLY_IMAGE_BASE64_CHARS as u64 / 4) * 3, size_text: REPLY_IMAGE_SIZE_TEXT };
+            match fetch_photo(&self.deps.client, m["photo"].as_array().unwrap(), cap).await {
+                Ok(i) => images.push(json!({"data": i.data, "mediaType": i.media_type})),
+                Err(reason) => {
+                    self.reply(chat, format!("⚠️ {}", escape_html(&reason)), None);
+                    // Nothing left to send: the user was told why, and an empty reply is never sent.
+                    if text.trim().is_empty() {
+                        return true;
+                    }
+                }
+            }
+        }
+        let reply = CardReplyMessage {
+            text: text.to_owned(),
+            images,
+            reply_to_message_id: replied,
+            message_id: m["message_id"].as_i64(),
+            not_the_users,
+            voice: None,
+        };
+        let me = self.clone();
+        let chat_s = chat.to_owned();
+        let ask = move |card: &str, pending: &str| me.mint(&chat_s, &format!("anyway:{pending}"), Action::Card(CardPress { card_id: card.into(), op: "send_anyway".into(), draft_sha256: None, option_id: None, pending_id: Some(pending.into()) }));
+        let say = |s: Say| self.reply(chat, s.html, s.markup);
+        self.deps.cards.clone().reply(chat, reply, &ask, &say).await
     }
 
     async fn run_command(self: &Arc<Self>, chat: &str, update_id: i64, cmd: &commands::Parsed) {
@@ -615,12 +666,29 @@ impl Inbound {
             let _ = client.answer_callback_query(id, Some(&toast)).await;
             return;
         }
+        // A card's buttons: answered first and quickly, the toast says what happened. The card spends its own codes
+        // and rewrites its own message, so nothing is stripped here.
+        if let Action::Card(press) = &action {
+            let toast = {
+                let (me, chat_s) = (self.clone(), chat.to_owned());
+                let cards = self.deps.cards.clone();
+                let drop = {
+                    let (me, group) = (self.clone(), group.clone());
+                    move || me.drop_group(&group)
+                };
+                let ask = move |card: &str, pending: &str| me.mint(&chat_s, &format!("anyway:{pending}"), Action::Card(CardPress { card_id: card.into(), op: "send_anyway".into(), draft_sha256: None, option_id: None, pending_id: Some(pending.into()) }));
+                let say = |s: Say| self.reply(chat, s.html, s.markup);
+                cards.press(chat, press, &drop, &ask, &say).await
+            };
+            let _ = client.answer_callback_query(id, Some(&toast)).await;
+            return;
+        }
         self.deps.codes.drop_group(&group);
         if let Some(message_id) = cq["message"]["message_id"].as_i64() {
             self.remove_buttons(chat, message_id);
         }
         match action {
-            Action::Voice { .. } => {}
+            Action::Voice { .. } | Action::Card(_) => {}
             Action::VoiceEnable => {
                 let toast = match self.deps.voice.enable() {
                     Ok(()) => "Voice messages are on. Send the voice message again.",
@@ -823,6 +891,10 @@ pub mod tests {
     }
 
     pub fn rig_with(voice: Arc<dyn VoiceDeps>) -> Rig {
+        rig_full(voice, Arc::new(CardReplies::none()))
+    }
+
+    pub fn rig_full(voice: Arc<dyn VoiceDeps>, cards: Arc<CardReplies>) -> Rig {
         let fake = Fake::new();
         let backend = Arc::new(FakeBackend { allowed_user: Mutex::new(Some(5)), ..Default::default() });
         let control = Arc::new(FakeControl::default());
@@ -844,6 +916,7 @@ pub mod tests {
             now_ms: Arc::new(move || clock.load(Ordering::Relaxed)),
             scale: |_| Duration::ZERO,
             voice,
+            cards,
         });
         Rig { inbound, fake, backend, control, delivered, now, queue }
     }
@@ -1007,5 +1080,67 @@ pub mod tests {
         // The photo's file is unknown to Telegram, so the user is told and nothing is sent.
         assert_eq!(t[3], "⚠️ Telegram did not hand over the photo.");
         assert!(r.control.sent.lock().unwrap().is_empty());
+    }
+
+    /// A card store with one card shown in chat 5 as message 77, and a log of what was done to it.
+    struct OneCard(Mutex<Vec<String>>);
+    impl super::super::card_replies::Actions for OneCard {
+        fn find(&self, chat: &str, message_id: i64) -> BoxFut<Option<Value>> {
+            let hit = chat == "5" && message_id == 77;
+            Box::pin(async move { hit.then(|| json!({"id":"c1","status":"open"})) })
+        }
+        fn get(&self, _: &str) -> BoxFut<Option<Value>> {
+            Box::pin(async { Some(json!({"id":"c1","status":"open"})) })
+        }
+        fn ok(&self, id: &str, body: Value, _: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> {
+            self.0.lock().unwrap().push(format!("ok {id} {body}"));
+            Box::pin(async { Ok(crate::assistant::card_actions::Sent { card: json!({}), to: "manager", project_name: Some("ppm".into()) }) })
+        }
+        fn choose(&self, id: &str, body: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> {
+            self.ok(id, body, a)
+        }
+        fn reply(&self, id: &str, body: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> {
+            self.0.lock().unwrap().push(format!("reply {id} {body} {:?}", a.telegram_reply_to));
+            Box::pin(async { Ok(crate::assistant::card_actions::Sent { card: json!({}), to: "assistant", project_name: None }) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_button_is_answered_with_a_toast_and_a_reply_to_a_card_never_reaches_the_assistant() {
+        let _g = PORTS_LOCK.lock().await;
+        let actions = Arc::new(OneCard(Mutex::default()));
+        struct Shared(Arc<OneCard>);
+        impl super::super::card_replies::Actions for Shared {
+            fn find(&self, c: &str, m: i64) -> BoxFut<Option<Value>> { self.0.find(c, m) }
+            fn get(&self, id: &str) -> BoxFut<Option<Value>> { self.0.get(id) }
+            fn ok(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.ok(id, b, a) }
+            fn choose(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.choose(id, b, a) }
+            fn reply(&self, id: &str, b: Value, a: crate::assistant::card_actions::Actor) -> BoxFut<Result<crate::assistant::card_actions::Sent, crate::assistant::card_actions::Fail>> { self.0.reply(id, b, a) }
+        }
+        let r = rig_full(Arc::new(super::super::voice::NoVoice), Arc::new(CardReplies::new(Box::new(Shared(actions.clone())))));
+        // The pressed card's code answers the card; the message keeps its place (the card rewrites it itself).
+        let code = r.inbound.mint("5", "mcard:c1:5", Action::Card(CardPress { card_id: "c1".into(), op: "ok".into(), draft_sha256: Some("ab".into()), option_id: None, pending_id: None }));
+        r.inbound.dispatch(json!({"update_id":1,"callback_query":{"id":"q","data":code,"from":{"id":5},"message":{"message_id":77,"chat":{"id":5,"type":"private"}}}}));
+        r.settle().await;
+        let toast = r.fake.sent("answerCallbackQuery").pop().unwrap();
+        assert_eq!(toast["text"], "Sent to the ppm manager.");
+        assert!(r.fake.sent("editMessageReplyMarkup").is_empty());
+        // A reply to the card's message answers the card word for word.
+        let mut reply = r.text(2, "go ahead");
+        reply["message"]["reply_to_message"] = json!({"message_id":77});
+        r.inbound.dispatch(reply);
+        // A reply to some other message goes to the Assistant like any message.
+        let mut other = r.text(3, "hello");
+        other["message"]["reply_to_message"] = json!({"message_id":12});
+        r.inbound.dispatch(other);
+        r.settle().await;
+        assert_eq!(actions.0.lock().unwrap()[1], r#"reply c1 {"text":"go ahead"} Some(77)"#);
+        assert_eq!(r.fake.texts().last().unwrap(), "Sent to the Assistant.");
+        let sent = r.control.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.contains("hello"));
+        // Both were handed on: the reply was answered, the other sent.
+        let delivered = r.delivered.lock().unwrap();
+        assert!(delivered.contains(&2) && delivered.contains(&3));
     }
 }

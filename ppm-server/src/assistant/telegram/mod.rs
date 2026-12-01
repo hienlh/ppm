@@ -8,6 +8,8 @@ pub mod bots;
 pub mod bridge;
 pub mod buttons;
 pub mod card_format;
+pub mod card_relay;
+pub mod card_replies;
 pub mod client;
 pub mod commands;
 pub mod connect;

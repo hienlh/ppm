@@ -8,6 +8,7 @@ pub(crate) mod card_outbound;
 pub(crate) mod forward_blocks;
 mod card_images;
 pub(crate) mod card_store;
+pub(crate) mod quiet_hours;
 pub(crate) mod sessions;
 mod managers;
 pub(crate) use managers::current_or_retired_project as manager_project_key;
