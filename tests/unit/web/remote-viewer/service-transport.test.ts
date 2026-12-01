@@ -87,7 +87,7 @@ describe("service transport against the mock console host", () => {
       await t.enroll("7k3m 9qxr 2abp", "Test phone");
       expect(t.currentState).toBe("session");
       expect(s.session()!.path).toBe(path);
-      expect(s.session()!.capped).toBe(path === "relay");
+      expect(s.session()!.capped).toBe(false);
       expect(s.host.events.some((e) => e.kind === "enrolled")).toBe(true);
       await until(() => s.videos() > 2);
       t.close();
@@ -116,7 +116,7 @@ describe("service transport against the mock console host", () => {
     await until(() => s.host.events.some((e) => e.kind === "input"));
   });
 
-  test("the relay is refused input on an admin surface but still sees it", async () => {
+  test("the relay can use an administrator prompt, like the direct path", async () => {
     const s = await setup("relay");
     const t = s.make();
     await t.connect();
@@ -126,10 +126,9 @@ describe("service transport against the mock console host", () => {
     s.host.setSurface("uac");
     await until(() => s.messages.some((m) => m.t === "surface" && m.kind === "uac"));
     await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
-    await until(() => s.messages.some((m) => m.t === "blocked"));
-    expect(s.messages.find((m) => m.t === "blocked")).toMatchObject({ reason: "needs-direct", surface: "uac" });
-    const before = s.videos();
-    await until(() => s.videos() > before + 2);
+    await t.send({ t: "sas" });
+    await until(() => s.host.events.some((e) => e.kind === "input") && s.host.events.some((e) => e.kind === "sas"));
+    expect(s.messages.some((m) => m.t === "blocked")).toBe(false);
   });
 
   test("a dropped connection resumes with its ticket, without a scan", async () => {

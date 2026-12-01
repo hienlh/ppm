@@ -10,6 +10,8 @@
  */
 import { createRoot } from "react-dom/client";
 import { useEffect } from "react";
+// The app's own typeface, self-hosted: a system font stack misses on Linux and Android.
+import "@fontsource-variable/geist/wght.css";
 import "./console-host.css";
 import { ConsoleHostViewer } from "@/remote-viewer/console-host/console-host-viewer";
 import { useLocalViewerSettings } from "@/remote-viewer/console-host/use-local-viewer-settings";
@@ -34,7 +36,8 @@ function ConsoleHostPage() {
 
   return (
     <ConsoleHostViewer
-      url={`wss://${location.host}/ws`}
+      // Always wss on the service, which serves only HTTPS; plain ws only on a loopback test server.
+      url={`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`}
       path="direct"
       settings={settings}
       embedded={embedded}

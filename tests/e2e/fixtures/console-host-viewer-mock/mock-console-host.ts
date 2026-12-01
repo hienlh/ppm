@@ -236,7 +236,8 @@ class Connection {
     }
   }
 
-  private get capped(): boolean { return this.path === "relay"; }
+  /** Both paths have the same rights: the relay is not limited to the user's own windows. */
+  private get capped(): boolean { return false; }
 
   private async openSession(): Promise<void> {
     this.inSession = true;
@@ -268,9 +269,7 @@ class Connection {
 
   /** Whether input may reach the console now, and why not. */
   private inputVerdict(): string | null {
-    if (!this.control) return "view-only";
-    if (this.capped && this.host.surface !== "desktop") return "needs-direct";
-    return null;
+    return this.control ? null : "view-only";
   }
 
   private async onSessionMsg(msg: { t: string; [k: string]: unknown }): Promise<void> {
@@ -287,9 +286,9 @@ class Connection {
         return;
       }
       case "sas":
-        if (this.capped || !this.control) {
+        if (!this.control) {
           this.host.log(this.path, "sas-dropped");
-          return this.sendControl({ t: "blocked", reason: this.capped ? "needs-direct" : "view-only", surface: this.host.surface });
+          return this.sendControl({ t: "blocked", reason: "view-only", surface: this.host.surface });
         }
         this.host.log(this.path, "sas");
         return;

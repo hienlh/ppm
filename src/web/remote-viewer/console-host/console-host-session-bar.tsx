@@ -22,14 +22,12 @@ export const SURFACE_LABEL: Record<SurfaceKind, string> = {
   unknown: "Unknown screen",
 };
 
-export function blockedText(b: ConsoleBlocked, path: Path): string {
+export function blockedText(b: ConsoleBlocked): string {
   switch (b.reason) {
-    case "needs-direct":
-      return `Clicking the ${SURFACE_LABEL[b.surface].toLowerCase()} needs Tailscale. Through PPM you can watch it, but only Remote Desktop over Tailscale can use it.`;
     case "view-only": return "View only. Turn on Control to click and type.";
     case "rate-limited": return "Too much input at once; some of it was dropped.";
     case "not-desktop": return "That only works on the normal desktop.";
-    default: return path === "relay" ? "The machine did not accept that through PPM." : "The machine did not accept that.";
+    default: return "The machine did not accept that.";
   }
 }
 
@@ -38,7 +36,7 @@ export interface ConsoleHostSessionBarProps {
   surface: SurfaceKind;
   controlEnabled: boolean;
   onSetControl: (on: boolean) => void;
-  /** Absent when Ctrl+Alt+Del is not available (the relay path, or a service without it). */
+  /** Absent when the service offers no Ctrl+Alt+Del. */
   onSas?: () => void;
   blocked: ConsoleBlocked | null;
   needsConfirm: boolean;
@@ -123,7 +121,7 @@ export function ConsoleHostSessionBar({
       )}
       {showBlocked && (
         <div className="pointer-events-auto max-w-md rounded-lg bg-black/85 px-3 py-2 text-xs text-white" role="status" data-testid="console-host-blocked" data-reason={showBlocked.reason}>
-          {blockedText(showBlocked, path)}
+          {blockedText(showBlocked)}
         </div>
       )}
     </div>

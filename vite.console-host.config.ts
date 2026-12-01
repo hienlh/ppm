@@ -18,7 +18,10 @@ import { join, resolve } from "node:path";
  *   the protocol version it speaks, so the service can refuse a package that does not match.
  */
 
-const OUT_DIR = resolve(__dirname, "native/ppm-console-host/ui");
+/** `PPM_CONSOLE_HOST_UI_OUT` lets a test build elsewhere when the checkout is mounted read-only. */
+const OUT_DIR = process.env.PPM_CONSOLE_HOST_UI_OUT
+  ? resolve(process.env.PPM_CONSOLE_HOST_UI_OUT)
+  : resolve(__dirname, "native/ppm-console-host/ui");
 const PROTOCOL_VERSION = 1;
 
 function consoleHostManifest(): Plugin {
