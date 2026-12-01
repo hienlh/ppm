@@ -56,28 +56,25 @@ fn json_or(body: &Bytes, fallback: Value) -> Value {
 }
 
 async fn issues_list(State(s): State<Server>) -> Reply {
-    issues::init(&s.events);
-    let home = s.home.clone();
-    tokio::task::spawn_blocking(move || ok(issues::get_issues(&home))).await.map_err(blocking_failure)
+    issues::init(&s);
+    tokio::task::spawn_blocking(move || ok(issues::get_issues(&s))).await.map_err(blocking_failure)
 }
 
 async fn issues_summary(State(s): State<Server>) -> Reply {
-    issues::init(&s.events);
-    let home = s.home.clone();
-    tokio::task::spawn_blocking(move || ok(issues::get_summary(&home))).await.map_err(blocking_failure)
+    issues::init(&s);
+    tokio::task::spawn_blocking(move || ok(issues::get_summary(&s))).await.map_err(blocking_failure)
 }
 
 /// Starts a run and answers at once; the window hears the result as `logs:issues-changed`.
 async fn issues_analyze(State(s): State<Server>, body: Bytes) -> Reply {
-    issues::init(&s.events);
+    issues::init(&s);
     let full = json_or(&body, json!({}))["full"] == true;
-    let home = (*s.home).clone();
-    tokio::task::spawn_blocking(move || issues::start_analyze(home, full)).await.map_err(blocking_failure)?;
+    tokio::task::spawn_blocking(move || issues::start_analyze(s, full)).await.map_err(blocking_failure)?;
     Ok(ok(json!({"started": true})))
 }
 
 async fn issues_auto(State(s): State<Server>, body: Bytes) -> Reply {
-    issues::init(&s.events);
+    issues::init(&s);
     let Some(on) = json_or(&body, json!({}))["on"].as_bool() else { return Err(bad("on must be true or false")) };
     let home = s.home.clone();
     tokio::task::spawn_blocking(move || issues::set_auto(&home, on)).await.map_err(blocking_failure)?;
@@ -85,14 +82,14 @@ async fn issues_auto(State(s): State<Server>, body: Bytes) -> Reply {
 }
 
 async fn issues_undismiss_all(State(s): State<Server>) -> Reply {
-    issues::init(&s.events);
+    issues::init(&s);
     let home = s.home.clone();
     tokio::task::spawn_blocking(move || issues::undismiss_all(&home)).await.map_err(blocking_failure)?;
     Ok(ok(json!({})))
 }
 
 async fn dismiss(s: Server, id: String, dismissed: bool) -> Reply {
-    issues::init(&s.events);
+    issues::init(&s);
     let home = s.home.clone();
     let found = tokio::task::spawn_blocking(move || issues::set_dismissed(&home, &id, dismissed)).await.map_err(blocking_failure)?;
     if found {
@@ -115,7 +112,7 @@ async fn report_draft(State(s): State<Server>, body: Bytes) -> Reply {
         Ok(req) => req,
         Err(message) => return Err(bad(message)),
     };
-    match report::draft_with_claude(&s.home, &req).await {
+    match report::draft_with_claude(&s, &req).await {
         Ok(draft) => Ok(ok(draft)),
         Err(message) => Err(Failure(StatusCode::BAD_GATEWAY, message)),
     }

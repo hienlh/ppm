@@ -5,7 +5,6 @@ use super::{
     index::{index_for, read_first_gen, Entry, FileIndex, Format, FLAG_RESTART, LV_ERROR, LV_WARN, SOURCES, SRC_BROWSER},
     jsutil::js_slice,
 };
-use regex::RegexBuilder;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -280,15 +279,30 @@ enum Search {
     Off,
     /// A regular expression that does not compile.
     Bad,
-    On(regex::Regex),
+    On(regress::Regex),
+}
+
+fn escape_js_regex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '.' | '*' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn compile_search(p: &LogQuery) -> Search {
     if p.q.is_empty() {
         return Search::Off;
     }
-    let source = if p.regex { p.q.clone() } else { regex::escape(&p.q) };
-    match RegexBuilder::new(&source).case_insensitive(!p.case_sensitive).build() {
+    let source = if p.regex { p.q.clone() } else { escape_js_regex(&p.q) };
+    let flags = regress::Flags {
+        icase: !p.case_sensitive,
+        ..Default::default()
+    };
+    match regress::Regex::with_flags(&source, flags) {
         Ok(re) => Search::On(re),
         Err(_) => Search::Bad,
     }
@@ -457,7 +471,7 @@ pub fn query(home: &Path, p: &LogQuery, titles_of: &dyn Fn(&[String]) -> HashMap
                 let entries = st.entries(&ks.iter().map(|k| all.i[*k] as usize).collect::<Vec<_>>());
                 for (k, e) in ks.into_iter().zip(entries) {
                     let Some(e) = e else { continue };
-                    if re.is_match(&search_text(&e, &titles)) {
+                    if re.find(&search_text(&e, &titles)).is_some() {
                         keep.push((k, e));
                     }
                 }
@@ -628,4 +642,49 @@ pub fn restart_times(home: &Path, from: f64) -> Vec<f64> {
 /// A short helper the routes share: the first `n` UTF-16 units of the search text.
 pub fn clip_query(q: &str) -> String {
     js_slice(q, 500)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query_with(q: &str, regex: bool, case_sensitive: bool) -> LogQuery {
+        LogQuery {
+            src: None,
+            levels: [false, true, true, true],
+            tags_off: vec![],
+            q: q.to_string(),
+            regex,
+            case_sensitive,
+            chat: None,
+            range: "all".to_string(),
+            from: 0.0,
+            before: None,
+            reach: None,
+            limit: 500.0,
+        }
+    }
+
+    #[test]
+    fn js_regex_lookahead_and_escaping_match_ts() {
+        let Search::On(re) = compile_search(&query_with("spawn(?= failed)", true, false)) else {
+            panic!("expected JS lookahead regex to compile");
+        };
+        assert!(re.find("terminal spawn failed for /usr/bin/zsh").is_some());
+        assert!(re.find("terminal spawn succeeded").is_none());
+
+        let Search::On(neg) = compile_search(&query_with("spawn(?! failed)", true, false)) else {
+            panic!("expected JS negative lookahead regex to compile");
+        };
+        assert!(neg.find("terminal spawn failed").is_none());
+        assert!(neg.find("terminal spawn ok").is_some());
+
+        assert!(matches!(compile_search(&query_with("(", true, false)), Search::Bad));
+
+        let Search::On(lit) = compile_search(&query_with("a.b", false, false)) else {
+            panic!("expected escaped literal to compile");
+        };
+        assert!(lit.find("a.b").is_some());
+        assert!(lit.find("axb").is_none());
+    }
 }

@@ -1,16 +1,11 @@
 // Paired fixture: the Logs window's live tail over `/ws/global`. A socket sends `logs:subscribe`, and once a second gets what was
 // appended to ppm.log since (never what was there before), as one `logs:lines` event; `logs:unsubscribe` stops it.
 import { appendFileSync, chmodSync, writeFileSync } from "node:fs";
-import { HOMES, check, finish, globalEvents } from "/contracts/basic-lib.mjs";
+import { HOMES, call, check, compare, finish, globalEvents } from "/contracts/basic-lib.mjs";
 
 const iso = (ms) => new Date(ms).toISOString();
 const NOW = Date.now();
 const line = (n, lv, tag, msg) => `[${iso(NOW - 60_000 + n * 1000)}] [${lv}] [${tag}] ${msg}\n`;
-for (const side of ["ts", "rs"]) {
-  const file = `${HOMES[side]}/ppm.log`;
-  writeFileSync(file, line(0, "INFO", "supervisor", "live-before one") + line(1, "WARN", "sdk", "live-before two"));
-  chmodSync(file, 0o444); // the reference server writes its own request lines into a log it can write to
-}
 const append = (text) => {
   for (const side of ["ts", "rs"]) {
     const file = `${HOMES[side]}/ppm.log`;
@@ -19,6 +14,30 @@ const append = (text) => {
     chmodSync(file, 0o444);
   }
 };
+
+if (process.env.MINIMAL === "1") {
+  for (const side of ["ts", "rs"]) {
+    const info = await call(side, "/api/info", "GET", undefined, { login: false });
+    check(`minimal_mode is true on ${side}`, info.status === 200 && info.body.data?.minimal_mode === true, info);
+  }
+  await compare("minimal mode refuses /api/logs", "/api/logs");
+  const events = await globalEvents();
+  const mine = (side) => events.out[side].filter((e) => e.type === "logs:lines");
+  events.send({ type: "logs:subscribe" });
+  await Bun.sleep(300);
+  append(line(10, "ERROR", "chat", "live-minimal-ignored"));
+  await Bun.sleep(2500);
+  check("minimal mode ignores logs:subscribe and pushes no logs:lines", mine("ts").length === 0 && mine("rs").length === 0, { ts: mine("ts"), rs: mine("rs") });
+  events.close();
+  finish("p10-logs-live (minimal)");
+  process.exit(0);
+}
+
+for (const side of ["ts", "rs"]) {
+  const file = `${HOMES[side]}/ppm.log`;
+  writeFileSync(file, line(0, "INFO", "supervisor", "live-before one") + line(1, "WARN", "sdk", "live-before two"));
+  chmodSync(file, 0o444); // the reference server writes its own request lines into a log it can write to
+}
 
 const events = await globalEvents();
 const mine = (side) => events.out[side].filter((e) => e.type === "logs:lines").flatMap((e) => e.entries).filter((e) => e.msg.startsWith("live-"));

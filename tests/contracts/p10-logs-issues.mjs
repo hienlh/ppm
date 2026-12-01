@@ -253,6 +253,107 @@ await compare("labels again (not cached when they could not be read)", "/api/log
 await compare("duplicates of nothing", "/api/logs/github/duplicates");
 await compare("duplicates of symbols only", "/api/logs/github/duplicates?q=" + encodeURIComponent("!!! ??? a b"));
 await compare("duplicates with a real question", "/api/logs/github/duplicates?q=" + encodeURIComponent("tunnel keeps dropping repo:evil/x"), "GET", undefined, { normalize: (x) => { if (x.status === 502) x.body.error = "<network error>"; return x; } });
+
+// ---- paired success for report/draft and issues/analyze through the configured account router
+const fakeApi = process.env.ANTHROPIC_BASE_URL;
+check("fake Anthropic API URL configured", typeof fakeApi === "string" && fakeApi.startsWith("http://127.0.0.1:"), fakeApi);
+const fakeReqs = async () => (await (await fetch(`${fakeApi}/_requests`)).json()).requests;
+const resetFake = async () => { await fetch(`${fakeApi}/_reset`, { method: "POST" }); };
+
+const ids = { ts: {}, rs: {} };
+for (const side of ["ts", "rs"]) {
+  for (const name of ["alice", "bob"]) {
+    const r = await call(side, "/api/accounts", "POST", { apiKey: `fixture-${name}`, label: name });
+    check(`enrolled ${name} on ${side}`, r.status === 200 && typeof r.body.data?.id === "string", r);
+    ids[side][name] = r.body.data.id;
+  }
+}
+await compare("configure round-robin strategy for logs AI", "/api/accounts/settings", "PUT", { strategy: "round-robin", maxRetry: 0, cooldownEnabled: false });
+
+const draftBody = {
+  snippets: [{ label: "Chosen lines", lines: ["[2025-01-01T00:00:00.000Z] [ERROR] [chat] boom token=abc"] }],
+  environment: [["PPM", "v1"]],
+  note: "I clicked it",
+};
+const draftReplies = {};
+const draftTokens = {};
+for (const side of ["ts", "rs"]) {
+  await resetFake();
+  draftReplies[side] = await call(side, "/api/logs/report/draft", "POST", draftBody);
+  draftTokens[side] = (await fakeReqs()).filter((r) => r.status === 200).map((r) => `${r.token}:${r.kind}`);
+}
+check("report/draft succeeds and matches TS with managed account router",
+  draftReplies.ts.status === 200 && draftReplies.rs.status === 200 && JSON.stringify(draftReplies.ts.body) === JSON.stringify(draftReplies.rs.body),
+  { ts: draftReplies.ts, rs: draftReplies.rs });
+check("report/draft routed to first managed account (fixture-alice) on both",
+  JSON.stringify(draftTokens.ts) === JSON.stringify(["fixture-alice:draft"]) && JSON.stringify(draftTokens.rs) === JSON.stringify(["fixture-alice:draft"]),
+  draftTokens);
+
+const analyzeTokens = {};
+for (const side of ["ts", "rs"]) {
+  await resetFake();
+  const started = await call(side, "/api/logs/issues/analyze", "POST", { full: true });
+  check(`issues/analyze started on ${side}`, started.status === 200 && started.body.data?.started === true, started);
+  for (let i = 0; i < 400; i++) {
+    const d = await issuesOf(side);
+    if (!d.running) break;
+    await Bun.sleep(100);
+  }
+  analyzeTokens[side] = (await fakeReqs()).filter((r) => r.status === 200).map((r) => `${r.token}:${r.kind}`);
+}
+check("issues/analyze rotated to second managed account (fixture-bob) on both",
+  JSON.stringify(analyzeTokens.ts) === JSON.stringify(["fixture-bob:issues"]) && JSON.stringify(analyzeTokens.rs) === JSON.stringify(["fixture-bob:issues"]),
+  analyzeTokens);
+
+const scrubAnalyzed = (v, key = "", parent = "") => {
+  if (Array.isArray(v)) return v.map((x) => scrubAnalyzed(x, key, parent));
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubAnalyzed(x, k, key)]));
+  if (key === "id" && typeof v === "string" && /^i[0-9a-f]{8}$/.test(v)) return "<id>";
+  if (key === "tokens" && typeof v === "number" && v > 0) return "<tokens>";
+  if (parent === "skipped" && typeof v === "number" && Math.abs(v - Date.now()) < 60_000) return "<t>";
+  return scrub(v, key);
+};
+const viewAnalyzed = (x) => { x.body = scrubAnalyzed(x.body); return x; };
+const [sortedTs, sortedRs] = await compare("issues after managed-account analyze", "/api/logs/issues", "GET", undefined, { normalize: viewAnalyzed });
+check("analyze created the two sorted issues with no error on both",
+  sortedTs.body.data.error === null && sortedRs.body.data.error === null && sortedRs.body.data.issues.length === 2 && sortedRs.body.data.issues[0].title === "Fixture sorted primary issue",
+  { tsErr: sortedTs.body.data.error, rsErr: sortedRs.body.data.error, titles: sortedRs.body.data.issues.map((i) => i.title) });
+await compare("summary after managed-account analyze", "/api/logs/issues/summary", "GET", undefined, { normalize: viewAnalyzed });
+{
+  const a = scrubAnalyzed(JSON.parse(readFileSync(`${HOMES.ts}/logs-issues.json`, "utf8")));
+  const b = scrubAnalyzed(JSON.parse(readFileSync(`${HOMES.rs}/logs-issues.json`, "utf8")));
+  check("stored logs-issues.json matches after managed-account analyze", JSON.stringify(a) === JSON.stringify(b), { ts: a, rs: b });
+}
+
+// Disabling alice forces the router onto bob; disabling both returns the no-account error.
+for (const side of ["ts", "rs"]) {
+  const p = await call(side, `/api/accounts/${ids[side].alice}`, "PATCH", { status: "disabled" });
+  check(`disabled alice on ${side}`, p.status === 200, p);
+}
+const afterDisableTokens = {};
+for (const side of ["ts", "rs"]) {
+  await resetFake();
+  const r = await call(side, "/api/logs/report/draft", "POST", draftBody);
+  check(`report/draft after disabling alice succeeds on ${side}`, r.status === 200, r);
+  afterDisableTokens[side] = (await fakeReqs()).filter((req) => req.status === 200).map((req) => `${req.token}:${req.kind}`);
+}
+check("disabled alice skipped in favor of fixture-bob on both",
+  JSON.stringify(afterDisableTokens.ts) === JSON.stringify(["fixture-bob:draft"]) && JSON.stringify(afterDisableTokens.rs) === JSON.stringify(["fixture-bob:draft"]),
+  afterDisableTokens);
+
+for (const side of ["ts", "rs"]) {
+  const p = await call(side, `/api/accounts/${ids[side].bob}`, "PATCH", { status: "disabled" });
+  check(`disabled bob on ${side}`, p.status === 200, p);
+}
+await compare("report/draft fails identically when all managed accounts are disabled", "/api/logs/report/draft", "POST", draftBody);
+
+const reqCounts = {};
+for (const side of ["ts", "rs"]) {
+  const list = (await call(side, "/api/accounts")).body.data;
+  reqCounts[side] = list.map((a) => ({ label: a.label, totalRequests: a.totalRequests, hasLastUsed: typeof a.lastUsedAt === "number" }));
+}
+check("account usage counters match across TS and Rust", JSON.stringify(reqCounts.ts) === JSON.stringify(reqCounts.rs), reqCounts);
+
 events.close();
 
 finish("p10-logs-issues");

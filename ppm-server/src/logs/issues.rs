@@ -103,14 +103,19 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static VIEW: Mutex<Option<(Instant, Arc<View>)>> = Mutex::new(None);
 static EVENTS: OnceLock<tokio::sync::broadcast::Sender<String>> = OnceLock::new();
+static MINIMAL: AtomicBool = AtomicBool::new(false);
 
 /// Where "the issues changed" goes: the `/ws/global` feed, set by the first request that touches the issues.
-pub fn init(events: &tokio::sync::broadcast::Sender<String>) {
-    let _ = EVENTS.set(events.clone());
+pub fn init(s: &crate::Server) {
+    MINIMAL.store(s.minimal_mode, Ordering::SeqCst);
+    let _ = EVENTS.set(s.events.clone());
 }
 
 fn changed() {
     *VIEW.lock().unwrap() = None;
+    if MINIMAL.load(Ordering::SeqCst) {
+        return;
+    }
     if let Some(events) = EVENTS.get() {
         let _ = events.send(json!({"type": "logs:issues-changed"}).to_string());
     }
@@ -269,24 +274,24 @@ fn compute_view(home: &Path, force: bool) -> Arc<View> {
 }
 
 /// Starts a run when Auto is on, nothing runs, a pattern is waiting and the last attempt is over ten minutes old.
-fn maybe_auto(home: &Path, view: &View) {
-    let go = with_state(home, |s| s.auto && !RUNNING.load(Ordering::SeqCst) && view.pending != 0 && s.attempted_at.is_none_or(|at| now_ms() - at >= AUTO_EVERY_MS));
+fn maybe_auto(s: &crate::Server, view: &View) {
+    let go = with_state(&s.home, |st| st.auto && !RUNNING.load(Ordering::SeqCst) && view.pending != 0 && st.attempted_at.is_none_or(|at| now_ms() - at >= AUTO_EVERY_MS));
     if go {
-        start_analyze(home.to_path_buf(), false);
+        start_analyze(s.clone(), false);
     }
 }
 
-pub fn get_issues(home: &Path) -> Value {
-    let view = compute_view(home, false);
-    maybe_auto(home, &view);
+pub fn get_issues(s: &crate::Server) -> Value {
+    let view = compute_view(&s.home, false);
+    maybe_auto(s, &view);
     let mut result = view.result.clone();
     result.insert("running".into(), json!(RUNNING.load(Ordering::SeqCst)));
     Value::Object(result)
 }
 
-pub fn get_summary(home: &Path) -> Value {
-    let view = compute_view(home, false);
-    maybe_auto(home, &view);
+pub fn get_summary(s: &crate::Server) -> Value {
+    let view = compute_view(&s.home, false);
+    maybe_auto(s, &view);
     let bugs = view.result["issues"].as_array().map(|a| a.iter().filter(|i| i["cls"] == "bug" && i["dismissed"] == false).count()).unwrap_or(0);
     json!({"likelyBugs": bugs, "running": RUNNING.load(Ordering::SeqCst)})
 }
@@ -349,13 +354,33 @@ fn os_release() -> String {
 pub type Answer = (String, u64);
 
 /// The real call: Claude Haiku on the person's own account, no tools, no project.
-pub async fn ask_claude(home: &Path, system: &str, prompt: &str) -> Result<Answer, String> {
-    let cwd = home.join("one-shot");
+pub async fn ask_claude(s: &crate::Server, system: &str, prompt: &str) -> Result<Answer, String> {
+    let picked = crate::accounts::claude_one_shot_login(s.clone()).await?;
+    let cwd = s.home.join("one-shot");
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
     let cli = std::env::var_os("PPM_RS_CLAUDE_CLI").unwrap_or_else(|| "claude".into());
+    let login = crate::accounts::CliLogin {
+        token: picked.as_ref().map(|(_, token)| token.clone()),
+        ..Default::default()
+    };
     let request = json!({"model": AI_MODEL, "prompt": prompt, "system": system, "timeoutMs": 120_000});
-    let r = crate::claude::extension_completion(Path::new(&cli), &cwd, &crate::accounts::CliLogin::default(), &request).await.map_err(|e| e.to_string())?;
-    Ok((r["text"].as_str().unwrap_or("").to_string(), r["inputTokens"].as_u64().unwrap_or(0) + r["outputTokens"].as_u64().unwrap_or(0)))
+    match crate::claude::one_shot_completion(Path::new(&cli), &cwd, &login, &request).await {
+        Ok(r) => {
+            if let Some((id, _)) = picked {
+                crate::accounts::record_claude_success(s.clone(), id).await;
+            }
+            Ok((
+                r["text"].as_str().unwrap_or("").to_string(),
+                r["inputTokens"].as_u64().unwrap_or(0) + r["outputTokens"].as_u64().unwrap_or(0),
+            ))
+        }
+        Err((msg, problem)) => {
+            if let (Some((id, _)), Some(problem)) = (picked, problem) {
+                crate::accounts::record_claude_problem(s.clone(), id, problem).await;
+            }
+            Err(msg)
+        }
+    }
 }
 
 /// One run: send the patterns no issue covers and keep what the AI says. `full` re-sorts every pattern in the window from scratch.
@@ -468,7 +493,7 @@ fn apply_answer(home: &Path, full: bool, view: &View, fresh: &[&Group], mut know
         s.issues.extend(created);
         for g in fresh {
             if placed.contains(&g.fp) {
-                s.skipped.remove(&g.fp);
+                s.skipped.shift_remove(&g.fp);
             } else {
                 s.skipped.insert(g.fp.clone(), json!(now));
             }
@@ -480,10 +505,11 @@ fn apply_answer(home: &Path, full: bool, view: &View, fresh: &[&Group], mut know
 }
 
 /// Starts a run, unless one is going. The attempt is recorded and announced at once; the rest happens in the background.
-pub fn start_analyze(home: PathBuf, full: bool) {
-    start_analyze_with(home.clone(), full, move |system, prompt| {
-        let home = home.clone();
-        async move { ask_claude(&home, &system, &prompt).await }
+pub fn start_analyze(s: crate::Server, full: bool) {
+    let home = (*s.home).clone();
+    start_analyze_with(home, full, move |system, prompt| {
+        let s = s.clone();
+        async move { ask_claude(&s, &system, &prompt).await }
     });
 }
 

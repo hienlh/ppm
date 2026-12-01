@@ -109,6 +109,16 @@ fi
       export PATH=/scratch/bin:$PATH
     fi
     if [ "$PPM_CONTRACT" = p5-stop ]; then bun /fixtures/turn-limit.ts; fi
+    if [ "$PPM_CONTRACT" = p10-logs-issues ]; then
+      mkdir -p /scratch/bin
+      install -m 700 /contracts/account-fixture-claude.sh /scratch/bin/claude
+      export PATH=/scratch/bin:$PATH
+      bun /contracts/logs-fake-anthropic.mjs &
+      fake=$!
+      for i in $(seq 1 100); do [ -s /scratch/logs-fake-url ] && break; sleep .05; done
+      export ANTHROPIC_BASE_URL=$(cat /scratch/logs-fake-url)
+      export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+    fi
     if [ "$PPM_CONTRACT" = p5-accounts ]; then
       mkdir -p /scratch/bin
       install -m 700 /contracts/account-fixture-claude.sh /scratch/bin/claude
@@ -174,6 +184,21 @@ fi
       exit $rc
     fi
     bun "/contracts/$PPM_CONTRACT.mjs"
+    if [ "$PPM_CONTRACT" = p10-logs-live ]; then
+      kill "$old" "$new"
+      wait "$old" || true
+      wait "$new" || true
+      bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 --minimal >>/scratch/reference.log 2>&1 &
+      old=$!
+      ppm-server --minimal >>/scratch/rust.log 2>&1 &
+      new=$!
+      trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
+      for i in $(seq 1 100); do
+        if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
+        sleep .1
+      done
+      MINIMAL=1 bun "/contracts/$PPM_CONTRACT.mjs"
+    fi
     if [ "$PPM_CONTRACT" = p8-startup ]; then
       # Boots 2 and 3. Signals go only to the two servers this script started, by the pids it saved.
       restart_both() {

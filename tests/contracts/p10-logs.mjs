@@ -133,6 +133,9 @@ await compare("search looks through continuation lines", q({ q: "terminal.ts:42"
 await compare("search finds the tag", q({ q: "supervisor" }), "GET", undefined, { normalize: view });
 await compare("search treats a dot as a dot", q({ q: "a.b" }), "GET", undefined, { normalize: view });
 await compare("regex search", q({ q: "retry \\d of \\d", re: "1" }), "GET", undefined, { normalize: view });
+const [laTs, laRs] = await compare("regex lookahead search", q({ q: "spawn(?= failed)", re: "1" }), "GET", undefined, { normalize: view });
+check("regex lookahead matched the spawn-failed entry on both", laTs.body.data.entries.length === 1 && laRs.body.data.entries.length === 1 && laRs.body.data.entries[0].msg.includes("spawn failed"), { ts: laTs.body.data.entries.length, rs: laRs.body.data.entries.length });
+await compare("regex negative lookahead search", q({ q: "spawn(?! failed)", re: "1" }), "GET", undefined, { normalize: view });
 await compare("a regex that does not compile", q({ q: "(", re: "1" }), "GET", undefined, { normalize: view });
 await compare("a regex search for nothing", q({ q: "zzzz-no-such", re: "1" }), "GET", undefined, { normalize: view });
 await compare("a long search is cut at 500 characters", q({ q: "retry" + "x".repeat(600) }), "GET", undefined, { normalize: view });

@@ -106,6 +106,7 @@ pub struct Server {
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
+    pub(crate) minimal_mode: bool,
 }
 fn main() -> storage::Result<()> {
     if std::env::args().nth(1).as_deref()==Some("__memory_status__") {
@@ -154,6 +155,7 @@ async fn run() -> storage::Result<()> {
         if let Err(e)=refreshed.refresh(){eprintln!("Credential metadata refresh failed: {e}");}
     })?;
     use std::os::unix::fs::MetadataExt;
+    let minimal_mode = std::env::args().any(|a| a == "--minimal");
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
         schedules:Default::default(),
@@ -213,6 +215,7 @@ async fn run() -> storage::Result<()> {
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
+        minimal_mode,
     });
     let state=(*root).clone();
     state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
@@ -307,7 +310,7 @@ async fn run() -> storage::Result<()> {
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/loopback/callback",axum::routing::post(loopback::callback))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
-        .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))
+        .route("/api/info",get(move ||async move{api::ok(json!({"version":"0.26.48","minimal_mode":minimal_mode,"device_name":null,"tunnel_active":false}))}))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
         .route("/ws/project/{project}/group/{id}",get(group_chat::socket::upgrade))
@@ -319,6 +322,11 @@ async fn run() -> storage::Result<()> {
     // Outside the router, so a preflight is answered even where a route exists but not for that method (axum adds `Allow` to those).
     // The design share pages (`/s`) are mounted ahead of the reference's CORS layer, so this layer leaves them alone.
     let app=axum::Router::new().fallback_service(app).layer(axum::middleware::from_fn(basic::cors::headers));
+    let app=if minimal_mode {
+        app.layer(axum::middleware::from_fn(minimal_mode_guard))
+    } else {
+        app
+    };
     let listener = tokio::net::TcpListener::bind(address).await?;
     assistant::chat_control::install((*root).clone());
     let devices=root.devices.clone();
@@ -344,4 +352,39 @@ pub(crate) async fn app_shell(uri:axum::http::Uri,headers:axum::http::HeaderMap)
         return (axum::http::StatusCode::NOT_FOUND,"Not found").into_response();
     }
     match tokio::fs::read_to_string("dist/web/index.html").await{Ok(body)=>axum::response::Html(body).into_response(),Err(_)=>axum::http::StatusCode::NOT_FOUND.into_response()}
+}
+
+fn is_minimal_path_disabled(path: &str) -> bool {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static WS_ALLOWED_FIXED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/ws/(health|global)/?$").unwrap());
+    static WS_ALLOWED_CHAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/ws/project/[^/]+/chat(?:/|$)").unwrap());
+    static ROOT_BLOCKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/(proxy|s)(/|$)").unwrap());
+    static API_BLOCKED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^/api/(db|db-tools-mcp|tab-tools-mcp|sessions-mcp|design-mcp|design-preview|design-shares|system|extensions|schedules|jira|ppmbot|group-chat|remote-desktop|android|lsp|preview|html-preview|share-host|tunnels|logs)(/|$)").unwrap()
+    });
+    static SETTINGS_BLOCKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/api/settings/(design|clawbot)(/|$)").unwrap());
+    static PROJECT_BLOCKED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/api/project/[^/]+/(git|lsp|designs)(/|$)").unwrap());
+
+    if path.starts_with("/ws/") {
+        return !WS_ALLOWED_FIXED.is_match(path) && !WS_ALLOWED_CHAT.is_match(path);
+    }
+    ROOT_BLOCKED.is_match(path)
+        || API_BLOCKED.is_match(path)
+        || SETTINGS_BLOCKED.is_match(path)
+        || PROJECT_BLOCKED.is_match(path)
+}
+
+async fn minimal_mode_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if is_minimal_path_disabled(req.uri().path()) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "Unavailable in minimal mode. Restart PPM without --minimal to enable this feature."})),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }

@@ -216,10 +216,10 @@ where
     }))
 }
 
-pub async fn draft_with_claude(home: &Path, req: &Draft) -> Result<Value, String> {
+pub async fn draft_with_claude(s: &crate::Server, req: &Draft) -> Result<Value, String> {
     let labels = repo_labels().await;
-    let home = home.to_path_buf();
-    draft_report(req, labels, move |system, prompt| async move { ask_claude(&home, &system, &prompt).await }).await
+    let s = s.clone();
+    draft_report(req, labels, move |system, prompt| async move { ask_claude(&s, &system, &prompt).await }).await
 }
 
 fn linux_distro() -> Option<String> {

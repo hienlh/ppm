@@ -262,7 +262,7 @@ pub async fn socket(
                                 }
                             }
                         },
-                        Some("logs:subscribe") => if tail.is_none() && s.token.is(q.get("token").map(String::as_str)) {
+                        Some("logs:subscribe") => if !s.minimal_mode && tail.is_none() && s.token.is(q.get("token").map(String::as_str)) {
                             // The first look only takes the current ends, so the first push is what comes after.
                             let mut t=crate::logs::live::Tail::new();
                             t.poll(&s).await;
