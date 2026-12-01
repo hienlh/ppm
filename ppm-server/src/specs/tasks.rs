@@ -93,12 +93,7 @@ pub(super) async fn update(
         let pending = if changed { Some(state.clone()) } else { None };
         let view = handle.block_on(read::view(input))?;
         if let Some(state) = pending {
-            let dir = state_dir(&s, &path);
-            fs::create_dir_all(&dir).map_err(internal)?;
-            let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(internal)?;
-            serde_json::to_writer(&mut temp, &state).map_err(internal)?;
-            temp.persist(dir.join(format!("{slug}.json")))
-                .map_err(internal)?;
+            persist(&s, &path, &slug, &state)?;
         }
         tx.commit()?;
         if changed {
@@ -109,4 +104,114 @@ pub(super) async fn update(
         Ok(view)
     })
     .await
+}
+
+pub(super) fn persist(s: &Server, path: &str, slug: &str, state: &Value) -> Result<(), Failure> {
+    let dir = state_dir(s, path);
+    fs::create_dir_all(&dir).map_err(internal)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(internal)?;
+    serde_json::to_writer(&mut temp, state).map_err(internal)?;
+    temp.persist(dir.join(format!("{slug}.json")))
+        .map_err(internal)?;
+    Ok(())
+}
+
+pub(super) async fn start(
+    State(s): State<Server>,
+    Path((name, slug, id)): Path<(String, String, String)>,
+    raw: Bytes,
+) -> api::Reply {
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(api::bad("Unknown task"));
+    }
+    let body = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    let session = field(&body, "sessionId")
+        .chars()
+        .take(200)
+        .collect::<String>();
+    let result = api::db(s.clone(), move |db| {
+        start_in_project(db, &s, &name, &slug, &id, &session)
+    })
+    .await?;
+    Ok(api::ok(result))
+}
+
+pub(super) fn start_in_project(
+    db: &mut rusqlite::Connection,
+    s: &Server,
+    name: &str,
+    slug: &str,
+    id: &str,
+    session: &str,
+) -> Result<Value, Failure> {
+    let path = api::project_path(db, name)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut input = read::load(s, name, &path, slug)?;
+    let handle = tokio::runtime::Handle::current();
+    input["format"] = json!("start");
+    input["task"] = json!(id);
+    let gate = handle.block_on(read::view(input.clone()))?;
+    if gate["ok"] != true {
+        return Err(Failure(
+            StatusCode::CONFLICT,
+            gate["reason"]
+                .as_str()
+                .unwrap_or("Task cannot start")
+                .into(),
+        ));
+    }
+    input["format"] = Value::Null;
+    let view = handle.block_on(read::view(input.clone()))?;
+    let task = view["tasks"]
+        .as_array()
+        .and_then(|v| v.iter().find(|t| t["id"] == id))
+        .ok_or_else(|| internal("Invalid task evaluation"))?;
+    let project =
+        Project::open(path.clone().into(), &s.home, name, s.protected.clone())?.confined();
+    let mut hashes = json!({});
+    let mut paths = Vec::new();
+    for file in task["tests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        paths.push(file);
+        hashes[file] = match project.file(file) {
+            Ok(mut source) => {
+                let mut hash = Sha256::new();
+                std::io::copy(&mut source, &mut hash).map_err(internal)?;
+                json!(format!("{:x}", hash.finalize()))
+            }
+            Err(Failure(StatusCode::NOT_FOUND, _)) => Value::Null,
+            Err(e) => return Err(e),
+        };
+    }
+    let now = format!("{:.3}", jiff::Timestamp::now());
+    let state = &mut input["state"];
+    let mut run = json!({"status":"running","startedAt":now,"startHashes":hashes});
+    if !session.is_empty() {
+        run["sessionId"] = json!(session);
+        if state["sessionId"] != session {
+            tx.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=excluded.task_id",rusqlite::params![session,name,slug,id])?;
+        }
+    }
+    state["tasks"][id] = run;
+    state["updatedAt"] = json!(now);
+    let step = if state["checks"] == "thorough" && task["noTest"].is_null() {
+        format!(
+            "Write the failing tests first ({}), then call task_red.",
+            paths.join(", ")
+        )
+    } else {
+        "Implement it, then call task_done with a short summary.".into()
+    };
+    let state = state.clone();
+    let view = handle.block_on(read::view(input))?;
+    persist(s, &path, slug, &state)?;
+    tx.commit()?;
+    let _ = s
+        .events
+        .send(json!({"type":"spec:changed","projectName":name,"slug":slug}).to_string());
+    Ok(json!({"message":format!("Task {id} started. {step}"),"spec":view}))
 }

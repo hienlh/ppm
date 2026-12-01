@@ -137,6 +137,7 @@ function submission(state: SpecState, docs: GateDocs, phase: SpecPhase, approve:
 const input = await Bun.stdin.json();
 const result = Array.isArray(input)
   ? input.map(({state,docs})=>summary(toView(state,docs))).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
+  : input.format === "start" ? evaluateSpec(input.docs,input.state,{drawingHash:null}).canStartTask(input.task)
   : input.format === "approvalMessage" ? approvalMessage(input.view,input.phase)
   : ["submit","approve"].includes(input.format) ? submission(input.state,input.docs,input.phase,input.format === "approve")
   : input.format === "status" ? formatSpecStatus(toView(input.state,input.docs) as SpecView) : toView(input.state,input.docs);

@@ -83,5 +83,27 @@
       "readOnlyHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "task_start",
+    "title": "Start a task",
+    "description": "Start one task of the approved tasks.md before working on it. Refused while its _Deps:_ are not done or a running task shares one of its _Files:_.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string",
+          "description": "The top-level task number from tasks.md, e.g. \"2\"."
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
   }
 ]

@@ -154,6 +154,12 @@ for(const [port,home,file,sql] of [
     console.log("PASS spec handoff delivered the exact task to the bound chat",port);
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
+    const startTask=()=>post("project/demo/specs/fixture-2/tasks/1/start",{});
+    const [startedStatus,started]=await startTask();
+    assert.equal(startedStatus,200,JSON.stringify(started));
+    assert.equal(started.data.spec.tasks[0].status,"running");
+    assert.equal(started.data.message,"Task 1 started. Implement it, then call task_done with a short summary.");
+    assert.equal((await startTask())[0],409);
     if(port===8303){
         const base="a".repeat(63);
         const stateRoot=home+"/specs/"+new Bun.CryptoHasher("sha256").update(project).digest("hex").slice(0,16);

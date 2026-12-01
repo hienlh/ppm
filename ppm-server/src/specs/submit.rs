@@ -95,12 +95,7 @@ pub(super) fn apply(
     input["state"] = state.clone();
     input["format"] = Value::Null;
     let spec = handle.block_on(read::view(input))?;
-    let dir = state_dir(&s, &path);
-    fs::create_dir_all(&dir).map_err(internal)?;
-    let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(internal)?;
-    serde_json::to_writer(&mut temp, &state).map_err(internal)?;
-    temp.persist(dir.join(format!("{slug}.json")))
-        .map_err(internal)?;
+    tasks::persist(s, &path, slug, &state)?;
     tx.commit()?;
     let _ = s
         .events
