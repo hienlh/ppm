@@ -102,6 +102,19 @@ async fn remove(State(s): State<Server>, Path((name, slug, id)): Path<(String, S
         Err(r) => fail(r),
     }
 }
+/// Every thread reviewers on one share link started, replies included (TS
+/// `DELETE …/shares/:id/comments`). Works for a link whose row is already gone. A refusal the
+/// service decided carries its `code`, as the share routes do.
+async fn link_threads(State(s): State<Server>, Path((name, slug, id)): Path<(String, String, String)>) -> Response {
+    let p = scope!(s, name);
+    match service::delete_threads_of_link(&s, &p, &slug, &id).await {
+        Ok(n) => api::ok(json!({"deleted":n})).into_response(),
+        Err(r) if r.status < 500 => {
+            (StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({"ok":false,"error":r.message,"code":r.code}))).into_response()
+        }
+        Err(r) => fail(r),
+    }
+}
 /// Replies answer with the whole thread, so the canvas can replace it in one step.
 async fn reply(State(s): State<Server>, Path((name, slug, id)): Path<(String, String, String)>, body: Bytes) -> Response {
     let p = scope!(s, name);
@@ -135,4 +148,5 @@ pub fn routes() -> Router<Server> {
         .route(&format!("{BASE}/{{id}}"), patch(update).delete(remove))
         .route(&format!("{BASE}/{{id}}/replies"), post(reply))
         .route(&format!("{BASE}/{{id}}/replies/{{reply}}"), patch(update_reply).delete(delete_reply))
+        .route("/api/project/{name}/designs/{slug}/shares/{id}/comments", axum::routing::delete(link_threads))
 }

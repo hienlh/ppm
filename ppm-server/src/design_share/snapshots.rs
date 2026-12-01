@@ -20,7 +20,7 @@ fn large() -> Failure {
     )
 }
 
-pub(super) fn root(s: &Server, project: &str, slug: &str) -> Result<Project, Failure> {
+pub(crate) fn root(s: &Server, project: &str, slug: &str) -> Result<Project, Failure> {
     if !slug_ok(slug) {
         return Err(bad("Invalid design slug"));
     }

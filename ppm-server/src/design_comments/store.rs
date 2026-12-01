@@ -87,7 +87,10 @@ impl State {
     pub fn parsed(&self) -> &Mutex<Vec<(PathBuf, Stamp, Arc<Vec<Comment>>)>> {
         &self.0.parsed
     }
-    async fn lock(&self, project: &str, slug: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    /// The design's one lock, shared by comments, snapshots, restore and share-link
+    /// re-pinning, so none of them reads a design another is rewriting. Take it BEFORE any
+    /// database transaction, never while holding one.
+    pub async fn lock(&self, project: &str, slug: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let m = {
             let mut map = self.0.locks.lock().unwrap();
             // An entry nobody holds or waits for is dropped, so the map tracks designs in use.
@@ -168,11 +171,21 @@ pub async fn with_design<T: Send + 'static>(
     let (server, project, slug) = (s.clone(), project.to_owned(), slug.to_owned());
     tokio::task::spawn_blocking(move || {
         let dir = resolve_design_dir(&server, &project, &slug)?;
-        // TS `recoverRestoreJournal(designDir)` runs here once restore exists.
+        // TS `withRecoveredDesign`: finish a restore that was interrupted before reading anything.
+        let root = crate::design_share::snapshots::root(&server, &project, &slug).map_err(|e| refuse(e.0.as_u16(), "EFS", e.1))?;
+        crate::design_share::restore::recover(&root).map_err(|e| refuse(e.0.as_u16(), "EFS", e.1))?;
         f(&server, &dir)
     })
     .await
     .map_err(|e| refuse(500, "EFAIL", e.to_string()))?
+}
+
+/// The design's lock for a request that knows the project by name (snapshots, restore and
+/// share links). Looked up before the caller opens its transaction.
+pub async fn lock_by_name(s: &Server, name: &str, slug: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, crate::api::Failure> {
+    let n = name.to_owned();
+    let path = crate::api::db(s.clone(), move |c| crate::api::project_path(c, &n)).await?;
+    Ok(s.design_comments.lock(&path, slug).await)
 }
 
 /// A comment change was made: bump the revision and tell every open PPM.

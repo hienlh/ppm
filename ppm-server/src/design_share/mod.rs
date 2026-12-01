@@ -3,7 +3,7 @@ mod info;
 pub(crate) mod limits;
 pub(crate) mod links;
 pub(crate) mod restore;
-mod snapshots;
+pub(crate) mod snapshots;
 use crate::Server;
 use axum::{
     extract::{Path, Request, State},

@@ -113,6 +113,7 @@ pub(crate) async fn apply(
     if !valid_id(&id) {
         return Err(bad("Invalid snapshot id"));
     }
+    let _held = crate::design_comments::store::lock_by_name(&s, &name, &slug).await?;
     let state = s.clone();
     api::db(s, move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

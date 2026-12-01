@@ -183,6 +183,7 @@ async fn run() -> storage::Result<()> {
         events: tokio::sync::broadcast::channel(128).0,
     });
     let state=(*root).clone();
+    state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(basic::routes())

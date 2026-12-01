@@ -7,9 +7,9 @@
 //! coalesceKey, onSend })`: the sink calls `on_send` the moment the notification goes out and
 //! answers what became of it. Counts are only forgotten then (`on_send`) or when the sink says
 //! the notification was switched off or seen, so a notification still waiting out the
-//! delay, or replaced by a newer one, keeps its writes for the next one. The default sink is
-//! [`NoSink`]: with no notification service attached the notification is "off" and nothing is
-//! delivered — that is the open item until the dispatcher is wired in (see `Notifier::set_sink`).
+//! delay, or replaced by a newer one, keeps its writes for the next one. Production delivery is
+//! `notify_dispatch::Dispatch` (the notification dispatcher); [`NoSink`], the default before
+//! one is attached and in unit tests, reports every notification as switched off.
 use std::{
     collections::HashMap,
     future::Future,

@@ -4,6 +4,7 @@ pub(crate) mod guest;
 pub(crate) mod html_source;
 pub(crate) mod model;
 pub(crate) mod notify;
+pub(crate) mod notify_dispatch;
 pub(crate) mod owner;
 pub(crate) mod quote;
 pub(crate) mod service;

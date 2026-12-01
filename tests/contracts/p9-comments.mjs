@@ -5,7 +5,7 @@
 // different node than parse5 would pick fails the fixture instead of passing silently.
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {mkdirSync,readFileSync,writeFileSync,existsSync,copyFileSync} from "node:fs";
+import {mkdirSync,readFileSync,writeFileSync,existsSync,copyFileSync,readdirSync} from "node:fs";
 import {Database} from "bun:sqlite";
 
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -57,9 +57,12 @@ for(const [name,port,home,file,lookup] of [
     const share=await post("/api/project/studio/designs/sample/shares",{version:VERSION,expiresAt:null,label});
     const shareBody=await share.json();
     assert.equal(share.status,201,JSON.stringify(shareBody));
-    return shareBody.data.link.path.split("/").pop();
+    const code=shareBody.data.link.path.split("/").pop();
+    ids[code]=shareBody.data.link.id;
+    return code;
   };
-  sides.push({name,base,path,auth,newLink,code:await newLink("Client A")});
+  const ids={};
+  sides.push({name,base,path,auth,newLink,ids,code:await newLink("Client A")});
 }
 
 // ---- normalisation: ids and times differ per run, everything else must not ----
@@ -307,6 +310,31 @@ async function run(side,log){
   await sleep(600);
   step("guest delete own thread",await guest("DELETE","/comments/"+second.json.data.thread.id));
   await sleep(600);
+
+  // an owner clears one link's threads; a link that was never used, or never existed, has none
+  step("link threads bad id",await call("DELETE","/api/project/studio/designs/sample/shares/nope/comments",{headers:side.auth}));
+  step("link threads unknown",await call("DELETE","/api/project/studio/designs/sample/shares/000000000000/comments",{headers:side.auth}));
+  step("link threads unused link",await call("DELETE","/api/project/studio/designs/sample/shares/"+side.ids[validation]+"/comments",{headers:side.auth}));
+  step("link threads unknown design",await call("DELETE","/api/project/studio/designs/nope/shares/000000000000/comments",{headers:side.auth}),{status:true});
+  step("link threads before",await owner("GET",""));
+  step("link threads of the main link",await call("DELETE","/api/project/studio/designs/sample/shares/"+side.ids[side.code]+"/comments",{headers:side.auth}));
+  step("link threads after",await owner("GET",""));
+
+  // an interrupted restore is finished before a comment write reads the design (withRecoveredDesign)
+  const rdir=side.path+"/designs/recover";
+  mkdirSync(rdir+"/.design/tmp-20261201-090000-abcd",{recursive:true});
+  writeFileSync(rdir+"/index.html",INDEX);
+  writeFileSync(rdir+"/stale.html","old");
+  writeFileSync(rdir+"/.design/tmp-20261201-090000-abcd/index.html",INDEX);
+  writeFileSync(rdir+"/.design/tmp-20261201-090000-abcd/fresh.html","<p>fresh</p>");
+  writeFileSync(rdir+"/.design/restore-journal.json",JSON.stringify({id:"20261201-090000-abcd",tmp:"tmp-20261201-090000-abcd",phase:"swapping",names:["index.html","fresh.html"]}));
+  const recoverAnchor=anchorOf("index.html",INDEX,"<h1","h1");
+  step("write after interrupted restore",await call("POST","/api/project/studio/designs/recover/comments",{headers:side.auth,body:{anchor:recoverAnchor,body:"after recovery"}}));
+  log.push({name:"design folder after recovery",body:readdirSync(rdir).sort()});
+  log.push({name:"design data after recovery",body:readdirSync(rdir+"/.design").sort()});
+  writeFileSync(rdir+"/.design/restore-journal.json","{not json");
+  step("write with a corrupt journal",await call("POST","/api/project/studio/designs/recover/comments",{headers:side.auth,body:{anchor:recoverAnchor,body:"second"}}));
+  log.push({name:"corrupt journal removed",body:readdirSync(rdir+"/.design").sort()});
 
   // the stored file, as written
   const stored=JSON.parse(readFileSync(side.path+"/designs/sample/.design/comments.json","utf8"));

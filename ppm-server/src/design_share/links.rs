@@ -177,6 +177,7 @@ pub(crate) async fn create(
     Path((name, slug)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> Result<Response, Failure> {
+    let _held = crate::design_comments::store::lock_by_name(&s, &name, &slug).await?;
     let state = s.clone();
     api::db(s,move|db|{
         let project=api::project_path(db,&name)?;
@@ -317,6 +318,7 @@ pub(crate) async fn update(
     Path((name, slug, id)): Path<(String, String, String)>,
     Json(body): Json<Value>,
 ) -> Result<Response, Failure> {
+    let _held = crate::design_comments::store::lock_by_name(&s, &name, &slug).await?;
     let state = s.clone();
     api::db(s,move|db| {
         let project=api::project_path(db,&name)?;
@@ -362,6 +364,7 @@ pub(crate) async fn update(
 }
 
 pub(crate) async fn changes(State(s):State<Server>, Path((name,slug,id)):Path<(String,String,String)>)->Result<Response,Failure>{
+    let _held = crate::design_comments::store::lock_by_name(&s, &name, &slug).await?;
     let state=s.clone();
     api::db(s,move |db|{
         schema(db)?;
