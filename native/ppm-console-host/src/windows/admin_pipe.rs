@@ -162,7 +162,7 @@ pub fn serve(name: &str, sddl: &str, gate: Arc<Gatekeeper>, log: Arc<dyn Fn(&str
     }
 }
 
-/// Client side, for `ppm-console-host-spike.exe enroll-code|reopen <direct|relay>` in an elevated shell.
+/// Client side, for `ppm-console-host.exe enroll-code|reopen <direct|relay>` in an elevated shell.
 pub fn request(name: &str, cmd: &str, path: &str) -> Result<String, String> {
     let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(name).map_err(|e| format!("open the admin pipe (elevated shell? service running?): {e}"))?;
     pipe.write_all(format!("{}\n", serde_json::json!({"cmd": cmd, "path": path})).as_bytes()).map_err(|e| e.to_string())?;

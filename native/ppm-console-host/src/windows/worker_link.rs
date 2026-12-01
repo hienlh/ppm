@@ -37,7 +37,7 @@ fn client_pid(pipe: &File) -> Option<u32> {
 /// Start a worker in `session` and connect to it. The pipes are created before the worker starts
 /// (first instance, SYSTEM only), and each must be opened by that worker's own process id.
 fn start(session: u32, exe: &PathBuf) -> Result<(Worker, File, File), String> {
-    let base = format!(r"\\.\pipe\ppm-console-host-spike-{}", nonce());
+    let base = format!(r"\\.\pipe\ppm-console-host-worker-{}", nonce());
     let (up_name, down_name) = (format!("{base}-up"), format!("{base}-down"));
     let up = create_server(&up_name, SDDL_SYSTEM_ONLY, Direction::Inbound, true, 1).map_err(|e| format!("up pipe: {e}"))?;
     let down = create_server(&down_name, SDDL_SYSTEM_ONLY, Direction::Outbound, true, 1).map_err(|e| format!("down pipe: {e}"))?;

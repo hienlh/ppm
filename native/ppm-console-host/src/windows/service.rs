@@ -12,7 +12,8 @@ use super::admin_pipe;
 use super::pipes::{self, SDDL_CONTROL};
 use super::relay_pipe;
 use super::worker_link;
-use crate::config::{InstallPaths, SpikeConfig, CONTROL_PIPE, SERVICE_NAME};
+use crate::config::{InstallPaths, Mode, SpikeConfig, CONTROL_PIPE, SERVICE_NAME};
+use crate::control_api;
 use crate::credential_store::{load_or_create_static_key, CredentialStore};
 use crate::expiry::{run_deadline, unix_now, unix_now_ms};
 use crate::gatekeeper::{Gatekeeper, StateFiles};
@@ -29,7 +30,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 define_windows_service!(ffi_service_main, service_main);
 
-/// Called by `main` for `ppm-console-host-spike.exe service` (the SCM's command line).
+/// Called by `main` for `ppm-console-host.exe service` (the SCM's command line).
 pub fn dispatch() -> Result<(), String> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(|e| format!("service dispatcher: {e}"))
 }
@@ -68,7 +69,7 @@ fn service_main(_args: Vec<OsString>) {
 /// The whole run. Returns why it ended.
 pub fn run(signal: &StopSignal) -> StopReason {
     let exe = std::env::current_exe().unwrap_or_default();
-    let paths = InstallPaths::from_exe(&exe);
+    let paths = InstallPaths::installed();
     log::init(&paths.log_dir());
     let cfg = match SpikeConfig::load(&paths.config()) {
         Ok(c) => c,
@@ -101,7 +102,8 @@ pub fn run(signal: &StopSignal) -> StopReason {
         Err(e) => return stop(signal, StopReason::Fatal(format!("control pipe: {e}"))),
     };
     let s = signal.clone();
-    std::thread::spawn(move || pipes::serve_control(control, CONTROL_PIPE, SDDL_CONTROL, s, log::line));
+    let answer = control_answers(gate.clone(), cfg.clone(), deadline);
+    std::thread::spawn(move || pipes::serve_control(control, CONTROL_PIPE, SDDL_CONTROL, s, answer, log::line));
 
     let method = if cfg.capture == "dxgi" { CaptureMethod::Dxgi } else { CaptureMethod::Gdi };
     let hub = Hub::new(method);
@@ -138,6 +140,29 @@ pub fn run(signal: &StopSignal) -> StopReason {
     std::thread::sleep(Duration::from_millis(300));
     log::line("stopped");
     reason
+}
+
+/// The control pipe's answers, from the live gatekeeper and this run's configuration.
+fn control_answers(gate: Arc<Gatekeeper>, cfg: SpikeConfig, deadline: Option<u64>) -> pipes::ControlAnswer {
+    Arc::new(move |line: &str| {
+        control_api::answer(line, || {
+            let o = gate.overview(unix_now_ms());
+            control_api::Facts {
+                core_version: env!("CARGO_PKG_VERSION").into(),
+                ui_version: None,
+                real: cfg.mode == Mode::Real,
+                expires_at_ms: (cfg.mode == Mode::Test).then_some(cfg.expires_at * 1000),
+                run_ends_at_ms: deadline.map(|d| d * 1000),
+                direct_listening: o.direct_origin.is_some(),
+                direct_url: o.direct_origin,
+                relay_enabled: cfg.relay,
+                relay_pipe: relay_pipe::RELAY_PIPE.into(),
+                session: o.session,
+                locked_direct: o.locked_direct,
+                locked_relay: o.locked_relay,
+            }
+        })
+    })
 }
 
 /// Passkeys, lockouts and the static key from the state folder (SYSTEM and Administrators only).

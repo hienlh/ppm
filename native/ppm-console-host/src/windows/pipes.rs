@@ -1,9 +1,10 @@
 //! Named pipes, all created with an explicit security descriptor and local clients only.
 //!
-//! - The control pipe takes exactly `off` from any signed-in user (turning the spike off is easy,
-//!   turning it on needs an admin). Nothing else is read from it.
+//! - The control pipe answers the narrow API of [`crate::control_api`] for any signed-in user:
+//!   describe the service, or turn it off (turning it off is easy, turning it on needs an admin).
 //! - The two worker pipes are SYSTEM-only, single-instance, and named with a random nonce.
 
+use crate::control_api::{Answer, MAX_REQUEST_BYTES};
 use crate::lifecycle::{StopReason, StopSignal};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -25,15 +26,15 @@ use windows::Win32::System::Pipes::{
 /// SYSTEM only.
 pub const SDDL_SYSTEM_ONLY: &str = "D:P(A;;GA;;;SY)";
 /// SYSTEM and Administrators full. Signed-in users get exactly what a client needs to open the pipe
-/// for writing and send `off`, and nothing that lets them serve it:
-/// `0x120192` = SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
-/// FILE_WRITE_EA | FILE_WRITE_DATA.
+/// for reading and writing (a request in, an answer out), and nothing that lets them serve it:
+/// `0x12019B` = SYNCHRONIZE | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+/// FILE_READ_EA | FILE_WRITE_EA | FILE_READ_DATA | FILE_WRITE_DATA.
 /// - Generic write (`GW`) is not enough: opening for writing also needs FILE_READ_ATTRIBUTES, and
 ///   without it every `off` from a normal user was "Access is denied" (measured, HIEN-PC 29/11).
-/// - Generic write also carries FILE_APPEND_DATA, which on a pipe is FILE_CREATE_PIPE_INSTANCE, and
-///   with read access a user could add a server instance of their own and swallow `off`. Neither
-///   bit is granted (the tests below check both).
-pub const SDDL_CONTROL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x120192;;;IU)(A;;0x120192;;;AU)";
+/// - Generic write also carries FILE_APPEND_DATA, which on a pipe is FILE_CREATE_PIPE_INSTANCE: a
+///   user could add a server instance of their own and answer in the service's place. It is not
+///   granted (the tests below check it).
+pub const SDDL_CONTROL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019B;;;IU)(A;;0x12019B;;;AU)";
 
 const BUFFER: u32 = 1024 * 1024;
 const MAX_CONTROL_READERS: usize = 8;
@@ -118,21 +119,43 @@ pub fn open_client(name: &str, dir: Direction) -> std::io::Result<File> {
 /// Create the control pipe's first instance. The service must not run without its kill switch, so
 /// a failure here (the name already exists, or anything else) stops the run.
 pub fn bind_control(name: &str, sddl: &str) -> std::io::Result<File> {
-    create_server(name, sddl, Direction::Inbound, true, PIPE_UNLIMITED_INSTANCES)
+    create_server(name, sddl, Direction::Duplex, true, PIPE_UNLIMITED_INSTANCES)
 }
 
-/// Serve the control pipe until the process ends: each connection may send `off` within 2 seconds
-/// (up to 16 bytes are read, surrounding whitespace ignored); anything else, or silence, is
-/// dropped. At most [`MAX_CONTROL_READERS`] connections are read at once, each for at most 2 s, so
-/// idle connections cannot lock `off` out for long.
-pub fn serve_control(first: File, name: &str, sddl: &str, signal: StopSignal, log: impl Fn(&str) + Send + Sync + 'static) {
+/// How the control pipe answers one request line.
+pub type ControlAnswer = Arc<dyn Fn(&str) -> Answer + Send + Sync>;
+
+/// Read one request: up to the first newline, the end of the client's writes, or
+/// [`MAX_REQUEST_BYTES`], within `limit` in all. Never blocks in `ReadFile` on a silent client.
+fn read_request(pipe: &mut File, limit: std::time::Duration) -> String {
+    let until = std::time::Instant::now() + limit;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 512];
+    while got.len() < MAX_REQUEST_BYTES && !got.contains(&b'\n') {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || !wait_for_bytes(pipe, left) {
+            break;
+        }
+        match pipe.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    got.truncate(MAX_REQUEST_BYTES);
+    String::from_utf8_lossy(&got).lines().next().unwrap_or("").to_string()
+}
+
+/// Serve the control pipe until the process ends: each connection sends one request line within
+/// 2 seconds and gets one answer line. At most [`MAX_CONTROL_READERS`] connections are read at
+/// once, each for at most 2 s, so idle connections cannot lock `off` out for long.
+pub fn serve_control(first: File, name: &str, sddl: &str, signal: StopSignal, answer: ControlAnswer, log: impl Fn(&str) + Send + Sync + 'static) {
     let log = Arc::new(log);
     let readers = Arc::new(AtomicUsize::new(0));
     let mut next = Some(first);
     loop {
         let pipe = match next.take() {
             Some(p) => p,
-            None => match create_server(name, sddl, Direction::Inbound, false, PIPE_UNLIMITED_INSTANCES) {
+            None => match create_server(name, sddl, Direction::Duplex, false, PIPE_UNLIMITED_INSTANCES) {
                 Ok(p) => p,
                 Err(e) => {
                     log(&format!("control pipe: new instance failed ({e}); retrying"));
@@ -144,24 +167,50 @@ pub fn serve_control(first: File, name: &str, sddl: &str, signal: StopSignal, lo
         if wait_for_client(&pipe).is_err() {
             continue;
         }
+        // The next instance exists before this client is answered, so a client asking again
+        // right after its answer always finds one waiting.
+        next = create_server(name, sddl, Direction::Duplex, false, PIPE_UNLIMITED_INSTANCES).ok();
         if readers.fetch_add(1, Ordering::SeqCst) >= MAX_CONTROL_READERS {
             readers.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        let (signal, log, readers) = (signal.clone(), log.clone(), readers.clone());
+        let (signal, log, readers, answer) = (signal.clone(), log.clone(), readers.clone(), answer.clone());
         std::thread::spawn(move || {
             let mut pipe = pipe;
-            let mut buf = [0u8; 16];
-            let n = if wait_for_bytes(&pipe, std::time::Duration::from_secs(2)) { pipe.read(&mut buf).unwrap_or(0) } else { 0 };
-            if std::str::from_utf8(&buf[..n]).map(str::trim) == Ok("off") {
-                log("control pipe: off");
-                signal.request(StopReason::OffCommand);
-            } else {
-                log("control pipe: dropped a connection that did not send `off`");
+            let request = read_request(&mut pipe, std::time::Duration::from_secs(2));
+            // No flush: the pipe's buffer takes the short answer at once, and a client that never
+            // reads must not hold this reader (and with it a slot `off` needs) forever.
+            match answer(&request) {
+                Answer::Reply(text) => {
+                    let _ = pipe.write_all(format!("{text}\n").as_bytes());
+                }
+                Answer::ReplyThenStop(text) => {
+                    let _ = pipe.write_all(format!("{text}\n").as_bytes());
+                    log("control pipe: off");
+                    signal.request(StopReason::OffCommand);
+                }
             }
             readers.fetch_sub(1, Ordering::SeqCst);
         });
     }
+}
+
+/// Client side: send one request, return the answer line. Used by `ppm-console-host.exe off` and
+/// `status`.
+pub fn control_request(name: &str, request: &str) -> std::io::Result<String> {
+    let mut pipe = open_client(name, Direction::Duplex)?;
+    pipe.write_all(format!("{request}\n").as_bytes())?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !out.contains(&b'\n') && out.len() < 64 * 1024 {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if out.is_empty() => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
 /// Poll until the pipe has bytes to read, up to `limit`. Never blocks in `ReadFile`, so a client
@@ -181,11 +230,14 @@ fn wait_for_bytes(pipe: &File, limit: std::time::Duration) -> bool {
     false
 }
 
-/// Client side of `off`, used by `ppm-console-host-spike.exe off`.
+/// Client side of `off`, used by `ppm-console-host.exe off`.
 pub fn send_off(name: &str) -> std::io::Result<()> {
-    let mut pipe = open_client(name, Direction::Inbound)?;
-    pipe.write_all(b"off")?;
-    pipe.flush()
+    let reply = control_request(name, r#"{"cmd":"off"}"#)?;
+    if reply.contains(r#""ok":true"#) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("the service answered {reply}")))
+    }
 }
 
 #[cfg(test)]
@@ -203,13 +255,68 @@ mod tests {
     /// Everyone may use the test pipes: the tests run as a normal user, not SYSTEM.
     const SDDL_TEST: &str = "D:P(A;;GA;;;WD)";
 
+    fn answers() -> ControlAnswer {
+        Arc::new(|line: &str| {
+            crate::control_api::answer(line, || crate::control_api::Facts {
+                core_version: "9.9.9".into(),
+                ui_version: None,
+                real: true,
+                expires_at_ms: None,
+                run_ends_at_ms: None,
+                direct_listening: false,
+                direct_url: None,
+                relay_enabled: true,
+                relay_pipe: "relay".into(),
+                session: None,
+                locked_direct: false,
+                locked_relay: false,
+            })
+        })
+    }
+
+    /// A normal user can read an answer through the real DACL (the service, as SYSTEM, makes the
+    /// further instances; a normal-user test server cannot, which is the point of that DACL).
+    #[test]
+    fn a_normal_user_reads_an_answer_through_the_control_dacl() {
+        let name = unique("dacl-answer");
+        let signal = StopSignal::new();
+        let first = bind_control(&name, SDDL_CONTROL).unwrap();
+        let (n, s) = (name.clone(), signal.clone());
+        std::thread::spawn(move || serve_control(first, &n, SDDL_CONTROL, s, answers(), |_| {}));
+        std::thread::sleep(Duration::from_millis(200));
+        let hello = control_request(&name, r#"{"cmd":"hello"}"#).unwrap();
+        assert!(hello.contains(r#""coreVersion":"9.9.9""#), "{hello}");
+    }
+
+    #[test]
+    fn requests_in_a_row_are_answered_and_the_old_bare_off_still_works() {
+        let name = unique("hello");
+        let signal = StopSignal::new();
+        let first = bind_control(&name, SDDL_TEST).unwrap();
+        let (n, s) = (name.clone(), signal.clone());
+        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, answers(), |_| {}));
+        std::thread::sleep(Duration::from_millis(200));
+        let hello = control_request(&name, r#"{"cmd":"hello"}"#).unwrap();
+        assert!(hello.contains(r#""coreVersion":"9.9.9""#), "{hello}");
+        let status = control_request(&name, r#"{"cmd":"status"}"#).unwrap();
+        assert!(status.contains(r#""mode":"real""#), "{status}");
+        let refused = control_request(&name, r#"{"cmd":"stage-core"}"#).unwrap();
+        assert!(refused.contains(r#""ok":false"#), "{refused}");
+        assert!(!signal.is_stopped());
+        // A client that sends the old bare word, without a newline, and leaves.
+        let mut old = open_client(&name, Direction::Inbound).unwrap();
+        old.write_all(b"off").unwrap();
+        drop(old);
+        assert!(signal.wait(Duration::from_secs(3)));
+    }
+
     #[test]
     fn off_on_the_control_pipe_stops_the_run_and_other_text_does_not() {
         let name = unique("control");
         let signal = StopSignal::new();
         let (n, s) = (name.clone(), signal.clone());
         let first = bind_control(&name, SDDL_TEST).unwrap();
-        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, |_| {}));
+        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, answers(), |_| {}));
         std::thread::sleep(Duration::from_millis(200));
 
         let mut junk = open_client(&name, Direction::Inbound).unwrap();
@@ -229,7 +336,7 @@ mod tests {
         let signal = StopSignal::new();
         let first = bind_control(&name, SDDL_TEST).unwrap();
         let (n, s) = (name.clone(), signal.clone());
-        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, |_| {}));
+        std::thread::spawn(move || serve_control(first, &n, SDDL_TEST, s, answers(), |_| {}));
         std::thread::sleep(Duration::from_millis(200));
         // More idle connections than there are readers; none of them ever writes.
         let mut idle = Vec::new();
@@ -257,7 +364,7 @@ mod tests {
         let signal = StopSignal::new();
         let first = bind_control(&name, SDDL_CONTROL).unwrap();
         let (n, s) = (name.clone(), signal.clone());
-        std::thread::spawn(move || serve_control(first, &n, SDDL_CONTROL, s, |_| {}));
+        std::thread::spawn(move || serve_control(first, &n, SDDL_CONTROL, s, answers(), |_| {}));
         std::thread::sleep(Duration::from_millis(200));
         let sent = send_off(&name);
         assert!(sent.is_ok(), "send_off through the control DACL: {sent:?}");
@@ -280,7 +387,7 @@ mod tests {
         let name = unique("instance");
         let _live = bind_control(&name, SDDL_CONTROL).unwrap();
         assert!(open_client(&name, Direction::Inbound).is_ok(), "the client end opens");
-        for dir in [Direction::Inbound, Direction::Outbound] {
+        for dir in [Direction::Inbound, Direction::Outbound, Direction::Duplex] {
             let squat = create_server(&name, SDDL_CONTROL, dir, false, PIPE_UNLIMITED_INSTANCES);
             assert_eq!(squat.err().and_then(|e| e.raw_os_error()), Some(5), "a second instance must be refused");
         }

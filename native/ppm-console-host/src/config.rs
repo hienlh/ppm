@@ -5,13 +5,13 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 /// The service's own name in the Service Control Manager.
-pub const SERVICE_NAME: &str = "PPMConsoleHostSpike";
+pub const SERVICE_NAME: &str = "PPMConsoleHost";
 /// The only port the spike listens on, and only on the machine's Tailscale address.
 pub const DEFAULT_PORT: u16 = 8444;
 /// Named pipe that accepts exactly `off` from any signed-in user ("easy to turn off"). It lives
 /// under `ProtectedPrefix\Administrators`, so only an administrator or SYSTEM can create the name:
 /// a normal user cannot squat it before the service starts and swallow `off`.
-pub const CONTROL_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-spike-control";
+pub const CONTROL_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-control";
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -93,15 +93,22 @@ impl SpikeConfig {
     }
 }
 
-/// Files the service reads, all next to its own executable.
+/// Folder name under `%ProgramData%` (and under `%ProgramFiles%` for the program itself).
+pub const PRODUCT_DIR: &str = "PPM Console Host";
+
+/// The service's data: `config.json`, `state\` and `logs\`, in `%ProgramData%\PPM Console Host`
+/// (SYSTEM and Administrators only, set by the installer). Kept apart from the program folder so
+/// replacing the program never touches passkeys, lockouts or the configuration.
 pub struct InstallPaths {
     pub dir: PathBuf,
 }
 
 impl InstallPaths {
-    pub fn from_exe(exe: &Path) -> Self {
-        Self { dir: exe.parent().map(Path::to_path_buf).unwrap_or_default() }
+    pub fn installed() -> Self {
+        let root = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        Self { dir: root.join(PRODUCT_DIR) }
     }
+
     pub fn config(&self) -> PathBuf {
         self.dir.join("config.json")
     }

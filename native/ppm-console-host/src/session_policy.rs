@@ -52,6 +52,10 @@ impl SessionPolicy {
         Self { path, control: false, credential_id: credential_id.into(), node_id: node_id.map(str::to_string), started_ms: now_ms, dropped_at_ms: None, confirmed: None }
     }
 
+    pub fn started_ms(&self) -> u64 {
+        self.started_ms
+    }
+
     pub fn expires_at_ms(&self) -> u64 {
         self.started_ms + MAX_SESSION_MS
     }

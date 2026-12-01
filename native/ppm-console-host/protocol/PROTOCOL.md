@@ -134,7 +134,7 @@ each time; 20 in a day turns that path off until an admin turns it back on. The 
 Whole handshake budget: 120 s. At most 4 handshakes in flight per path; more → plain `bye{reason:"busy"}`.
 A wrong `version` counts toward the short block only, never toward turning the path off for the day. Before
 sign-in, frames over 16 KiB are refused (on the relay pipe, from the record header, before the body is read).
-An administrator clears a lockout with `ppm-console-host-spike.exe reopen <direct|relay>` (admin pipe).
+An administrator clears a lockout with `ppm-console-host.exe reopen <direct|relay>` (admin pipe).
 
 ## 3. Session
 
@@ -265,14 +265,15 @@ Any signed-in user may connect; only these five commands exist.
 | `{"cmd":"off"}` | `{"ok":true}`, then the service stops |
 | `{"cmd":"stage-ui", …}` / `{"cmd":"stage-core", …}` | Signed package; format fixed when that part is built |
 
-Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now; `stage-*` will be added
-without changing them.
+Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now; until signed packages are
+verified, `stage-*` is answered with `ok:false`. `uiVersion` is absent while the service serves no UI package.
+A bare `off` line (earlier clients) still turns the service off. `ppm-console-host.exe status` prints both answers.
 
 **Admin pipe** `\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-admin`: one request line,
 `{"cmd":"enroll-code","path":"direct|relay"}` (answered `{"ok":true,"path","code","expiresAt"}`) or
 `{"cmd":"reopen","path":"direct|relay"}` (clears that path's lockout; `{"ok":true,"path","reopened":true}`), only when the
 caller is an elevated administrator (the DACL admits SYSTEM and Administrators; the service also impersonates the
-caller and checks). Used by the installer and `ppm-console-host-spike.exe enroll-code <direct|relay>`. PPM has no
+caller and checks). Used by the installer and `ppm-console-host.exe enroll-code <direct|relay>`. PPM has no
 reason to open it.
 
 ## 7. Developer mode (for the viewer's and PPM's end-to-end tests)
@@ -282,7 +283,7 @@ no Tailscale, nothing installed. Input is **printed, never injected** into the d
 
 ```
 cargo build --release          (in native/ppm-console-host)
-target\release\ppm-console-host-spike.exe dev --state <empty temp folder> [options]
+target\release\ppm-console-host.exe dev --state <empty temp folder> [options]
 ```
 
 | Option | Default | Meaning |

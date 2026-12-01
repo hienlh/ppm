@@ -1,4 +1,4 @@
-//! `ppm-console-host-spike.exe dev`: the whole protocol on a developer's PC, as a normal user, for
+//! `ppm-console-host.exe dev`: the whole protocol on a developer's PC, as a normal user, for
 //! the viewer's and PPM's end-to-end tests. Nothing here is installed or privileged:
 //! - the direct port listens on loopback only, plain HTTP on `localhost` by default (a secure
 //!   context, so WebAuthn and WebCrypto work) or TLS with `--cert`/`--key`;

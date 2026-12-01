@@ -401,6 +401,25 @@ impl Gatekeeper {
     pub fn session_open(&self) -> bool {
         self.lock().current.is_some()
     }
+
+    /// For the control pipe's `status`: the open session and since when, whether each path is
+    /// locked, and the direct origin (set only once the direct port is bound). No secrets.
+    pub fn overview(&self, now_ms: u64) -> Overview {
+        let direct_origin = self.identity.read().unwrap_or_else(|e| e.into_inner()).direct_origin.clone();
+        let mut st = self.lock();
+        let session = st.current.as_ref().map(|c| (c.policy.path, c.policy.started_ms()));
+        let now = now_ms / 1000;
+        let locked = |g: Gate| g != Gate::Open;
+        let (locked_direct, locked_relay) = (locked(st.lockouts.path(Path::Direct).gate(now)), locked(st.lockouts.path(Path::Relay).gate(now)));
+        Overview { session, locked_direct, locked_relay, direct_origin: (!direct_origin.is_empty()).then_some(direct_origin) }
+    }
+}
+
+pub struct Overview {
+    pub session: Option<(Path, u64)>,
+    pub locked_direct: bool,
+    pub locked_relay: bool,
+    pub direct_origin: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]

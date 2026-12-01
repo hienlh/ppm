@@ -13,6 +13,7 @@
 
 pub mod annexb;
 pub mod config;
+pub mod control_api;
 pub mod credential_store;
 pub mod dev_screen;
 pub mod enroll_codes;

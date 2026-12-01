@@ -2,7 +2,7 @@
 name = "ppm-console-host"
 version = "0.1.0"
 edition = "2021"
-description = "PPM Console Host spike: a LocalSystem service that views and clicks the Windows sign-in screen, lock screen, UAC prompt and elevated windows of the console session. View and click only."
+description = "PPM Console Host: a LocalSystem service that views and clicks the Windows sign-in screen, lock screen, UAC prompt and elevated windows of the console session. View and click only."
 publish = false
 
 [lib]
@@ -10,7 +10,7 @@ name = "ppm_console_host"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ppm-console-host-spike"
+name = "ppm-console-host"
 path = "src/main.rs"
 
 [dependencies]

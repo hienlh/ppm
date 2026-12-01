@@ -1,0 +1,163 @@
+//! The control pipe's narrow API (PROTOCOL.md section 5): one JSON line in, one JSON line out.
+//! Any signed-in user may ask, so nothing here controls the machine or reveals a secret: `hello`
+//! and `status` describe the service, `off` stops it, and the two `stage-*` commands (signed
+//! packages) are refused until package verification exists.
+
+use crate::handshake::Path;
+use serde::Deserialize;
+use serde_json::json;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MIN_PROTOCOL: u32 = 1;
+/// A request longer than this is not read to the end.
+pub const MAX_REQUEST_BYTES: usize = 4096;
+
+/// What `status` reports, gathered by the service at the moment of asking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Facts {
+    pub core_version: String,
+    pub ui_version: Option<String>,
+    pub real: bool,
+    /// Unix ms; test installs only.
+    pub expires_at_ms: Option<u64>,
+    pub run_ends_at_ms: Option<u64>,
+    pub direct_listening: bool,
+    /// `https://<name>:<port>` once Tailscale answered.
+    pub direct_url: Option<String>,
+    pub relay_enabled: bool,
+    pub relay_pipe: String,
+    pub session: Option<(Path, u64)>,
+    pub locked_direct: bool,
+    pub locked_relay: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    Reply(String),
+    /// Reply, then stop the service.
+    ReplyThenStop(String),
+}
+
+#[derive(Deserialize)]
+struct Request {
+    cmd: String,
+}
+
+fn path_name(p: Path) -> &'static str {
+    match p {
+        Path::Direct => "direct",
+        Path::Relay => "relay",
+    }
+}
+
+fn error(e: &str) -> Answer {
+    Answer::Reply(json!({"ok": false, "error": e}).to_string())
+}
+
+/// Answers one request line. `facts` is only called for `hello` and `status`.
+pub fn answer(line: &str, facts: impl FnOnce() -> Facts) -> Answer {
+    let line = line.trim();
+    // The plain word `off` from earlier clients still turns the service off.
+    if line == "off" {
+        return Answer::ReplyThenStop(json!({"ok": true}).to_string());
+    }
+    let req: Request = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(_) => return error("not a request"),
+    };
+    match req.cmd.as_str() {
+        "off" => Answer::ReplyThenStop(json!({"ok": true}).to_string()),
+        "hello" => {
+            let f = facts();
+            let mut v = json!({"ok": true, "coreVersion": f.core_version, "protocolVersion": PROTOCOL_VERSION, "minProtocol": MIN_PROTOCOL, "relay": f.relay_enabled});
+            if let Some(ui) = f.ui_version {
+                v["uiVersion"] = json!(ui);
+            }
+            Answer::Reply(v.to_string())
+        }
+        "status" => {
+            let f = facts();
+            let session = f.session.map(|(p, since)| json!({"path": path_name(p), "since": since}));
+            let mut v = json!({
+                "ok": true,
+                "mode": if f.real { "real" } else { "test" },
+                "direct": {"listening": f.direct_listening, "url": f.direct_url},
+                "relay": {"enabled": f.relay_enabled, "pipe": f.relay_pipe},
+                "session": session,
+                "lockout": {"direct": f.locked_direct, "relay": f.locked_relay},
+            });
+            if let Some(e) = f.expires_at_ms {
+                v["expiresAt"] = json!(e);
+            }
+            if let Some(r) = f.run_ends_at_ms {
+                v["runEndsAt"] = json!(r);
+            }
+            Answer::Reply(v.to_string())
+        }
+        "stage-ui" | "stage-core" => error("signed packages are not accepted by this build yet"),
+        _ => error("unknown command"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn facts() -> Facts {
+        Facts {
+            core_version: "0.1.0".into(),
+            ui_version: None,
+            real: true,
+            expires_at_ms: None,
+            run_ends_at_ms: None,
+            direct_listening: true,
+            direct_url: Some("https://hien-pc.tail1234.ts.net:8444".into()),
+            relay_enabled: true,
+            relay_pipe: r"\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-relay".into(),
+            session: Some((Path::Relay, 1_700_000_000_000)),
+            locked_direct: false,
+            locked_relay: true,
+        }
+    }
+
+    fn reply(a: Answer) -> Value {
+        match a {
+            Answer::Reply(s) => serde_json::from_str(&s).unwrap(),
+            Answer::ReplyThenStop(s) => panic!("stopped: {s}"),
+        }
+    }
+
+    #[test]
+    fn hello_and_status_describe_the_service_without_secrets() {
+        let h = reply(answer(r#"{"cmd":"hello"}"#, facts));
+        assert_eq!(h, json!({"ok": true, "coreVersion": "0.1.0", "protocolVersion": 1, "minProtocol": 1, "relay": true}));
+        let s = reply(answer("{\"cmd\":\"status\"}\n", facts));
+        assert_eq!(s["mode"], "real");
+        assert_eq!(s["direct"], json!({"listening": true, "url": "https://hien-pc.tail1234.ts.net:8444"}));
+        assert_eq!(s["session"], json!({"path": "relay", "since": 1_700_000_000_000u64}));
+        assert_eq!(s["lockout"], json!({"direct": false, "relay": true}));
+        assert!(s.get("expiresAt").is_none() && s.get("runEndsAt").is_none(), "a real install has neither");
+        let mut test = facts();
+        test.real = false;
+        test.expires_at_ms = Some(5);
+        test.run_ends_at_ms = Some(4);
+        test.ui_version = Some("1.2.0".into());
+        test.session = None;
+        let s = reply(answer(r#"{"cmd":"status"}"#, || test.clone()));
+        assert_eq!((s["mode"].as_str(), s["expiresAt"].as_u64(), s["runEndsAt"].as_u64()), (Some("test"), Some(5), Some(4)));
+        assert!(s["session"].is_null());
+        assert_eq!(reply(answer(r#"{"cmd":"hello"}"#, || test))["uiVersion"], "1.2.0");
+    }
+
+    #[test]
+    fn off_stops_in_both_spellings_and_nothing_else_does() {
+        for line in [r#"{"cmd":"off"}"#, "off", " off\n"] {
+            assert_eq!(answer(line, || panic!("no facts needed")), Answer::ReplyThenStop(r#"{"ok":true}"#.into()));
+        }
+        for line in [r#"{"cmd":"stage-core","package":"x"}"#, r#"{"cmd":"stage-ui"}"#, r#"{"cmd":"enroll-code"}"#, r#"{"cmd":"reopen"}"#, "{}", "garbage", ""] {
+            let v = reply(answer(line, || panic!("no facts needed")));
+            assert_eq!(v["ok"], false, "{line}");
+        }
+    }
+}

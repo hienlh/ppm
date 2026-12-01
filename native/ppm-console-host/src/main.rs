@@ -1,8 +1,9 @@
-//! `ppm-console-host-spike.exe`
+//! `ppm-console-host.exe`
 //!
 //! - `service`: what the Service Control Manager runs (install.ps1 registers exactly this).
 //! - `worker <up-pipe> <down-pipe>`: started by the service inside the console session.
-//! - `off`: ask a running spike to stop (any signed-in user may).
+//! - `off`: ask the running service to stop (any signed-in user may).
+//! - `status`: the service's `hello` and `status` answers from the control pipe (any signed-in user).
 //! - `check`: read-only report for an admin shell: Tailscale state, certificate, config, expiry.
 //! - `dev --state <dir> ...`: the protocol on a developer PC for end-to-end tests (no service, no SYSTEM).
 //! - `enroll-code <direct|relay>`: from an elevated shell, ask the running service for one code.
@@ -47,10 +48,25 @@ fn main() {
                 0
             }
             Err(e) => {
-                eprintln!("could not reach the spike (not running?): {e}");
+                eprintln!("could not reach the service (not running?): {e}");
                 1
             }
         },
+        // What PPM sees: both answers, one JSON line each. Exit 1 when the service does not answer.
+        Some("status") => {
+            let mut code = 0;
+            for req in [r#"{"cmd":"hello"}"#, r#"{"cmd":"status"}"#] {
+                match pipes::control_request(CONTROL_PIPE, req) {
+                    Ok(reply) => println!("{reply}"),
+                    Err(e) => {
+                        eprintln!("the service did not answer (not running?): {e}");
+                        code = 1;
+                        break;
+                    }
+                }
+            }
+            code
+        }
         Some("check") => {
             match tailscale_pipe::status() {
                 Ok(me) => {
@@ -61,19 +77,18 @@ fn main() {
                 }
                 Err(e) => println!("tailscale LocalAPI: {e} (run from an administrator shell)"),
             }
-            let exe = std::env::current_exe().unwrap_or_default();
-            match SpikeConfig::load(&InstallPaths::from_exe(&exe).config()) {
+            match SpikeConfig::load(&InstallPaths::installed().config()) {
                 Ok(cfg) => match run_deadline(unix_now(), &cfg) {
                     Ok(Some(d)) => println!("config ok (test install); a run started now would end in {} s", d - unix_now()),
                     Ok(None) => println!("config ok (real install): no expiry, no run limit"),
-                    Err(r) => println!("config present but the spike would refuse to start: {r}"),
+                    Err(r) => println!("config present but the service would refuse to start: {r}"),
                 },
                 Err(e) => println!("no usable config next to this exe: {e}"),
             }
             0
         }
         _ => {
-            eprintln!("usage: ppm-console-host-spike <service|off|check|dev|enroll-code|reopen>");
+            eprintln!("usage: ppm-console-host <service|off|status|check|dev|enroll-code|reopen>");
             2
         }
     };
@@ -82,6 +97,6 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("the console host spike is Windows-only");
+    eprintln!("the console host is Windows-only");
     std::process::exit(2);
 }

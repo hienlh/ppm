@@ -31,7 +31,7 @@ impl Dev {
     fn start(port: u16, pipe: &str, surface: &str) -> (Self, Value) {
         let state = std::env::temp_dir().join(format!("ppm-ch-dev-{port}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ppm-console-host-spike"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ppm-console-host"))
             .args(["dev", "--state", state.to_str().unwrap(), "--port", &port.to_string(), "--pipe", pipe, "--surface", surface])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
