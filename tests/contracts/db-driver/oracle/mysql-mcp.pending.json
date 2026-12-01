@@ -1,0 +1,7 @@
+{
+  "engine": "mysql",
+  "suite": "mcp",
+  "image": "mysql:8.4",
+  "steps": 14,
+  "pending": []
+}

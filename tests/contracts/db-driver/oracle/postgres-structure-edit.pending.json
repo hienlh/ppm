@@ -1,0 +1,7 @@
+{
+  "engine": "postgres",
+  "suite": "structure-edit",
+  "image": "postgres:17-alpine",
+  "steps": 37,
+  "pending": []
+}

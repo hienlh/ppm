@@ -1,0 +1,7390 @@
+{
+  "engine": "postgres",
+  "suite": "introspection",
+  "image": "postgres:17-alpine",
+  "steps": [
+    {
+      "label": "connect main",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "Introspect",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Introspect",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": true,
+            "type": "postgres",
+            "user": "postgres"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "databases",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/databases"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            "postgres",
+            "<db>",
+            "<db>"
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "objects",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/objects"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "objects": [
+              {
+                "kind": "table",
+                "name": "notes",
+                "schema": "extra"
+              },
+              {
+                "kind": "sequence",
+                "name": "notes_id_seq",
+                "schema": "extra"
+              },
+              {
+                "kind": "matview",
+                "name": "author_counts",
+                "schema": "public"
+              },
+              {
+                "kind": "table",
+                "name": "authors",
+                "schema": "public"
+              },
+              {
+                "kind": "sequence",
+                "name": "authors_id_seq",
+                "schema": "public"
+              },
+              {
+                "kind": "table",
+                "name": "book_tags",
+                "schema": "public"
+              },
+              {
+                "kind": "view",
+                "name": "book_titles",
+                "schema": "public"
+              },
+              {
+                "kind": "table",
+                "name": "books",
+                "schema": "public"
+              },
+              {
+                "kind": "sequence",
+                "name": "books_id_seq",
+                "schema": "public"
+              },
+              {
+                "kind": "table",
+                "name": "no_key",
+                "schema": "public"
+              },
+              {
+                "kind": "table",
+                "name": "numbers",
+                "schema": "public"
+              },
+              {
+                "kind": "sequence",
+                "name": "order_seq",
+                "schema": "public"
+              },
+              {
+                "args": "i integer",
+                "kind": "function",
+                "name": "add_one",
+                "schema": "public"
+              },
+              {
+                "args": "",
+                "kind": "function",
+                "name": "touch",
+                "schema": "public"
+              },
+              {
+                "kind": "trigger",
+                "name": "books_touch",
+                "schema": "public",
+                "table": "books"
+              }
+            ],
+            "schemas": [
+              "extra",
+              "public"
+            ]
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "columns",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/columns"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "id",
+              "schema": "extra",
+              "table": "notes",
+              "type": "integer"
+            },
+            {
+              "name": "body",
+              "schema": "extra",
+              "table": "notes",
+              "type": "text"
+            },
+            {
+              "name": "author_id",
+              "schema": "public",
+              "table": "author_counts",
+              "type": "integer"
+            },
+            {
+              "name": "n",
+              "schema": "public",
+              "table": "author_counts",
+              "type": "bigint"
+            },
+            {
+              "name": "id",
+              "schema": "public",
+              "table": "authors",
+              "type": "integer"
+            },
+            {
+              "name": "name",
+              "schema": "public",
+              "table": "authors",
+              "type": "text"
+            },
+            {
+              "name": "born",
+              "schema": "public",
+              "table": "authors",
+              "type": "date"
+            },
+            {
+              "name": "meta",
+              "schema": "public",
+              "table": "authors",
+              "type": "jsonb"
+            },
+            {
+              "name": "tags",
+              "schema": "public",
+              "table": "authors",
+              "type": "text[]"
+            },
+            {
+              "name": "mood",
+              "schema": "public",
+              "table": "authors",
+              "type": "mood"
+            },
+            {
+              "name": "book_id",
+              "schema": "public",
+              "table": "book_tags",
+              "type": "bigint"
+            },
+            {
+              "name": "tag",
+              "schema": "public",
+              "table": "book_tags",
+              "type": "text"
+            },
+            {
+              "name": "id",
+              "schema": "public",
+              "table": "book_titles",
+              "type": "bigint"
+            },
+            {
+              "name": "title",
+              "schema": "public",
+              "table": "book_titles",
+              "type": "character varying(80)"
+            },
+            {
+              "name": "author",
+              "schema": "public",
+              "table": "book_titles",
+              "type": "text"
+            },
+            {
+              "name": "id",
+              "schema": "public",
+              "table": "books",
+              "type": "bigint"
+            },
+            {
+              "name": "author_id",
+              "schema": "public",
+              "table": "books",
+              "type": "integer"
+            },
+            {
+              "name": "title",
+              "schema": "public",
+              "table": "books",
+              "type": "character varying(80)"
+            },
+            {
+              "name": "price",
+              "schema": "public",
+              "table": "books",
+              "type": "numeric(10,2)"
+            },
+            {
+              "name": "published",
+              "schema": "public",
+              "table": "books",
+              "type": "timestamp with time zone"
+            },
+            {
+              "name": "in_print",
+              "schema": "public",
+              "table": "books",
+              "type": "boolean"
+            },
+            {
+              "name": "cover",
+              "schema": "public",
+              "table": "books",
+              "type": "bytea"
+            },
+            {
+              "name": "uid",
+              "schema": "public",
+              "table": "books",
+              "type": "uuid"
+            },
+            {
+              "name": "big",
+              "schema": "public",
+              "table": "books",
+              "type": "bigint"
+            },
+            {
+              "name": "rating",
+              "schema": "public",
+              "table": "books",
+              "type": "double precision"
+            },
+            {
+              "name": "a",
+              "schema": "public",
+              "table": "no_key",
+              "type": "integer"
+            },
+            {
+              "name": "b",
+              "schema": "public",
+              "table": "no_key",
+              "type": "text"
+            },
+            {
+              "name": "n",
+              "schema": "public",
+              "table": "numbers",
+              "type": "integer"
+            },
+            {
+              "name": "label",
+              "schema": "public",
+              "table": "numbers",
+              "type": "text"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "tables live",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/tables"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "notes",
+              "rowCount": 2,
+              "schema": "extra"
+            },
+            {
+              "name": "authors",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "book_tags",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "books",
+              "rowCount": 4,
+              "schema": "public"
+            },
+            {
+              "name": "no_key",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "numbers",
+              "rowCount": 1500,
+              "schema": "public"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "tables cached",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/tables?cached=1"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "notes",
+              "rowCount": 2,
+              "schema": "extra"
+            },
+            {
+              "name": "authors",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "book_tags",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "books",
+              "rowCount": 4,
+              "schema": "public"
+            },
+            {
+              "name": "no_key",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "numbers",
+              "rowCount": 1500,
+              "schema": "public"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "search finds a table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/search?q=book"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "connectionColor": null,
+              "connectionId": 1,
+              "connectionName": "Introspect",
+              "connectionType": "postgres",
+              "schemaName": "public",
+              "tableName": "books"
+            },
+            {
+              "connectionColor": null,
+              "connectionId": 1,
+              "connectionName": "Introspect",
+              "connectionType": "postgres",
+              "schemaName": "public",
+              "tableName": "book_tags"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "search finds nothing",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/search?q=zzzzzz"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "search empty",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/search"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure authors",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=authors"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "nextval('authors_id_seq'::regclass)",
+                "generated": false,
+                "identity": null,
+                "name": "id",
+                "nullable": false,
+                "type": "integer"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "name",
+                "nullable": false,
+                "type": "text"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "born",
+                "nullable": true,
+                "type": "date"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "meta",
+                "nullable": true,
+                "type": "jsonb"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "tags",
+                "nullable": true,
+                "type": "text[]"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "mood",
+                "nullable": true,
+                "type": "mood"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  "name"
+                ],
+                "keys": [
+                  {
+                    "column": "name",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": "btree",
+                "name": "authors_name_key",
+                "primary": false,
+                "unique": true,
+                "where": null
+              },
+              {
+                "columns": [
+                  "id"
+                ],
+                "keys": [
+                  {
+                    "column": "id",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": "btree",
+                "name": "authors_pkey",
+                "primary": true,
+                "unique": true,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "authors",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": "authors_pkey"
+            },
+            "references": [
+              {
+                "columns": [
+                  "author_id"
+                ],
+                "name": "books_author_id_fkey",
+                "onDelete": "NO ACTION",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": "public",
+                "refTable": "authors",
+                "schema": "public",
+                "table": "books"
+              }
+            ],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": "public",
+            "uniques": [
+              {
+                "columns": [
+                  "name"
+                ],
+                "name": "authors_name_key"
+              }
+            ]
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "schema authors",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=authors"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "autoIncrement": true,
+              "defaultValue": "nextval('authors_id_seq'::regclass)",
+              "fk": null,
+              "name": "id",
+              "nullable": false,
+              "pk": true,
+              "type": "integer"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "name",
+              "nullable": false,
+              "pk": false,
+              "type": "text"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "born",
+              "nullable": true,
+              "pk": false,
+              "type": "date"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "meta",
+              "nullable": true,
+              "pk": false,
+              "type": "jsonb"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "tags",
+              "nullable": true,
+              "pk": false,
+              "type": "ARRAY"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "mood",
+              "nullable": true,
+              "pk": false,
+              "type": "USER-DEFINED"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure books",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [
+              {
+                "expression": "price IS NULL OR price >= 0::numeric",
+                "name": "price_positive"
+              }
+            ],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "nextval('books_id_seq'::regclass)",
+                "generated": false,
+                "identity": null,
+                "name": "id",
+                "nullable": false,
+                "type": "bigint"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "author_id",
+                "nullable": true,
+                "type": "integer"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "title",
+                "nullable": false,
+                "type": "character varying(80)"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "price",
+                "nullable": true,
+                "type": "numeric(10,2)"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "published",
+                "nullable": true,
+                "type": "timestamp with time zone"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "true",
+                "generated": false,
+                "identity": null,
+                "name": "in_print",
+                "nullable": false,
+                "type": "boolean"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "cover",
+                "nullable": true,
+                "type": "bytea"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "uid",
+                "nullable": true,
+                "type": "uuid"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "big",
+                "nullable": true,
+                "type": "bigint"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "rating",
+                "nullable": true,
+                "type": "double precision"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [
+              {
+                "columns": [
+                  "author_id"
+                ],
+                "name": "books_author_id_fkey",
+                "onDelete": "NO ACTION",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": "public",
+                "refTable": "authors",
+                "schema": "public",
+                "table": "books"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  "id"
+                ],
+                "keys": [
+                  {
+                    "column": "id",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": "btree",
+                "name": "books_pkey",
+                "primary": true,
+                "unique": true,
+                "where": null
+              },
+              {
+                "columns": [
+                  "lower(title::text)"
+                ],
+                "keys": [
+                  {
+                    "column": null,
+                    "descending": false,
+                    "expression": "lower(title::text)"
+                  }
+                ],
+                "method": "btree",
+                "name": "books_title_idx",
+                "primary": false,
+                "unique": false,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "books",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": "books_pkey"
+            },
+            "references": [
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": "book_tags_book_id_fkey",
+                "onDelete": "CASCADE",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": "public",
+                "refTable": "books",
+                "schema": "public",
+                "table": "book_tags"
+              }
+            ],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": "public",
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "schema books",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "autoIncrement": true,
+              "defaultValue": "nextval('books_id_seq'::regclass)",
+              "fk": null,
+              "name": "id",
+              "nullable": false,
+              "pk": true,
+              "type": "bigint"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": {
+                "column": "id",
+                "table": "authors"
+              },
+              "name": "author_id",
+              "nullable": true,
+              "pk": false,
+              "type": "integer"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "title",
+              "nullable": false,
+              "pk": false,
+              "type": "character varying"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "price",
+              "nullable": true,
+              "pk": false,
+              "type": "numeric"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "published",
+              "nullable": true,
+              "pk": false,
+              "type": "timestamp with time zone"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": "true",
+              "fk": null,
+              "name": "in_print",
+              "nullable": false,
+              "pk": false,
+              "type": "boolean"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "cover",
+              "nullable": true,
+              "pk": false,
+              "type": "bytea"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "uid",
+              "nullable": true,
+              "pk": false,
+              "type": "uuid"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "big",
+              "nullable": true,
+              "pk": false,
+              "type": "bigint"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "rating",
+              "nullable": true,
+              "pk": false,
+              "type": "double precision"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure book_tags",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=book_tags"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "book_id",
+                "nullable": false,
+                "type": "bigint"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "tag",
+                "nullable": false,
+                "type": "text"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": "book_tags_book_id_fkey",
+                "onDelete": "CASCADE",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": "public",
+                "refTable": "books",
+                "schema": "public",
+                "table": "book_tags"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  "book_id",
+                  "tag"
+                ],
+                "keys": [
+                  {
+                    "column": "book_id",
+                    "descending": false,
+                    "expression": null
+                  },
+                  {
+                    "column": "tag",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": "btree",
+                "name": "book_tags_pkey",
+                "primary": true,
+                "unique": true,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "book_tags",
+            "primaryKey": {
+              "columns": [
+                "book_id",
+                "tag"
+              ],
+              "name": "book_tags_pkey"
+            },
+            "references": [],
+            "rowKey": [
+              "book_id",
+              "tag"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": "public",
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "schema book_tags",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=book_tags"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": {
+                "column": "id",
+                "table": "books"
+              },
+              "name": "book_id",
+              "nullable": false,
+              "pk": true,
+              "type": "bigint"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "tag",
+              "nullable": false,
+              "pk": true,
+              "type": "text"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure numbers",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=numbers"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "n",
+                "nullable": false,
+                "type": "integer"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "label",
+                "nullable": true,
+                "type": "text"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  "n"
+                ],
+                "keys": [
+                  {
+                    "column": "n",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": "btree",
+                "name": "numbers_pkey",
+                "primary": true,
+                "unique": true,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "numbers",
+            "primaryKey": {
+              "columns": [
+                "n"
+              ],
+              "name": "numbers_pkey"
+            },
+            "references": [],
+            "rowKey": [
+              "n"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": "public",
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "schema numbers",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=numbers"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "n",
+              "nullable": false,
+              "pk": true,
+              "type": "integer"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "label",
+              "nullable": true,
+              "pk": false,
+              "type": "text"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure no_key",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=no_key"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "a",
+                "nullable": true,
+                "type": "integer"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "b",
+                "nullable": true,
+                "type": "text"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "table",
+            "name": "no_key",
+            "primaryKey": null,
+            "references": [],
+            "rowKey": [],
+            "rowKeyIsRowid": false,
+            "schema": "public",
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "schema no_key",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=no_key"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "a",
+              "nullable": true,
+              "pk": false,
+              "type": "integer"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "b",
+              "nullable": true,
+              "pk": false,
+              "type": "text"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure book_titles",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=book_titles"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "id",
+                "nullable": true,
+                "type": "bigint"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "title",
+                "nullable": true,
+                "type": "character varying(80)"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "author",
+                "nullable": true,
+                "type": "text"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "view",
+            "name": "book_titles",
+            "primaryKey": null,
+            "references": [],
+            "rowKey": [],
+            "rowKeyIsRowid": false,
+            "schema": "public",
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "schema book_titles",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=book_titles"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "id",
+              "nullable": true,
+              "pk": false,
+              "type": "bigint"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "title",
+              "nullable": true,
+              "pk": false,
+              "type": "character varying"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "author",
+              "nullable": true,
+              "pk": false,
+              "type": "text"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure of a missing table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=nope"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"public.nope\" not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "structure without table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "table query param required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "schema of a missing table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=nope"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "schema without table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "table query param required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "structure in another schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=notes&schema=extra"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "nextval('extra.notes_id_seq'::regclass)",
+                "generated": false,
+                "identity": null,
+                "name": "id",
+                "nullable": false,
+                "type": "integer"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "body",
+                "nullable": true,
+                "type": "text"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [
+              {
+                "columns": [
+                  "id"
+                ],
+                "keys": [
+                  {
+                    "column": "id",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": "btree",
+                "name": "notes_pkey",
+                "primary": true,
+                "unique": true,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "notes",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": "notes_pkey"
+            },
+            "references": [],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": "extra",
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "schema in another schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=notes&schema=extra"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "autoIncrement": true,
+              "defaultValue": "nextval('extra.notes_id_seq'::regclass)",
+              "fk": null,
+              "name": "id",
+              "nullable": false,
+              "pk": true,
+              "type": "integer"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "body",
+              "nullable": true,
+              "pk": false,
+              "type": "text"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "data in another schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=notes&schema=extra"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "id",
+              "body"
+            ],
+            "limit": 100,
+            "page": 1,
+            "rows": [
+              {
+                "body": "first",
+                "id": 1
+              },
+              {
+                "body": null,
+                "id": 2
+              }
+            ],
+            "total": 2
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "structure in a missing schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=notes&schema=nope"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"nope.notes\" not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "structure of a materialised view",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=author_counts"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [],
+            "columns": [
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "author_id",
+                "nullable": true,
+                "type": "integer"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "n",
+                "nullable": true,
+                "type": "bigint"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [],
+            "indexes": [],
+            "kind": "matview",
+            "name": "author_counts",
+            "primaryKey": null,
+            "references": [],
+            "rowKey": [],
+            "rowKeyIsRowid": false,
+            "schema": "public",
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "data first page",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books&page=1&limit=2&orderBy=id&orderDir=ASC"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "id",
+              "author_id",
+              "title",
+              "price",
+              "published",
+              "in_print",
+              "cover",
+              "uid",
+              "big",
+              "rating"
+            ],
+            "limit": 2,
+            "page": 1,
+            "rows": [
+              {
+                "author_id": 1,
+                "big": "9007199254740993",
+                "cover": {
+                  "data": [
+                    255,
+                    0,
+                    171
+                  ],
+                  "type": "Buffer"
+                },
+                "id": "1",
+                "in_print": true,
+                "price": "12.50",
+                "published": "2020-01-02 03:04:05.678+00",
+                "rating": 4.25,
+                "title": "Notes",
+                "uid": "11111111-2222-3333-4444-555555555555"
+              },
+              {
+                "author_id": 1,
+                "big": null,
+                "cover": null,
+                "id": "2",
+                "in_print": false,
+                "price": "0.00",
+                "published": null,
+                "rating": null,
+                "title": "Comma, \"quote\"\nnewline",
+                "uid": null
+              }
+            ],
+            "total": 4
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "data second page",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books&page=2&limit=2&orderBy=id&orderDir=ASC"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "id",
+              "author_id",
+              "title",
+              "price",
+              "published",
+              "in_print",
+              "cover",
+              "uid",
+              "big",
+              "rating"
+            ],
+            "limit": 2,
+            "page": 2,
+            "rows": [
+              {
+                "author_id": 2,
+                "big": "-9223372036854775808",
+                "cover": {
+                  "data": [],
+                  "type": "Buffer"
+                },
+                "id": "3",
+                "in_print": true,
+                "price": "99999999.99",
+                "published": "1952-06-01 00:00:00+00",
+                "rating": 1e-7,
+                "title": "Compilers",
+                "uid": null
+              },
+              {
+                "author_id": null,
+                "big": "0",
+                "cover": null,
+                "id": "4",
+                "in_print": true,
+                "price": null,
+                "published": null,
+                "rating": null,
+                "title": "Orphan",
+                "uid": null
+              }
+            ],
+            "total": 4
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "data descending",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books&limit=3&orderBy=id&orderDir=DESC"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "id",
+              "author_id",
+              "title",
+              "price",
+              "published",
+              "in_print",
+              "cover",
+              "uid",
+              "big",
+              "rating"
+            ],
+            "limit": 3,
+            "page": 1,
+            "rows": [
+              {
+                "author_id": null,
+                "big": "0",
+                "cover": null,
+                "id": "4",
+                "in_print": true,
+                "price": null,
+                "published": null,
+                "rating": null,
+                "title": "Orphan",
+                "uid": null
+              },
+              {
+                "author_id": 2,
+                "big": "-9223372036854775808",
+                "cover": {
+                  "data": [],
+                  "type": "Buffer"
+                },
+                "id": "3",
+                "in_print": true,
+                "price": "99999999.99",
+                "published": "1952-06-01 00:00:00+00",
+                "rating": 1e-7,
+                "title": "Compilers",
+                "uid": null
+              },
+              {
+                "author_id": 1,
+                "big": null,
+                "cover": null,
+                "id": "2",
+                "in_print": false,
+                "price": "0.00",
+                "published": null,
+                "rating": null,
+                "title": "Comma, \"quote\"\nnewline",
+                "uid": null
+              }
+            ],
+            "total": 4
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "data every type",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=authors&orderBy=id"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "id",
+              "name",
+              "born",
+              "meta",
+              "tags",
+              "mood"
+            ],
+            "limit": 100,
+            "page": 1,
+            "rows": [
+              {
+                "born": "1815-12-10",
+                "id": 1,
+                "meta": {
+                  "k": [
+                    1,
+                    2
+                  ],
+                  "s": "x"
+                },
+                "mood": "happy",
+                "name": "Ada Lovelace",
+                "tags": [
+                  "math",
+                  "poetry"
+                ]
+              },
+              {
+                "born": "1906-12-09",
+                "id": 2,
+                "meta": null,
+                "mood": null,
+                "name": "Grace Hopper",
+                "tags": null
+              },
+              {
+                "born": "1970-01-01",
+                "id": 3,
+                "meta": {},
+                "mood": "sad",
+                "name": "Zoë Ünïcode ✓ 日本",
+                "tags": []
+              }
+            ],
+            "total": 3
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "data limit is raised to one",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=numbers&limit=0"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "n",
+              "label"
+            ],
+            "limit": 1,
+            "page": 1,
+            "rows": [
+              {
+                "label": "n1",
+                "n": 1
+              }
+            ],
+            "total": 1500
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "data limit is capped",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=numbers&limit=100000"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "n",
+              "label"
+            ],
+            "limit": 1000,
+            "page": 1,
+            "rows": [
+              {
+                "label": "n1",
+                "n": 1
+              },
+              {
+                "label": "n2",
+                "n": 2
+              },
+              {
+                "label": "n3",
+                "n": 3
+              },
+              {
+                "label": "n4",
+                "n": 4
+              },
+              {
+                "label": "n5",
+                "n": 5
+              },
+              {
+                "label": "n6",
+                "n": 6
+              },
+              {
+                "label": "n7",
+                "n": 7
+              },
+              {
+                "label": "n8",
+                "n": 8
+              },
+              {
+                "label": "n9",
+                "n": 9
+              },
+              {
+                "label": "n10",
+                "n": 10
+              },
+              {
+                "label": "n11",
+                "n": 11
+              },
+              {
+                "label": "n12",
+                "n": 12
+              },
+              {
+                "label": "n13",
+                "n": 13
+              },
+              {
+                "label": "n14",
+                "n": 14
+              },
+              {
+                "label": "n15",
+                "n": 15
+              },
+              {
+                "label": "n16",
+                "n": 16
+              },
+              {
+                "label": "n17",
+                "n": 17
+              },
+              {
+                "label": "n18",
+                "n": 18
+              },
+              {
+                "label": "n19",
+                "n": 19
+              },
+              {
+                "label": "n20",
+                "n": 20
+              },
+              {
+                "label": "n21",
+                "n": 21
+              },
+              {
+                "label": "n22",
+                "n": 22
+              },
+              {
+                "label": "n23",
+                "n": 23
+              },
+              {
+                "label": "n24",
+                "n": 24
+              },
+              {
+                "label": "n25",
+                "n": 25
+              },
+              {
+                "label": "n26",
+                "n": 26
+              },
+              {
+                "label": "n27",
+                "n": 27
+              },
+              {
+                "label": "n28",
+                "n": 28
+              },
+              {
+                "label": "n29",
+                "n": 29
+              },
+              {
+                "label": "n30",
+                "n": 30
+              },
+              {
+                "label": "n31",
+                "n": 31
+              },
+              {
+                "label": "n32",
+                "n": 32
+              },
+              {
+                "label": "n33",
+                "n": 33
+              },
+              {
+                "label": "n34",
+                "n": 34
+              },
+              {
+                "label": "n35",
+                "n": 35
+              },
+              {
+                "label": "n36",
+                "n": 36
+              },
+              {
+                "label": "n37",
+                "n": 37
+              },
+              {
+                "label": "n38",
+                "n": 38
+              },
+              {
+                "label": "n39",
+                "n": 39
+              },
+              {
+                "label": "n40",
+                "n": 40
+              },
+              {
+                "label": "n41",
+                "n": 41
+              },
+              {
+                "label": "n42",
+                "n": 42
+              },
+              {
+                "label": "n43",
+                "n": 43
+              },
+              {
+                "label": "n44",
+                "n": 44
+              },
+              {
+                "label": "n45",
+                "n": 45
+              },
+              {
+                "label": "n46",
+                "n": 46
+              },
+              {
+                "label": "n47",
+                "n": 47
+              },
+              {
+                "label": "n48",
+                "n": 48
+              },
+              {
+                "label": "n49",
+                "n": 49
+              },
+              {
+                "label": "n50",
+                "n": 50
+              },
+              {
+                "label": "n51",
+                "n": 51
+              },
+              {
+                "label": "n52",
+                "n": 52
+              },
+              {
+                "label": "n53",
+                "n": 53
+              },
+              {
+                "label": "n54",
+                "n": 54
+              },
+              {
+                "label": "n55",
+                "n": 55
+              },
+              {
+                "label": "n56",
+                "n": 56
+              },
+              {
+                "label": "n57",
+                "n": 57
+              },
+              {
+                "label": "n58",
+                "n": 58
+              },
+              {
+                "label": "n59",
+                "n": 59
+              },
+              {
+                "label": "n60",
+                "n": 60
+              },
+              {
+                "label": "n61",
+                "n": 61
+              },
+              {
+                "label": "n62",
+                "n": 62
+              },
+              {
+                "label": "n63",
+                "n": 63
+              },
+              {
+                "label": "n64",
+                "n": 64
+              },
+              {
+                "label": "n65",
+                "n": 65
+              },
+              {
+                "label": "n66",
+                "n": 66
+              },
+              {
+                "label": "n67",
+                "n": 67
+              },
+              {
+                "label": "n68",
+                "n": 68
+              },
+              {
+                "label": "n69",
+                "n": 69
+              },
+              {
+                "label": "n70",
+                "n": 70
+              },
+              {
+                "label": "n71",
+                "n": 71
+              },
+              {
+                "label": "n72",
+                "n": 72
+              },
+              {
+                "label": "n73",
+                "n": 73
+              },
+              {
+                "label": "n74",
+                "n": 74
+              },
+              {
+                "label": "n75",
+                "n": 75
+              },
+              {
+                "label": "n76",
+                "n": 76
+              },
+              {
+                "label": "n77",
+                "n": 77
+              },
+              {
+                "label": "n78",
+                "n": 78
+              },
+              {
+                "label": "n79",
+                "n": 79
+              },
+              {
+                "label": "n80",
+                "n": 80
+              },
+              {
+                "label": "n81",
+                "n": 81
+              },
+              {
+                "label": "n82",
+                "n": 82
+              },
+              {
+                "label": "n83",
+                "n": 83
+              },
+              {
+                "label": "n84",
+                "n": 84
+              },
+              {
+                "label": "n85",
+                "n": 85
+              },
+              {
+                "label": "n86",
+                "n": 86
+              },
+              {
+                "label": "n87",
+                "n": 87
+              },
+              {
+                "label": "n88",
+                "n": 88
+              },
+              {
+                "label": "n89",
+                "n": 89
+              },
+              {
+                "label": "n90",
+                "n": 90
+              },
+              {
+                "label": "n91",
+                "n": 91
+              },
+              {
+                "label": "n92",
+                "n": 92
+              },
+              {
+                "label": "n93",
+                "n": 93
+              },
+              {
+                "label": "n94",
+                "n": 94
+              },
+              {
+                "label": "n95",
+                "n": 95
+              },
+              {
+                "label": "n96",
+                "n": 96
+              },
+              {
+                "label": "n97",
+                "n": 97
+              },
+              {
+                "label": "n98",
+                "n": 98
+              },
+              {
+                "label": "n99",
+                "n": 99
+              },
+              {
+                "label": "n100",
+                "n": 100
+              },
+              {
+                "label": "n101",
+                "n": 101
+              },
+              {
+                "label": "n102",
+                "n": 102
+              },
+              {
+                "label": "n103",
+                "n": 103
+              },
+              {
+                "label": "n104",
+                "n": 104
+              },
+              {
+                "label": "n105",
+                "n": 105
+              },
+              {
+                "label": "n106",
+                "n": 106
+              },
+              {
+                "label": "n107",
+                "n": 107
+              },
+              {
+                "label": "n108",
+                "n": 108
+              },
+              {
+                "label": "n109",
+                "n": 109
+              },
+              {
+                "label": "n110",
+                "n": 110
+              },
+              {
+                "label": "n111",
+                "n": 111
+              },
+              {
+                "label": "n112",
+                "n": 112
+              },
+              {
+                "label": "n113",
+                "n": 113
+              },
+              {
+                "label": "n114",
+                "n": 114
+              },
+              {
+                "label": "n115",
+                "n": 115
+              },
+              {
+                "label": "n116",
+                "n": 116
+              },
+              {
+                "label": "n117",
+                "n": 117
+              },
+              {
+                "label": "n118",
+                "n": 118
+              },
+              {
+                "label": "n119",
+                "n": 119
+              },
+              {
+                "label": "n120",
+                "n": 120
+              },
+              {
+                "label": "n121",
+                "n": 121
+              },
+              {
+                "label": "n122",
+                "n": 122
+              },
+              {
+                "label": "n123",
+                "n": 123
+              },
+              {
+                "label": "n124",
+                "n": 124
+              },
+              {
+                "label": "n125",
+                "n": 125
+              },
+              {
+                "label": "n126",
+                "n": 126
+              },
+              {
+                "label": "n127",
+                "n": 127
+              },
+              {
+                "label": "n128",
+                "n": 128
+              },
+              {
+                "label": "n129",
+                "n": 129
+              },
+              {
+                "label": "n130",
+                "n": 130
+              },
+              {
+                "label": "n131",
+                "n": 131
+              },
+              {
+                "label": "n132",
+                "n": 132
+              },
+              {
+                "label": "n133",
+                "n": 133
+              },
+              {
+                "label": "n134",
+                "n": 134
+              },
+              {
+                "label": "n135",
+                "n": 135
+              },
+              {
+                "label": "n136",
+                "n": 136
+              },
+              {
+                "label": "n137",
+                "n": 137
+              },
+              {
+                "label": "n138",
+                "n": 138
+              },
+              {
+                "label": "n139",
+                "n": 139
+              },
+              {
+                "label": "n140",
+                "n": 140
+              },
+              {
+                "label": "n141",
+                "n": 141
+              },
+              {
+                "label": "n142",
+                "n": 142
+              },
+              {
+                "label": "n143",
+                "n": 143
+              },
+              {
+                "label": "n144",
+                "n": 144
+              },
+              {
+                "label": "n145",
+                "n": 145
+              },
+              {
+                "label": "n146",
+                "n": 146
+              },
+              {
+                "label": "n147",
+                "n": 147
+              },
+              {
+                "label": "n148",
+                "n": 148
+              },
+              {
+                "label": "n149",
+                "n": 149
+              },
+              {
+                "label": "n150",
+                "n": 150
+              },
+              {
+                "label": "n151",
+                "n": 151
+              },
+              {
+                "label": "n152",
+                "n": 152
+              },
+              {
+                "label": "n153",
+                "n": 153
+              },
+              {
+                "label": "n154",
+                "n": 154
+              },
+              {
+                "label": "n155",
+                "n": 155
+              },
+              {
+                "label": "n156",
+                "n": 156
+              },
+              {
+                "label": "n157",
+                "n": 157
+              },
+              {
+                "label": "n158",
+                "n": 158
+              },
+              {
+                "label": "n159",
+                "n": 159
+              },
+              {
+                "label": "n160",
+                "n": 160
+              },
+              {
+                "label": "n161",
+                "n": 161
+              },
+              {
+                "label": "n162",
+                "n": 162
+              },
+              {
+                "label": "n163",
+                "n": 163
+              },
+              {
+                "label": "n164",
+                "n": 164
+              },
+              {
+                "label": "n165",
+                "n": 165
+              },
+              {
+                "label": "n166",
+                "n": 166
+              },
+              {
+                "label": "n167",
+                "n": 167
+              },
+              {
+                "label": "n168",
+                "n": 168
+              },
+              {
+                "label": "n169",
+                "n": 169
+              },
+              {
+                "label": "n170",
+                "n": 170
+              },
+              {
+                "label": "n171",
+                "n": 171
+              },
+              {
+                "label": "n172",
+                "n": 172
+              },
+              {
+                "label": "n173",
+                "n": 173
+              },
+              {
+                "label": "n174",
+                "n": 174
+              },
+              {
+                "label": "n175",
+                "n": 175
+              },
+              {
+                "label": "n176",
+                "n": 176
+              },
+              {
+                "label": "n177",
+                "n": 177
+              },
+              {
+                "label": "n178",
+                "n": 178
+              },
+              {
+                "label": "n179",
+                "n": 179
+              },
+              {
+                "label": "n180",
+                "n": 180
+              },
+              {
+                "label": "n181",
+                "n": 181
+              },
+              {
+                "label": "n182",
+                "n": 182
+              },
+              {
+                "label": "n183",
+                "n": 183
+              },
+              {
+                "label": "n184",
+                "n": 184
+              },
+              {
+                "label": "n185",
+                "n": 185
+              },
+              {
+                "label": "n186",
+                "n": 186
+              },
+              {
+                "label": "n187",
+                "n": 187
+              },
+              {
+                "label": "n188",
+                "n": 188
+              },
+              {
+                "label": "n189",
+                "n": 189
+              },
+              {
+                "label": "n190",
+                "n": 190
+              },
+              {
+                "label": "n191",
+                "n": 191
+              },
+              {
+                "label": "n192",
+                "n": 192
+              },
+              {
+                "label": "n193",
+                "n": 193
+              },
+              {
+                "label": "n194",
+                "n": 194
+              },
+              {
+                "label": "n195",
+                "n": 195
+              },
+              {
+                "label": "n196",
+                "n": 196
+              },
+              {
+                "label": "n197",
+                "n": 197
+              },
+              {
+                "label": "n198",
+                "n": 198
+              },
+              {
+                "label": "n199",
+                "n": 199
+              },
+              {
+                "label": "n200",
+                "n": 200
+              },
+              {
+                "label": "n201",
+                "n": 201
+              },
+              {
+                "label": "n202",
+                "n": 202
+              },
+              {
+                "label": "n203",
+                "n": 203
+              },
+              {
+                "label": "n204",
+                "n": 204
+              },
+              {
+                "label": "n205",
+                "n": 205
+              },
+              {
+                "label": "n206",
+                "n": 206
+              },
+              {
+                "label": "n207",
+                "n": 207
+              },
+              {
+                "label": "n208",
+                "n": 208
+              },
+              {
+                "label": "n209",
+                "n": 209
+              },
+              {
+                "label": "n210",
+                "n": 210
+              },
+              {
+                "label": "n211",
+                "n": 211
+              },
+              {
+                "label": "n212",
+                "n": 212
+              },
+              {
+                "label": "n213",
+                "n": 213
+              },
+              {
+                "label": "n214",
+                "n": 214
+              },
+              {
+                "label": "n215",
+                "n": 215
+              },
+              {
+                "label": "n216",
+                "n": 216
+              },
+              {
+                "label": "n217",
+                "n": 217
+              },
+              {
+                "label": "n218",
+                "n": 218
+              },
+              {
+                "label": "n219",
+                "n": 219
+              },
+              {
+                "label": "n220",
+                "n": 220
+              },
+              {
+                "label": "n221",
+                "n": 221
+              },
+              {
+                "label": "n222",
+                "n": 222
+              },
+              {
+                "label": "n223",
+                "n": 223
+              },
+              {
+                "label": "n224",
+                "n": 224
+              },
+              {
+                "label": "n225",
+                "n": 225
+              },
+              {
+                "label": "n226",
+                "n": 226
+              },
+              {
+                "label": "n227",
+                "n": 227
+              },
+              {
+                "label": "n228",
+                "n": 228
+              },
+              {
+                "label": "n229",
+                "n": 229
+              },
+              {
+                "label": "n230",
+                "n": 230
+              },
+              {
+                "label": "n231",
+                "n": 231
+              },
+              {
+                "label": "n232",
+                "n": 232
+              },
+              {
+                "label": "n233",
+                "n": 233
+              },
+              {
+                "label": "n234",
+                "n": 234
+              },
+              {
+                "label": "n235",
+                "n": 235
+              },
+              {
+                "label": "n236",
+                "n": 236
+              },
+              {
+                "label": "n237",
+                "n": 237
+              },
+              {
+                "label": "n238",
+                "n": 238
+              },
+              {
+                "label": "n239",
+                "n": 239
+              },
+              {
+                "label": "n240",
+                "n": 240
+              },
+              {
+                "label": "n241",
+                "n": 241
+              },
+              {
+                "label": "n242",
+                "n": 242
+              },
+              {
+                "label": "n243",
+                "n": 243
+              },
+              {
+                "label": "n244",
+                "n": 244
+              },
+              {
+                "label": "n245",
+                "n": 245
+              },
+              {
+                "label": "n246",
+                "n": 246
+              },
+              {
+                "label": "n247",
+                "n": 247
+              },
+              {
+                "label": "n248",
+                "n": 248
+              },
+              {
+                "label": "n249",
+                "n": 249
+              },
+              {
+                "label": "n250",
+                "n": 250
+              },
+              {
+                "label": "n251",
+                "n": 251
+              },
+              {
+                "label": "n252",
+                "n": 252
+              },
+              {
+                "label": "n253",
+                "n": 253
+              },
+              {
+                "label": "n254",
+                "n": 254
+              },
+              {
+                "label": "n255",
+                "n": 255
+              },
+              {
+                "label": "n256",
+                "n": 256
+              },
+              {
+                "label": "n257",
+                "n": 257
+              },
+              {
+                "label": "n258",
+                "n": 258
+              },
+              {
+                "label": "n259",
+                "n": 259
+              },
+              {
+                "label": "n260",
+                "n": 260
+              },
+              {
+                "label": "n261",
+                "n": 261
+              },
+              {
+                "label": "n262",
+                "n": 262
+              },
+              {
+                "label": "n263",
+                "n": 263
+              },
+              {
+                "label": "n264",
+                "n": 264
+              },
+              {
+                "label": "n265",
+                "n": 265
+              },
+              {
+                "label": "n266",
+                "n": 266
+              },
+              {
+                "label": "n267",
+                "n": 267
+              },
+              {
+                "label": "n268",
+                "n": 268
+              },
+              {
+                "label": "n269",
+                "n": 269
+              },
+              {
+                "label": "n270",
+                "n": 270
+              },
+              {
+                "label": "n271",
+                "n": 271
+              },
+              {
+                "label": "n272",
+                "n": 272
+              },
+              {
+                "label": "n273",
+                "n": 273
+              },
+              {
+                "label": "n274",
+                "n": 274
+              },
+              {
+                "label": "n275",
+                "n": 275
+              },
+              {
+                "label": "n276",
+                "n": 276
+              },
+              {
+                "label": "n277",
+                "n": 277
+              },
+              {
+                "label": "n278",
+                "n": 278
+              },
+              {
+                "label": "n279",
+                "n": 279
+              },
+              {
+                "label": "n280",
+                "n": 280
+              },
+              {
+                "label": "n281",
+                "n": 281
+              },
+              {
+                "label": "n282",
+                "n": 282
+              },
+              {
+                "label": "n283",
+                "n": 283
+              },
+              {
+                "label": "n284",
+                "n": 284
+              },
+              {
+                "label": "n285",
+                "n": 285
+              },
+              {
+                "label": "n286",
+                "n": 286
+              },
+              {
+                "label": "n287",
+                "n": 287
+              },
+              {
+                "label": "n288",
+                "n": 288
+              },
+              {
+                "label": "n289",
+                "n": 289
+              },
+              {
+                "label": "n290",
+                "n": 290
+              },
+              {
+                "label": "n291",
+                "n": 291
+              },
+              {
+                "label": "n292",
+                "n": 292
+              },
+              {
+                "label": "n293",
+                "n": 293
+              },
+              {
+                "label": "n294",
+                "n": 294
+              },
+              {
+                "label": "n295",
+                "n": 295
+              },
+              {
+                "label": "n296",
+                "n": 296
+              },
+              {
+                "label": "n297",
+                "n": 297
+              },
+              {
+                "label": "n298",
+                "n": 298
+              },
+              {
+                "label": "n299",
+                "n": 299
+              },
+              {
+                "label": "n300",
+                "n": 300
+              },
+              {
+                "label": "n301",
+                "n": 301
+              },
+              {
+                "label": "n302",
+                "n": 302
+              },
+              {
+                "label": "n303",
+                "n": 303
+              },
+              {
+                "label": "n304",
+                "n": 304
+              },
+              {
+                "label": "n305",
+                "n": 305
+              },
+              {
+                "label": "n306",
+                "n": 306
+              },
+              {
+                "label": "n307",
+                "n": 307
+              },
+              {
+                "label": "n308",
+                "n": 308
+              },
+              {
+                "label": "n309",
+                "n": 309
+              },
+              {
+                "label": "n310",
+                "n": 310
+              },
+              {
+                "label": "n311",
+                "n": 311
+              },
+              {
+                "label": "n312",
+                "n": 312
+              },
+              {
+                "label": "n313",
+                "n": 313
+              },
+              {
+                "label": "n314",
+                "n": 314
+              },
+              {
+                "label": "n315",
+                "n": 315
+              },
+              {
+                "label": "n316",
+                "n": 316
+              },
+              {
+                "label": "n317",
+                "n": 317
+              },
+              {
+                "label": "n318",
+                "n": 318
+              },
+              {
+                "label": "n319",
+                "n": 319
+              },
+              {
+                "label": "n320",
+                "n": 320
+              },
+              {
+                "label": "n321",
+                "n": 321
+              },
+              {
+                "label": "n322",
+                "n": 322
+              },
+              {
+                "label": "n323",
+                "n": 323
+              },
+              {
+                "label": "n324",
+                "n": 324
+              },
+              {
+                "label": "n325",
+                "n": 325
+              },
+              {
+                "label": "n326",
+                "n": 326
+              },
+              {
+                "label": "n327",
+                "n": 327
+              },
+              {
+                "label": "n328",
+                "n": 328
+              },
+              {
+                "label": "n329",
+                "n": 329
+              },
+              {
+                "label": "n330",
+                "n": 330
+              },
+              {
+                "label": "n331",
+                "n": 331
+              },
+              {
+                "label": "n332",
+                "n": 332
+              },
+              {
+                "label": "n333",
+                "n": 333
+              },
+              {
+                "label": "n334",
+                "n": 334
+              },
+              {
+                "label": "n335",
+                "n": 335
+              },
+              {
+                "label": "n336",
+                "n": 336
+              },
+              {
+                "label": "n337",
+                "n": 337
+              },
+              {
+                "label": "n338",
+                "n": 338
+              },
+              {
+                "label": "n339",
+                "n": 339
+              },
+              {
+                "label": "n340",
+                "n": 340
+              },
+              {
+                "label": "n341",
+                "n": 341
+              },
+              {
+                "label": "n342",
+                "n": 342
+              },
+              {
+                "label": "n343",
+                "n": 343
+              },
+              {
+                "label": "n344",
+                "n": 344
+              },
+              {
+                "label": "n345",
+                "n": 345
+              },
+              {
+                "label": "n346",
+                "n": 346
+              },
+              {
+                "label": "n347",
+                "n": 347
+              },
+              {
+                "label": "n348",
+                "n": 348
+              },
+              {
+                "label": "n349",
+                "n": 349
+              },
+              {
+                "label": "n350",
+                "n": 350
+              },
+              {
+                "label": "n351",
+                "n": 351
+              },
+              {
+                "label": "n352",
+                "n": 352
+              },
+              {
+                "label": "n353",
+                "n": 353
+              },
+              {
+                "label": "n354",
+                "n": 354
+              },
+              {
+                "label": "n355",
+                "n": 355
+              },
+              {
+                "label": "n356",
+                "n": 356
+              },
+              {
+                "label": "n357",
+                "n": 357
+              },
+              {
+                "label": "n358",
+                "n": 358
+              },
+              {
+                "label": "n359",
+                "n": 359
+              },
+              {
+                "label": "n360",
+                "n": 360
+              },
+              {
+                "label": "n361",
+                "n": 361
+              },
+              {
+                "label": "n362",
+                "n": 362
+              },
+              {
+                "label": "n363",
+                "n": 363
+              },
+              {
+                "label": "n364",
+                "n": 364
+              },
+              {
+                "label": "n365",
+                "n": 365
+              },
+              {
+                "label": "n366",
+                "n": 366
+              },
+              {
+                "label": "n367",
+                "n": 367
+              },
+              {
+                "label": "n368",
+                "n": 368
+              },
+              {
+                "label": "n369",
+                "n": 369
+              },
+              {
+                "label": "n370",
+                "n": 370
+              },
+              {
+                "label": "n371",
+                "n": 371
+              },
+              {
+                "label": "n372",
+                "n": 372
+              },
+              {
+                "label": "n373",
+                "n": 373
+              },
+              {
+                "label": "n374",
+                "n": 374
+              },
+              {
+                "label": "n375",
+                "n": 375
+              },
+              {
+                "label": "n376",
+                "n": 376
+              },
+              {
+                "label": "n377",
+                "n": 377
+              },
+              {
+                "label": "n378",
+                "n": 378
+              },
+              {
+                "label": "n379",
+                "n": 379
+              },
+              {
+                "label": "n380",
+                "n": 380
+              },
+              {
+                "label": "n381",
+                "n": 381
+              },
+              {
+                "label": "n382",
+                "n": 382
+              },
+              {
+                "label": "n383",
+                "n": 383
+              },
+              {
+                "label": "n384",
+                "n": 384
+              },
+              {
+                "label": "n385",
+                "n": 385
+              },
+              {
+                "label": "n386",
+                "n": 386
+              },
+              {
+                "label": "n387",
+                "n": 387
+              },
+              {
+                "label": "n388",
+                "n": 388
+              },
+              {
+                "label": "n389",
+                "n": 389
+              },
+              {
+                "label": "n390",
+                "n": 390
+              },
+              {
+                "label": "n391",
+                "n": 391
+              },
+              {
+                "label": "n392",
+                "n": 392
+              },
+              {
+                "label": "n393",
+                "n": 393
+              },
+              {
+                "label": "n394",
+                "n": 394
+              },
+              {
+                "label": "n395",
+                "n": 395
+              },
+              {
+                "label": "n396",
+                "n": 396
+              },
+              {
+                "label": "n397",
+                "n": 397
+              },
+              {
+                "label": "n398",
+                "n": 398
+              },
+              {
+                "label": "n399",
+                "n": 399
+              },
+              {
+                "label": "n400",
+                "n": 400
+              },
+              {
+                "label": "n401",
+                "n": 401
+              },
+              {
+                "label": "n402",
+                "n": 402
+              },
+              {
+                "label": "n403",
+                "n": 403
+              },
+              {
+                "label": "n404",
+                "n": 404
+              },
+              {
+                "label": "n405",
+                "n": 405
+              },
+              {
+                "label": "n406",
+                "n": 406
+              },
+              {
+                "label": "n407",
+                "n": 407
+              },
+              {
+                "label": "n408",
+                "n": 408
+              },
+              {
+                "label": "n409",
+                "n": 409
+              },
+              {
+                "label": "n410",
+                "n": 410
+              },
+              {
+                "label": "n411",
+                "n": 411
+              },
+              {
+                "label": "n412",
+                "n": 412
+              },
+              {
+                "label": "n413",
+                "n": 413
+              },
+              {
+                "label": "n414",
+                "n": 414
+              },
+              {
+                "label": "n415",
+                "n": 415
+              },
+              {
+                "label": "n416",
+                "n": 416
+              },
+              {
+                "label": "n417",
+                "n": 417
+              },
+              {
+                "label": "n418",
+                "n": 418
+              },
+              {
+                "label": "n419",
+                "n": 419
+              },
+              {
+                "label": "n420",
+                "n": 420
+              },
+              {
+                "label": "n421",
+                "n": 421
+              },
+              {
+                "label": "n422",
+                "n": 422
+              },
+              {
+                "label": "n423",
+                "n": 423
+              },
+              {
+                "label": "n424",
+                "n": 424
+              },
+              {
+                "label": "n425",
+                "n": 425
+              },
+              {
+                "label": "n426",
+                "n": 426
+              },
+              {
+                "label": "n427",
+                "n": 427
+              },
+              {
+                "label": "n428",
+                "n": 428
+              },
+              {
+                "label": "n429",
+                "n": 429
+              },
+              {
+                "label": "n430",
+                "n": 430
+              },
+              {
+                "label": "n431",
+                "n": 431
+              },
+              {
+                "label": "n432",
+                "n": 432
+              },
+              {
+                "label": "n433",
+                "n": 433
+              },
+              {
+                "label": "n434",
+                "n": 434
+              },
+              {
+                "label": "n435",
+                "n": 435
+              },
+              {
+                "label": "n436",
+                "n": 436
+              },
+              {
+                "label": "n437",
+                "n": 437
+              },
+              {
+                "label": "n438",
+                "n": 438
+              },
+              {
+                "label": "n439",
+                "n": 439
+              },
+              {
+                "label": "n440",
+                "n": 440
+              },
+              {
+                "label": "n441",
+                "n": 441
+              },
+              {
+                "label": "n442",
+                "n": 442
+              },
+              {
+                "label": "n443",
+                "n": 443
+              },
+              {
+                "label": "n444",
+                "n": 444
+              },
+              {
+                "label": "n445",
+                "n": 445
+              },
+              {
+                "label": "n446",
+                "n": 446
+              },
+              {
+                "label": "n447",
+                "n": 447
+              },
+              {
+                "label": "n448",
+                "n": 448
+              },
+              {
+                "label": "n449",
+                "n": 449
+              },
+              {
+                "label": "n450",
+                "n": 450
+              },
+              {
+                "label": "n451",
+                "n": 451
+              },
+              {
+                "label": "n452",
+                "n": 452
+              },
+              {
+                "label": "n453",
+                "n": 453
+              },
+              {
+                "label": "n454",
+                "n": 454
+              },
+              {
+                "label": "n455",
+                "n": 455
+              },
+              {
+                "label": "n456",
+                "n": 456
+              },
+              {
+                "label": "n457",
+                "n": 457
+              },
+              {
+                "label": "n458",
+                "n": 458
+              },
+              {
+                "label": "n459",
+                "n": 459
+              },
+              {
+                "label": "n460",
+                "n": 460
+              },
+              {
+                "label": "n461",
+                "n": 461
+              },
+              {
+                "label": "n462",
+                "n": 462
+              },
+              {
+                "label": "n463",
+                "n": 463
+              },
+              {
+                "label": "n464",
+                "n": 464
+              },
+              {
+                "label": "n465",
+                "n": 465
+              },
+              {
+                "label": "n466",
+                "n": 466
+              },
+              {
+                "label": "n467",
+                "n": 467
+              },
+              {
+                "label": "n468",
+                "n": 468
+              },
+              {
+                "label": "n469",
+                "n": 469
+              },
+              {
+                "label": "n470",
+                "n": 470
+              },
+              {
+                "label": "n471",
+                "n": 471
+              },
+              {
+                "label": "n472",
+                "n": 472
+              },
+              {
+                "label": "n473",
+                "n": 473
+              },
+              {
+                "label": "n474",
+                "n": 474
+              },
+              {
+                "label": "n475",
+                "n": 475
+              },
+              {
+                "label": "n476",
+                "n": 476
+              },
+              {
+                "label": "n477",
+                "n": 477
+              },
+              {
+                "label": "n478",
+                "n": 478
+              },
+              {
+                "label": "n479",
+                "n": 479
+              },
+              {
+                "label": "n480",
+                "n": 480
+              },
+              {
+                "label": "n481",
+                "n": 481
+              },
+              {
+                "label": "n482",
+                "n": 482
+              },
+              {
+                "label": "n483",
+                "n": 483
+              },
+              {
+                "label": "n484",
+                "n": 484
+              },
+              {
+                "label": "n485",
+                "n": 485
+              },
+              {
+                "label": "n486",
+                "n": 486
+              },
+              {
+                "label": "n487",
+                "n": 487
+              },
+              {
+                "label": "n488",
+                "n": 488
+              },
+              {
+                "label": "n489",
+                "n": 489
+              },
+              {
+                "label": "n490",
+                "n": 490
+              },
+              {
+                "label": "n491",
+                "n": 491
+              },
+              {
+                "label": "n492",
+                "n": 492
+              },
+              {
+                "label": "n493",
+                "n": 493
+              },
+              {
+                "label": "n494",
+                "n": 494
+              },
+              {
+                "label": "n495",
+                "n": 495
+              },
+              {
+                "label": "n496",
+                "n": 496
+              },
+              {
+                "label": "n497",
+                "n": 497
+              },
+              {
+                "label": "n498",
+                "n": 498
+              },
+              {
+                "label": "n499",
+                "n": 499
+              },
+              {
+                "label": "n500",
+                "n": 500
+              },
+              {
+                "label": "n501",
+                "n": 501
+              },
+              {
+                "label": "n502",
+                "n": 502
+              },
+              {
+                "label": "n503",
+                "n": 503
+              },
+              {
+                "label": "n504",
+                "n": 504
+              },
+              {
+                "label": "n505",
+                "n": 505
+              },
+              {
+                "label": "n506",
+                "n": 506
+              },
+              {
+                "label": "n507",
+                "n": 507
+              },
+              {
+                "label": "n508",
+                "n": 508
+              },
+              {
+                "label": "n509",
+                "n": 509
+              },
+              {
+                "label": "n510",
+                "n": 510
+              },
+              {
+                "label": "n511",
+                "n": 511
+              },
+              {
+                "label": "n512",
+                "n": 512
+              },
+              {
+                "label": "n513",
+                "n": 513
+              },
+              {
+                "label": "n514",
+                "n": 514
+              },
+              {
+                "label": "n515",
+                "n": 515
+              },
+              {
+                "label": "n516",
+                "n": 516
+              },
+              {
+                "label": "n517",
+                "n": 517
+              },
+              {
+                "label": "n518",
+                "n": 518
+              },
+              {
+                "label": "n519",
+                "n": 519
+              },
+              {
+                "label": "n520",
+                "n": 520
+              },
+              {
+                "label": "n521",
+                "n": 521
+              },
+              {
+                "label": "n522",
+                "n": 522
+              },
+              {
+                "label": "n523",
+                "n": 523
+              },
+              {
+                "label": "n524",
+                "n": 524
+              },
+              {
+                "label": "n525",
+                "n": 525
+              },
+              {
+                "label": "n526",
+                "n": 526
+              },
+              {
+                "label": "n527",
+                "n": 527
+              },
+              {
+                "label": "n528",
+                "n": 528
+              },
+              {
+                "label": "n529",
+                "n": 529
+              },
+              {
+                "label": "n530",
+                "n": 530
+              },
+              {
+                "label": "n531",
+                "n": 531
+              },
+              {
+                "label": "n532",
+                "n": 532
+              },
+              {
+                "label": "n533",
+                "n": 533
+              },
+              {
+                "label": "n534",
+                "n": 534
+              },
+              {
+                "label": "n535",
+                "n": 535
+              },
+              {
+                "label": "n536",
+                "n": 536
+              },
+              {
+                "label": "n537",
+                "n": 537
+              },
+              {
+                "label": "n538",
+                "n": 538
+              },
+              {
+                "label": "n539",
+                "n": 539
+              },
+              {
+                "label": "n540",
+                "n": 540
+              },
+              {
+                "label": "n541",
+                "n": 541
+              },
+              {
+                "label": "n542",
+                "n": 542
+              },
+              {
+                "label": "n543",
+                "n": 543
+              },
+              {
+                "label": "n544",
+                "n": 544
+              },
+              {
+                "label": "n545",
+                "n": 545
+              },
+              {
+                "label": "n546",
+                "n": 546
+              },
+              {
+                "label": "n547",
+                "n": 547
+              },
+              {
+                "label": "n548",
+                "n": 548
+              },
+              {
+                "label": "n549",
+                "n": 549
+              },
+              {
+                "label": "n550",
+                "n": 550
+              },
+              {
+                "label": "n551",
+                "n": 551
+              },
+              {
+                "label": "n552",
+                "n": 552
+              },
+              {
+                "label": "n553",
+                "n": 553
+              },
+              {
+                "label": "n554",
+                "n": 554
+              },
+              {
+                "label": "n555",
+                "n": 555
+              },
+              {
+                "label": "n556",
+                "n": 556
+              },
+              {
+                "label": "n557",
+                "n": 557
+              },
+              {
+                "label": "n558",
+                "n": 558
+              },
+              {
+                "label": "n559",
+                "n": 559
+              },
+              {
+                "label": "n560",
+                "n": 560
+              },
+              {
+                "label": "n561",
+                "n": 561
+              },
+              {
+                "label": "n562",
+                "n": 562
+              },
+              {
+                "label": "n563",
+                "n": 563
+              },
+              {
+                "label": "n564",
+                "n": 564
+              },
+              {
+                "label": "n565",
+                "n": 565
+              },
+              {
+                "label": "n566",
+                "n": 566
+              },
+              {
+                "label": "n567",
+                "n": 567
+              },
+              {
+                "label": "n568",
+                "n": 568
+              },
+              {
+                "label": "n569",
+                "n": 569
+              },
+              {
+                "label": "n570",
+                "n": 570
+              },
+              {
+                "label": "n571",
+                "n": 571
+              },
+              {
+                "label": "n572",
+                "n": 572
+              },
+              {
+                "label": "n573",
+                "n": 573
+              },
+              {
+                "label": "n574",
+                "n": 574
+              },
+              {
+                "label": "n575",
+                "n": 575
+              },
+              {
+                "label": "n576",
+                "n": 576
+              },
+              {
+                "label": "n577",
+                "n": 577
+              },
+              {
+                "label": "n578",
+                "n": 578
+              },
+              {
+                "label": "n579",
+                "n": 579
+              },
+              {
+                "label": "n580",
+                "n": 580
+              },
+              {
+                "label": "n581",
+                "n": 581
+              },
+              {
+                "label": "n582",
+                "n": 582
+              },
+              {
+                "label": "n583",
+                "n": 583
+              },
+              {
+                "label": "n584",
+                "n": 584
+              },
+              {
+                "label": "n585",
+                "n": 585
+              },
+              {
+                "label": "n586",
+                "n": 586
+              },
+              {
+                "label": "n587",
+                "n": 587
+              },
+              {
+                "label": "n588",
+                "n": 588
+              },
+              {
+                "label": "n589",
+                "n": 589
+              },
+              {
+                "label": "n590",
+                "n": 590
+              },
+              {
+                "label": "n591",
+                "n": 591
+              },
+              {
+                "label": "n592",
+                "n": 592
+              },
+              {
+                "label": "n593",
+                "n": 593
+              },
+              {
+                "label": "n594",
+                "n": 594
+              },
+              {
+                "label": "n595",
+                "n": 595
+              },
+              {
+                "label": "n596",
+                "n": 596
+              },
+              {
+                "label": "n597",
+                "n": 597
+              },
+              {
+                "label": "n598",
+                "n": 598
+              },
+              {
+                "label": "n599",
+                "n": 599
+              },
+              {
+                "label": "n600",
+                "n": 600
+              },
+              {
+                "label": "n601",
+                "n": 601
+              },
+              {
+                "label": "n602",
+                "n": 602
+              },
+              {
+                "label": "n603",
+                "n": 603
+              },
+              {
+                "label": "n604",
+                "n": 604
+              },
+              {
+                "label": "n605",
+                "n": 605
+              },
+              {
+                "label": "n606",
+                "n": 606
+              },
+              {
+                "label": "n607",
+                "n": 607
+              },
+              {
+                "label": "n608",
+                "n": 608
+              },
+              {
+                "label": "n609",
+                "n": 609
+              },
+              {
+                "label": "n610",
+                "n": 610
+              },
+              {
+                "label": "n611",
+                "n": 611
+              },
+              {
+                "label": "n612",
+                "n": 612
+              },
+              {
+                "label": "n613",
+                "n": 613
+              },
+              {
+                "label": "n614",
+                "n": 614
+              },
+              {
+                "label": "n615",
+                "n": 615
+              },
+              {
+                "label": "n616",
+                "n": 616
+              },
+              {
+                "label": "n617",
+                "n": 617
+              },
+              {
+                "label": "n618",
+                "n": 618
+              },
+              {
+                "label": "n619",
+                "n": 619
+              },
+              {
+                "label": "n620",
+                "n": 620
+              },
+              {
+                "label": "n621",
+                "n": 621
+              },
+              {
+                "label": "n622",
+                "n": 622
+              },
+              {
+                "label": "n623",
+                "n": 623
+              },
+              {
+                "label": "n624",
+                "n": 624
+              },
+              {
+                "label": "n625",
+                "n": 625
+              },
+              {
+                "label": "n626",
+                "n": 626
+              },
+              {
+                "label": "n627",
+                "n": 627
+              },
+              {
+                "label": "n628",
+                "n": 628
+              },
+              {
+                "label": "n629",
+                "n": 629
+              },
+              {
+                "label": "n630",
+                "n": 630
+              },
+              {
+                "label": "n631",
+                "n": 631
+              },
+              {
+                "label": "n632",
+                "n": 632
+              },
+              {
+                "label": "n633",
+                "n": 633
+              },
+              {
+                "label": "n634",
+                "n": 634
+              },
+              {
+                "label": "n635",
+                "n": 635
+              },
+              {
+                "label": "n636",
+                "n": 636
+              },
+              {
+                "label": "n637",
+                "n": 637
+              },
+              {
+                "label": "n638",
+                "n": 638
+              },
+              {
+                "label": "n639",
+                "n": 639
+              },
+              {
+                "label": "n640",
+                "n": 640
+              },
+              {
+                "label": "n641",
+                "n": 641
+              },
+              {
+                "label": "n642",
+                "n": 642
+              },
+              {
+                "label": "n643",
+                "n": 643
+              },
+              {
+                "label": "n644",
+                "n": 644
+              },
+              {
+                "label": "n645",
+                "n": 645
+              },
+              {
+                "label": "n646",
+                "n": 646
+              },
+              {
+                "label": "n647",
+                "n": 647
+              },
+              {
+                "label": "n648",
+                "n": 648
+              },
+              {
+                "label": "n649",
+                "n": 649
+              },
+              {
+                "label": "n650",
+                "n": 650
+              },
+              {
+                "label": "n651",
+                "n": 651
+              },
+              {
+                "label": "n652",
+                "n": 652
+              },
+              {
+                "label": "n653",
+                "n": 653
+              },
+              {
+                "label": "n654",
+                "n": 654
+              },
+              {
+                "label": "n655",
+                "n": 655
+              },
+              {
+                "label": "n656",
+                "n": 656
+              },
+              {
+                "label": "n657",
+                "n": 657
+              },
+              {
+                "label": "n658",
+                "n": 658
+              },
+              {
+                "label": "n659",
+                "n": 659
+              },
+              {
+                "label": "n660",
+                "n": 660
+              },
+              {
+                "label": "n661",
+                "n": 661
+              },
+              {
+                "label": "n662",
+                "n": 662
+              },
+              {
+                "label": "n663",
+                "n": 663
+              },
+              {
+                "label": "n664",
+                "n": 664
+              },
+              {
+                "label": "n665",
+                "n": 665
+              },
+              {
+                "label": "n666",
+                "n": 666
+              },
+              {
+                "label": "n667",
+                "n": 667
+              },
+              {
+                "label": "n668",
+                "n": 668
+              },
+              {
+                "label": "n669",
+                "n": 669
+              },
+              {
+                "label": "n670",
+                "n": 670
+              },
+              {
+                "label": "n671",
+                "n": 671
+              },
+              {
+                "label": "n672",
+                "n": 672
+              },
+              {
+                "label": "n673",
+                "n": 673
+              },
+              {
+                "label": "n674",
+                "n": 674
+              },
+              {
+                "label": "n675",
+                "n": 675
+              },
+              {
+                "label": "n676",
+                "n": 676
+              },
+              {
+                "label": "n677",
+                "n": 677
+              },
+              {
+                "label": "n678",
+                "n": 678
+              },
+              {
+                "label": "n679",
+                "n": 679
+              },
+              {
+                "label": "n680",
+                "n": 680
+              },
+              {
+                "label": "n681",
+                "n": 681
+              },
+              {
+                "label": "n682",
+                "n": 682
+              },
+              {
+                "label": "n683",
+                "n": 683
+              },
+              {
+                "label": "n684",
+                "n": 684
+              },
+              {
+                "label": "n685",
+                "n": 685
+              },
+              {
+                "label": "n686",
+                "n": 686
+              },
+              {
+                "label": "n687",
+                "n": 687
+              },
+              {
+                "label": "n688",
+                "n": 688
+              },
+              {
+                "label": "n689",
+                "n": 689
+              },
+              {
+                "label": "n690",
+                "n": 690
+              },
+              {
+                "label": "n691",
+                "n": 691
+              },
+              {
+                "label": "n692",
+                "n": 692
+              },
+              {
+                "label": "n693",
+                "n": 693
+              },
+              {
+                "label": "n694",
+                "n": 694
+              },
+              {
+                "label": "n695",
+                "n": 695
+              },
+              {
+                "label": "n696",
+                "n": 696
+              },
+              {
+                "label": "n697",
+                "n": 697
+              },
+              {
+                "label": "n698",
+                "n": 698
+              },
+              {
+                "label": "n699",
+                "n": 699
+              },
+              {
+                "label": "n700",
+                "n": 700
+              },
+              {
+                "label": "n701",
+                "n": 701
+              },
+              {
+                "label": "n702",
+                "n": 702
+              },
+              {
+                "label": "n703",
+                "n": 703
+              },
+              {
+                "label": "n704",
+                "n": 704
+              },
+              {
+                "label": "n705",
+                "n": 705
+              },
+              {
+                "label": "n706",
+                "n": 706
+              },
+              {
+                "label": "n707",
+                "n": 707
+              },
+              {
+                "label": "n708",
+                "n": 708
+              },
+              {
+                "label": "n709",
+                "n": 709
+              },
+              {
+                "label": "n710",
+                "n": 710
+              },
+              {
+                "label": "n711",
+                "n": 711
+              },
+              {
+                "label": "n712",
+                "n": 712
+              },
+              {
+                "label": "n713",
+                "n": 713
+              },
+              {
+                "label": "n714",
+                "n": 714
+              },
+              {
+                "label": "n715",
+                "n": 715
+              },
+              {
+                "label": "n716",
+                "n": 716
+              },
+              {
+                "label": "n717",
+                "n": 717
+              },
+              {
+                "label": "n718",
+                "n": 718
+              },
+              {
+                "label": "n719",
+                "n": 719
+              },
+              {
+                "label": "n720",
+                "n": 720
+              },
+              {
+                "label": "n721",
+                "n": 721
+              },
+              {
+                "label": "n722",
+                "n": 722
+              },
+              {
+                "label": "n723",
+                "n": 723
+              },
+              {
+                "label": "n724",
+                "n": 724
+              },
+              {
+                "label": "n725",
+                "n": 725
+              },
+              {
+                "label": "n726",
+                "n": 726
+              },
+              {
+                "label": "n727",
+                "n": 727
+              },
+              {
+                "label": "n728",
+                "n": 728
+              },
+              {
+                "label": "n729",
+                "n": 729
+              },
+              {
+                "label": "n730",
+                "n": 730
+              },
+              {
+                "label": "n731",
+                "n": 731
+              },
+              {
+                "label": "n732",
+                "n": 732
+              },
+              {
+                "label": "n733",
+                "n": 733
+              },
+              {
+                "label": "n734",
+                "n": 734
+              },
+              {
+                "label": "n735",
+                "n": 735
+              },
+              {
+                "label": "n736",
+                "n": 736
+              },
+              {
+                "label": "n737",
+                "n": 737
+              },
+              {
+                "label": "n738",
+                "n": 738
+              },
+              {
+                "label": "n739",
+                "n": 739
+              },
+              {
+                "label": "n740",
+                "n": 740
+              },
+              {
+                "label": "n741",
+                "n": 741
+              },
+              {
+                "label": "n742",
+                "n": 742
+              },
+              {
+                "label": "n743",
+                "n": 743
+              },
+              {
+                "label": "n744",
+                "n": 744
+              },
+              {
+                "label": "n745",
+                "n": 745
+              },
+              {
+                "label": "n746",
+                "n": 746
+              },
+              {
+                "label": "n747",
+                "n": 747
+              },
+              {
+                "label": "n748",
+                "n": 748
+              },
+              {
+                "label": "n749",
+                "n": 749
+              },
+              {
+                "label": "n750",
+                "n": 750
+              },
+              {
+                "label": "n751",
+                "n": 751
+              },
+              {
+                "label": "n752",
+                "n": 752
+              },
+              {
+                "label": "n753",
+                "n": 753
+              },
+              {
+                "label": "n754",
+                "n": 754
+              },
+              {
+                "label": "n755",
+                "n": 755
+              },
+              {
+                "label": "n756",
+                "n": 756
+              },
+              {
+                "label": "n757",
+                "n": 757
+              },
+              {
+                "label": "n758",
+                "n": 758
+              },
+              {
+                "label": "n759",
+                "n": 759
+              },
+              {
+                "label": "n760",
+                "n": 760
+              },
+              {
+                "label": "n761",
+                "n": 761
+              },
+              {
+                "label": "n762",
+                "n": 762
+              },
+              {
+                "label": "n763",
+                "n": 763
+              },
+              {
+                "label": "n764",
+                "n": 764
+              },
+              {
+                "label": "n765",
+                "n": 765
+              },
+              {
+                "label": "n766",
+                "n": 766
+              },
+              {
+                "label": "n767",
+                "n": 767
+              },
+              {
+                "label": "n768",
+                "n": 768
+              },
+              {
+                "label": "n769",
+                "n": 769
+              },
+              {
+                "label": "n770",
+                "n": 770
+              },
+              {
+                "label": "n771",
+                "n": 771
+              },
+              {
+                "label": "n772",
+                "n": 772
+              },
+              {
+                "label": "n773",
+                "n": 773
+              },
+              {
+                "label": "n774",
+                "n": 774
+              },
+              {
+                "label": "n775",
+                "n": 775
+              },
+              {
+                "label": "n776",
+                "n": 776
+              },
+              {
+                "label": "n777",
+                "n": 777
+              },
+              {
+                "label": "n778",
+                "n": 778
+              },
+              {
+                "label": "n779",
+                "n": 779
+              },
+              {
+                "label": "n780",
+                "n": 780
+              },
+              {
+                "label": "n781",
+                "n": 781
+              },
+              {
+                "label": "n782",
+                "n": 782
+              },
+              {
+                "label": "n783",
+                "n": 783
+              },
+              {
+                "label": "n784",
+                "n": 784
+              },
+              {
+                "label": "n785",
+                "n": 785
+              },
+              {
+                "label": "n786",
+                "n": 786
+              },
+              {
+                "label": "n787",
+                "n": 787
+              },
+              {
+                "label": "n788",
+                "n": 788
+              },
+              {
+                "label": "n789",
+                "n": 789
+              },
+              {
+                "label": "n790",
+                "n": 790
+              },
+              {
+                "label": "n791",
+                "n": 791
+              },
+              {
+                "label": "n792",
+                "n": 792
+              },
+              {
+                "label": "n793",
+                "n": 793
+              },
+              {
+                "label": "n794",
+                "n": 794
+              },
+              {
+                "label": "n795",
+                "n": 795
+              },
+              {
+                "label": "n796",
+                "n": 796
+              },
+              {
+                "label": "n797",
+                "n": 797
+              },
+              {
+                "label": "n798",
+                "n": 798
+              },
+              {
+                "label": "n799",
+                "n": 799
+              },
+              {
+                "label": "n800",
+                "n": 800
+              },
+              {
+                "label": "n801",
+                "n": 801
+              },
+              {
+                "label": "n802",
+                "n": 802
+              },
+              {
+                "label": "n803",
+                "n": 803
+              },
+              {
+                "label": "n804",
+                "n": 804
+              },
+              {
+                "label": "n805",
+                "n": 805
+              },
+              {
+                "label": "n806",
+                "n": 806
+              },
+              {
+                "label": "n807",
+                "n": 807
+              },
+              {
+                "label": "n808",
+                "n": 808
+              },
+              {
+                "label": "n809",
+                "n": 809
+              },
+              {
+                "label": "n810",
+                "n": 810
+              },
+              {
+                "label": "n811",
+                "n": 811
+              },
+              {
+                "label": "n812",
+                "n": 812
+              },
+              {
+                "label": "n813",
+                "n": 813
+              },
+              {
+                "label": "n814",
+                "n": 814
+              },
+              {
+                "label": "n815",
+                "n": 815
+              },
+              {
+                "label": "n816",
+                "n": 816
+              },
+              {
+                "label": "n817",
+                "n": 817
+              },
+              {
+                "label": "n818",
+                "n": 818
+              },
+              {
+                "label": "n819",
+                "n": 819
+              },
+              {
+                "label": "n820",
+                "n": 820
+              },
+              {
+                "label": "n821",
+                "n": 821
+              },
+              {
+                "label": "n822",
+                "n": 822
+              },
+              {
+                "label": "n823",
+                "n": 823
+              },
+              {
+                "label": "n824",
+                "n": 824
+              },
+              {
+                "label": "n825",
+                "n": 825
+              },
+              {
+                "label": "n826",
+                "n": 826
+              },
+              {
+                "label": "n827",
+                "n": 827
+              },
+              {
+                "label": "n828",
+                "n": 828
+              },
+              {
+                "label": "n829",
+                "n": 829
+              },
+              {
+                "label": "n830",
+                "n": 830
+              },
+              {
+                "label": "n831",
+                "n": 831
+              },
+              {
+                "label": "n832",
+                "n": 832
+              },
+              {
+                "label": "n833",
+                "n": 833
+              },
+              {
+                "label": "n834",
+                "n": 834
+              },
+              {
+                "label": "n835",
+                "n": 835
+              },
+              {
+                "label": "n836",
+                "n": 836
+              },
+              {
+                "label": "n837",
+                "n": 837
+              },
+              {
+                "label": "n838",
+                "n": 838
+              },
+              {
+                "label": "n839",
+                "n": 839
+              },
+              {
+                "label": "n840",
+                "n": 840
+              },
+              {
+                "label": "n841",
+                "n": 841
+              },
+              {
+                "label": "n842",
+                "n": 842
+              },
+              {
+                "label": "n843",
+                "n": 843
+              },
+              {
+                "label": "n844",
+                "n": 844
+              },
+              {
+                "label": "n845",
+                "n": 845
+              },
+              {
+                "label": "n846",
+                "n": 846
+              },
+              {
+                "label": "n847",
+                "n": 847
+              },
+              {
+                "label": "n848",
+                "n": 848
+              },
+              {
+                "label": "n849",
+                "n": 849
+              },
+              {
+                "label": "n850",
+                "n": 850
+              },
+              {
+                "label": "n851",
+                "n": 851
+              },
+              {
+                "label": "n852",
+                "n": 852
+              },
+              {
+                "label": "n853",
+                "n": 853
+              },
+              {
+                "label": "n854",
+                "n": 854
+              },
+              {
+                "label": "n855",
+                "n": 855
+              },
+              {
+                "label": "n856",
+                "n": 856
+              },
+              {
+                "label": "n857",
+                "n": 857
+              },
+              {
+                "label": "n858",
+                "n": 858
+              },
+              {
+                "label": "n859",
+                "n": 859
+              },
+              {
+                "label": "n860",
+                "n": 860
+              },
+              {
+                "label": "n861",
+                "n": 861
+              },
+              {
+                "label": "n862",
+                "n": 862
+              },
+              {
+                "label": "n863",
+                "n": 863
+              },
+              {
+                "label": "n864",
+                "n": 864
+              },
+              {
+                "label": "n865",
+                "n": 865
+              },
+              {
+                "label": "n866",
+                "n": 866
+              },
+              {
+                "label": "n867",
+                "n": 867
+              },
+              {
+                "label": "n868",
+                "n": 868
+              },
+              {
+                "label": "n869",
+                "n": 869
+              },
+              {
+                "label": "n870",
+                "n": 870
+              },
+              {
+                "label": "n871",
+                "n": 871
+              },
+              {
+                "label": "n872",
+                "n": 872
+              },
+              {
+                "label": "n873",
+                "n": 873
+              },
+              {
+                "label": "n874",
+                "n": 874
+              },
+              {
+                "label": "n875",
+                "n": 875
+              },
+              {
+                "label": "n876",
+                "n": 876
+              },
+              {
+                "label": "n877",
+                "n": 877
+              },
+              {
+                "label": "n878",
+                "n": 878
+              },
+              {
+                "label": "n879",
+                "n": 879
+              },
+              {
+                "label": "n880",
+                "n": 880
+              },
+              {
+                "label": "n881",
+                "n": 881
+              },
+              {
+                "label": "n882",
+                "n": 882
+              },
+              {
+                "label": "n883",
+                "n": 883
+              },
+              {
+                "label": "n884",
+                "n": 884
+              },
+              {
+                "label": "n885",
+                "n": 885
+              },
+              {
+                "label": "n886",
+                "n": 886
+              },
+              {
+                "label": "n887",
+                "n": 887
+              },
+              {
+                "label": "n888",
+                "n": 888
+              },
+              {
+                "label": "n889",
+                "n": 889
+              },
+              {
+                "label": "n890",
+                "n": 890
+              },
+              {
+                "label": "n891",
+                "n": 891
+              },
+              {
+                "label": "n892",
+                "n": 892
+              },
+              {
+                "label": "n893",
+                "n": 893
+              },
+              {
+                "label": "n894",
+                "n": 894
+              },
+              {
+                "label": "n895",
+                "n": 895
+              },
+              {
+                "label": "n896",
+                "n": 896
+              },
+              {
+                "label": "n897",
+                "n": 897
+              },
+              {
+                "label": "n898",
+                "n": 898
+              },
+              {
+                "label": "n899",
+                "n": 899
+              },
+              {
+                "label": "n900",
+                "n": 900
+              },
+              {
+                "label": "n901",
+                "n": 901
+              },
+              {
+                "label": "n902",
+                "n": 902
+              },
+              {
+                "label": "n903",
+                "n": 903
+              },
+              {
+                "label": "n904",
+                "n": 904
+              },
+              {
+                "label": "n905",
+                "n": 905
+              },
+              {
+                "label": "n906",
+                "n": 906
+              },
+              {
+                "label": "n907",
+                "n": 907
+              },
+              {
+                "label": "n908",
+                "n": 908
+              },
+              {
+                "label": "n909",
+                "n": 909
+              },
+              {
+                "label": "n910",
+                "n": 910
+              },
+              {
+                "label": "n911",
+                "n": 911
+              },
+              {
+                "label": "n912",
+                "n": 912
+              },
+              {
+                "label": "n913",
+                "n": 913
+              },
+              {
+                "label": "n914",
+                "n": 914
+              },
+              {
+                "label": "n915",
+                "n": 915
+              },
+              {
+                "label": "n916",
+                "n": 916
+              },
+              {
+                "label": "n917",
+                "n": 917
+              },
+              {
+                "label": "n918",
+                "n": 918
+              },
+              {
+                "label": "n919",
+                "n": 919
+              },
+              {
+                "label": "n920",
+                "n": 920
+              },
+              {
+                "label": "n921",
+                "n": 921
+              },
+              {
+                "label": "n922",
+                "n": 922
+              },
+              {
+                "label": "n923",
+                "n": 923
+              },
+              {
+                "label": "n924",
+                "n": 924
+              },
+              {
+                "label": "n925",
+                "n": 925
+              },
+              {
+                "label": "n926",
+                "n": 926
+              },
+              {
+                "label": "n927",
+                "n": 927
+              },
+              {
+                "label": "n928",
+                "n": 928
+              },
+              {
+                "label": "n929",
+                "n": 929
+              },
+              {
+                "label": "n930",
+                "n": 930
+              },
+              {
+                "label": "n931",
+                "n": 931
+              },
+              {
+                "label": "n932",
+                "n": 932
+              },
+              {
+                "label": "n933",
+                "n": 933
+              },
+              {
+                "label": "n934",
+                "n": 934
+              },
+              {
+                "label": "n935",
+                "n": 935
+              },
+              {
+                "label": "n936",
+                "n": 936
+              },
+              {
+                "label": "n937",
+                "n": 937
+              },
+              {
+                "label": "n938",
+                "n": 938
+              },
+              {
+                "label": "n939",
+                "n": 939
+              },
+              {
+                "label": "n940",
+                "n": 940
+              },
+              {
+                "label": "n941",
+                "n": 941
+              },
+              {
+                "label": "n942",
+                "n": 942
+              },
+              {
+                "label": "n943",
+                "n": 943
+              },
+              {
+                "label": "n944",
+                "n": 944
+              },
+              {
+                "label": "n945",
+                "n": 945
+              },
+              {
+                "label": "n946",
+                "n": 946
+              },
+              {
+                "label": "n947",
+                "n": 947
+              },
+              {
+                "label": "n948",
+                "n": 948
+              },
+              {
+                "label": "n949",
+                "n": 949
+              },
+              {
+                "label": "n950",
+                "n": 950
+              },
+              {
+                "label": "n951",
+                "n": 951
+              },
+              {
+                "label": "n952",
+                "n": 952
+              },
+              {
+                "label": "n953",
+                "n": 953
+              },
+              {
+                "label": "n954",
+                "n": 954
+              },
+              {
+                "label": "n955",
+                "n": 955
+              },
+              {
+                "label": "n956",
+                "n": 956
+              },
+              {
+                "label": "n957",
+                "n": 957
+              },
+              {
+                "label": "n958",
+                "n": 958
+              },
+              {
+                "label": "n959",
+                "n": 959
+              },
+              {
+                "label": "n960",
+                "n": 960
+              },
+              {
+                "label": "n961",
+                "n": 961
+              },
+              {
+                "label": "n962",
+                "n": 962
+              },
+              {
+                "label": "n963",
+                "n": 963
+              },
+              {
+                "label": "n964",
+                "n": 964
+              },
+              {
+                "label": "n965",
+                "n": 965
+              },
+              {
+                "label": "n966",
+                "n": 966
+              },
+              {
+                "label": "n967",
+                "n": 967
+              },
+              {
+                "label": "n968",
+                "n": 968
+              },
+              {
+                "label": "n969",
+                "n": 969
+              },
+              {
+                "label": "n970",
+                "n": 970
+              },
+              {
+                "label": "n971",
+                "n": 971
+              },
+              {
+                "label": "n972",
+                "n": 972
+              },
+              {
+                "label": "n973",
+                "n": 973
+              },
+              {
+                "label": "n974",
+                "n": 974
+              },
+              {
+                "label": "n975",
+                "n": 975
+              },
+              {
+                "label": "n976",
+                "n": 976
+              },
+              {
+                "label": "n977",
+                "n": 977
+              },
+              {
+                "label": "n978",
+                "n": 978
+              },
+              {
+                "label": "n979",
+                "n": 979
+              },
+              {
+                "label": "n980",
+                "n": 980
+              },
+              {
+                "label": "n981",
+                "n": 981
+              },
+              {
+                "label": "n982",
+                "n": 982
+              },
+              {
+                "label": "n983",
+                "n": 983
+              },
+              {
+                "label": "n984",
+                "n": 984
+              },
+              {
+                "label": "n985",
+                "n": 985
+              },
+              {
+                "label": "n986",
+                "n": 986
+              },
+              {
+                "label": "n987",
+                "n": 987
+              },
+              {
+                "label": "n988",
+                "n": 988
+              },
+              {
+                "label": "n989",
+                "n": 989
+              },
+              {
+                "label": "n990",
+                "n": 990
+              },
+              {
+                "label": "n991",
+                "n": 991
+              },
+              {
+                "label": "n992",
+                "n": 992
+              },
+              {
+                "label": "n993",
+                "n": 993
+              },
+              {
+                "label": "n994",
+                "n": 994
+              },
+              {
+                "label": "n995",
+                "n": 995
+              },
+              {
+                "label": "n996",
+                "n": 996
+              },
+              {
+                "label": "n997",
+                "n": 997
+              },
+              {
+                "label": "n998",
+                "n": 998
+              },
+              {
+                "label": "n999",
+                "n": 999
+              },
+              {
+                "label": "n1000",
+                "n": 1000
+              }
+            ],
+            "total": 1500
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "data of a view",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=book_titles&orderBy=id"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "id",
+              "title",
+              "author"
+            ],
+            "limit": 100,
+            "page": 1,
+            "rows": [
+              {
+                "author": "Ada Lovelace",
+                "id": "1",
+                "title": "Notes"
+              },
+              {
+                "author": "Ada Lovelace",
+                "id": "2",
+                "title": "Comma, \"quote\"\nnewline"
+              },
+              {
+                "author": "Grace Hopper",
+                "id": "3",
+                "title": "Compilers"
+              },
+              {
+                "author": null,
+                "id": "4",
+                "title": "Orphan"
+              }
+            ],
+            "total": 4
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "data of a table with no key",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=no_key"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "a",
+              "b"
+            ],
+            "limit": 100,
+            "page": 1,
+            "rows": [
+              {
+                "a": 1,
+                "b": "x"
+              },
+              {
+                "a": 1,
+                "b": "x"
+              },
+              {
+                "a": 2,
+                "b": null
+              }
+            ],
+            "total": 3
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "data order by an unknown column",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books&orderBy=nope"
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "column \"nope\" does not exist",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "data order by an injection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books&orderBy=id%3B%20DROP%20TABLE%20books"
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "column \"id; DROP TABLE books\" does not exist",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "data of a missing table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=nope"
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "relation \"public.nope\" does not exist",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "data without table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "table query param required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "data of an unknown connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/99999/data?table=books"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "unsafe table name",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books%22%3B%20select%201%3B%20--"
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "relation \"public.books\"; select 1; --\" does not exist",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "object-sql table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=table&name=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE \"public\".\"books\" (\n  \"id\" bigserial NOT NULL,\n  \"author_id\" integer,\n  \"title\" character varying(80) NOT NULL,\n  \"price\" numeric(10,2),\n  \"published\" timestamp with time zone,\n  \"in_print\" boolean NOT NULL DEFAULT true,\n  \"cover\" bytea,\n  \"uid\" uuid,\n  \"big\" bigint,\n  \"rating\" double precision,\n  CONSTRAINT \"books_pkey\" PRIMARY KEY (id),\n  CONSTRAINT \"books_author_id_fkey\" FOREIGN KEY (author_id) REFERENCES authors(id),\n  CONSTRAINT \"price_positive\" CHECK (price IS NULL OR price >= 0::numeric)\n);\nCREATE INDEX books_title_idx ON public.books USING btree (lower((title)::text));",
+            "insert": "INSERT INTO \"public\".\"books\" (\"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\")\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            "kind": "table",
+            "select": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql table with composite key",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=table&name=book_tags"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE \"public\".\"book_tags\" (\n  \"book_id\" bigint NOT NULL,\n  \"tag\" text NOT NULL,\n  CONSTRAINT \"book_tags_pkey\" PRIMARY KEY (book_id, tag),\n  CONSTRAINT \"book_tags_book_id_fkey\" FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE\n);",
+            "insert": "INSERT INTO \"public\".\"book_tags\" (\"book_id\", \"tag\")\nVALUES (?, ?);",
+            "kind": "table",
+            "select": "SELECT \"book_id\", \"tag\"\nFROM \"public\".\"book_tags\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql view",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=view&name=book_titles"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE OR REPLACE VIEW \"public\".\"book_titles\" AS\nSELECT b.id,\n    b.title,\n    a.name AS author\n   FROM books b\n     LEFT JOIN authors a ON a.id = b.author_id;",
+            "kind": "view",
+            "select": "SELECT \"id\", \"title\", \"author\"\nFROM \"public\".\"book_titles\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql table asked as a view",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=view&name=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE \"public\".\"books\" (\n  \"id\" bigserial NOT NULL,\n  \"author_id\" integer,\n  \"title\" character varying(80) NOT NULL,\n  \"price\" numeric(10,2),\n  \"published\" timestamp with time zone,\n  \"in_print\" boolean NOT NULL DEFAULT true,\n  \"cover\" bytea,\n  \"uid\" uuid,\n  \"big\" bigint,\n  \"rating\" double precision,\n  CONSTRAINT \"books_pkey\" PRIMARY KEY (id),\n  CONSTRAINT \"books_author_id_fkey\" FOREIGN KEY (author_id) REFERENCES authors(id),\n  CONSTRAINT \"price_positive\" CHECK (price IS NULL OR price >= 0::numeric)\n);\nCREATE INDEX books_title_idx ON public.books USING btree (lower((title)::text));",
+            "insert": "INSERT INTO \"public\".\"books\" (\"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\")\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            "kind": "table",
+            "select": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql function",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=function&name=add_one&args=integer"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "public.add_one not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "object-sql trigger",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=trigger&name=books_touch&table=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TRIGGER books_touch BEFORE UPDATE ON books FOR EACH ROW EXECUTE FUNCTION touch();",
+            "kind": "trigger"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql missing",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=table&name=nope"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "public.nope not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "object-sql bad kind",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=index&name=books"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "kind and name query params required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "object-sql without name",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=table"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "kind and name query params required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "object-sql matview",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=matview&name=author_counts"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE MATERIALIZED VIEW \"public\".\"author_counts\" AS\nSELECT author_id,\n    count(*) AS n\n   FROM books\n  GROUP BY author_id;",
+            "kind": "matview",
+            "select": "SELECT \"author_id\", \"n\"\nFROM \"public\".\"author_counts\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql sequence",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=sequence&name=order_seq"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE SEQUENCE \"public\".\"order_seq\"\n  AS bigint\n  INCREMENT BY 1\n  MINVALUE 1\n  MAXVALUE 9223372036854775807\n  START WITH 100\n  CACHE 1;",
+            "kind": "sequence"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "object-sql function without args",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=function&name=add_one"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE OR REPLACE FUNCTION public.add_one(i integer)\n RETURNS integer\n LANGUAGE sql\n IMMUTABLE\nAS $function$ SELECT i + 1 $function$;",
+            "kind": "function"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "databases of an unknown connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/99999/databases"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "objects in another database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/objects?database=postgres"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "This connection uses only database \"<db>\".",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "objects in a missing database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/objects?database=nope_nope"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "This connection uses only database \"<db>\".",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "columns again",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/columns"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "id",
+              "schema": "extra",
+              "table": "notes",
+              "type": "integer"
+            },
+            {
+              "name": "body",
+              "schema": "extra",
+              "table": "notes",
+              "type": "text"
+            },
+            {
+              "name": "author_id",
+              "schema": "public",
+              "table": "author_counts",
+              "type": "integer"
+            },
+            {
+              "name": "n",
+              "schema": "public",
+              "table": "author_counts",
+              "type": "bigint"
+            },
+            {
+              "name": "id",
+              "schema": "public",
+              "table": "authors",
+              "type": "integer"
+            },
+            {
+              "name": "name",
+              "schema": "public",
+              "table": "authors",
+              "type": "text"
+            },
+            {
+              "name": "born",
+              "schema": "public",
+              "table": "authors",
+              "type": "date"
+            },
+            {
+              "name": "meta",
+              "schema": "public",
+              "table": "authors",
+              "type": "jsonb"
+            },
+            {
+              "name": "tags",
+              "schema": "public",
+              "table": "authors",
+              "type": "text[]"
+            },
+            {
+              "name": "mood",
+              "schema": "public",
+              "table": "authors",
+              "type": "mood"
+            },
+            {
+              "name": "book_id",
+              "schema": "public",
+              "table": "book_tags",
+              "type": "bigint"
+            },
+            {
+              "name": "tag",
+              "schema": "public",
+              "table": "book_tags",
+              "type": "text"
+            },
+            {
+              "name": "id",
+              "schema": "public",
+              "table": "book_titles",
+              "type": "bigint"
+            },
+            {
+              "name": "title",
+              "schema": "public",
+              "table": "book_titles",
+              "type": "character varying(80)"
+            },
+            {
+              "name": "author",
+              "schema": "public",
+              "table": "book_titles",
+              "type": "text"
+            },
+            {
+              "name": "id",
+              "schema": "public",
+              "table": "books",
+              "type": "bigint"
+            },
+            {
+              "name": "author_id",
+              "schema": "public",
+              "table": "books",
+              "type": "integer"
+            },
+            {
+              "name": "title",
+              "schema": "public",
+              "table": "books",
+              "type": "character varying(80)"
+            },
+            {
+              "name": "price",
+              "schema": "public",
+              "table": "books",
+              "type": "numeric(10,2)"
+            },
+            {
+              "name": "published",
+              "schema": "public",
+              "table": "books",
+              "type": "timestamp with time zone"
+            },
+            {
+              "name": "in_print",
+              "schema": "public",
+              "table": "books",
+              "type": "boolean"
+            },
+            {
+              "name": "cover",
+              "schema": "public",
+              "table": "books",
+              "type": "bytea"
+            },
+            {
+              "name": "uid",
+              "schema": "public",
+              "table": "books",
+              "type": "uuid"
+            },
+            {
+              "name": "big",
+              "schema": "public",
+              "table": "books",
+              "type": "bigint"
+            },
+            {
+              "name": "rating",
+              "schema": "public",
+              "table": "books",
+              "type": "double precision"
+            },
+            {
+              "name": "a",
+              "schema": "public",
+              "table": "no_key",
+              "type": "integer"
+            },
+            {
+              "name": "b",
+              "schema": "public",
+              "table": "no_key",
+              "type": "text"
+            },
+            {
+              "name": "n",
+              "schema": "public",
+              "table": "numbers",
+              "type": "integer"
+            },
+            {
+              "name": "label",
+              "schema": "public",
+              "table": "numbers",
+              "type": "text"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect server",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "Server",
+          "connectionConfig": {
+            "connectionString": "%URLSERVER%",
+            "singleDatabase": false,
+            "allowedDatabases": [
+              "%DB%"
+            ]
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [
+              "<db>"
+            ],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": null,
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Server",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": false,
+            "type": "postgres",
+            "user": "postgres"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "server: databases listed",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/databases"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            "postgres",
+            "<db>",
+            "<db>"
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "server: objects of the allowed database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/objects?database=%DB%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "objects": [
+              {
+                "kind": "table",
+                "name": "notes",
+                "schema": "extra"
+              },
+              {
+                "kind": "sequence",
+                "name": "notes_id_seq",
+                "schema": "extra"
+              },
+              {
+                "kind": "matview",
+                "name": "author_counts",
+                "schema": "public"
+              },
+              {
+                "kind": "table",
+                "name": "authors",
+                "schema": "public"
+              },
+              {
+                "kind": "sequence",
+                "name": "authors_id_seq",
+                "schema": "public"
+              },
+              {
+                "kind": "table",
+                "name": "book_tags",
+                "schema": "public"
+              },
+              {
+                "kind": "view",
+                "name": "book_titles",
+                "schema": "public"
+              },
+              {
+                "kind": "table",
+                "name": "books",
+                "schema": "public"
+              },
+              {
+                "kind": "sequence",
+                "name": "books_id_seq",
+                "schema": "public"
+              },
+              {
+                "kind": "table",
+                "name": "no_key",
+                "schema": "public"
+              },
+              {
+                "kind": "table",
+                "name": "numbers",
+                "schema": "public"
+              },
+              {
+                "kind": "sequence",
+                "name": "order_seq",
+                "schema": "public"
+              },
+              {
+                "args": "i integer",
+                "kind": "function",
+                "name": "add_one",
+                "schema": "public"
+              },
+              {
+                "args": "",
+                "kind": "function",
+                "name": "touch",
+                "schema": "public"
+              },
+              {
+                "kind": "trigger",
+                "name": "books_touch",
+                "schema": "public",
+                "table": "books"
+              }
+            ],
+            "schemas": [
+              "extra",
+              "public"
+            ]
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "server: objects of a database not on the list",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/objects?database=postgres"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "\"postgres\" is not one of this connection's allowed databases.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "server: tables of the allowed database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/tables?database=%DB%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "server: structure in the allowed database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/structure?table=books&database=%DB%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [
+              {
+                "expression": "price IS NULL OR price >= 0::numeric",
+                "name": "price_positive"
+              }
+            ],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "nextval('books_id_seq'::regclass)",
+                "generated": false,
+                "identity": null,
+                "name": "id",
+                "nullable": false,
+                "type": "bigint"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "author_id",
+                "nullable": true,
+                "type": "integer"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "title",
+                "nullable": false,
+                "type": "character varying(80)"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "price",
+                "nullable": true,
+                "type": "numeric(10,2)"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "published",
+                "nullable": true,
+                "type": "timestamp with time zone"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "true",
+                "generated": false,
+                "identity": null,
+                "name": "in_print",
+                "nullable": false,
+                "type": "boolean"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "cover",
+                "nullable": true,
+                "type": "bytea"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "uid",
+                "nullable": true,
+                "type": "uuid"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "big",
+                "nullable": true,
+                "type": "bigint"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "identity": null,
+                "name": "rating",
+                "nullable": true,
+                "type": "double precision"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [
+              {
+                "columns": [
+                  "author_id"
+                ],
+                "name": "books_author_id_fkey",
+                "onDelete": "NO ACTION",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": "public",
+                "refTable": "authors",
+                "schema": "public",
+                "table": "books"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  "id"
+                ],
+                "keys": [
+                  {
+                    "column": "id",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": "btree",
+                "name": "books_pkey",
+                "primary": true,
+                "unique": true,
+                "where": null
+              },
+              {
+                "columns": [
+                  "lower(title::text)"
+                ],
+                "keys": [
+                  {
+                    "column": null,
+                    "descending": false,
+                    "expression": "lower(title::text)"
+                  }
+                ],
+                "method": "btree",
+                "name": "books_title_idx",
+                "primary": false,
+                "unique": false,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "books",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": "books_pkey"
+            },
+            "references": [
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": "book_tags_book_id_fkey",
+                "onDelete": "CASCADE",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": "public",
+                "refTable": "books",
+                "schema": "public",
+                "table": "book_tags"
+              }
+            ],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": "public",
+            "uniques": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "server: data in the allowed database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/data?table=authors&database=%DB%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "id",
+              "name",
+              "born",
+              "meta",
+              "tags",
+              "mood"
+            ],
+            "limit": 100,
+            "page": 1,
+            "rows": [
+              {
+                "born": "1815-12-10",
+                "id": 1,
+                "meta": {
+                  "k": [
+                    1,
+                    2
+                  ],
+                  "s": "x"
+                },
+                "mood": "happy",
+                "name": "Ada Lovelace",
+                "tags": [
+                  "math",
+                  "poetry"
+                ]
+              },
+              {
+                "born": "1906-12-09",
+                "id": 2,
+                "meta": null,
+                "mood": null,
+                "name": "Grace Hopper",
+                "tags": null
+              },
+              {
+                "born": "1970-01-01",
+                "id": 3,
+                "meta": {},
+                "mood": "sad",
+                "name": "Zoë Ünïcode ✓ 日本",
+                "tags": []
+              }
+            ],
+            "total": 3
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "server: query in the allowed database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{server}/query?database=%DB%",
+        "body": {
+          "sql": "SELECT count(*) AS n FROM authors"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "3"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "server: grid in the allowed database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{server}/grid?database=%DB%",
+        "body": {
+          "table": "authors"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "integer"
+              },
+              {
+                "name": "name",
+                "type": "text"
+              },
+              {
+                "name": "born",
+                "type": "date"
+              },
+              {
+                "name": "meta",
+                "type": "jsonb"
+              },
+              {
+                "name": "tags",
+                "type": "text[]"
+              },
+              {
+                "name": "mood",
+                "type": "mood"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                1,
+                "Ada Lovelace",
+                "1815-12-10",
+                {
+                  "k": [
+                    1,
+                    2
+                  ],
+                  "s": "x"
+                },
+                [
+                  "math",
+                  "poetry"
+                ],
+                "happy"
+              ],
+              [
+                2,
+                "Grace Hopper",
+                "1906-12-09",
+                null,
+                null,
+                null
+              ],
+              [
+                3,
+                "Zoë Ünïcode ✓ 日本",
+                "1970-01-01",
+                {},
+                [],
+                "sad"
+              ]
+            ],
+            "sql": "SELECT \"id\", \"name\", \"born\", \"meta\", \"tags\", \"mood\"\nFROM \"public\".\"authors\""
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "server: query without a database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{server}/query",
+        "body": {
+          "sql": "SELECT 1 AS one"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "one",
+                "type": "integer"
+              }
+            ],
+            "rows": [
+              [
+                1
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "server: a database name with a quote",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/objects?database=x%22y"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "\"x\"y\" is not one of this connection's allowed databases.",
+          "ok": false
+        }
+      }
+    }
+  ]
+}

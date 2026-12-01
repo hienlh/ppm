@@ -1,0 +1,97 @@
+//! Only the visible card goes in the reconnect snapshot. Provider requests take priority,
+//! while PPM requests can still be settled by their HTTP brokers while waiting.
+use serde_json::Value;
+use std::collections::VecDeque;
+use tokio::sync::broadcast;
+
+#[derive(Default)]
+pub(super) struct Cards {
+    provider: VecDeque<Value>,
+    ppm: VecDeque<Value>,
+}
+
+fn is_ppm(card: &Value) -> bool {
+    matches!(
+        card["tool"].as_str(),
+        Some("ppm:session_collab" | "ppm:db_execute")
+    )
+}
+
+impl Cards {
+    pub(super) fn offer(
+        &mut self,
+        state: &mut Value,
+        events: &broadcast::Sender<Value>,
+        card: Value,
+    ) {
+        let current = &mut state["pendingApproval"];
+        if current.is_null() {
+            *current = card.clone();
+        } else if is_ppm(&card) {
+            self.ppm.push_back(card);
+            return;
+        } else if is_ppm(current) {
+            self.ppm
+                .push_front(std::mem::replace(current, card.clone()));
+        } else {
+            self.provider.push_back(card);
+            return;
+        }
+        let _ = events.send(card);
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        state: &mut Value,
+        events: &broadcast::Sender<Value>,
+        id: &str,
+        resolved: Option<Value>,
+    ) {
+        if state["pendingApproval"]["requestId"] != id {
+            self.ppm.retain(|card| card["requestId"] != id);
+            self.provider.retain(|card| card["requestId"] != id);
+            return;
+        }
+        if let Some(event) = resolved {
+            let _ = events.send(event);
+        }
+        let next = self.provider.pop_front().or_else(|| self.ppm.pop_front());
+        state["pendingApproval"] = next.clone().unwrap_or(Value::Null);
+        if let Some(card) = next {
+            let _ = events.send(card);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn provider_cards_take_priority_and_the_pending_db_card_returns() {
+        let (events, mut received) = broadcast::channel(12);
+        let mut cards = Cards::default();
+        let mut state = json!({"pendingApproval": null});
+        for (id, tool) in [
+            ("db", "ppm:db_execute"),
+            ("a", "Bash"),
+            ("b", "Read"),
+            ("c", "ppm:session_collab"),
+        ] {
+            cards.offer(&mut state, &events, json!({"requestId":id,"tool":tool}));
+        }
+        assert_eq!(received.try_recv().unwrap()["requestId"], "db");
+        assert_eq!(received.try_recv().unwrap()["requestId"], "a");
+        assert!(received.try_recv().is_err());
+        cards.finish(&mut state, &events, "c", None);
+        for (id, next) in [("a", "b"), ("b", "db")] {
+            cards.finish(&mut state, &events, id, None);
+            assert_eq!(received.try_recv().unwrap()["requestId"], next);
+            assert_eq!(state["pendingApproval"]["requestId"], next);
+        }
+        cards.finish(&mut state, &events, "db", None);
+        assert!(state["pendingApproval"].is_null());
+        assert!(received.try_recv().is_err());
+    }
+}

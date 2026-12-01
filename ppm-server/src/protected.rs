@@ -42,6 +42,11 @@ impl Protected {
                 "ppm-rs.db-wal",
                 "ppm-rs.db-shm",
                 "ppm-rs.db-journal",
+                "query-audit.db",
+                "design-share.key",
+                "query-audit.db-shm",
+                "query-audit.db-wal",
+                "query-audit.db-journal",
                 "secrets",
             ]
             .map(|n| data.join(n)),

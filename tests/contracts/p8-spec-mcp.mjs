@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
+const tsPort = Number(process.env.PPM_TS_PORT || 8305);
 for (const [port,home,file,query] of [
-  [8305,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
-  [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
+  [tsPort,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [Number(process.env.PPM_RS_PORT || 8303),process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
 ]) {
   assert.ok(home.startsWith("/scratch/"));
   const db = new Database(home+"/"+file,{readonly:true});
@@ -24,7 +25,7 @@ for (const [port,home,file,query] of [
   const taskChat=await post("project/demo/chat/sessions",{providerId:"claude",title:"Task fixture"});
   const taskId=taskChat.data.id;
   // Seed the scheduler's persisted binding before either chat opens its first turn.
-  if(port===8305){
+  if(port===tsPort){
     mkdirSync(home+"/specs",{recursive:true});
     writeFileSync(home+"/specs/sessions.json",JSON.stringify({[taskId]:{projectPath:path,slug:"planner",taskId:"1"}}));
   }else{
@@ -67,9 +68,9 @@ for (const [port,home,file,query] of [
   }
   const assistant=await post("project/__assistant__/chat/sessions",{assistant:true,providerId:"claude",title:"Assistant MCP fixture"});
   const result=await turn(assistant.data.id,"ASSISTANT: projects","__assistant__");
-  const launch = port===8305 ? JSON.parse(readFileSync("/scratch/assistant-sdk-mode","utf8")) : readFileSync("/scratch/assistant-launch-modes","utf8").trim().split("\n").at(-1);
+  const launch = port===tsPort ? JSON.parse(readFileSync("/scratch/assistant-sdk-mode","utf8")) : readFileSync("/scratch/assistant-launch-modes","utf8").trim().split("\n").at(-1);
   console.log(port, "Assistant permission mode and settings sources",launch);
-  assert.deepEqual(launch,port===8305?["default",[]]:"default empty");
+  assert.deepEqual(launch,port===tsPort?["default",[]]:"default empty");
   assert.ok(result.some(t=>t.includes(path)),JSON.stringify(result));
   const marker=path+"/approval-marker";
   const asked=[];

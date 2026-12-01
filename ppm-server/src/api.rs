@@ -19,7 +19,12 @@ impl IntoResponse for Failure {
 }
 impl From<rusqlite::Error> for Failure {
     fn from(e: rusqlite::Error) -> Self {
-        Self(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        // SQLite's own words, as bun:sqlite gives them, without the statement and offset rusqlite appends.
+        let message = match &e {
+            rusqlite::Error::SqlInputError { msg, .. } => msg.clone(),
+            other => other.to_string(),
+        };
+        Self(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 }
 impl From<serde_json::Error> for Failure {
@@ -62,7 +67,8 @@ pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Respo
     let stream_token=get && media && s.token.is(query.as_ref().and_then(|q|q.get("token")).map(String::as_str));
     let ticket_route=path=="/api/fs/raw" || (path.starts_with("/api/project/") && (path.ends_with("/files/raw")||path.ends_with("/files/download/zip")));
     let ticket=get && ticket_route && query.as_ref().and_then(|q|q.get("dl_token")).is_some_and(|v|s.downloads.valid(v));
-    if !stream_token && !ticket && !s.token.is(req
+    let export_ticket=path.strip_prefix("/api/db/grid-export/").is_some_and(crate::database::valid_export_ticket);
+    if !stream_token && !ticket && !export_ticket && !s.token.is(req
         .headers()
         .get("Authorization")
         .and_then(|x| x.to_str().ok())

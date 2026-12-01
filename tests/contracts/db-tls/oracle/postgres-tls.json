@@ -1,0 +1,7440 @@
+{
+  "engine": "postgres",
+  "suite": "tls",
+  "image": "postgres:17-alpine",
+  "steps": [
+    {
+      "label": "off | 127.0.0.1 | ca=none | sslmode=(absent)",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-1"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-1"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "off | 127.0.0.1 | ca=none | sslmode=disable",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-2"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-2"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "off | 127.0.0.1 | ca=none | sslmode=prefer",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "plainMarkers": [],
+            "serverAnswer": "N",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-3"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "plainMarkers": [
+              "tlsmark-3"
+            ],
+            "serverAnswer": "N",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "off | 127.0.0.1 | ca=none | sslmode=require",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server does not accept an encrypted connection. Turn off SSL for this connection, or enable SSL on the server.\nCode: ECONNRESET\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=require\nChecked from the PPM host (<hostname>).",
+              "error": "Client network socket disconnected before secure TLS connection was established",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "plainMarkers": [],
+            "serverAnswer": "N",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "off | 127.0.0.1 | ca=none | sslmode=verify-ca",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server does not accept an encrypted connection. Turn off SSL for this connection, or enable SSL on the server.\nCode: ECONNRESET\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nChecked from the PPM host (<hostname>).",
+              "error": "Client network socket disconnected before secure TLS connection was established",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "plainMarkers": [],
+            "serverAnswer": "N",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "off | 127.0.0.1 | ca=none | sslmode=verify-full",
+      "request": {
+        "scenario": "off",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server does not accept an encrypted connection. Turn off SSL for this connection, or enable SSL on the server.\nCode: ECONNRESET\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nChecked from the PPM host (<hostname>).",
+              "error": "Client network socket disconnected before secure TLS connection was established",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "plain",
+            "channel": "plain",
+            "plainMarkers": [],
+            "serverAnswer": "N",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | sslmode=(absent)",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-7"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-7"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | sslmode=disable",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-8"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-8"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | sslmode=prefer",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-9"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | sslmode=require",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-10"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | sslmode=verify-ca",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: UNABLE_TO_VERIFY_LEAF_SIGNATURE\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nChecked from the PPM host (<hostname>).",
+              "error": "unable to verify the first certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=none | sslmode=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: UNABLE_TO_VERIFY_LEAF_SIGNATURE\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nChecked from the PPM host (<hostname>).",
+              "error": "unable to verify the first certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | sslmode=(absent)",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-13"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-13"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | sslmode=disable",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-14"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-14"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | sslmode=prefer",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-15"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | sslmode=require",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-16"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | sslmode=verify-ca",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-17"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca | sslmode=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-18"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | sslmode=(absent)",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-19"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-19"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | sslmode=disable",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-20"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-20"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | sslmode=prefer",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-21"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | sslmode=require",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-22"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | sslmode=verify-ca",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: UNABLE_TO_VERIFY_LEAF_SIGNATURE\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nSSL files: CA certificate <certs>/ca2.pem\nChecked from the PPM host (<hostname>).",
+              "error": "unable to verify the first certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | 127.0.0.1 | ca=ca2 | sslmode=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca2",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: UNABLE_TO_VERIFY_LEAF_SIGNATURE\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca2.pem\nChecked from the PPM host (<hostname>).",
+              "error": "unable to verify the first certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=none | sslmode=verify-ca",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "none",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: UNABLE_TO_VERIFY_LEAF_SIGNATURE\nServer: localhost:<port> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nChecked from the PPM host (<hostname>).",
+              "error": "unable to verify the first certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=none | sslmode=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "none",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: UNABLE_TO_VERIFY_LEAF_SIGNATURE\nServer: localhost:<port> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nChecked from the PPM host (<hostname>).",
+              "error": "unable to verify the first certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=ca | sslmode=verify-ca",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "ca",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "localhost:<port>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-27"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=ca | sslmode=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "localhost:<port>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-28"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=ca2 | sslmode=verify-ca",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "ca2",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: UNABLE_TO_VERIFY_LEAF_SIGNATURE\nServer: localhost:<port> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nSSL files: CA certificate <certs>/ca2.pem\nChecked from the PPM host (<hostname>).",
+              "error": "unable to verify the first certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "good | localhost | ca=ca2 | sslmode=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "localhost",
+        "trust": "ca2",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: UNABLE_TO_VERIFY_LEAF_SIGNATURE\nServer: localhost:<port> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca2.pem\nChecked from the PPM host (<hostname>).",
+              "error": "unable to verify the first certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | sslmode=(absent)",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-31"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-31"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | sslmode=disable",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-32"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-32"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | sslmode=prefer",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-33"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | sslmode=require",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-34"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | sslmode=verify-ca",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: INVALID_PURPOSE\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "unsupported certificate purpose",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "clientauth | 127.0.0.1 | ca=ca | sslmode=verify-full",
+      "request": {
+        "scenario": "clientauth",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: INVALID_PURPOSE\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "unsupported certificate purpose",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | sslmode=(absent)",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-37"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-37"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | sslmode=disable",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-38"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-38"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | sslmode=prefer",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-39"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | sslmode=require",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-40"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | sslmode=verify-ca",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-41"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | 127.0.0.1 | ca=ca | sslmode=verify-full",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: ERR_TLS_CERT_ALTNAME_INVALID\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Hostname/IP does not match certificate's altnames: IP: 127.0.0.1 is not in the cert's list: ",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | localhost | ca=ca | sslmode=verify-ca",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "localhost",
+        "trust": "ca",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "localhost:<port>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-43"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "dnsonly | localhost | ca=ca | sslmode=verify-full",
+      "request": {
+        "scenario": "dnsonly",
+        "host": "localhost",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "localhost:<port>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-44"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | sslmode=(absent)",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-45"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-45"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | sslmode=disable",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-46"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-46"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | sslmode=prefer",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-47"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | sslmode=require",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-48"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | sslmode=verify-ca",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-49"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "wronghost | 127.0.0.1 | ca=ca | sslmode=verify-full",
+      "request": {
+        "scenario": "wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: ERR_TLS_CERT_ALTNAME_INVALID\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Hostname/IP does not match certificate's altnames: IP: 127.0.0.1 is not in the cert's list: 10.9.8.7",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | sslmode=(absent)",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-51"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-51"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | sslmode=disable",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-52"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-52"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | sslmode=prefer",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-53"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | sslmode=require",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-54"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | sslmode=verify-ca",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: CERT_HAS_EXPIRED\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "certificate has expired",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "expired | 127.0.0.1 | ca=ca | sslmode=verify-full",
+      "request": {
+        "scenario": "expired",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: CERT_HAS_EXPIRED\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "certificate has expired",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | sslmode=(absent)",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-57"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-57"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | sslmode=disable",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-58"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-58"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | sslmode=prefer",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-59"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | sslmode=require",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-60"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | sslmode=verify-ca",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: DEPTH_ZERO_SELF_SIGNED_CERT\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=none | sslmode=verify-full",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "none",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: DEPTH_ZERO_SELF_SIGNED_CERT\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | sslmode=(absent)",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-63"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-63"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | sslmode=disable",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-64"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-64"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | sslmode=prefer",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-65"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | sslmode=require",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-66"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | sslmode=verify-ca",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-67"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned | 127.0.0.1 | ca=selfsigned | sslmode=verify-full",
+      "request": {
+        "scenario": "selfsigned",
+        "host": "127.0.0.1",
+        "trust": "selfsigned",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-68"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | sslmode=(absent)",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-69"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-69"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | sslmode=disable",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-70"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-70"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | sslmode=prefer",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-71"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | sslmode=require",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-72"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | sslmode=verify-ca",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-73"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-leaf | 127.0.0.1 | ca=selfsignedLeaf | sslmode=verify-full",
+      "request": {
+        "scenario": "selfsigned-leaf",
+        "host": "127.0.0.1",
+        "trust": "selfsignedLeaf",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-74"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | sslmode=(absent)",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-75"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-75"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | sslmode=disable",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-76"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-76"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | sslmode=prefer",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-77"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | sslmode=require",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-78"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | sslmode=verify-ca",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-79"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=selfsignedWronghost | sslmode=verify-full",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "selfsignedWronghost",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: ERR_TLS_CERT_ALTNAME_INVALID\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/selfsigned-wronghost.crt\nChecked from the PPM host (<hostname>).",
+              "error": "Hostname/IP does not match certificate's altnames: IP: 127.0.0.1 is not in the cert's list: 10.9.8.7",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | sslmode=(absent)",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-81"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-81"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | sslmode=disable",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-82"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-82"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | sslmode=prefer",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-83"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | sslmode=require",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-84"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | sslmode=verify-ca",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: DEPTH_ZERO_SELF_SIGNED_CERT\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-wronghost | 127.0.0.1 | ca=ca | sslmode=verify-full",
+      "request": {
+        "scenario": "selfsigned-wronghost",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: DEPTH_ZERO_SELF_SIGNED_CERT\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "self signed certificate",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | sslmode=(absent)",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-87"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-87"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | sslmode=disable",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-88"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-88"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | sslmode=prefer",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-89"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | sslmode=require",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-90"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | sslmode=verify-ca",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: CERT_HAS_EXPIRED\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nSSL files: CA certificate <certs>/selfsigned-expired.crt\nChecked from the PPM host (<hostname>).",
+              "error": "certificate has expired",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-expired | 127.0.0.1 | ca=selfsignedExpired | sslmode=verify-full",
+      "request": {
+        "scenario": "selfsigned-expired",
+        "host": "127.0.0.1",
+        "trust": "selfsignedExpired",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: CERT_HAS_EXPIRED\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/selfsigned-expired.crt\nChecked from the PPM host (<hostname>).",
+              "error": "certificate has expired",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | sslmode=(absent)",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-93"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-93"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | sslmode=disable",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "sslmode": "disable"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-94"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-94"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | sslmode=prefer",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-95"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | sslmode=require",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-96"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | sslmode=verify-ca",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-97"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "selfsigned-clientauth | 127.0.0.1 | ca=selfsignedClientauth | sslmode=verify-full",
+      "request": {
+        "scenario": "selfsigned-clientauth",
+        "host": "127.0.0.1",
+        "trust": "selfsignedClientauth",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-98"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=false",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "false"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-99"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-99"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=0",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "0"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-100"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-100"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=allow",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "allow"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-101"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=no-verify",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "no-verify"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-102"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=true",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "true"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-103"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=1",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "1"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-104"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=REQUIRE",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "REQUIRE"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-105"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=Verify-CA",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "Verify-CA"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-106"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=VERIFY-FULL",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "VERIFY-FULL"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-107"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | sslmode=bogus",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "bogus"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=bogus\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Unknown sslmode \"bogus\" — use disable, prefer, require, verify-ca or verify-full",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "spelling | sslmode=",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": ""
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Unknown sslmode \"\" — use disable, prefer, require, verify-ca or verify-full",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "spelling | ssl=true",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "true"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-110"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl=require",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-111"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-112"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl=0",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "0"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-113"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-113"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    },
+    {
+      "label": "spelling | ssl=bogus",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "bogus"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (PostgreSQL)\nUser: postgres\nSSL: ssl=bogus\nSSL files: CA certificate <certs>/ca.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Unknown sslmode \"bogus\" — use disable, prefer, require, verify-ca or verify-full",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file missing | sslmode=prefer",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "missing",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-115"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "ca file missing | sslmode=require",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "missing",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=require\nSSL files: CA certificate <certs>/absent.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Cannot read the CA certificate <certs>/absent.pem: no such file on the PPM host",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file missing | sslmode=verify-ca",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "missing",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nSSL files: CA certificate <certs>/absent.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Cannot read the CA certificate <certs>/absent.pem: no such file on the PPM host",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file missing | sslmode=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "missing",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Server: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/absent.pem\nChecked from the PPM host (<hostname>).",
+              "error": "Cannot read the CA certificate <certs>/absent.pem: no such file on the PPM host",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file garbage | sslmode=prefer",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "garbage",
+        "sslmode": "prefer"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-119"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "ca file garbage | sslmode=require",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "garbage",
+        "sslmode": "require"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: ERR_BORINGSSL\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=require\nSSL files: CA certificate <certs>/not-pem.pem\nChecked from the PPM host (<hostname>).",
+              "error": "BoringSSL error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file garbage | sslmode=verify-ca",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "garbage",
+        "sslmode": "verify-ca"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: ERR_BORINGSSL\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-ca\nSSL files: CA certificate <certs>/not-pem.pem\nChecked from the PPM host (<hostname>).",
+              "error": "BoringSSL error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file garbage | sslmode=verify-full",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "garbage",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: ERR_BORINGSSL\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/not-pem.pem\nChecked from the PPM host (<hostname>).",
+              "error": "BoringSSL error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "encrypted client key | correct",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": "TLSv1.3",
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-123"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "tls",
+            "hello": true,
+            "plainMarkers": [],
+            "serverAnswer": "S",
+            "sslRequest": true
+          }
+        ]
+      }
+    },
+    {
+      "label": "encrypted client key | incorrect",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "ca",
+        "sslmode": "verify-full"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "details": "Code: ERR_BORINGSSL\nServer: <host> (PostgreSQL)\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate <certs>/ca.pem, certificate <certs>/clientauth.crt, key file <certs>/client.enc\nChecked from the PPM host (<hostname>).",
+              "error": "BoringSSL error:1e000065:Cipher functions:OPENSSL_internal:BAD_DECRYPT",
+              "ok": false
+            },
+            "ok": true
+          }
+        },
+        "testWire": []
+      }
+    },
+    {
+      "label": "ca file missing | sslmode=(absent)",
+      "request": {
+        "scenario": "good",
+        "host": "127.0.0.1",
+        "trust": "missing",
+        "sslmode": "(absent)"
+      },
+      "response": {
+        "test": {
+          "status": 200,
+          "body": {
+            "data": {
+              "databases": [
+                "postgres",
+                "<db>",
+                "<db>"
+              ],
+              "ok": true,
+              "target": "<host>",
+              "tls": null,
+              "version": "PostgreSQL 17.11"
+            },
+            "ok": true
+          }
+        },
+        "testWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ],
+        "saved": 201,
+        "query": {
+          "status": 200,
+          "body": {
+            "data": {
+              "changeType": "select",
+              "columns": [
+                {
+                  "name": "m",
+                  "type": "text"
+                }
+              ],
+              "rows": [
+                [
+                  "tlsmark-125"
+                ]
+              ],
+              "rowsAffected": 0
+            },
+            "ok": true
+          }
+        },
+        "queryWire": [
+          {
+            "tag": "tls",
+            "channel": "plain",
+            "hello": false,
+            "plainMarkers": [
+              "tlsmark-125"
+            ],
+            "serverAnswer": null,
+            "sslRequest": false
+          }
+        ]
+      }
+    }
+  ]
+}

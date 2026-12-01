@@ -1,0 +1,995 @@
+{
+  "engine": "mysql",
+  "suite": "job-exports",
+  "image": "mysql:8.4",
+  "steps": [
+    {
+      "label": "connect catalog",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "catalog",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "catalog",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "table export job and download csv",
+      "request": {
+        "format": "csv",
+        "source": {
+          "type": "database",
+          "tables": [
+            {
+              "name": "authors",
+              "target": "writers.csv",
+              "columns": [
+                {
+                  "src": "name",
+                  "dst": "writer"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "data": {
+          "endedAt": "time",
+          "files": [
+            {
+              "name": "writers.csv",
+              "size": 59
+            }
+          ],
+          "id": "job",
+          "items": [
+            {
+              "rowsRead": 3,
+              "rowsWritten": 3,
+              "source": "authors",
+              "state": "done",
+              "target": "writers.csv"
+            }
+          ],
+          "kind": "export",
+          "messageCount": 3,
+          "messages": [
+            {
+              "level": "info",
+              "text": "Reading authors",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Writing file writers.csv",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Finished job",
+              "time": "time"
+            }
+          ],
+          "startedAt": "time",
+          "state": "done"
+        },
+        "download": {
+          "status": 200,
+          "type": "text/csv",
+          "disposition": "attachment; filename*=UTF-8''writers.csv",
+          "text": "writer\nAda Lovelace\nGrace Hopper\nZoë Ünïcode ✓ 日本\n"
+        },
+        "spent": {
+          "status": 404,
+          "type": "application/json",
+          "body": {
+            "error": "This export has been downloaded already, or waited too long. Export again.",
+            "ok": false
+          }
+        }
+      }
+    },
+    {
+      "label": "table export job and download json",
+      "request": {
+        "format": "json",
+        "source": {
+          "type": "database",
+          "tables": [
+            {
+              "name": "authors",
+              "target": "writers.json",
+              "columns": [
+                {
+                  "src": "name",
+                  "dst": "writer"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "data": {
+          "endedAt": "time",
+          "files": [
+            {
+              "name": "writers.json",
+              "size": 97
+            }
+          ],
+          "id": "job",
+          "items": [
+            {
+              "rowsRead": 3,
+              "rowsWritten": 3,
+              "source": "authors",
+              "state": "done",
+              "target": "writers.json"
+            }
+          ],
+          "kind": "export",
+          "messageCount": 3,
+          "messages": [
+            {
+              "level": "info",
+              "text": "Reading authors",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Writing file writers.json",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Finished job",
+              "time": "time"
+            }
+          ],
+          "startedAt": "time",
+          "state": "done"
+        },
+        "download": {
+          "status": 200,
+          "type": "application/json",
+          "disposition": "attachment; filename*=UTF-8''writers.json",
+          "body": [
+            {
+              "writer": "Ada Lovelace"
+            },
+            {
+              "writer": "Grace Hopper"
+            },
+            {
+              "writer": "Zoë Ünïcode ✓ 日本"
+            }
+          ]
+        },
+        "spent": {
+          "status": 404,
+          "type": "application/json",
+          "body": {
+            "error": "This export has been downloaded already, or waited too long. Export again.",
+            "ok": false
+          }
+        }
+      }
+    },
+    {
+      "label": "table export job and download jsonl",
+      "request": {
+        "format": "jsonl",
+        "source": {
+          "type": "database",
+          "tables": [
+            {
+              "name": "authors",
+              "target": "writers.jsonl",
+              "columns": [
+                {
+                  "src": "name",
+                  "dst": "writer"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "data": {
+          "endedAt": "time",
+          "files": [
+            {
+              "name": "writers.jsonl",
+              "size": 91
+            }
+          ],
+          "id": "job",
+          "items": [
+            {
+              "rowsRead": 3,
+              "rowsWritten": 3,
+              "source": "authors",
+              "state": "done",
+              "target": "writers.jsonl"
+            }
+          ],
+          "kind": "export",
+          "messageCount": 3,
+          "messages": [
+            {
+              "level": "info",
+              "text": "Reading authors",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Writing file writers.jsonl",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Finished job",
+              "time": "time"
+            }
+          ],
+          "startedAt": "time",
+          "state": "done"
+        },
+        "download": {
+          "status": 200,
+          "type": "application/x-ndjson",
+          "disposition": "attachment; filename*=UTF-8''writers.jsonl",
+          "events": [
+            {
+              "writer": "Ada Lovelace"
+            },
+            {
+              "writer": "Grace Hopper"
+            },
+            {
+              "writer": "Zoë Ünïcode ✓ 日本"
+            }
+          ]
+        },
+        "spent": {
+          "status": 404,
+          "type": "application/json",
+          "body": {
+            "error": "This export has been downloaded already, or waited too long. Export again.",
+            "ok": false
+          }
+        }
+      }
+    },
+    {
+      "label": "table export job and download sql",
+      "request": {
+        "format": "sql",
+        "source": {
+          "type": "database",
+          "tables": [
+            {
+              "name": "authors",
+              "target": "writers.sql",
+              "columns": [
+                {
+                  "src": "name",
+                  "dst": "writer"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "data": {
+          "endedAt": "time",
+          "files": [
+            {
+              "name": "writers.sql",
+              "size": 187
+            }
+          ],
+          "id": "job",
+          "items": [
+            {
+              "rowsRead": 3,
+              "rowsWritten": 3,
+              "source": "authors",
+              "state": "done",
+              "target": "writers.sql"
+            }
+          ],
+          "kind": "export",
+          "messageCount": 3,
+          "messages": [
+            {
+              "level": "info",
+              "text": "Reading authors",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Writing file writers.sql",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Finished job",
+              "time": "time"
+            }
+          ],
+          "startedAt": "time",
+          "state": "done"
+        },
+        "download": {
+          "status": 200,
+          "type": "application/sql",
+          "disposition": "attachment; filename*=UTF-8''writers.sql",
+          "text": "INSERT INTO `authors` (`writer`) VALUES ('Ada Lovelace');\nINSERT INTO `authors` (`writer`) VALUES ('Grace Hopper');\nINSERT INTO `authors` (`writer`) VALUES ('Zoë Ünïcode ✓ 日本');\n"
+        },
+        "spent": {
+          "status": 404,
+          "type": "application/json",
+          "body": {
+            "error": "This export has been downloaded already, or waited too long. Export again.",
+            "ok": false
+          }
+        }
+      }
+    },
+    {
+      "label": "table export job and download xml",
+      "request": {
+        "format": "xml",
+        "source": {
+          "type": "database",
+          "tables": [
+            {
+              "name": "authors",
+              "target": "writers.xml",
+              "columns": [
+                {
+                  "src": "name",
+                  "dst": "writer"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "data": {
+          "endedAt": "time",
+          "files": [
+            {
+              "name": "writers.xml",
+              "size": 157
+            }
+          ],
+          "id": "job",
+          "items": [
+            {
+              "rowsRead": 3,
+              "rowsWritten": 3,
+              "source": "authors",
+              "state": "done",
+              "target": "writers.xml"
+            }
+          ],
+          "kind": "export",
+          "messageCount": 3,
+          "messages": [
+            {
+              "level": "info",
+              "text": "Reading authors",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Writing file writers.xml",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Finished job",
+              "time": "time"
+            }
+          ],
+          "startedAt": "time",
+          "state": "done"
+        },
+        "download": {
+          "status": 200,
+          "type": "application/xml",
+          "disposition": "attachment; filename*=UTF-8''writers.xml",
+          "text": "<root>\n<row>\n<writer>Ada Lovelace</writer>\n</row>\n<row>\n<writer>Grace Hopper</writer>\n</row>\n<row>\n<writer>Zoë Ünïcode ✓ 日本</writer>\n</row>\n</root>\n"
+        },
+        "spent": {
+          "status": 404,
+          "type": "application/json",
+          "body": {
+            "error": "This export has been downloaded already, or waited too long. Export again.",
+            "ok": false
+          }
+        }
+      }
+    },
+    {
+      "label": "query export job and download json",
+      "request": {
+        "format": "json",
+        "source": {
+          "type": "query",
+          "sql": "SELECT id AS n, name AS n FROM authors ORDER BY id;",
+          "target": "writers.json"
+        }
+      },
+      "response": {
+        "data": {
+          "endedAt": "time",
+          "files": [
+            {
+              "name": "writers.json",
+              "size": 106
+            }
+          ],
+          "id": "job",
+          "items": [
+            {
+              "rowsRead": 3,
+              "rowsWritten": 3,
+              "source": "query",
+              "state": "done",
+              "target": "writers.json"
+            }
+          ],
+          "kind": "export",
+          "messageCount": 3,
+          "messages": [
+            {
+              "level": "info",
+              "text": "Reading query",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Writing file writers.json",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Finished job",
+              "time": "time"
+            }
+          ],
+          "startedAt": "time",
+          "state": "done"
+        },
+        "download": {
+          "status": 200,
+          "type": "application/json",
+          "disposition": "attachment; filename*=UTF-8''writers.json",
+          "body": [
+            {
+              "n": 1,
+              "n_1": "Ada Lovelace"
+            },
+            {
+              "n": 2,
+              "n_1": "Grace Hopper"
+            },
+            {
+              "n": 3,
+              "n_1": "Zoë Ünïcode ✓ 日本"
+            }
+          ]
+        },
+        "spent": {
+          "status": 404,
+          "type": "application/json",
+          "body": {
+            "error": "This export has been downloaded already, or waited too long. Export again.",
+            "ok": false
+          }
+        }
+      }
+    },
+    {
+      "label": "query export job and download sql",
+      "request": {
+        "format": "sql",
+        "source": {
+          "type": "query",
+          "sql": "SELECT id AS n, name AS n FROM authors ORDER BY id;",
+          "target": "writers.sql"
+        }
+      },
+      "response": {
+        "data": {
+          "endedAt": "time",
+          "files": [
+            {
+              "name": "writers.sql",
+              "size": 202
+            }
+          ],
+          "id": "job",
+          "items": [
+            {
+              "rowsRead": 3,
+              "rowsWritten": 3,
+              "source": "query",
+              "state": "done",
+              "target": "writers.sql"
+            }
+          ],
+          "kind": "export",
+          "messageCount": 3,
+          "messages": [
+            {
+              "level": "info",
+              "text": "Reading query",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Writing file writers.sql",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Finished job",
+              "time": "time"
+            }
+          ],
+          "startedAt": "time",
+          "state": "done"
+        },
+        "download": {
+          "status": 200,
+          "type": "application/sql",
+          "disposition": "attachment; filename*=UTF-8''writers.sql",
+          "text": "INSERT INTO `writers` (`n`, `n_1`) VALUES (1, 'Ada Lovelace');\nINSERT INTO `writers` (`n`, `n_1`) VALUES (2, 'Grace Hopper');\nINSERT INTO `writers` (`n`, `n_1`) VALUES (3, 'Zoë Ünïcode ✓ 日本');\n"
+        },
+        "spent": {
+          "status": 404,
+          "type": "application/json",
+          "body": {
+            "error": "This export has been downloaded already, or waited too long. Export again.",
+            "ok": false
+          }
+        }
+      }
+    },
+    {
+      "label": "query export job and download csv custom",
+      "request": {
+        "format": "csv",
+        "source": {
+          "type": "query",
+          "sql": "SELECT id AS n, name AS n FROM authors ORDER BY id;",
+          "target": "writers.csv"
+        },
+        "options": {
+          "csv": {
+            "header": false,
+            "quoted": true,
+            "bom": true,
+            "delimiter": ";",
+            "recordDelimiter": "\r\n",
+            "booleanFormat": "1_0"
+          }
+        }
+      },
+      "response": {
+        "data": {
+          "endedAt": "time",
+          "files": [
+            {
+              "name": "writers.csv",
+              "size": 76
+            }
+          ],
+          "id": "job",
+          "items": [
+            {
+              "rowsRead": 3,
+              "rowsWritten": 3,
+              "source": "query",
+              "state": "done",
+              "target": "writers.csv"
+            }
+          ],
+          "kind": "export",
+          "messageCount": 3,
+          "messages": [
+            {
+              "level": "info",
+              "text": "Reading query",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Writing file writers.csv",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Finished job",
+              "time": "time"
+            }
+          ],
+          "startedAt": "time",
+          "state": "done"
+        },
+        "download": {
+          "status": 200,
+          "type": "text/csv",
+          "disposition": "attachment; filename*=UTF-8''writers.csv",
+          "text": "\"1\";\"Ada Lovelace\"\r\n\"2\";\"Grace Hopper\"\r\n\"3\";\"Zoë Ünïcode ✓ 日本\"\r\n"
+        },
+        "spent": {
+          "status": 404,
+          "type": "application/json",
+          "body": {
+            "error": "This export has been downloaded already, or waited too long. Export again.",
+            "ok": false
+          }
+        }
+      }
+    },
+    {
+      "label": "query export job and download json custom",
+      "request": {
+        "format": "json",
+        "source": {
+          "type": "query",
+          "sql": "SELECT id AS n, name AS n FROM authors ORDER BY id;",
+          "target": "writers.json"
+        },
+        "options": {
+          "json": {
+            "style": "object",
+            "keyField": "n",
+            "rootField": "authors"
+          }
+        }
+      },
+      "response": {
+        "data": {
+          "endedAt": "time",
+          "files": [
+            {
+              "name": "writers.json",
+              "size": 116
+            }
+          ],
+          "id": "job",
+          "items": [
+            {
+              "rowsRead": 3,
+              "rowsWritten": 3,
+              "source": "query",
+              "state": "done",
+              "target": "writers.json"
+            }
+          ],
+          "kind": "export",
+          "messageCount": 3,
+          "messages": [
+            {
+              "level": "info",
+              "text": "Reading query",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Writing file writers.json",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Finished job",
+              "time": "time"
+            }
+          ],
+          "startedAt": "time",
+          "state": "done"
+        },
+        "download": {
+          "status": 200,
+          "type": "application/json",
+          "disposition": "attachment; filename*=UTF-8''writers.json",
+          "body": {
+            "authors": {
+              "1": {
+                "n_1": "Ada Lovelace"
+              },
+              "2": {
+                "n_1": "Grace Hopper"
+              },
+              "3": {
+                "n_1": "Zoë Ünïcode ✓ 日本"
+              }
+            }
+          }
+        },
+        "spent": {
+          "status": 404,
+          "type": "application/json",
+          "body": {
+            "error": "This export has been downloaded already, or waited too long. Export again.",
+            "ok": false
+          }
+        }
+      }
+    },
+    {
+      "label": "table export job and download xml custom",
+      "request": {
+        "format": "xml",
+        "source": {
+          "type": "database",
+          "tables": [
+            {
+              "name": "authors",
+              "target": "writers.xml",
+              "columns": [
+                {
+                  "src": "name",
+                  "dst": "writer"
+                }
+              ]
+            }
+          ]
+        },
+        "options": {
+          "xml": {
+            "rootElement": "all writers",
+            "itemElement": "a writer"
+          }
+        }
+      },
+      "response": {
+        "data": {
+          "endedAt": "time",
+          "files": [
+            {
+              "name": "writers.xml",
+              "size": 201
+            }
+          ],
+          "id": "job",
+          "items": [
+            {
+              "rowsRead": 3,
+              "rowsWritten": 3,
+              "source": "authors",
+              "state": "done",
+              "target": "writers.xml"
+            }
+          ],
+          "kind": "export",
+          "messageCount": 3,
+          "messages": [
+            {
+              "level": "info",
+              "text": "Reading authors",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Writing file writers.xml",
+              "time": "time"
+            },
+            {
+              "level": "info",
+              "text": "Finished job",
+              "time": "time"
+            }
+          ],
+          "startedAt": "time",
+          "state": "done"
+        },
+        "download": {
+          "status": 200,
+          "type": "application/xml",
+          "disposition": "attachment; filename*=UTF-8''writers.xml",
+          "text": "<all_writers>\n<a_writer>\n<writer>Ada Lovelace</writer>\n</a_writer>\n<a_writer>\n<writer>Grace Hopper</writer>\n</a_writer>\n<a_writer>\n<writer>Zoë Ünïcode ✓ 日本</writer>\n</a_writer>\n</all_writers>\n"
+        },
+        "spent": {
+          "status": 404,
+          "type": "application/json",
+          "body": {
+            "error": "This export has been downloaded already, or waited too long. Export again.",
+            "ok": false
+          }
+        }
+      }
+    },
+    {
+      "label": "two tables in one workbook with colliding sheet names",
+      "request": {
+        "format": "xlsx",
+        "options": {
+          "xlsxSingleFile": true
+        },
+        "source": {
+          "type": "database",
+          "tables": [
+            {
+              "name": "authors",
+              "target": "Authors",
+              "columns": [
+                {
+                  "src": "name",
+                  "dst": "writer"
+                }
+              ]
+            },
+            {
+              "name": "authors",
+              "target": "Authors",
+              "columns": [
+                {
+                  "src": "id",
+                  "dst": "identifier"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "entries": {
+          "xl/worksheets/sheet1.xml": {
+            "method": 8,
+            "crc": 2731087668,
+            "size": 467,
+            "text": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>writer</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>Ada Lovelace</t></is></c></row><row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>Grace Hopper</t></is></c></row><row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>Zoë Ünïcode ✓ 日本</t></is></c></row></sheetData></worksheet>"
+          },
+          "xl/worksheets/sheet2.xml": {
+            "method": 8,
+            "crc": 380728640,
+            "size": 356,
+            "text": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>identifier</t></is></c></row><row r=\"2\"><c r=\"A2\"><v>1</v></c></row><row r=\"3\"><c r=\"A3\"><v>2</v></c></row><row r=\"4\"><c r=\"A4\"><v>3</v></c></row></sheetData></worksheet>"
+          },
+          "xl/workbook.xml": {
+            "method": 8,
+            "crc": 3546115150,
+            "size": 334,
+            "text": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Authors\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Authors_1\" sheetId=\"2\" r:id=\"rId2\"/></sheets></workbook>"
+          },
+          "xl/_rels/workbook.xml.rels": {
+            "method": 8,
+            "crc": 692242401,
+            "size": 565,
+            "text": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>"
+          },
+          "xl/styles.xml": {
+            "method": 8,
+            "crc": 2518344731,
+            "size": 711,
+            "text": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
+          },
+          "_rels/.rels": {
+            "method": 8,
+            "crc": 2194102534,
+            "size": 296,
+            "text": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+          },
+          "[Content_Types].xml": {
+            "method": 8,
+            "crc": 475247581,
+            "size": 816,
+            "text": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/worksheets/sheet2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"
+          }
+        },
+        "items": [
+          {
+            "rowsRead": 3,
+            "rowsWritten": 3,
+            "source": "authors",
+            "state": "done",
+            "target": "Authors"
+          },
+          {
+            "rowsRead": 3,
+            "rowsWritten": 3,
+            "source": "authors",
+            "state": "done",
+            "target": "Authors"
+          }
+        ],
+        "messages": [
+          "Writing file data.xlsx",
+          "Reading authors",
+          "Reading authors",
+          "Finished job"
+        ],
+        "files": [
+          "data.xlsx"
+        ]
+      }
+    },
+    {
+      "label": "refuse SELECT 1; SELECT 2",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{catalog}/impexp/export",
+        "body": {
+          "format": "json",
+          "source": {
+            "type": "query",
+            "sql": "SELECT 1; SELECT 2",
+            "target": "query.json"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Export runs one query: remove the statements after the first",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "refuse DELETE FROM authors",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{catalog}/impexp/export",
+        "body": {
+          "format": "json",
+          "source": {
+            "type": "query",
+            "sql": "DELETE FROM authors",
+            "target": "query.json"
+          }
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,901 @@
+{
+  "engine": "mysql",
+  "suite": "rollback",
+  "image": "mysql:8.4",
+  "steps": 65,
+  "pending": [
+    {
+      "label": "connect rw",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Read write",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 0
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "connect ro",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Read only",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "unique violation after a good insert",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "authors",
+          "inserts": [
+            {
+              "name": "Fresh One"
+            },
+            {
+              "name": "Ada Lovelace"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "check violation after a good update",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "set": {
+                "title": "Changed"
+              }
+            },
+            {
+              "key": {
+                "id": 2
+              },
+              "set": {
+                "price": -5
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "foreign key violation after a good insert",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Fine"
+            },
+            {
+              "title": "Lost",
+              "author_id": 999
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "delete blocked by a reference, after a good delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "authors",
+          "deletes": [
+            {
+              "key": {
+                "id": 3
+              }
+            },
+            {
+              "key": {
+                "id": 1
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "not null violation",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Fine too"
+            },
+            {
+              "author_id": 1
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "update of a missing row rolls everything back",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Ghost insert"
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "id": 999
+              },
+              "set": {
+                "title": "x"
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 409,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "stale original value is refused",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Stale insert"
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "original": {
+                "title": "not the title"
+              },
+              "set": {
+                "title": "Stomped"
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 409,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "delete of a missing row",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "deletes": [
+            {
+              "key": {
+                "id": 4
+              }
+            },
+            {
+              "key": {
+                "id": 999
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 409,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "a bad value type",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Fine three"
+            },
+            {
+              "title": "Bad",
+              "price": "not a number"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "a value too long for its column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "a failure on an unknown column in the second change",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "One"
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "set": {
+                "nope": 1
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "the same delete key twice is one delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "deletes": [
+            {
+              "key": {
+                "id": 4
+              }
+            },
+            {
+              "key": {
+                "id": 4
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "diff": {
+        "path": "$[3]",
+        "rs": {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      },
+      "rust": "[{\"author_id\":1,\"id\":\"1\",\"price\":\"12.50\",\"title\":\"Notes\"},{\"author_id\":1,\"id\":\"2\",\"price\":\"0.00\",\"title\":\"Comma, \\\"quote\\\"\\nnewline\"},{\"author_id\":2,\"id\":\"3\",\"price\":\"99999999.99\",\"title\":\"Compilers\"},{\"author_id\":null,\"id\":\"4\",\"price\":null,\"title\":\"Orphan\"}]"
+    },
+    {
+      "label": "preview shows what a delete reaches",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/preview",
+        "body": {
+          "table": "books",
+          "deletes": [
+            {
+              "key": {
+                "id": 1
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "delete cascades inside the database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "deletes": [
+            {
+              "key": {
+                "id": 3
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "book_tags after a cascading delete",
+      "request": {
+        "dbCheck": "SELECT book_id, tag FROM book_tags ORDER BY book_id, tag"
+      },
+      "diff": {
+        "path": "$[2]",
+        "rs": {
+          "book_id": "3",
+          "tag": "a"
+        }
+      },
+      "rust": "[{\"book_id\":\"1\",\"tag\":\"a\"},{\"book_id\":\"1\",\"tag\":\"b\"},{\"book_id\":\"3\",\"tag\":\"a\"}]"
+    },
+    {
+      "label": "ticked cascade for a table the database does not cascade",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "authors",
+          "deletes": [
+            {
+              "key": {
+                "id": 2
+              }
+            }
+          ],
+          "cascade": [
+            {
+              "table": "books"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "books after a ticked cascade",
+      "request": {
+        "dbCheck": "SELECT id, author_id FROM books ORDER BY id"
+      },
+      "diff": {
+        "path": "$[2]",
+        "rs": {
+          "author_id": 2,
+          "id": "3"
+        }
+      },
+      "rust": "[{\"author_id\":1,\"id\":\"1\"},{\"author_id\":1,\"id\":\"2\"},{\"author_id\":2,\"id\":\"3\"},{\"author_id\":null,\"id\":\"4\"}]"
+    },
+    {
+      "label": "bulk delete with one missing row",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValues": [
+            10,
+            11,
+            999999
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 409,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "bulk delete of referenced rows",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValues": [
+            3,
+            1
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy update to a duplicate",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 3,
+          "column": "name",
+          "value": "Ada Lovelace"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy insert that violates a key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "values": {
+            "n": 12,
+            "label": "dup"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script: error stops the run, earlier writes stay (autocommit)",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-1",
+          "sql": "UPDATE numbers SET label = 'kept' WHERE n = 20; SELECT * FROM nope; UPDATE numbers SET label = 'never' WHERE n = 21"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "numbers after the stopped script",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n IN (20, 21) ORDER BY n"
+      },
+      "diff": {
+        "path": "$[0].label",
+        "ts": "kept",
+        "rs": "n20"
+      },
+      "rust": "[{\"label\":\"n20\",\"n\":20},{\"label\":\"n21\",\"n\":21}]"
+    },
+    {
+      "label": "script: explicit rollback",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-2",
+          "sql": "BEGIN; UPDATE numbers SET label = 'temp' WHERE n = 22; ROLLBACK; SELECT label FROM numbers WHERE n = 22"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script: commit",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-3",
+          "sql": "BEGIN; UPDATE numbers SET label = 'committed' WHERE n = 23; COMMIT"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "numbers after the commit",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n = 23"
+      },
+      "diff": {
+        "path": "$[0].label",
+        "ts": "committed",
+        "rs": "n23"
+      },
+      "rust": "[{\"label\":\"n23\",\"n\":23}]"
+    },
+    {
+      "label": "script: transaction left open is rolled back with a message",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-4",
+          "sql": "BEGIN; UPDATE numbers SET label = 'open' WHERE n = 24"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script: failed statement inside a transaction",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-5",
+          "continueOnError": true,
+          "sql": "BEGIN; UPDATE numbers SET label = 'half' WHERE n = 25; SELECT * FROM nope; COMMIT"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "numbers after the failed transaction",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n = 25"
+      },
+      "diff": {
+        "path": "$[0].label",
+        "ts": "half",
+        "rs": "n25"
+      },
+      "rust": "[{\"label\":\"n25\",\"n\":25}]"
+    },
+    {
+      "label": "script: a session setting does not leak into the next run",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-6",
+          "sql": "SET @leak = 5; SELECT @leak"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script: the next run starts clean",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-7",
+          "sql": "SELECT @leak"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script: DDL commits implicitly",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-8",
+          "sql": "START TRANSACTION; CREATE TABLE temp_t (a int); ROLLBACK; SELECT count(*) AS present FROM information_schema.tables WHERE table_schema = database() AND table_name = 'temp_t'"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "readonly refuses a changeset",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/changeset/apply",
+        "body": {
+          "table": "numbers",
+          "deletes": [
+            {
+              "key": {
+                "n": 30
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "readonly refuses a script write",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "rb-ro",
+          "sql": "DELETE FROM numbers WHERE n = 30"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "readonly refuses a row delete",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{ro}/row",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValue": 30
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "write once with the wrong password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "rb-w1",
+          "sql": "UPDATE numbers SET label = 'once' WHERE n = 30",
+          "writeOnce": {
+            "password": "wrong"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "write once with the right password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "rb-w2",
+          "sql": "UPDATE numbers SET label = 'once' WHERE n = 30",
+          "writeOnce": {
+            "password": "%TOKEN%"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "numbers after the write once",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n = 30"
+      },
+      "diff": {
+        "path": "$[0].label",
+        "ts": "once",
+        "rs": "n30"
+      },
+      "rust": "[{\"label\":\"n30\",\"n\":30}]"
+    },
+    {
+      "label": "the connection is still readonly afterwards",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "rb-w3",
+          "sql": "UPDATE numbers SET label = 'twice' WHERE n = 30"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "a read-only transaction on the server side",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-9",
+          "sql": "START TRANSACTION READ ONLY; UPDATE numbers SET label = 'ro' WHERE n = 31; ROLLBACK"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "engine": "sqlite",
+  "suite": "sqlite-door-edges",
+  "image": "none",
+  "steps": 144,
+  "pending": []
+}

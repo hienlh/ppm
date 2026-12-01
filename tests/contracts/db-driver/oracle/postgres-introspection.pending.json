@@ -1,0 +1,960 @@
+{
+  "engine": "postgres",
+  "suite": "introspection",
+  "image": "postgres:17-alpine",
+  "steps": 71,
+  "pending": [
+    {
+      "label": "connect main",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "Introspect",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "databases",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/databases"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "objects",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/objects"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "columns",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/columns"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "tables live",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/tables"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "tables cached",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/tables?cached=1"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "search finds a table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/search?q=book"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "search finds nothing",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/search?q=zzzzzz"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "search empty",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/search"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure authors",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=authors"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "schema authors",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=authors"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure books",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=books"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "schema books",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=books"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure book_tags",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=book_tags"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "schema book_tags",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=book_tags"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure numbers",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=numbers"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "schema numbers",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=numbers"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure no_key",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=no_key"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "schema no_key",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=no_key"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure book_titles",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=book_titles"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "schema book_titles",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=book_titles"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure of a missing table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=nope"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure without table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "schema of a missing table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=nope"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "schema without table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure in another schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=notes&schema=extra"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "schema in another schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/schema?table=notes&schema=extra"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data in another schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=notes&schema=extra"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure in a missing schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=notes&schema=nope"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "structure of a materialised view",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/structure?table=author_counts"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data first page",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books&page=1&limit=2&orderBy=id&orderDir=ASC"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data second page",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books&page=2&limit=2&orderBy=id&orderDir=ASC"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data descending",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books&limit=3&orderBy=id&orderDir=DESC"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data every type",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=authors&orderBy=id"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data limit is raised to one",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=numbers&limit=0"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data limit is capped",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=numbers&limit=100000"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data of a view",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=book_titles&orderBy=id"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data of a table with no key",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=no_key"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data order by an unknown column",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books&orderBy=nope"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data order by an injection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books&orderBy=id%3B%20DROP%20TABLE%20books"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data of a missing table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=nope"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data without table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "data of an unknown connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/99999/data?table=books"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "unsafe table name",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/data?table=books%22%3B%20select%201%3B%20--"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql table",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=table&name=books"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql table with composite key",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=table&name=book_tags"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql view",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=view&name=book_titles"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql table asked as a view",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=view&name=books"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql function",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=function&name=add_one&args=integer"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql trigger",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=trigger&name=books_touch&table=books"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql missing",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=table&name=nope"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql bad kind",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=index&name=books"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql without name",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=table"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql matview",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=matview&name=author_counts"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql sequence",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=sequence&name=order_seq"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "object-sql function without args",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/object-sql?kind=function&name=add_one"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "databases of an unknown connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/99999/databases"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "objects in another database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/objects?database=postgres"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "objects in a missing database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/objects?database=nope_nope"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "columns again",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/columns"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "connect server",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "Server",
+          "connectionConfig": {
+            "connectionString": "%URLSERVER%",
+            "singleDatabase": false,
+            "allowedDatabases": [
+              "%DB%"
+            ]
+          },
+          "readonly": 1
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "server: databases listed",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/databases"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "server: objects of the allowed database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/objects?database=%DB%"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "server: objects of a database not on the list",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/objects?database=postgres"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "server: tables of the allowed database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/tables?database=%DB%"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "server: structure in the allowed database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/structure?table=books&database=%DB%"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "server: data in the allowed database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/data?table=authors&database=%DB%"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "server: query in the allowed database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{server}/query?database=%DB%",
+        "body": {
+          "sql": "SELECT count(*) AS n FROM authors"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "server: grid in the allowed database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{server}/grid?database=%DB%",
+        "body": {
+          "table": "authors"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "server: query without a database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{server}/query",
+        "body": {
+          "sql": "SELECT 1 AS one"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "server: a database name with a quote",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{server}/objects?database=x%22y"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    }
+  ]
+}

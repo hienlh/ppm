@@ -1,0 +1,2222 @@
+{
+  "engine": "mysql",
+  "suite": "rollback",
+  "image": "mysql:8.4",
+  "steps": [
+    {
+      "label": "connect rw",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Read write",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Read write",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect ro",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Read only",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Read only",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "unique violation after a good insert",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "authors",
+          "inserts": [
+            {
+              "name": "Fresh One"
+            },
+            {
+              "name": "Ada Lovelace"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "INSERT INTO `authors` (`name`) VALUES ('Ada Lovelace')",
+            "statementCount": 2,
+            "statementIndex": 1
+          },
+          "error": "Statement 2 of 2 failed: Duplicate entry 'Ada Lovelace' for key 'authors.name'. Nothing was saved.\nINSERT INTO `authors` (`name`) VALUES ('Ada Lovelace')",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "authors",
+      "request": {
+        "dbCheck": "SELECT id, name FROM authors ORDER BY id"
+      },
+      "response": [
+        {
+          "id": 1,
+          "name": "Ada Lovelace"
+        },
+        {
+          "id": 2,
+          "name": "Grace Hopper"
+        },
+        {
+          "id": 3,
+          "name": "Zoë Ünïcode ✓ 日本"
+        }
+      ]
+    },
+    {
+      "label": "check violation after a good update",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "set": {
+                "title": "Changed"
+              }
+            },
+            {
+              "key": {
+                "id": 2
+              },
+              "set": {
+                "price": -5
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "UPDATE `books` SET `price` = -5 WHERE `id` = 2",
+            "statementCount": 2,
+            "statementIndex": 1
+          },
+          "error": "Statement 2 of 2 failed: Check constraint 'price_positive' is violated.. Nothing was saved.\nUPDATE `books` SET `price` = -5 WHERE `id` = 2",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "foreign key violation after a good insert",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Fine"
+            },
+            {
+              "title": "Lost",
+              "author_id": 999
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "INSERT INTO `books` (`title`, `author_id`) VALUES ('Lost', 999)",
+            "statementCount": 2,
+            "statementIndex": 1
+          },
+          "error": "Statement 2 of 2 failed: Cannot add or update a child row: a foreign key constraint fails (`<db>`.`books`, CONSTRAINT `fk_author` FOREIGN KEY (`author_id`) REFERENCES `authors` (`id`)). Nothing was saved.\nINSERT INTO `books` (`title`, `author_id`) VALUES ('Lost', 999)",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "delete blocked by a reference, after a good delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "authors",
+          "deletes": [
+            {
+              "key": {
+                "id": 3
+              }
+            },
+            {
+              "key": {
+                "id": 1
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "DELETE FROM `authors` WHERE `id` = 1",
+            "statementCount": 2,
+            "statementIndex": 1
+          },
+          "error": "Statement 2 of 2 failed: Cannot delete or update a parent row: a foreign key constraint fails (`<db>`.`books`, CONSTRAINT `fk_author` FOREIGN KEY (`author_id`) REFERENCES `authors` (`id`)). Nothing was saved.\nDELETE FROM `authors` WHERE `id` = 1",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "authors",
+      "request": {
+        "dbCheck": "SELECT id, name FROM authors ORDER BY id"
+      },
+      "response": [
+        {
+          "id": 1,
+          "name": "Ada Lovelace"
+        },
+        {
+          "id": 2,
+          "name": "Grace Hopper"
+        },
+        {
+          "id": 3,
+          "name": "Zoë Ünïcode ✓ 日本"
+        }
+      ]
+    },
+    {
+      "label": "not null violation",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Fine too"
+            },
+            {
+              "author_id": 1
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "INSERT INTO `books` (`author_id`) VALUES (1)",
+            "statementCount": 2,
+            "statementIndex": 1
+          },
+          "error": "Statement 2 of 2 failed: Field 'title' doesn't have a default value. Nothing was saved.\nINSERT INTO `books` (`author_id`) VALUES (1)",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "update of a missing row rolls everything back",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Ghost insert"
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "id": 999
+              },
+              "set": {
+                "title": "x"
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "affected": 0,
+            "sql": "UPDATE `books` SET `title` = 'x' WHERE `id` = 999",
+            "statementCount": 2,
+            "statementIndex": 1
+          },
+          "error": "Statement 2 of 2 failed: The row was changed or deleted by someone else since it was loaded. Nothing was saved. Reload to see its current values.\nUPDATE `books` SET `title` = 'x' WHERE `id` = 999",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "stale original value is refused",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Stale insert"
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "original": {
+                "title": "not the title"
+              },
+              "set": {
+                "title": "Stomped"
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "affected": 0,
+            "sql": "UPDATE `books` SET `title` = 'Stomped' WHERE `id` = 1 AND `title` <=> 'not the title'",
+            "statementCount": 2,
+            "statementIndex": 1
+          },
+          "error": "Statement 2 of 2 failed: The row was changed or deleted by someone else since it was loaded. Nothing was saved. Reload to see its current values.\nUPDATE `books` SET `title` = 'Stomped' WHERE `id` = 1 AND `title` <=> 'not the title'",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "delete of a missing row",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "deletes": [
+            {
+              "key": {
+                "id": 4
+              }
+            },
+            {
+              "key": {
+                "id": 999
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "affected": 0,
+            "sql": "DELETE FROM `books` WHERE `id` = 999",
+            "statementCount": 2,
+            "statementIndex": 1
+          },
+          "error": "Statement 2 of 2 failed: The row was changed or deleted by someone else since it was loaded. Nothing was saved. Reload to see its current values.\nDELETE FROM `books` WHERE `id` = 999",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "a bad value type",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Fine three"
+            },
+            {
+              "title": "Bad",
+              "price": "not a number"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "INSERT INTO `books` (`title`, `price`) VALUES ('Bad', 'not a number')",
+            "statementCount": 2,
+            "statementIndex": 1
+          },
+          "error": "Statement 2 of 2 failed: Incorrect decimal value: 'not a number' for column 'price' at row 1. Nothing was saved.\nINSERT INTO `books` (`title`, `price`) VALUES ('Bad', 'not a number')",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "a value too long for its column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "INSERT INTO `books` (`title`) VALUES ('xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')",
+            "statementCount": 1,
+            "statementIndex": 0
+          },
+          "error": "Statement 1 of 1 failed: Data too long for column 'title' at row 1. Nothing was saved.\nINSERT INTO `books` (`title`) VALUES ('xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "a failure on an unknown column in the second change",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "One"
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "set": {
+                "nope": 1
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"books\" has no column \"nope\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        },
+        {
+          "author_id": null,
+          "id": "4",
+          "price": null,
+          "title": "Orphan"
+        }
+      ]
+    },
+    {
+      "label": "the same delete key twice is one delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "deletes": [
+            {
+              "key": {
+                "id": 4
+              }
+            },
+            {
+              "key": {
+                "id": 4
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 1,
+            "inserted": 0,
+            "updated": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "books",
+      "request": {
+        "dbCheck": "SELECT id, author_id, title, price FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1",
+          "price": "12.50",
+          "title": "Notes"
+        },
+        {
+          "author_id": 1,
+          "id": "2",
+          "price": "0.00",
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "author_id": 2,
+          "id": "3",
+          "price": "99999999.99",
+          "title": "Compilers"
+        }
+      ]
+    },
+    {
+      "label": "preview shows what a delete reaches",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/preview",
+        "body": {
+          "table": "books",
+          "deletes": [
+            {
+              "key": {
+                "id": 1
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "references": [],
+            "script": "DELETE FROM `books` WHERE `id` = 1;",
+            "statementCount": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "delete cascades inside the database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "deletes": [
+            {
+              "key": {
+                "id": 3
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 1,
+            "inserted": 0,
+            "updated": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "book_tags after a cascading delete",
+      "request": {
+        "dbCheck": "SELECT book_id, tag FROM book_tags ORDER BY book_id, tag"
+      },
+      "response": [
+        {
+          "book_id": "1",
+          "tag": "a"
+        },
+        {
+          "book_id": "1",
+          "tag": "b"
+        }
+      ]
+    },
+    {
+      "label": "ticked cascade for a table the database does not cascade",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "authors",
+          "deletes": [
+            {
+              "key": {
+                "id": 2
+              }
+            }
+          ],
+          "cascade": [
+            {
+              "table": "books"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "\"books\" does not point at the rows being deleted",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "books after a ticked cascade",
+      "request": {
+        "dbCheck": "SELECT id, author_id FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "author_id": 1,
+          "id": "1"
+        },
+        {
+          "author_id": 1,
+          "id": "2"
+        }
+      ]
+    },
+    {
+      "label": "authors after a ticked cascade",
+      "request": {
+        "dbCheck": "SELECT id FROM authors ORDER BY id"
+      },
+      "response": [
+        {
+          "id": 1
+        },
+        {
+          "id": 2
+        },
+        {
+          "id": 3
+        }
+      ]
+    },
+    {
+      "label": "bulk delete with one missing row",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValues": [
+            10,
+            11,
+            999999
+          ]
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "affected": 0,
+            "sql": "DELETE FROM `numbers` WHERE `n` = 999999",
+            "statementCount": 3,
+            "statementIndex": 2
+          },
+          "error": "Statement 3 of 3 failed: The row was changed or deleted by someone else since it was loaded. Nothing was saved. Reload to see its current values.\nDELETE FROM `numbers` WHERE `n` = 999999",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "numbers after the failed bulk delete",
+      "request": {
+        "dbCheck": "SELECT count(*) AS n FROM numbers"
+      },
+      "response": [
+        {
+          "n": "1500"
+        }
+      ]
+    },
+    {
+      "label": "bulk delete of referenced rows",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValues": [
+            3,
+            1
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "DELETE FROM `authors` WHERE `id` = 1",
+            "statementCount": 2,
+            "statementIndex": 1
+          },
+          "error": "Statement 2 of 2 failed: Cannot delete or update a parent row: a foreign key constraint fails (`<db>`.`books`, CONSTRAINT `fk_author` FOREIGN KEY (`author_id`) REFERENCES `authors` (`id`)). Nothing was saved.\nDELETE FROM `authors` WHERE `id` = 1",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "authors",
+      "request": {
+        "dbCheck": "SELECT id, name FROM authors ORDER BY id"
+      },
+      "response": [
+        {
+          "id": 1,
+          "name": "Ada Lovelace"
+        },
+        {
+          "id": 2,
+          "name": "Grace Hopper"
+        },
+        {
+          "id": 3,
+          "name": "Zoë Ünïcode ✓ 日本"
+        }
+      ]
+    },
+    {
+      "label": "legacy update to a duplicate",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 3,
+          "column": "name",
+          "value": "Ada Lovelace"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "UPDATE `authors` SET `name` = 'Ada Lovelace' WHERE `id` = 3",
+            "statementCount": 1,
+            "statementIndex": 0
+          },
+          "error": "Statement 1 of 1 failed: Duplicate entry 'Ada Lovelace' for key 'authors.name'. Nothing was saved.\nUPDATE `authors` SET `name` = 'Ada Lovelace' WHERE `id` = 3",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "authors",
+      "request": {
+        "dbCheck": "SELECT id, name FROM authors ORDER BY id"
+      },
+      "response": [
+        {
+          "id": 1,
+          "name": "Ada Lovelace"
+        },
+        {
+          "id": 2,
+          "name": "Grace Hopper"
+        },
+        {
+          "id": 3,
+          "name": "Zoë Ünïcode ✓ 日本"
+        }
+      ]
+    },
+    {
+      "label": "legacy insert that violates a key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "values": {
+            "n": 12,
+            "label": "dup"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "INSERT INTO `numbers` (`n`, `label`) VALUES (12, 'dup')",
+            "statementCount": 1,
+            "statementIndex": 0
+          },
+          "error": "Statement 1 of 1 failed: Duplicate entry '12' for key 'numbers.PRIMARY'. Nothing was saved.\nINSERT INTO `numbers` (`n`, `label`) VALUES (12, 'dup')",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "numbers after the failed insert",
+      "request": {
+        "dbCheck": "SELECT count(*) AS n FROM numbers"
+      },
+      "response": [
+        {
+          "n": "1500"
+        }
+      ]
+    },
+    {
+      "label": "script: error stops the run, earlier writes stay (autocommit)",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-1",
+          "sql": "UPDATE numbers SET label = 'kept' WHERE n = 20; SELECT * FROM nope; UPDATE numbers SET label = 'never' WHERE n = 21"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 'kept' WHERE n = 20",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "error": "Table '<db>.nope' doesn't exist",
+              "index": 1,
+              "resultSets": [],
+              "sql": "SELECT * FROM nope",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "numbers after the stopped script",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n IN (20, 21) ORDER BY n"
+      },
+      "response": [
+        {
+          "label": "kept",
+          "n": 20
+        },
+        {
+          "label": "n21",
+          "n": 21
+        }
+      ]
+    },
+    {
+      "label": "script: explicit rollback",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-2",
+          "sql": "BEGIN; UPDATE numbers SET label = 'temp' WHERE n = 22; ROLLBACK; SELECT label FROM numbers WHERE n = 22"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "sql": "BEGIN",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 'temp' WHERE n = 22",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 2,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 2,
+              "resultSets": [],
+              "sql": "ROLLBACK",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 3,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 3,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "label",
+                      "type": "varchar"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "n22"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT label FROM numbers WHERE n = 22",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "numbers after the rollback",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n = 22"
+      },
+      "response": [
+        {
+          "label": "n22",
+          "n": 22
+        }
+      ]
+    },
+    {
+      "label": "script: commit",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-3",
+          "sql": "BEGIN; UPDATE numbers SET label = 'committed' WHERE n = 23; COMMIT"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "sql": "BEGIN",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 'committed' WHERE n = 23",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 2,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 2,
+              "resultSets": [],
+              "sql": "COMMIT",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "numbers after the commit",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n = 23"
+      },
+      "response": [
+        {
+          "label": "committed",
+          "n": 23
+        }
+      ]
+    },
+    {
+      "label": "script: transaction left open is rolled back with a message",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-4",
+          "sql": "BEGIN; UPDATE numbers SET label = 'open' WHERE n = 24"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "sql": "BEGIN",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 'open' WHERE n = 24",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "level": "error",
+            "text": "The script began a transaction and did not end it, so it was rolled back. Run the whole transaction at once, ending it with COMMIT.",
+            "type": "message"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "numbers after the open transaction",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n = 24"
+      },
+      "response": [
+        {
+          "label": "n24",
+          "n": 24
+        }
+      ]
+    },
+    {
+      "label": "script: failed statement inside a transaction",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-5",
+          "continueOnError": true,
+          "sql": "BEGIN; UPDATE numbers SET label = 'half' WHERE n = 25; SELECT * FROM nope; COMMIT"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "sql": "BEGIN",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 'half' WHERE n = 25",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 2,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "error": "Table '<db>.nope' doesn't exist",
+              "index": 2,
+              "resultSets": [],
+              "sql": "SELECT * FROM nope",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 3,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 3,
+              "resultSets": [],
+              "sql": "COMMIT",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "numbers after the failed transaction",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n = 25"
+      },
+      "response": [
+        {
+          "label": "half",
+          "n": 25
+        }
+      ]
+    },
+    {
+      "label": "script: a session setting does not leak into the next run",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-6",
+          "sql": "SET @leak = 5; SELECT @leak"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "sql": "SET @leak = 5",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "@leak",
+                      "type": "bigint"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "5"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT @leak",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script: the next run starts clean",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-7",
+          "sql": "SELECT @leak"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "@leak",
+                      "type": "varbinary"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      null
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT @leak",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script: DDL commits implicitly",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-8",
+          "sql": "START TRANSACTION; CREATE TABLE temp_t (a int); ROLLBACK; SELECT count(*) AS present FROM information_schema.tables WHERE table_schema = database() AND table_name = 'temp_t'"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "sql": "START TRANSACTION",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [],
+              "sql": "CREATE TABLE temp_t (a int)",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 2,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 2,
+              "resultSets": [],
+              "sql": "ROLLBACK",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 3,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 3,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "present",
+                      "type": "bigint"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "1"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT count(*) AS present FROM information_schema.tables WHERE table_schema = database() AND table_name = 'temp_t'",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "readonly refuses a changeset",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/changeset/apply",
+        "body": {
+          "table": "numbers",
+          "deletes": [
+            {
+              "key": {
+                "n": 30
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — saving changes is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "readonly refuses a script write",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "rb-ro",
+          "sql": "DELETE FROM numbers WHERE n = 30"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "readonly refuses a row delete",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{ro}/row",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValue": 30
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — row deletion is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "write once with the wrong password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "rb-w1",
+          "sql": "UPDATE numbers SET label = 'once' WHERE n = 30",
+          "writeOnce": {
+            "password": "wrong"
+          }
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Wrong password",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "numbers after the refused writes",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n = 30"
+      },
+      "response": [
+        {
+          "label": "n30",
+          "n": 30
+        }
+      ]
+    },
+    {
+      "label": "write once with the right password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "rb-w2",
+          "sql": "UPDATE numbers SET label = 'once' WHERE n = 30",
+          "writeOnce": {
+            "password": "%TOKEN%"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 'once' WHERE n = 30",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "numbers after the write once",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n = 30"
+      },
+      "response": [
+        {
+          "label": "once",
+          "n": 30
+        }
+      ]
+    },
+    {
+      "label": "the connection is still readonly afterwards",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "rb-w3",
+          "sql": "UPDATE numbers SET label = 'twice' WHERE n = 30"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "a read-only transaction on the server side",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "rb-9",
+          "sql": "START TRANSACTION READ ONLY; UPDATE numbers SET label = 'ro' WHERE n = 31; ROLLBACK"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "sql": "START TRANSACTION READ ONLY",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "error": "Connection is readonly — the database refused a write: Cannot execute statement in a READ ONLY transaction.",
+              "index": 1,
+              "resultSets": [],
+              "sql": "UPDATE numbers SET label = 'ro' WHERE n = 31",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "level": "error",
+            "text": "The script began a transaction and did not end it, so it was rolled back. Run the whole transaction at once, ending it with COMMIT.",
+            "type": "message"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "numbers after the read-only transaction",
+      "request": {
+        "dbCheck": "SELECT n, label FROM numbers WHERE n = 31"
+      },
+      "response": [
+        {
+          "label": "n31",
+          "n": 31
+        }
+      ]
+    }
+  ]
+}

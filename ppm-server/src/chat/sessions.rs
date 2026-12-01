@@ -61,8 +61,8 @@ async fn create(
         if !body["designSlug"].is_null(){return Err(api::bad("An Assistant session cannot be a design session"));}
         return crate::assistant::sessions::create(s,body["title"].as_str().unwrap_or("New Chat").into(),provider.into()).await;
     }
-    if body.get("designSlug").is_some_and(|v| !v.is_null())
-        || body.get("spec").is_some_and(|v| !v.is_null())
+    let design=body.get("designSlug").filter(|v|!v.is_null()).map(|v|v.as_str().filter(|slug|crate::design_preview::slug_ok(slug)).map(str::to_owned).ok_or_else(||api::bad("Invalid designSlug"))).transpose()?;
+    if body.get("spec").is_some_and(|v| !v.is_null())
     {
         return Err(api::Failure(
             axum::http::StatusCode::NOT_IMPLEMENTED,
@@ -74,6 +74,7 @@ async fn create(
         let path=api::project_path(db,&name)?;
         let tx=db.transaction()?;
         let (id, created)=insert_session(&tx,&name,&title,codex)?;
+        if let Some(slug)=design{tx.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?,?)",rusqlite::params![id,slug])?;}
         tx.commit()?;
         let provider=if codex{"codex"}else{"claude"};
         Ok((axum::http::StatusCode::CREATED,api::ok(json!({"id":id,"providerId":provider,"title":title,"projectName":name,"projectPath":path,"createdAt":created}))))

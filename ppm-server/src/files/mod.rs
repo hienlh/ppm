@@ -443,7 +443,7 @@ async fn raw(
     let download = q.get("download").is_some_and(|v| v == "true");
     raw_response(file, &path, download, req).await
 }
-async fn raw_response(
+pub(crate) async fn raw_response(
     file: std::fs::File,
     path: &str,
     download: bool,

@@ -15,6 +15,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{broadcast, mpsc};
+use super::approval_queue::Cards;
 
 fn assistant_tool_allowed(name: &Value) -> bool {
     matches!(name.as_str(), Some("ToolSearch" | "TodoWrite" | "mcp__ppm-assistant__projects_list"
@@ -55,6 +56,27 @@ impl Chats {
         out.sort_by(|a,b|a["sessionId"].as_str().cmp(&b["sessionId"].as_str()));
         out
     }
+    pub(crate) fn show_db_card(&self,p:&str,id:&str,e:Value)->bool{
+        let map=self.0.lock().unwrap();
+        let Some(h)=map.get(&format!("{p}/{id}")) else {return false};
+        let mut state=h.state.lock().unwrap();
+        if h.events.receiver_count()==0{return false;}
+        h.cards.lock().unwrap().offer(&mut state,&h.events,e);
+        true
+    }
+    pub(crate) fn finish_db_card(&self,p:&str,id:&str,request:&str,approved:bool){
+        if let Some(h)=self.0.lock().unwrap().get(&format!("{p}/{id}")){
+            let mut state=h.state.lock().unwrap();
+            h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(json!({"type":"approval_resolved","requestId":request,"approved":approved,"answers":null})));
+        }
+    }
+    pub(crate) fn open_query_tab(&self,p:&str,id:&str,e:Value)->Option<broadcast::Receiver<Value>>{
+        let map=self.0.lock().unwrap();
+        let h=map.get(&format!("{p}/{id}"))?;
+        let rx=h.tab_results.subscribe();
+        h.events.send(e).ok()?;
+        Some(rx)
+    }
     pub(crate) fn cancel(&self, project:&str, id:&str)->crate::storage::Result<()> {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
         if let Some(handle)=handle {
@@ -63,15 +85,17 @@ impl Chats {
         Ok(())
     }
     pub(crate) fn offer_card(&self,project:&str,id:&str,event:Value)->bool{
-        self.try_offer_card(project,id,event)==Offer::Shown
+        let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return false};
+        let mut state=h.state.lock().unwrap();
+        h.cards.lock().unwrap().offer(&mut state,&h.events,event);
+        true
     }
     /// Like `offer_card`, but says why a card was not shown: no such chat open, or another card holds the slot.
     pub(crate) fn try_offer_card(&self,project:&str,id:&str,event:Value)->Offer{
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return Offer::NoChat};
         let mut state=h.state.lock().unwrap();
         if !state["pendingApproval"].is_null() {return Offer::Busy}
-        state["pendingApproval"]=event.clone();
-        let _=h.events.send(event);
+        h.cards.lock().unwrap().offer(&mut state,&h.events,event);
         Offer::Shown
     }
     /// Who opened the chat's running turn, as the server saw its first message; `None` when no turn runs.
@@ -83,9 +107,7 @@ impl Chats {
     pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
         let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
         let mut state=h.state.lock().unwrap();
-        if state["pendingApproval"]["requestId"]!=request{return}
-        state["pendingApproval"]=Value::Null;
-        let _=h.events.send(json!({"type":"approval_resolved","requestId":request,"approved":answer.is_some_and(|a|a!="deny"),"answers":answer.map(|a|json!({"answer":a}))}));
+        h.cards.lock().unwrap().finish(&mut state,&h.events,request,Some(json!({"type":"approval_resolved","requestId":request,"approved":answer.is_some_and(|a|a!="deny"),"answers":answer.map(|a|json!({"answer":a}))})));
     }
     pub(crate) fn collab_status(&self, project:&str,id:&str)->Value {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
@@ -175,7 +197,9 @@ fn bounded_line(value: &str, limit: usize) -> String {
 }
 #[derive(Clone)]
 pub(super) struct Handle {
+    cards:Arc<Mutex<Cards>>,
     preview:Arc<Mutex<Preview>>,
+    tab_results:broadcast::Sender<Value>,
     commands: mpsc::Sender<Value>,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
@@ -318,8 +342,8 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
     let (path,title,started,stop,id,codex,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
-        let h=Handle{preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
-        tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone())); h
+        let h=Handle{cards:Default::default(),tab_results:broadcast::channel(32).0,preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone(),h.cards.clone())); h
     }).clone();
     Ok(handle)
 }
@@ -337,6 +361,7 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server) {
         tokio::select! {
             input=ws.recv()=>match input{
                 Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){
+                    if v["type"]=="tab_open_result"{let _=h.tab_results.send(v);continue;}
                     if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
                     // a message typed instead of answering withdraws it.
@@ -397,6 +422,7 @@ fn provider_card(server: &Server, session: &str, event: &Value) {
     );
 }
 struct Turn {
+    cards:Arc<Mutex<Cards>>,
     preview:Arc<Mutex<Preview>>,
     project:String,
     server: Server,
@@ -410,6 +436,10 @@ struct Turn {
     queue_paused: bool,
 }
 impl Turn {
+    fn finish_provider_card(&self,id:&str,resolved:Option<Value>){
+        let mut state=self.state.lock().unwrap();
+        self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
+    }
     fn approval(&self, mut event:Value, extension:bool) {
         let unattended=extension && self.events.receiver_count()==0;
         if unattended {event["approved"]=json!(false);}
@@ -458,14 +488,16 @@ impl Turn {
             }
             Some("queue_state") => s["queue"] = event["queue"].clone(),
             Some("approval_request") => {
-                s["pendingApproval"] = event.clone();
                 provider_card(&self.server,&self.id,&event);
+                self.cards.lock().unwrap().offer(&mut s,&self.events,event);
+                return;
             }
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("done") => {
                 self.preview.lock().unwrap().finish();
                 s["phase"] = json!("idle");
                 s["pendingApproval"] = Value::Null;
+                *self.cards.lock().unwrap()=Cards::default();
             }
             _ => {}
         }
@@ -595,6 +627,10 @@ impl Turn {
         let spec_access = if !restricted && !design && binding.is_null() {
             Some(crate::specs::mcp::Access::new(&self.server,&self.project,&self.id,sessions_on)?)
         } else { None };
+        let db_access = if spec_access.is_some() { crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await? } else {None};
+        let design_access=if design && !restricted && binding.is_null(){Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
+        if let Some(access)=&design_access{args.extend(["--mcp-config",access.path(),"--allowedTools","mcp__ppm-design__design_check","--append-system-prompt",&access.instructions]);}
+        if let Some(access)=&db_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
         if let Some(access)=&assistant_access{args.extend(["--strict-mcp-config","--setting-sources","","--mcp-config",access.path()]);}
@@ -628,6 +664,7 @@ impl Turn {
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
+        let mut ppm_mcp_calls=std::collections::HashSet::new();
         let mut pending = HashMap::new();
         let mut background_request = None::<String>;
         let mut grace = None::<tokio::time::Instant>;
@@ -646,14 +683,14 @@ impl Turn {
                     Some("cancel")=>{self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
-                        self.state.lock().unwrap()["pendingApproval"]=Value::Null;
+                        {let mut state=self.state.lock().unwrap();state["pendingApproval"]=Value::Null;*self.cards.lock().unwrap()=Cards::default();}
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
                     Some("approval_response")=>{if let Some(id)=v["requestId"].as_str(){if let Some((hook,input))=pending.remove(id){
                         let answer=if hook {json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":if v["approved"]==true{"allow"}else{"deny"},"permissionDecisionReason":"User decision"}})}else if v["approved"]==true{json!({"behavior":"allow","updatedInput":input})}else{json!({"behavior":"deny","message":"Denied by user"})};
                         conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":answer}})).await?;
-                        self.state.lock().unwrap()["pendingApproval"]=Value::Null;
-                        if msg["_extension"].is_string(){self.emit(json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));}
+                        let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":id,"approved":v["approved"]==true,"answers":null}));
+                        self.finish_provider_card(id,resolved);
                     }}}
                     Some("message"|"queue_send_now")=>{
                         if v["type"]=="message" {
@@ -716,6 +753,7 @@ impl Turn {
                             if f["subtype"]=="task_started"{live_tasks.insert(id.to_owned());}
                             else{
                                 live_tasks.remove(id);
+                                if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                                 if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":f["status"]}));}
                                 if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
                             }
@@ -756,7 +794,7 @@ impl Turn {
                             continue;
                         }
                         if f["request"]["subtype"]=="can_use_tool"{
-                            if (!restricted && f["request"]["tool_name"]!="AskUserQuestion") || (restricted && assistant_tool_allowed(&f["request"]["tool_name"])) {
+                            if (!restricted && (!design || f["request"]["tool_name"]=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,f["request"]["tool_name"].as_str().unwrap_or(""),&f["request"]["input"]))) && f["request"]["tool_name"]!="AskUserQuestion") || (restricted && assistant_tool_allowed(&f["request"]["tool_name"])) {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
                                 continue;
                             }
@@ -764,7 +802,8 @@ impl Turn {
                             self.approval(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
-                            if !restricted && matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) {
+                            if !restricted && design && (tool["tool_name"]=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,tool["tool_name"].as_str().unwrap_or(""),&tool["tool_input"]))){conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;continue;}
+                            if !restricted && !design && matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
@@ -777,8 +816,8 @@ impl Turn {
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
                     Some("assistant"|"user")=>for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
-                        Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
-                        Some("tool_result")=>self.emit(json!({"type":"tool_result","output":block["content"],"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
+                        Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());if n.starts_with("mcp__ppm-db__") || n=="mcp__ppm-design__design_check"{if let Some(id)=block["id"].as_str(){ppm_mcp_calls.insert(id.to_owned());}}}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
+                        Some("tool_result")=>self.emit(json!({"type":"tool_result","output":if ppm_mcp_calls.remove(block["tool_use_id"].as_str().unwrap_or("")) && block["content"].is_array(){crate::design_mcp::transcript_content(&block["content"])}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
                     }},
                     Some("result")=>{
                         grace=None;background_request=None;
@@ -810,6 +849,7 @@ impl Turn {
                             self.emit(json!({"type":"error","message":message}));
                             self.emit(json!({"type":"turn_stop","stop":stop}));
                         }
+                        if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                         self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
@@ -838,8 +878,10 @@ async fn run(
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
     preview:Arc<Mutex<Preview>>,
+    cards:Arc<Mutex<Cards>>,
 ) {
     let mut turn = Turn {
+        cards,
         preview,
         id,
         cwd,
@@ -925,7 +967,11 @@ impl Turn {
         }
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
         if let Some(access)=&assistant_access{params["config"]["mcp_servers.ppm_assistant"]=access.config();}
-        let mut rpc=crate::codex::Client::open_with_specs(&self.cwd,spec_access.as_ref(),assistant_access.as_ref()).await?;
+        let db_access = if spec_access.is_some() {crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await?} else {None};
+        if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
+        let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
+        if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
+        let mut rpc=crate::codex::Client::open_with_tools(&self.cwd,spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
@@ -985,8 +1031,8 @@ impl Turn {
                         let approved=cmd["approved"]==true;
                         let decision=match (method,approved){(true,true)=>"approved",(true,false)=>"denied",(false,true)=>"accept",(false,false)=>"decline"};
                         rpc.send(&json!({"id":key,"result":{"decision":decision}})).await?;
-                        self.state.lock().unwrap()["pendingApproval"]=Value::Null;
-                        if msg["_extension"].is_string(){self.emit(json!({"type":"approval_resolved","requestId":cmd["requestId"],"approved":approved,"answers":null}));}
+                        let resolved=msg["_extension"].is_string().then(||json!({"type":"approval_resolved","requestId":cmd["requestId"].as_str().unwrap(),"approved":approved,"answers":null}));
+                        self.finish_provider_card(cmd["requestId"].as_str().unwrap(),resolved);
                     },_=>{}
                 }},
                 frame=rpc.read()=>{let f=frame?;let p=&f["params"];let method=f["method"].as_str().unwrap_or("");
@@ -1009,6 +1055,7 @@ impl Turn {
                         "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.emit(json!({"type":"error","message":err}));}
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){done["usage"]=value;}
+                            if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             self.emit(done);break;}
                         "error" if p["willRetry"]==true=>self.emit(json!({"type":"status_update","phase":"retrying","message":p["error"]["message"]})),
                         "" if f.get("error").is_some()=>self.emit(json!({"type":"error","message":f["error"]["message"]})),_=>{}

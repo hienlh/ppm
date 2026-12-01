@@ -1,0 +1,7 @@
+{
+  "engine": "sqlite",
+  "suite": "sqlite-query-edit",
+  "image": "none",
+  "steps": 90,
+  "pending": []
+}

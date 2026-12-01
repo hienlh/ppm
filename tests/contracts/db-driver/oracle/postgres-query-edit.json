@@ -1,0 +1,5048 @@
+{
+  "engine": "postgres",
+  "suite": "query-edit",
+  "image": "postgres:17-alpine",
+  "steps": [
+    {
+      "label": "connect rw",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "Read write",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Read write",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "postgres",
+            "user": "postgres"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect ro",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "Read only",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Read only",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": true,
+            "type": "postgres",
+            "user": "postgres"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "select books",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT id, author_id, title, price, published, in_print, cover, uid, big, rating FROM books ORDER BY id"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying"
+              },
+              {
+                "name": "price",
+                "type": "numeric"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678+00",
+                true,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ],
+              [
+                "2",
+                1,
+                "Comma, \"quote\"\nnewline",
+                "0.00",
+                null,
+                false,
+                null,
+                null,
+                null,
+                null
+              ],
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00+00",
+                true,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1e-7
+              ],
+              [
+                "4",
+                null,
+                "Orphan",
+                null,
+                null,
+                true,
+                null,
+                null,
+                "0",
+                null
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "select authors",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT id, name, born, meta, mood FROM authors ORDER BY id"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "id",
+                "type": "integer"
+              },
+              {
+                "name": "name",
+                "type": "text"
+              },
+              {
+                "name": "born",
+                "type": "date"
+              },
+              {
+                "name": "meta",
+                "type": "jsonb"
+              },
+              {
+                "name": "mood",
+                "type": "mood"
+              }
+            ],
+            "rows": [
+              [
+                1,
+                "Ada Lovelace",
+                "1815-12-10",
+                {
+                  "k": [
+                    1,
+                    2
+                  ],
+                  "s": "x"
+                },
+                "happy"
+              ],
+              [
+                2,
+                "Grace Hopper",
+                "1906-12-09",
+                null,
+                null
+              ],
+              [
+                3,
+                "Zoë Ünïcode ✓ 日本",
+                "1970-01-01",
+                {},
+                "sad"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "select arrays and casts",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT tags, '{1,2}'::int[] AS ints, 1.5::numeric AS n, now() IS NOT NULL AS has_now, '\\xdeadbeef'::bytea AS raw FROM authors ORDER BY id"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "tags",
+                "type": "text[]"
+              },
+              {
+                "name": "ints",
+                "type": "integer[]"
+              },
+              {
+                "name": "n",
+                "type": "numeric"
+              },
+              {
+                "name": "has_now",
+                "type": "boolean"
+              },
+              {
+                "name": "raw",
+                "type": "bytea"
+              }
+            ],
+            "rows": [
+              [
+                [
+                  "math",
+                  "poetry"
+                ],
+                [
+                  1,
+                  2
+                ],
+                "1.5",
+                true,
+                {
+                  "$binary": "3q2+7w==",
+                  "size": 4
+                }
+              ],
+              [
+                null,
+                [
+                  1,
+                  2
+                ],
+                "1.5",
+                true,
+                {
+                  "$binary": "3q2+7w==",
+                  "size": 4
+                }
+              ],
+              [
+                [],
+                [
+                  1,
+                  2
+                ],
+                "1.5",
+                true,
+                {
+                  "$binary": "3q2+7w==",
+                  "size": 4
+                }
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "select literals",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT 9223372036854775807::bigint AS big, NULL AS missing, 2.25::float8 AS price, 'x'::text AS t, true AS b, interval '1 day' AS iv, '2020-02-03'::date AS d, 1e400::numeric AS huge"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "missing",
+                "type": "text"
+              },
+              {
+                "name": "price",
+                "type": "double precision"
+              },
+              {
+                "name": "t",
+                "type": "text"
+              },
+              {
+                "name": "b",
+                "type": "boolean"
+              },
+              {
+                "name": "iv",
+                "type": "interval"
+              },
+              {
+                "name": "d",
+                "type": "date"
+              },
+              {
+                "name": "huge",
+                "type": "numeric"
+              }
+            ],
+            "rows": [
+              [
+                "9223372036854775807",
+                null,
+                2.25,
+                "x",
+                true,
+                "1 day",
+                "2020-02-03",
+                "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "update",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "UPDATE books SET rating = 1 WHERE id = 3"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "select after update",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT id, rating FROM books ORDER BY id"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "rows": [
+              [
+                "1",
+                4.25
+              ],
+              [
+                "2",
+                null
+              ],
+              [
+                "3",
+                1
+              ],
+              [
+                "4",
+                null
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "syntax error",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELEC 1"
+        }
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "syntax error at or near \"SELEC\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "unknown table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT * FROM nope"
+        }
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "relation \"nope\" does not exist",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "unique violation",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "INSERT INTO authors (name) VALUES ('Ada Lovelace')"
+        }
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "duplicate key value violates unique constraint \"authors_name_key\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "check violation",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "INSERT INTO books (title, price) VALUES ('Bad', -1)"
+        }
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "new row for relation \"books\" violates check constraint \"price_positive\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "foreign key violation",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "INSERT INTO books (title, author_id) VALUES ('Lost', 999)"
+        }
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "insert or update on table \"books\" violates foreign key constraint \"books_author_id_fkey\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "not null violation",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "INSERT INTO books (author_id) VALUES (1)"
+        }
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "null value in column \"title\" of relation \"books\" violates not-null constraint",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "empty sql",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": ""
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "sql is required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "readonly refuses a write",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query",
+        "body": {
+          "sql": "INSERT INTO numbers VALUES (9001, 'x')"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "readonly allows a select",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query",
+        "body": {
+          "sql": "SELECT count(*) AS n FROM numbers"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "1500"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "readonly refuses a hidden write",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query",
+        "body": {
+          "sql": "WITH x AS (SELECT 1) DELETE FROM numbers"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "readonly refuses select-for-update",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query",
+        "body": {
+          "sql": "SELECT * FROM numbers FOR UPDATE"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "query on an unknown connection",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/query",
+        "body": {
+          "sql": "SELECT 1"
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "query in a named database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query?database=postgres",
+        "body": {
+          "sql": "SELECT current_database() AS d"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "This connection uses only database \"<db>\".",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script statements",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-statements",
+          "sql": "SELECT 1 AS one; SELECT n FROM numbers WHERE n < 3 ORDER BY n; UPDATE numbers SET label = 'z' WHERE n = 1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "SELECT",
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "one",
+                      "type": "integer"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      1
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 1 AS one",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "SELECT",
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "n",
+                      "type": "integer"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      1
+                    ],
+                    [
+                      2
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT n FROM numbers WHERE n < 3 ORDER BY n",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 2,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "UPDATE",
+              "endLine": 1,
+              "index": 2,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 'z' WHERE n = 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script stops at an error",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-stops-at-an-error",
+          "sql": "SELECT 1; SELECT * FROM nope; SELECT 2"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "SELECT",
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "?column?",
+                      "type": "integer"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      1
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "error": "relation \"nope\" does not exist",
+              "errorLine": 1,
+              "index": 1,
+              "resultSets": [],
+              "sql": "SELECT * FROM nope",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script continues on error",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-continues-on-error",
+          "sql": "SELECT 1; SELECT * FROM nope; SELECT 2",
+          "continueOnError": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "SELECT",
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "?column?",
+                      "type": "integer"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      1
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "error": "relation \"nope\" does not exist",
+              "errorLine": 1,
+              "index": 1,
+              "resultSets": [],
+              "sql": "SELECT * FROM nope",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 2,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "SELECT",
+              "endLine": 1,
+              "index": 2,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "?column?",
+                      "type": "integer"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      2
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 2",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script row limit",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-row-limit",
+          "sql": "SELECT n FROM numbers ORDER BY n",
+          "maxRows": 100
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "n",
+                      "type": "integer"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      1
+                    ],
+                    [
+                      2
+                    ],
+                    [
+                      3
+                    ],
+                    [
+                      4
+                    ],
+                    [
+                      5
+                    ],
+                    [
+                      6
+                    ],
+                    [
+                      7
+                    ],
+                    [
+                      8
+                    ],
+                    [
+                      9
+                    ],
+                    [
+                      10
+                    ],
+                    [
+                      11
+                    ],
+                    [
+                      12
+                    ],
+                    [
+                      13
+                    ],
+                    [
+                      14
+                    ],
+                    [
+                      15
+                    ],
+                    [
+                      16
+                    ],
+                    [
+                      17
+                    ],
+                    [
+                      18
+                    ],
+                    [
+                      19
+                    ],
+                    [
+                      20
+                    ],
+                    [
+                      21
+                    ],
+                    [
+                      22
+                    ],
+                    [
+                      23
+                    ],
+                    [
+                      24
+                    ],
+                    [
+                      25
+                    ],
+                    [
+                      26
+                    ],
+                    [
+                      27
+                    ],
+                    [
+                      28
+                    ],
+                    [
+                      29
+                    ],
+                    [
+                      30
+                    ],
+                    [
+                      31
+                    ],
+                    [
+                      32
+                    ],
+                    [
+                      33
+                    ],
+                    [
+                      34
+                    ],
+                    [
+                      35
+                    ],
+                    [
+                      36
+                    ],
+                    [
+                      37
+                    ],
+                    [
+                      38
+                    ],
+                    [
+                      39
+                    ],
+                    [
+                      40
+                    ],
+                    [
+                      41
+                    ],
+                    [
+                      42
+                    ],
+                    [
+                      43
+                    ],
+                    [
+                      44
+                    ],
+                    [
+                      45
+                    ],
+                    [
+                      46
+                    ],
+                    [
+                      47
+                    ],
+                    [
+                      48
+                    ],
+                    [
+                      49
+                    ],
+                    [
+                      50
+                    ],
+                    [
+                      51
+                    ],
+                    [
+                      52
+                    ],
+                    [
+                      53
+                    ],
+                    [
+                      54
+                    ],
+                    [
+                      55
+                    ],
+                    [
+                      56
+                    ],
+                    [
+                      57
+                    ],
+                    [
+                      58
+                    ],
+                    [
+                      59
+                    ],
+                    [
+                      60
+                    ],
+                    [
+                      61
+                    ],
+                    [
+                      62
+                    ],
+                    [
+                      63
+                    ],
+                    [
+                      64
+                    ],
+                    [
+                      65
+                    ],
+                    [
+                      66
+                    ],
+                    [
+                      67
+                    ],
+                    [
+                      68
+                    ],
+                    [
+                      69
+                    ],
+                    [
+                      70
+                    ],
+                    [
+                      71
+                    ],
+                    [
+                      72
+                    ],
+                    [
+                      73
+                    ],
+                    [
+                      74
+                    ],
+                    [
+                      75
+                    ],
+                    [
+                      76
+                    ],
+                    [
+                      77
+                    ],
+                    [
+                      78
+                    ],
+                    [
+                      79
+                    ],
+                    [
+                      80
+                    ],
+                    [
+                      81
+                    ],
+                    [
+                      82
+                    ],
+                    [
+                      83
+                    ],
+                    [
+                      84
+                    ],
+                    [
+                      85
+                    ],
+                    [
+                      86
+                    ],
+                    [
+                      87
+                    ],
+                    [
+                      88
+                    ],
+                    [
+                      89
+                    ],
+                    [
+                      90
+                    ],
+                    [
+                      91
+                    ],
+                    [
+                      92
+                    ],
+                    [
+                      93
+                    ],
+                    [
+                      94
+                    ],
+                    [
+                      95
+                    ],
+                    [
+                      96
+                    ],
+                    [
+                      97
+                    ],
+                    [
+                      98
+                    ],
+                    [
+                      99
+                    ],
+                    [
+                      100
+                    ]
+                  ],
+                  "truncated": true
+                }
+              ],
+              "sql": "SELECT n FROM numbers ORDER BY n",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script row limit is brought within bounds",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-row-limit-is-brought-within-bounds",
+          "sql": "SELECT n FROM numbers ORDER BY n",
+          "maxRows": 7
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "n",
+                      "type": "integer"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      1
+                    ],
+                    [
+                      2
+                    ],
+                    [
+                      3
+                    ],
+                    [
+                      4
+                    ],
+                    [
+                      5
+                    ],
+                    [
+                      6
+                    ],
+                    [
+                      7
+                    ]
+                  ],
+                  "truncated": true
+                }
+              ],
+              "sql": "SELECT n FROM numbers ORDER BY n",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script explain",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-explain",
+          "sql": "SELECT * FROM books WHERE id = 1",
+          "explain": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "EXPLAIN",
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "QUERY PLAN",
+                      "type": "text"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "Index Scan using books_pkey on books  (cost=0.15..8.17 rows=1 width=279)"
+                    ],
+                    [
+                      "  Index Cond: (id = 1)"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT * FROM books WHERE id = 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script explain refuses several statements",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-explain-refuses-several-statements",
+          "sql": "SELECT 1; SELECT 2",
+          "explain": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "EXPLAIN",
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "QUERY PLAN",
+                      "type": "text"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "Result  (cost=0.00..0.01 rows=1 width=4)"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "EXPLAIN",
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "QUERY PLAN",
+                      "type": "text"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "Result  (cost=0.00..0.01 rows=1 width=4)"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 2",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script empty",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-empty",
+          "sql": "   "
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "sql is required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script only a comment",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-only-a-comment",
+          "sql": "-- nothing"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "The script has no statements to run",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script bad run id",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "sql": "SELECT 1",
+          "runId": "bad id!"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "runId is required: letters, digits, - and _",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script no run id",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "sql": "SELECT 1"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "runId is required: letters, digits, - and _",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script on readonly",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "sql": "SELECT 1; DELETE FROM numbers",
+          "runId": "ro-1"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script on an unknown connection",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/query/script",
+        "body": {
+          "sql": "SELECT 1",
+          "runId": "x"
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script notices",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-notices",
+          "sql": "DO $body$ BEGIN RAISE NOTICE 'hello'; END $body$"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "DO",
+              "endLine": 1,
+              "index": 0,
+              "notices": [
+                "NOTICE: hello"
+              ],
+              "resultSets": [],
+              "sql": "DO $body$ BEGIN RAISE NOTICE 'hello'; END $body$",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script dollar quoting and comments",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-dollar-quoting-and-comments",
+          "sql": "SELECT $q$a;b$q$ AS t; /* c; */ SELECT 'it''s; fine' AS u"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "SELECT",
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "t",
+                      "type": "text"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "a;b"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT $q$a;b$q$ AS t",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "SELECT",
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "u",
+                      "type": "text"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "it's; fine"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "/* c; */ SELECT 'it''s; fine' AS u",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script set and show",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-set-and-show",
+          "sql": "SET search_path TO extra, public; SHOW search_path; SELECT current_schema()"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "SET",
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "sql": "SET search_path TO extra, public",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "SHOW",
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "search_path",
+                      "type": "text"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "extra, public"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SHOW search_path",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 2,
+            "type": "running"
+          },
+          {
+            "result": {
+              "command": "SELECT",
+              "endLine": 1,
+              "index": 2,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "current_schema",
+                      "type": "name"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "extra"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT current_schema()",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script copy is refused by the driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-copy-is-refused-by-the-driver",
+          "sql": "COPY authors TO STDOUT"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "error": "COPY … FROM STDIN and COPY … TO STDOUT need a client that sends or takes the rows: use Import or Export instead",
+              "index": 0,
+              "resultSets": [],
+              "sql": "COPY authors TO STDOUT",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "cancel an unknown run",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/cancel",
+        "body": {
+          "runId": "nobody"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "stopped": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "cancel without a run id",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/cancel",
+        "body": {}
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "runId is required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script stopped by cancel",
+      "request": {
+        "overlapped": true
+      },
+      "response": {
+        "stopped": true,
+        "response": {
+          "status": 200,
+          "type": "application/x-ndjson",
+          "events": [
+            {
+              "statements": [
+                {
+                  "endLine": 1,
+                  "startLine": 1
+                }
+              ],
+              "type": "start"
+            },
+            {
+              "index": 0,
+              "type": "running"
+            },
+            {
+              "result": {
+                "endLine": 1,
+                "error": "canceling statement due to user request",
+                "index": 0,
+                "resultSets": [],
+                "sql": "SELECT pg_sleep(30)",
+                "startLine": 1,
+                "stopped": "user"
+              },
+              "type": "statement"
+            },
+            {
+              "type": "done"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "label": "grid first page",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "limit": 2
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": true,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678+00",
+                true,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ],
+              [
+                "2",
+                1,
+                "Comma, \"quote\"\nnewline",
+                "0.00",
+                null,
+                false,
+                null,
+                null,
+                null,
+                null
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\""
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid second page",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "limit": 2,
+          "offset": 2
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "4",
+                null,
+                "Orphan",
+                null,
+                null,
+                true,
+                null,
+                null,
+                "0",
+                null
+              ],
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00+00",
+                true,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\""
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid sort two columns",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "sort": [
+            {
+              "column": "in_print",
+              "dir": "DESC"
+            },
+            {
+              "column": "id",
+              "dir": "DESC"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "4",
+                null,
+                "Orphan",
+                null,
+                null,
+                true,
+                null,
+                null,
+                "0",
+                null
+              ],
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00+00",
+                true,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1
+              ],
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678+00",
+                true,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ],
+              [
+                "2",
+                1,
+                "Comma, \"quote\"\nnewline",
+                "0.00",
+                null,
+                false,
+                null,
+                null,
+                null,
+                null
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nORDER BY \"in_print\" DESC, \"id\" DESC"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid contains",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "title",
+              "anyOf": [
+                [
+                  {
+                    "op": "contains",
+                    "value": "COMP"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00+00",
+                true,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE \"title\" ILIKE '%COMP%' ESCAPE E'\\\\'"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid starts and ends",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "title",
+              "anyOf": [
+                [
+                  {
+                    "op": "startsWith",
+                    "value": "n"
+                  }
+                ],
+                [
+                  {
+                    "op": "endsWith",
+                    "value": "s"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678+00",
+                true,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ],
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00+00",
+                true,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE (\"title\" ILIKE 'n%' ESCAPE E'\\\\' OR \"title\" ILIKE '%s' ESCAPE E'\\\\')"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid eq number",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "id",
+              "anyOf": [
+                [
+                  {
+                    "op": "eq",
+                    "value": 3
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00+00",
+                true,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE \"id\" = 3"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid gt and lt",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "price",
+              "anyOf": [
+                [
+                  {
+                    "op": "gt",
+                    "value": 1
+                  },
+                  {
+                    "op": "lt",
+                    "value": 100000000
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678+00",
+                true,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ],
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00+00",
+                true,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE (\"price\" > 1 AND \"price\" < 100000000)"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid in list",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "id",
+              "anyOf": [
+                [
+                  {
+                    "op": "in",
+                    "values": [
+                      1,
+                      3,
+                      null
+                    ]
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678+00",
+                true,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ],
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00+00",
+                true,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE (\"id\" IN (1, 3) OR \"id\" IS NULL)"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid null and not null",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "cover",
+              "anyOf": [
+                [
+                  {
+                    "op": "isNull"
+                  }
+                ]
+              ]
+            },
+            {
+              "column": "price",
+              "anyOf": [
+                [
+                  {
+                    "op": "notNull"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "2",
+                1,
+                "Comma, \"quote\"\nnewline",
+                "0.00",
+                null,
+                false,
+                null,
+                null,
+                null,
+                null
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE \"cover\" IS NULL\nAND \"price\" IS NOT NULL"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid empty and not empty",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "title",
+              "anyOf": [
+                [
+                  {
+                    "op": "notEmpty"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678+00",
+                true,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ],
+              [
+                "2",
+                1,
+                "Comma, \"quote\"\nnewline",
+                "0.00",
+                null,
+                false,
+                null,
+                null,
+                null,
+                null
+              ],
+              [
+                "4",
+                null,
+                "Orphan",
+                null,
+                null,
+                true,
+                null,
+                null,
+                "0",
+                null
+              ],
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00+00",
+                true,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE (\"title\" IS NOT NULL AND TRIM(\"title\") <> '')"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid boolean",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "in_print",
+              "anyOf": [
+                [
+                  {
+                    "op": "isFalse"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "2",
+                1,
+                "Comma, \"quote\"\nnewline",
+                "0.00",
+                null,
+                false,
+                null,
+                null,
+                null,
+                null
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE \"in_print\" = FALSE"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid date range",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "published",
+              "anyOf": [
+                [
+                  {
+                    "op": "dateRange",
+                    "from": "2020-01-01 00:00:00",
+                    "to": "2020-02-01 00:00:00",
+                    "offset": "+00:00"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678+00",
+                true,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE (\"published\" >= '2020-01-01 00:00:00+00:00' AND \"published\" < '2020-02-01 00:00:00+00:00')"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid raw sql",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "id",
+              "anyOf": [
+                [
+                  {
+                    "op": "rawSql",
+                    "sql": "$$ > 1"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "2",
+                1,
+                "Comma, \"quote\"\nnewline",
+                "0.00",
+                null,
+                false,
+                null,
+                null,
+                null,
+                null
+              ],
+              [
+                "4",
+                null,
+                "Orphan",
+                null,
+                null,
+                true,
+                null,
+                null,
+                "0",
+                null
+              ],
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00+00",
+                true,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE (\n\"id\" > 1\n)"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid any column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "anyColumn": [
+            {
+              "column": "*",
+              "anyOf": [
+                [
+                  {
+                    "op": "contains",
+                    "value": "ada"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Unknown column \"*\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "grid unknown column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "nope",
+              "anyOf": [
+                [
+                  {
+                    "op": "eq",
+                    "value": 1
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Unknown column \"nope\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "grid bad operator",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "id",
+              "anyOf": [
+                [
+                  {
+                    "op": "nope",
+                    "value": 1
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Unknown filter operator on column \"id\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "grid no table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": ""
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "table is required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "grid missing table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "nope"
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"public.nope\" not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "grid no key table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "no_key"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "a",
+                "type": "integer"
+              },
+              {
+                "name": "b",
+                "type": "text"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [],
+            "rows": [
+              [
+                1,
+                "x"
+              ],
+              [
+                1,
+                "x"
+              ],
+              [
+                2,
+                null
+              ]
+            ],
+            "sql": "SELECT \"a\", \"b\"\nFROM \"public\".\"no_key\""
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid composite key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "book_tags"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "book_id",
+                "type": "bigint"
+              },
+              {
+                "name": "tag",
+                "type": "text"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "book_id",
+              "tag"
+            ],
+            "rows": [
+              [
+                "1",
+                "a"
+              ],
+              [
+                "1",
+                "b"
+              ],
+              [
+                "3",
+                "a"
+              ]
+            ],
+            "sql": "SELECT \"book_id\", \"tag\"\nFROM \"public\".\"book_tags\""
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid view",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "book_titles"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "author",
+                "type": "text"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [],
+            "rows": [
+              [
+                "1",
+                "Notes",
+                "Ada Lovelace"
+              ],
+              [
+                "2",
+                "Comma, \"quote\"\nnewline",
+                "Ada Lovelace"
+              ],
+              [
+                "4",
+                "Orphan",
+                null
+              ],
+              [
+                "3",
+                "Compilers",
+                "Grace Hopper"
+              ]
+            ],
+            "sql": "SELECT \"id\", \"title\", \"author\"\nFROM \"public\".\"book_titles\""
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid limit over the maximum",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "numbers",
+          "limit": 1000000
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "limit must be between 1 and 10000",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "grid with an injection in a filter value",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "title",
+              "anyOf": [
+                [
+                  {
+                    "op": "eq",
+                    "value": "x'; DROP TABLE books; --"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\"\nWHERE \"title\" = 'x''; DROP TABLE books; --'"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid count",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/count",
+        "body": {
+          "table": "numbers"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "count": 1500,
+            "estimate": null,
+            "timedOut": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid count filtered exact",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/count",
+        "body": {
+          "table": "numbers",
+          "exact": true,
+          "filters": [
+            {
+              "column": "n",
+              "anyOf": [
+                [
+                  {
+                    "op": "le",
+                    "value": 10
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "count": 10,
+            "estimate": null,
+            "timedOut": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid values",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/values",
+        "body": {
+          "table": "books",
+          "column": "in_print"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "hasMore": false,
+            "sql": "SELECT DISTINCT \"in_print\"\nFROM \"public\".\"books\"\nORDER BY \"in_print\"",
+            "values": [
+              false,
+              true
+            ]
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid values searched",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/values",
+        "body": {
+          "table": "authors",
+          "column": "name",
+          "search": "GRACE"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "hasMore": false,
+            "sql": "SELECT DISTINCT \"name\"\nFROM \"public\".\"authors\"\nWHERE \"name\" ILIKE '%GRACE%' ESCAPE E'\\\\'\nORDER BY \"name\"",
+            "values": [
+              "Grace Hopper"
+            ]
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "grid values unknown column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/values",
+        "body": {
+          "table": "books",
+          "column": "nope"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Unknown column \"nope\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "grid on readonly is allowed",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/grid",
+        "body": {
+          "table": "books",
+          "limit": 1
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "integer"
+              },
+              {
+                "name": "title",
+                "type": "character varying(80)"
+              },
+              {
+                "name": "price",
+                "type": "numeric(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "timestamp with time zone"
+              },
+              {
+                "name": "in_print",
+                "type": "boolean"
+              },
+              {
+                "name": "cover",
+                "type": "bytea"
+              },
+              {
+                "name": "uid",
+                "type": "uuid"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double precision"
+              }
+            ],
+            "hasMore": true,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678+00",
+                true,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"public\".\"books\""
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "changeset preview",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/preview",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Preview"
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "set": {
+                "price": 1
+              }
+            }
+          ],
+          "deletes": [
+            {
+              "key": {
+                "id": 4
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "references": [
+              {
+                "cascadesInDb": true,
+                "paths": [
+                  [
+                    "book_tags",
+                    "books"
+                  ]
+                ],
+                "schema": "public",
+                "script": "DELETE FROM \"public\".\"book_tags\" WHERE \"book_id\" IN (SELECT \"id\" FROM \"public\".\"books\" WHERE \"id\" = 4);",
+                "table": "book_tags"
+              }
+            ],
+            "script": "INSERT INTO \"public\".\"books\" (\"title\") VALUES ('Preview');\nUPDATE \"public\".\"books\" SET \"price\" = 1 WHERE \"id\" = 1;\nDELETE FROM \"public\".\"books\" WHERE \"id\" = 4;",
+            "statementCount": 3
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "changeset apply insert update delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Typed",
+              "price": "7.25",
+              "published": "2021-05-06T07:08:09Z",
+              "in_print": false,
+              "big": 123,
+              "rating": 0.5,
+              "cover": {
+                "$binary": "/wCr",
+                "size": 3
+              }
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "original": {
+                "title": "Notes"
+              },
+              "set": {
+                "title": "Notes 2",
+                "rating": null
+              }
+            }
+          ],
+          "deletes": [
+            {
+              "key": {
+                "id": 4
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 1,
+            "inserted": 1,
+            "updated": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rows after typed changeset",
+      "request": {
+        "dbCheck": "SELECT id, title, price, in_print, big, rating FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "big": "9007199254740993",
+          "id": "1",
+          "in_print": true,
+          "price": "12.50",
+          "rating": null,
+          "title": "Notes 2"
+        },
+        {
+          "big": null,
+          "id": "2",
+          "in_print": false,
+          "price": "0.00",
+          "rating": null,
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "big": "-9223372036854775808",
+          "id": "3",
+          "in_print": true,
+          "price": "99999999.99",
+          "rating": 1,
+          "title": "Compilers"
+        },
+        {
+          "big": "123",
+          "id": "8",
+          "in_print": false,
+          "price": "7.25",
+          "rating": 0.5,
+          "title": "Typed"
+        }
+      ]
+    },
+    {
+      "label": "changeset with an ISO timestamp",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Iso",
+              "published": "2021-05-06T07:08:09Z"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 0,
+            "inserted": 1,
+            "updated": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "books after the iso timestamp",
+      "request": {
+        "dbCheck": "SELECT id, title, published FROM books ORDER BY id"
+      },
+      "response": [
+        {
+          "id": "1",
+          "published": "2020-01-02T03:04:05.678Z",
+          "title": "Notes 2"
+        },
+        {
+          "id": "2",
+          "published": null,
+          "title": "Comma, \"quote\"\nnewline"
+        },
+        {
+          "id": "3",
+          "published": "1952-06-01T00:00:00.000Z",
+          "title": "Compilers"
+        },
+        {
+          "id": "8",
+          "published": "2021-05-06T07:08:09.000Z",
+          "title": "Typed"
+        },
+        {
+          "id": "9",
+          "published": "2021-05-06T07:08:09.000Z",
+          "title": "Iso"
+        }
+      ]
+    },
+    {
+      "label": "changeset composite key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "book_tags",
+          "inserts": [
+            {
+              "book_id": 2,
+              "tag": "c"
+            }
+          ],
+          "deletes": [
+            {
+              "key": {
+                "book_id": 1,
+                "tag": "a"
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 1,
+            "inserted": 1,
+            "updated": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "changeset json and array values",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "authors",
+          "updates": [
+            {
+              "key": {
+                "id": 2
+              },
+              "set": {
+                "meta": {
+                  "a": [
+                    1,
+                    "two",
+                    null
+                  ]
+                },
+                "tags": [
+                  "x",
+                  "y"
+                ],
+                "mood": "ok"
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 0,
+            "inserted": 0,
+            "updated": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "authors after json update",
+      "request": {
+        "dbCheck": "SELECT id, meta, tags, mood FROM authors ORDER BY id"
+      },
+      "response": [
+        {
+          "id": 1,
+          "meta": {
+            "k": [
+              1,
+              2
+            ],
+            "s": "x"
+          },
+          "mood": "happy",
+          "tags": [
+            "math",
+            "poetry"
+          ]
+        },
+        {
+          "id": 2,
+          "meta": {
+            "a": [
+              1,
+              "two",
+              null
+            ]
+          },
+          "mood": "ok",
+          "tags": [
+            "x",
+            "y"
+          ]
+        },
+        {
+          "id": 3,
+          "meta": {},
+          "mood": "sad",
+          "tags": []
+        }
+      ]
+    },
+    {
+      "label": "changeset empty",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 0,
+            "inserted": 0,
+            "updated": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "changeset no table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "inserts": [
+            {
+              "a": 1
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "table is required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "changeset update with no set",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "set": {}
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Update 1 sets no column",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "changeset unknown column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "nope": 1
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"books\" has no column \"nope\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "changeset unknown table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "nope",
+          "inserts": [
+            {
+              "a": 1
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"public.nope\" not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "changeset not json",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Request body must be JSON",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "changeset on readonly",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/changeset/apply",
+        "body": {
+          "table": "numbers",
+          "inserts": [
+            {
+              "n": 9001,
+              "label": "x"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — saving changes is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "changeset preview on readonly",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/changeset/preview",
+        "body": {
+          "table": "numbers",
+          "inserts": [
+            {
+              "n": 9001,
+              "label": "x"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "references": [],
+            "script": "INSERT INTO \"public\".\"numbers\" (\"n\", \"label\") VALUES (9001, 'x');",
+            "statementCount": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "changeset in a named schema",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "notes",
+          "schema": "extra",
+          "inserts": [
+            {
+              "body": "third"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 0,
+            "inserted": 1,
+            "updated": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "notes after schema changeset",
+      "request": {
+        "dbCheck": "SELECT id, body FROM extra.notes ORDER BY id"
+      },
+      "response": [
+        {
+          "body": "first",
+          "id": 1
+        },
+        {
+          "body": null,
+          "id": 2
+        },
+        {
+          "body": "third",
+          "id": 3
+        }
+      ]
+    },
+    {
+      "label": "legacy update cell",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 1,
+          "column": "name",
+          "value": "Ada L."
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "updated": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "legacy update cell by key",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "book_tags",
+          "key": {
+            "book_id": 2,
+            "tag": "c"
+          },
+          "column": "tag",
+          "value": "d"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "updated": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "legacy update missing row",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 999,
+          "column": "name",
+          "value": "x"
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "affected": 0,
+            "sql": "UPDATE \"public\".\"authors\" SET \"name\" = 'x' WHERE \"id\" = 999",
+            "statementCount": 1,
+            "statementIndex": 0
+          },
+          "error": "Statement 1 of 1 failed: The row was changed or deleted by someone else since it was loaded. Nothing was saved. Reload to see its current values.\nUPDATE \"public\".\"authors\" SET \"name\" = 'x' WHERE \"id\" = 999",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "legacy update missing fields",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "authors"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "table, pkColumn (or key), and column are required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "legacy insert row",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "values": {
+            "n": 9001,
+            "label": "added"
+          }
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "inserted": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "legacy insert row without values",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "values": {}
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "table and values are required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "legacy insert violates a key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "values": {
+            "n": 9001,
+            "label": "again"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "INSERT INTO \"public\".\"numbers\" (\"n\", \"label\") VALUES (9001, 'again')",
+            "statementCount": 1,
+            "statementIndex": 0
+          },
+          "error": "Statement 1 of 1 failed: duplicate key value violates unique constraint \"numbers_pkey\". Nothing was saved.\nINSERT INTO \"public\".\"numbers\" (\"n\", \"label\") VALUES (9001, 'again')",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "legacy delete row",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValue": 9001
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "deleted": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "legacy delete missing row",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValue": 9001
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "affected": 0,
+            "sql": "DELETE FROM \"public\".\"numbers\" WHERE \"n\" = 9001",
+            "statementCount": 1,
+            "statementIndex": 0
+          },
+          "error": "Statement 1 of 1 failed: The row was changed or deleted by someone else since it was loaded. Nothing was saved. Reload to see its current values.\nDELETE FROM \"public\".\"numbers\" WHERE \"n\" = 9001",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "legacy bulk delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValues": [
+            1,
+            2,
+            3
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "deleted": 3
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "legacy bulk delete by keys",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "numbers",
+          "keys": [
+            {
+              "n": 4
+            },
+            {
+              "n": 5
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "deleted": 2
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "legacy bulk delete without ids",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "numbers"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "table, pkColumn, and pkValues[] (or keys[]) are required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "legacy write on readonly",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{ro}/cell",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 1,
+          "column": "name",
+          "value": "x"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — cell editing is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "numbers after legacy writes",
+      "request": {
+        "dbCheck": "SELECT count(*) AS n, min(n) AS lo FROM numbers"
+      },
+      "response": [
+        {
+          "lo": 6,
+          "n": "1495"
+        }
+      ]
+    },
+    {
+      "label": "authors after legacy writes",
+      "request": {
+        "dbCheck": "SELECT id, name FROM authors ORDER BY id"
+      },
+      "response": [
+        {
+          "id": 1,
+          "name": "Ada L."
+        },
+        {
+          "id": 2,
+          "name": "Grace Hopper"
+        },
+        {
+          "id": 3,
+          "name": "Zoë Ünïcode ✓ 日本"
+        }
+      ]
+    }
+  ]
+}

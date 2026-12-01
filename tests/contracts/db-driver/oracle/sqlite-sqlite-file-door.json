@@ -1,0 +1,2019 @@
+{
+  "engine": "sqlite",
+  "suite": "sqlite-file-door",
+  "image": "none",
+  "steps": [
+    {
+      "label": "connect rw",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "sqlite",
+          "name": "Library",
+          "connectionConfig": {
+            "path": "%FILE%"
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": null,
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Library",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<data>/library.sqlite",
+            "single_database": true,
+            "type": "sqlite",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect ro",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "sqlite",
+          "name": "Library read only",
+          "connectionConfig": {
+            "path": "%FILE%"
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": null,
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Library read only",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<data>/library.sqlite",
+            "single_database": true,
+            "type": "sqlite",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file tables",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/tables?path=%FILE%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "authors",
+              "rowCount": 3,
+              "schema": "main"
+            },
+            {
+              "name": "book_tags",
+              "rowCount": 3,
+              "schema": "main"
+            },
+            {
+              "name": "books",
+              "rowCount": 4,
+              "schema": "main"
+            },
+            {
+              "name": "no_key",
+              "rowCount": 3,
+              "schema": "main"
+            },
+            {
+              "name": "numbers",
+              "rowCount": 1500,
+              "schema": "main"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file schema",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/schema?path=%FILE%&table=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "autoIncrement": true,
+              "defaultValue": null,
+              "fk": null,
+              "name": "id",
+              "nullable": true,
+              "pk": true,
+              "type": "INTEGER"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": {
+                "column": "id",
+                "table": "authors"
+              },
+              "name": "author_id",
+              "nullable": true,
+              "pk": false,
+              "type": "INTEGER"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "title",
+              "nullable": false,
+              "pk": false,
+              "type": "TEXT"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "price",
+              "nullable": true,
+              "pk": false,
+              "type": "NUMERIC"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "published",
+              "nullable": true,
+              "pk": false,
+              "type": "TEXT"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": "1",
+              "fk": null,
+              "name": "in_print",
+              "nullable": false,
+              "pk": false,
+              "type": "INTEGER"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "cover",
+              "nullable": true,
+              "pk": false,
+              "type": "BLOB"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "uid",
+              "nullable": true,
+              "pk": false,
+              "type": "TEXT"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "big",
+              "nullable": true,
+              "pk": false,
+              "type": "INTEGER"
+            },
+            {
+              "autoIncrement": false,
+              "defaultValue": null,
+              "fk": null,
+              "name": "rating",
+              "nullable": true,
+              "pk": false,
+              "type": "REAL"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file data",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/data?path=%FILE%&table=numbers&limit=3&orderBy=n"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              "rowid",
+              "n",
+              "label"
+            ],
+            "limit": 3,
+            "page": 1,
+            "rows": [
+              {
+                "label": "n1",
+                "n": 1
+              },
+              {
+                "label": "n2",
+                "n": 2
+              },
+              {
+                "label": "n3",
+                "n": 3
+              }
+            ],
+            "total": 1500
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file databases",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/databases?path=%FILE%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file objects",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/objects?path=%FILE%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "objects": [
+              {
+                "kind": "table",
+                "name": "authors",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "book_tags",
+                "schema": null
+              },
+              {
+                "kind": "view",
+                "name": "book_titles",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "books",
+                "schema": null
+              },
+              {
+                "kind": "trigger",
+                "name": "books_touch",
+                "schema": null,
+                "table": "books"
+              },
+              {
+                "kind": "table",
+                "name": "no_key",
+                "schema": null
+              },
+              {
+                "kind": "table",
+                "name": "numbers",
+                "schema": null
+              }
+            ],
+            "schemas": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file columns",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/columns?path=%FILE%&table=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "id",
+              "schema": null,
+              "table": "authors",
+              "type": "INTEGER"
+            },
+            {
+              "name": "name",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "born",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "meta",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "mood",
+              "schema": null,
+              "table": "authors",
+              "type": "TEXT"
+            },
+            {
+              "name": "book_id",
+              "schema": null,
+              "table": "book_tags",
+              "type": "INTEGER"
+            },
+            {
+              "name": "tag",
+              "schema": null,
+              "table": "book_tags",
+              "type": "TEXT"
+            },
+            {
+              "name": "id",
+              "schema": null,
+              "table": "book_titles",
+              "type": "INTEGER"
+            },
+            {
+              "name": "title",
+              "schema": null,
+              "table": "book_titles",
+              "type": "TEXT"
+            },
+            {
+              "name": "author",
+              "schema": null,
+              "table": "book_titles",
+              "type": "TEXT"
+            },
+            {
+              "name": "id",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "author_id",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "title",
+              "schema": null,
+              "table": "books",
+              "type": "TEXT"
+            },
+            {
+              "name": "price",
+              "schema": null,
+              "table": "books",
+              "type": "NUMERIC"
+            },
+            {
+              "name": "published",
+              "schema": null,
+              "table": "books",
+              "type": "TEXT"
+            },
+            {
+              "name": "in_print",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "cover",
+              "schema": null,
+              "table": "books",
+              "type": "BLOB"
+            },
+            {
+              "name": "uid",
+              "schema": null,
+              "table": "books",
+              "type": "TEXT"
+            },
+            {
+              "name": "big",
+              "schema": null,
+              "table": "books",
+              "type": "INTEGER"
+            },
+            {
+              "name": "rating",
+              "schema": null,
+              "table": "books",
+              "type": "REAL"
+            },
+            {
+              "name": "a",
+              "schema": null,
+              "table": "no_key",
+              "type": "INTEGER"
+            },
+            {
+              "name": "b",
+              "schema": null,
+              "table": "no_key",
+              "type": "TEXT"
+            },
+            {
+              "name": "n",
+              "schema": null,
+              "table": "numbers",
+              "type": "INTEGER"
+            },
+            {
+              "name": "label",
+              "schema": null,
+              "table": "numbers",
+              "type": "TEXT"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file structure",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/structure?path=%FILE%&table=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "checks": [
+              {
+                "column": "price",
+                "expression": "price IS NULL OR price >= 0",
+                "name": null
+              }
+            ],
+            "columns": [
+              {
+                "autoIncrement": true,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "id",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "author_id",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "title",
+                "nullable": false,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "price",
+                "nullable": true,
+                "type": "NUMERIC"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "published",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": "1",
+                "generated": false,
+                "name": "in_print",
+                "nullable": false,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "cover",
+                "nullable": true,
+                "type": "BLOB"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "uid",
+                "nullable": true,
+                "type": "TEXT"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "big",
+                "nullable": true,
+                "type": "INTEGER"
+              },
+              {
+                "autoIncrement": false,
+                "collation": null,
+                "comment": null,
+                "computedExpression": null,
+                "defaultValue": null,
+                "generated": false,
+                "name": "rating",
+                "nullable": true,
+                "type": "REAL"
+              }
+            ],
+            "comment": null,
+            "foreignKeys": [
+              {
+                "columns": [
+                  "author_id"
+                ],
+                "name": null,
+                "onDelete": "NO ACTION",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "authors",
+                "schema": null,
+                "table": "books"
+              }
+            ],
+            "indexes": [
+              {
+                "columns": [
+                  "title"
+                ],
+                "keys": [
+                  {
+                    "column": "title",
+                    "descending": false,
+                    "expression": null
+                  }
+                ],
+                "method": null,
+                "name": "books_title_idx",
+                "primary": false,
+                "unique": false,
+                "where": null
+              }
+            ],
+            "kind": "table",
+            "name": "books",
+            "primaryKey": {
+              "columns": [
+                "id"
+              ],
+              "name": null
+            },
+            "references": [
+              {
+                "columns": [
+                  "book_id"
+                ],
+                "name": null,
+                "onDelete": "CASCADE",
+                "onUpdate": "NO ACTION",
+                "refColumns": [
+                  "id"
+                ],
+                "refSchema": null,
+                "refTable": "books",
+                "schema": null,
+                "table": "book_tags"
+              }
+            ],
+            "rowKey": [
+              "id"
+            ],
+            "rowKeyIsRowid": false,
+            "schema": null,
+            "strict": false,
+            "uniques": [],
+            "withoutRowid": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file object sql",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/object-sql?path=%FILE%&kind=table&name=books"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "create": "CREATE TABLE books (\n  id INTEGER PRIMARY KEY,\n  author_id INTEGER REFERENCES authors(id),\n  title TEXT NOT NULL,\n  price NUMERIC CHECK (price IS NULL OR price >= 0),\n  published TEXT,\n  in_print INTEGER NOT NULL DEFAULT 1,\n  cover BLOB,\n  uid TEXT,\n  big INTEGER,\n  rating REAL\n);\nCREATE INDEX books_title_idx ON books (title);",
+            "insert": "INSERT INTO \"books\" (\"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\")\nVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+            "kind": "table",
+            "select": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"books\";"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file with a database parameter",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/tables?path=%FILE%&database=other"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "A database file holds no other databases",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file without a path",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/tables"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "code": "EINVAL",
+          "error": "Missing query parameter: path",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file that is missing",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/tables?path=/nonexistent/none.db"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "code": "ENOENT",
+          "error": "ENOENT: no such file or directory, statx '/nonexistent/none.db'",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file grid",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/grid?path=%FILE%",
+        "body": {
+          "table": "books",
+          "limit": 2,
+          "sort": [
+            {
+              "column": "id",
+              "dir": "DESC"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "INTEGER"
+              },
+              {
+                "name": "author_id",
+                "type": "INTEGER"
+              },
+              {
+                "name": "title",
+                "type": "TEXT"
+              },
+              {
+                "name": "price",
+                "type": "NUMERIC"
+              },
+              {
+                "name": "published",
+                "type": "TEXT"
+              },
+              {
+                "name": "in_print",
+                "type": "INTEGER"
+              },
+              {
+                "name": "cover",
+                "type": "BLOB"
+              },
+              {
+                "name": "uid",
+                "type": "TEXT"
+              },
+              {
+                "name": "big",
+                "type": "INTEGER"
+              },
+              {
+                "name": "rating",
+                "type": "REAL"
+              }
+            ],
+            "hasMore": true,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                4,
+                null,
+                "Orphan",
+                null,
+                null,
+                1,
+                null,
+                null,
+                0,
+                null
+              ],
+              [
+                3,
+                2,
+                "Compilers",
+                99999999.99,
+                "1952-06-01 00:00:00",
+                1,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1e-7
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"books\"\nORDER BY \"id\" DESC"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file grid filtered",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/grid?path=%FILE%",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "title",
+              "anyOf": [
+                [
+                  {
+                    "op": "contains",
+                    "value": "no"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "INTEGER"
+              },
+              {
+                "name": "author_id",
+                "type": "INTEGER"
+              },
+              {
+                "name": "title",
+                "type": "TEXT"
+              },
+              {
+                "name": "price",
+                "type": "NUMERIC"
+              },
+              {
+                "name": "published",
+                "type": "TEXT"
+              },
+              {
+                "name": "in_print",
+                "type": "INTEGER"
+              },
+              {
+                "name": "cover",
+                "type": "BLOB"
+              },
+              {
+                "name": "uid",
+                "type": "TEXT"
+              },
+              {
+                "name": "big",
+                "type": "INTEGER"
+              },
+              {
+                "name": "rating",
+                "type": "REAL"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                1,
+                1,
+                "Notes",
+                12.5,
+                "2020-01-02 03:04:05.678",
+                1,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ]
+            ],
+            "sql": "SELECT \"id\", \"author_id\", \"title\", \"price\", \"published\", \"in_print\", \"cover\", \"uid\", \"big\", \"rating\"\nFROM \"books\"\nWHERE \"title\" LIKE '%no%' ESCAPE '\\'"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file grid no key table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/grid?path=%FILE%",
+        "body": {
+          "table": "no_key"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "a",
+                "type": "INTEGER"
+              },
+              {
+                "name": "b",
+                "type": "TEXT"
+              },
+              {
+                "name": "rowid",
+                "type": "INTEGER"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "rowid"
+            ],
+            "rows": [
+              [
+                1,
+                "x",
+                1
+              ],
+              [
+                1,
+                "x",
+                2
+              ],
+              [
+                2,
+                null,
+                3
+              ]
+            ],
+            "sql": "SELECT \"a\", \"b\", \"rowid\"\nFROM \"no_key\""
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file grid count",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/grid/count?path=%FILE%",
+        "body": {
+          "table": "numbers"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "count": 1500,
+            "estimate": null,
+            "timedOut": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file grid values",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/grid/values?path=%FILE%",
+        "body": {
+          "table": "books",
+          "column": "in_print"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "hasMore": false,
+            "sql": "SELECT DISTINCT \"in_print\"\nFROM \"books\"\nORDER BY \"in_print\"",
+            "values": [
+              0,
+              1
+            ]
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file grid missing table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/grid?path=%FILE%",
+        "body": {
+          "table": "nope"
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"nope\" not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file script",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query/script?path=%FILE%",
+        "body": {
+          "runId": "f-1",
+          "sql": "SELECT 1 AS one; SELECT n FROM numbers WHERE n < 3 ORDER BY n; UPDATE numbers SET label = 'file' WHERE n = 1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "one",
+                      "type": "INTEGER"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      1
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 1 AS one",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "n",
+                      "type": "INTEGER"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      1
+                    ],
+                    [
+                      2
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT n FROM numbers WHERE n < 3 ORDER BY n",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 2,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 2,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 'file' WHERE n = 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "file script error",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query/script?path=%FILE%",
+        "body": {
+          "runId": "f-2",
+          "sql": "SELECT 1; SELECT * FROM nope"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "1",
+                      "type": "INTEGER"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      1
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "error": "no such table: nope",
+              "index": 1,
+              "resultSets": [],
+              "sql": "SELECT * FROM nope",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "file script explain",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query/script?path=%FILE%",
+        "body": {
+          "runId": "f-3",
+          "sql": "SELECT * FROM books WHERE id = 1",
+          "explain": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "INTEGER"
+                    },
+                    {
+                      "name": "parent",
+                      "type": "INTEGER"
+                    },
+                    {
+                      "name": "notused",
+                      "type": "INTEGER"
+                    },
+                    {
+                      "name": "detail",
+                      "type": "TEXT"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      2,
+                      0,
+                      33,
+                      "SEARCH books USING INTEGER PRIMARY KEY (rowid=?)"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT * FROM books WHERE id = 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "file script write once is not offered",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query/script?path=%FILE%",
+        "body": {
+          "runId": "f-4",
+          "sql": "UPDATE numbers SET label = 'x' WHERE n = 2",
+          "writeOnce": {
+            "password": "%TOKEN%"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 'x' WHERE n = 2",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "file script without a run id",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query/script?path=%FILE%",
+        "body": {
+          "sql": "SELECT 1"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "runId is required: letters, digits, - and _",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file cancel",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query/cancel?path=%FILE%",
+        "body": {
+          "runId": "f-1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "stopped": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file query",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query?path=%FILE%",
+        "body": {
+          "sql": "SELECT count(*) AS n FROM numbers"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "INTEGER"
+              }
+            ],
+            "rows": [
+              [
+                1500
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file query attach is refused",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query?path=%FILE%",
+        "body": {
+          "sql": "ATTACH DATABASE ':memory:' AS x"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "code": "EINVAL",
+          "error": "ATTACH and DETACH are not allowed",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file changeset preview",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/changeset/preview?path=%FILE%",
+        "body": {
+          "table": "numbers",
+          "inserts": [
+            {
+              "n": 9500,
+              "label": "p"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "references": [],
+            "script": "INSERT INTO \"numbers\" (\"n\", \"label\") VALUES (9500, 'p');",
+            "statementCount": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file changeset apply",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/changeset/apply?path=%FILE%",
+        "body": {
+          "table": "numbers",
+          "inserts": [
+            {
+              "n": 9501,
+              "label": "a"
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "n": 1
+              },
+              "set": {
+                "label": "u"
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 0,
+            "inserted": 1,
+            "updated": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file changeset violates a key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/changeset/apply?path=%FILE%",
+        "body": {
+          "table": "authors",
+          "inserts": [
+            {
+              "name": "Ada Lovelace"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "INSERT INTO \"authors\" (\"name\") VALUES ('Ada Lovelace')",
+            "statementCount": 1,
+            "statementIndex": 0
+          },
+          "error": "Statement 1 of 1 failed: UNIQUE constraint failed: authors.name. Nothing was saved.\nINSERT INTO \"authors\" (\"name\") VALUES ('Ada Lovelace')",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file changeset deletes",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/changeset/apply?path=%FILE%",
+        "body": {
+          "table": "numbers",
+          "deletes": [
+            {
+              "key": {
+                "n": 9501
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 1,
+            "inserted": 0,
+            "updated": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file legacy cell",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/file/cell?path=%FILE%",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 1,
+          "column": "name",
+          "value": "Ada F."
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "updated": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file legacy insert",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/row?path=%FILE%",
+        "body": {
+          "table": "numbers",
+          "values": {
+            "n": 9502,
+            "label": "row"
+          }
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "inserted": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file legacy delete",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/file/row?path=%FILE%",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValue": 9502
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "deleted": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file legacy bulk delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/rows/delete?path=%FILE%",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValues": [
+            3,
+            4
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "deleted": 2
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "numbers after the file writes",
+      "request": {
+        "dbCheck": "SELECT count(*) AS n, min(n) AS lo FROM numbers"
+      },
+      "response": [
+        {
+          "lo": 1,
+          "n": 1498
+        }
+      ]
+    },
+    {
+      "label": "authors after the file writes",
+      "request": {
+        "dbCheck": "SELECT id, name FROM authors ORDER BY id"
+      },
+      "response": [
+        {
+          "id": 1,
+          "name": "Ada F."
+        },
+        {
+          "id": 2,
+          "name": "Grace Hopper"
+        },
+        {
+          "id": 3,
+          "name": "Zoë Ünïcode ✓ 日本"
+        }
+      ]
+    },
+    {
+      "label": "file one-click export",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/export?path=%FILE%&table=authors&format=csv"
+      },
+      "response": {
+        "status": 200,
+        "type": "text/csv",
+        "disposition": "attachment; filename=\"authors.csv\"",
+        "text": "rowid,id,name,born,meta,mood\n,1,Ada F.,1815-12-10,\"{\"\"k\"\":[1,2],\"\"s\"\":\"\"x\"\"}\",happy\n,2,Grace Hopper,1906-12-09,,\n,3,Zoë Ünïcode ✓ 日本,1970-01-01,{},sad"
+      }
+    },
+    {
+      "label": "file grid export",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/grid/export?path=%FILE%",
+        "body": {
+          "table": "authors",
+          "columns": [
+            "id",
+            "name"
+          ],
+          "format": "csv"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "fileName": "authors.csv"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file export download",
+      "request": {
+        "download": "file"
+      },
+      "response": {
+        "status": 200,
+        "text": "id,name\n1,Ada F.\n2,Grace Hopper\n3,Zoë Ünïcode ✓ 日本\n"
+      }
+    },
+    {
+      "label": "file grid export unknown column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/grid/export?path=%FILE%",
+        "body": {
+          "table": "authors",
+          "columns": [
+            "nope"
+          ],
+          "format": "csv"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Unknown column \"nope\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file grid cell",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/grid/cell?path=%FILE%",
+        "body": {
+          "table": "books",
+          "column": "title",
+          "key": {
+            "id": 2
+          },
+          "fileName": "t.txt"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "fileName": "t.txt"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file grid cell missing row",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/grid/cell?path=%FILE%",
+        "body": {
+          "table": "books",
+          "column": "title",
+          "key": {
+            "id": 4242
+          },
+          "fileName": "t.txt"
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "The row is no longer there: refresh the table to see it",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "history of a file door",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/history?path=%FILE%"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [
+              {
+                "byAgent": true,
+                "error": "ATTACH and DETACH are not allowed",
+                "id": 7,
+                "rowCount": null,
+                "sql": "ATTACH DATABASE ':memory:' AS x",
+                "status": "error"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 6,
+                "rowCount": 1,
+                "sql": "SELECT count(*) AS n FROM numbers",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 5,
+                "rowCount": 1,
+                "sql": "UPDATE numbers SET label = 'x' WHERE n = 2",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 4,
+                "rowCount": 1,
+                "sql": "SELECT * FROM books WHERE id = 1",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": "no such table: nope",
+                "id": 3,
+                "rowCount": 1,
+                "sql": "SELECT 1; SELECT * FROM nope",
+                "status": "error"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 2,
+                "rowCount": 4,
+                "sql": "SELECT 1 AS one; SELECT n FROM numbers WHERE n < 3 ORDER BY n; UPDATE numbers SET label = 'file' WHERE n = 1",
+                "status": "ok"
+              }
+            ],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "saved read-only still refuses writes",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/changeset/apply",
+        "body": {
+          "table": "numbers",
+          "inserts": [
+            {
+              "n": 9600,
+              "label": "x"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — saving changes is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "saved history holds no file door entries",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/history?limit=50"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file door on the PPM database",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/tables?path=~/.ppm/ppm.db"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "code": "ENOENT",
+          "error": "ENOENT: no such file or directory, statx '/scratch/home/.ppm/ppm.db'",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file door on a credential store",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/tables?path=~/.cloudflared/cert.pem"
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "code": "EPROTECTED",
+          "error": "Refusing to operate on a credential directory: /scratch/home/.cloudflared/cert.pem",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file door on a directory",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/file/tables?path=/tmp"
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "code": "EINVAL",
+          "error": "Not a database file",
+          "ok": false
+        }
+      }
+    }
+  ]
+}

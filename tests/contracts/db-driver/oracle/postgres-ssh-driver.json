@@ -1,0 +1,1882 @@
+{
+  "engine": "postgres",
+  "suite": "ssh-driver",
+  "image": "postgres:17-alpine",
+  "steps": [
+    {
+      "label": "drivers before install",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/drivers"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "displayName": "MySQL / MariaDB",
+              "engines": [
+                "mysql",
+                "mariadb"
+              ],
+              "homepage": "https://sidorares.github.io/node-mysql2/docs",
+              "id": "mysql",
+              "installed": null,
+              "installing": false,
+              "license": "MIT",
+              "package": "mysql2",
+              "removing": false,
+              "state": "missing",
+              "usedFor": "MySQL and MariaDB connections",
+              "version": "3.24.4"
+            },
+            {
+              "displayName": "SSH tunnel",
+              "engines": [],
+              "homepage": "https://github.com/mscdex/ssh2",
+              "id": "ssh",
+              "installed": null,
+              "installing": false,
+              "license": "MIT",
+              "package": "ssh2",
+              "removing": false,
+              "state": "missing",
+              "usedFor": "connections through an SSH tunnel",
+              "version": "1.17.0"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "test needs the ssh driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 424,
+        "type": "application/json",
+        "body": {
+          "code": "DB_DRIVER_MISSING",
+          "driver": {
+            "displayName": "SSH tunnel",
+            "id": "ssh"
+          },
+          "error": "The SSH tunnel driver is not installed. Install it in Settings → Database Drivers, or run: ppm db driver install ssh",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "connect main",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "Tunnelled",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Tunnelled",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "localhost:5432",
+            "single_database": true,
+            "type": "postgres",
+            "user": "postgres"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "list shows the tunnel",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "ai_access": 1,
+              "allowed_databases": [],
+              "allowed_databases_regex": null,
+              "color": null,
+              "default_database": "<db>",
+              "group_name": null,
+              "id": 1,
+              "logged_in": false,
+              "name": "Tunnelled",
+              "password_mode": "save",
+              "readonly": 0,
+              "server": "localhost:5432",
+              "single_database": true,
+              "type": "postgres",
+              "user": "postgres"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "tables need the ssh driver",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/tables"
+      },
+      "response": {
+        "status": 424,
+        "type": "application/json",
+        "body": {
+          "code": "DB_DRIVER_MISSING",
+          "driver": {
+            "displayName": "SSH tunnel",
+            "id": "ssh"
+          },
+          "error": "The SSH tunnel driver is not installed. Install it in Settings → Database Drivers, or run: ppm db driver install ssh",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "saved test needs the ssh driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/test"
+      },
+      "response": {
+        "status": 424,
+        "type": "application/json",
+        "body": {
+          "code": "DB_DRIVER_MISSING",
+          "driver": {
+            "displayName": "SSH tunnel",
+            "id": "ssh"
+          },
+          "error": "The SSH tunnel driver is not installed. Install it in Settings → Database Drivers, or run: ppm db driver install ssh",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "query needs the ssh driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/query",
+        "body": {
+          "sql": "SELECT 1 AS n"
+        }
+      },
+      "response": {
+        "status": 424,
+        "type": "application/json",
+        "body": {
+          "code": "DB_DRIVER_MISSING",
+          "driver": {
+            "displayName": "SSH tunnel",
+            "id": "ssh"
+          },
+          "error": "The SSH tunnel driver is not installed. Install it in Settings → Database Drivers, or run: ppm db driver install ssh",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "agent lookup",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/ssh/agent"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "found": false,
+            "socket": null,
+            "user": "thawngho"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "nothing open before install",
+      "request": {
+        "sshConnections": true,
+        "expected": 0
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "open": 0
+        }
+      }
+    },
+    {
+      "label": "install the ssh driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/drivers/ssh/install"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "displayName": "SSH tunnel",
+            "engines": [],
+            "homepage": "https://github.com/mscdex/ssh2",
+            "id": "ssh",
+            "installed": {
+              "bytes": 663593,
+              "sha256": "a65516d034a4a7ccfd8db860a4a24388afaa27990ff502c2eb2734ed7b7a3a35",
+              "version": "1.17.0"
+            },
+            "installing": false,
+            "license": "MIT",
+            "package": "ssh2",
+            "removing": false,
+            "state": "installed",
+            "usedFor": "connections through an SSH tunnel",
+            "version": "1.17.0"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "drivers after install",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/drivers"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "displayName": "MySQL / MariaDB",
+              "engines": [
+                "mysql",
+                "mariadb"
+              ],
+              "homepage": "https://sidorares.github.io/node-mysql2/docs",
+              "id": "mysql",
+              "installed": null,
+              "installing": false,
+              "license": "MIT",
+              "package": "mysql2",
+              "removing": false,
+              "state": "missing",
+              "usedFor": "MySQL and MariaDB connections",
+              "version": "3.24.4"
+            },
+            {
+              "displayName": "SSH tunnel",
+              "engines": [],
+              "homepage": "https://github.com/mscdex/ssh2",
+              "id": "ssh",
+              "installed": {
+                "bytes": 663593,
+                "sha256": "a65516d034a4a7ccfd8db860a4a24388afaa27990ff502c2eb2734ed7b7a3a35",
+                "version": "1.17.0"
+              },
+              "installing": false,
+              "license": "MIT",
+              "package": "ssh2",
+              "removing": false,
+              "state": "installed",
+              "usedFor": "connections through an SSH tunnel",
+              "version": "1.17.0"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "agent lookup without an agent",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/ssh/agent"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "found": false,
+            "socket": null,
+            "user": "thawngho"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "password login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": true,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": null,
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "password login again: host key now known",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": false,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": null,
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "a test leaves no tunnel",
+      "request": {
+        "sshConnections": true,
+        "expected": 0
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "open": 0
+        }
+      }
+    },
+    {
+      "label": "wrong password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "not-the-password"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Check the login and the credentials on the SSH Tunnel tab.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with password\nChecked from the PPM host (<hostname>).",
+            "error": "The SSH server <ssh-host> refused tester's login with the password.",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "wrong login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "nobody-here",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Check the login and the credentials on the SSH Tunnel tab.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: nobody-here@<ssh-host> with password\nChecked from the PPM host (<hostname>).",
+            "error": "The SSH server <ssh-host> refused nobody-here's login with the password.",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "empty password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": ""
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Check the login and the credentials on the SSH Tunnel tab.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with password\nChecked from the PPM host (<hostname>).",
+            "error": "The SSH server <ssh-host> refused tester's login with the password.",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "forwarding refused for this login",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "nofwd",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Port forwarding is off there (AllowTcpForwarding or PermitOpen in sshd_config).\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: nofwd@<ssh-host> with password\nChecked from the PPM host (<hostname>).",
+            "error": "The SSH server does not allow connections to localhost:5432 (administratively prohibited).",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "nothing listening on the ssh port",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": 9,
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Check the SSH port, and that the SSH server is running.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@127.0.0.1:9 with password\nChecked from the PPM host (<hostname>).",
+            "error": "Nothing accepts SSH connections at 127.0.0.1:9 (ECONNREFUSED).",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "nothing behind the tunnel at the database port",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5999/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "The database's host and port are as the SSH server sees them: often localhost.\nServer: localhost:5999 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with password\nChecked from the PPM host (<hostname>).",
+            "error": "The SSH server reached localhost:5999, but nothing accepts connections there (Connection refused).",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "bastion host that does not parse",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%",
+              "bastionHost": "ssh://x"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Write the bastion as host or user@host:port, without ssh://.",
+          "field": "sshBastionHost",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "ssh port out of range",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": 70000,
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "The SSH port must be a number from 1 to 65535.",
+          "field": "sshPort",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "ssh without a host",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Enter the SSH host.",
+          "field": "sshHost",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "key file",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh/id_ed25519"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": false,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": null,
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rsa key file",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh/id_rsa"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": false,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": null,
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "key with its passphrase",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh/id_ed25519_pass",
+              "passphrase": "%PASSPHRASE%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": false,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": null,
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "key without its passphrase",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh/id_ed25519_pass"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Enter it in Key file passphrase.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with key file /scratch/ssh/id_ed25519_pass\nChecked from the PPM host (<hostname>).",
+            "error": "The key file is protected by a passphrase.",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "key with a wrong passphrase",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh/id_ed25519_pass",
+              "passphrase": "wrong-passphrase"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Server: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with key file /scratch/ssh/id_ed25519_pass\nChecked from the PPM host (<hostname>).",
+            "error": "The key file's passphrase is wrong.",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "a key the sshd does not know",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh/id_unauthorized"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Check the login and the credentials on the SSH Tunnel tab.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with key file /scratch/ssh/id_unauthorized\nChecked from the PPM host (<hostname>).",
+            "error": "The SSH server <ssh-host> refused tester's login with the key file.",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "key file that does not exist",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh/missing"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Server: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with key file /scratch/ssh/missing\nChecked from the PPM host (<hostname>).",
+            "error": "Cannot read the SSH key file /scratch/ssh/missing: no such file on the PPM host",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "key file that is a folder",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Server: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with key file /scratch/ssh\nChecked from the PPM host (<hostname>).",
+            "error": "Cannot read the SSH key file /scratch/ssh: that is a folder",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "public half given as the key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh/id_ed25519.pub"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "A file ending in .pub is the public half; pick the one without it.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with key file /scratch/ssh/id_ed25519.pub\nChecked from the PPM host (<hostname>).",
+            "error": "/scratch/ssh/id_ed25519.pub is not a private key.",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "key file without a path",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": ""
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Pick the private key file.",
+          "field": "sshKeyFile",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "key file with a relative path",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "id_ed25519"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Give the key file as a full path on the PPM host, not id_ed25519.",
+          "field": "sshKeyFile",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "agent method without an agent",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "agent"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Start one there and add your key (ssh-add), or pick Key file and point it at the key.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with SSH agent\nChecked from the PPM host (<hostname>).",
+            "error": "No SSH agent found on the PPM host.",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "through a bastion",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "localhost",
+              "port": 22,
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%",
+              "bastionHost": "%SSHUSER%@127.0.0.1:%SSHPORT%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": false,
+                "host": "<ssh-host>"
+              },
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": true,
+                "host": "localhost:22"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": null,
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "through a bastion with a wrong password",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "localhost",
+              "port": 22,
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "nope",
+              "bastionHost": "%SSHUSER%@127.0.0.1:%SSHPORT%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Check the login and the credentials on the SSH Tunnel tab.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@localhost:22 with password\nBastion: tester@<ssh-host>\nChecked from the PPM host (<hostname>).",
+            "error": "The SSH server <ssh-host> refused tester's login with the password.",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "bastion cannot reach the ssh server",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "localhost",
+              "port": 2222,
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%",
+              "bastionHost": "%SSHUSER%@127.0.0.1:%SSHPORT%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Server: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@localhost:2222 with password\nBastion: tester@<ssh-host>\nChecked from the PPM host (<hostname>).",
+            "error": "The bastion could not reach the SSH server localhost:2222: Connection refused",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "host key changed",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Someone may be in the middle, or the server was reinstalled. Only if you know it was reinstalled, delete <home>/ssh/known_hosts, line 1 and connect again.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with password\nChecked from the PPM host (<hostname>).",
+            "error": "The SSH server <ssh-host> showed a different host key (<fingerprint>) from the one PPM recorded (<fingerprint>).",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "host key still changed",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh/id_ed25519"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "Someone may be in the middle, or the server was reinstalled. Only if you know it was reinstalled, delete <home>/ssh/known_hosts, line 1 and connect again.\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: not set in the URL\nSSH: tester@<ssh-host> with key file /scratch/ssh/id_ed25519\nChecked from the PPM host (<hostname>).",
+            "error": "The SSH server <ssh-host> showed a different host key (<fingerprint>) from the one PPM recorded (<fingerprint>).",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "host key forgotten, recorded again",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": true,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": null,
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "tables through the tunnel",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/tables"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "notes",
+              "rowCount": 2,
+              "schema": "extra"
+            },
+            {
+              "name": "authors",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "book_tags",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "books",
+              "rowCount": 4,
+              "schema": "public"
+            },
+            {
+              "name": "no_key",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "numbers",
+              "rowCount": 1500,
+              "schema": "public"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "query through the tunnel",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/query",
+        "body": {
+          "sql": "SELECT 1 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "integer"
+              }
+            ],
+            "rows": [
+              [
+                1
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "databases through the tunnel",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/databases"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            "postgres",
+            "<db>",
+            "<db>"
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "saved test through the tunnel",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/test"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ok": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "one tunnel stays up for the saved connection",
+      "request": {
+        "sshConnections": true,
+        "expected": 1
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "open": 1
+        }
+      }
+    },
+    {
+      "label": "disconnect",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/disconnect",
+        "body": {}
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "disconnected": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "disconnect closes the tunnel",
+      "request": {
+        "sshConnections": true,
+        "expected": 0
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "open": 0
+        }
+      }
+    },
+    {
+      "label": "tables reopen the tunnel",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/tables"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "notes",
+              "rowCount": 2,
+              "schema": "extra"
+            },
+            {
+              "name": "authors",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "book_tags",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "books",
+              "rowCount": 4,
+              "schema": "public"
+            },
+            {
+              "name": "no_key",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "numbers",
+              "rowCount": 1500,
+              "schema": "public"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "reopened",
+      "request": {
+        "sshConnections": true,
+        "expected": 1
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "open": 1
+        }
+      }
+    },
+    {
+      "label": "delete the connection",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{main}"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "deleted": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "delete closes the tunnel",
+      "request": {
+        "sshConnections": true,
+        "expected": 0
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "open": 0
+        }
+      }
+    },
+    {
+      "label": "connect keyed",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "Keyed",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "keyFile",
+              "keyFile": "/scratch/ssh/id_ed25519"
+            }
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Keyed",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "localhost:5432",
+            "single_database": true,
+            "type": "postgres",
+            "user": "postgres"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "tables through a key tunnel",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{keyed}/tables"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "name": "notes",
+              "rowCount": 2,
+              "schema": "extra"
+            },
+            {
+              "name": "authors",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "book_tags",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "books",
+              "rowCount": 4,
+              "schema": "public"
+            },
+            {
+              "name": "no_key",
+              "rowCount": 3,
+              "schema": "public"
+            },
+            {
+              "name": "numbers",
+              "rowCount": 1500,
+              "schema": "public"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "key tunnel up",
+      "request": {
+        "sshConnections": true,
+        "expected": 1
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "open": 1
+        }
+      }
+    },
+    {
+      "label": "remove the ssh driver",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/drivers/ssh"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "displayName": "SSH tunnel",
+            "engines": [],
+            "homepage": "https://github.com/mscdex/ssh2",
+            "id": "ssh",
+            "installed": null,
+            "installing": false,
+            "license": "MIT",
+            "package": "ssh2",
+            "removing": false,
+            "state": "missing",
+            "usedFor": "connections through an SSH tunnel",
+            "version": "1.17.0"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "removing the driver closes the tunnel",
+      "request": {
+        "sshConnections": true,
+        "expected": 0
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "open": 0
+        }
+      }
+    },
+    {
+      "label": "drivers after removal",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/drivers"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": [
+            {
+              "displayName": "MySQL / MariaDB",
+              "engines": [
+                "mysql",
+                "mariadb"
+              ],
+              "homepage": "https://sidorares.github.io/node-mysql2/docs",
+              "id": "mysql",
+              "installed": null,
+              "installing": false,
+              "license": "MIT",
+              "package": "mysql2",
+              "removing": false,
+              "state": "missing",
+              "usedFor": "MySQL and MariaDB connections",
+              "version": "3.24.4"
+            },
+            {
+              "displayName": "SSH tunnel",
+              "engines": [],
+              "homepage": "https://github.com/mscdex/ssh2",
+              "id": "ssh",
+              "installed": null,
+              "installing": false,
+              "license": "MIT",
+              "package": "ssh2",
+              "removing": false,
+              "state": "missing",
+              "usedFor": "connections through an SSH tunnel",
+              "version": "1.17.0"
+            }
+          ],
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "tables need the driver again",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{keyed}/tables"
+      },
+      "response": {
+        "status": 424,
+        "type": "application/json",
+        "body": {
+          "code": "DB_DRIVER_MISSING",
+          "driver": {
+            "displayName": "SSH tunnel",
+            "id": "ssh"
+          },
+          "error": "The SSH tunnel driver is not installed. Install it in Settings → Database Drivers, or run: ppm db driver install ssh",
+          "ok": false
+        }
+      }
+    }
+  ]
+}

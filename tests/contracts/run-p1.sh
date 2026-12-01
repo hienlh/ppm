@@ -8,12 +8,15 @@ shift
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 reference=${PPM_REFERENCE:-"$repo/../ppm"}
 binary=${PPM_RS_BINARY:-"$repo/target/debug/ppm-server"}
-for port in 8303 8305; do
+rust_port=${PPM_RS_PORT:-8303}
+ts_port=${PPM_TS_PORT:-8305}
+for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls) ;; *) exit 2;; esac
-test -f "$repo/dist/web/index.html"
+case "$suite" in basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
+dist=${PPM_WEB_DIST:-"$repo/dist/web"}
+test -f "$dist/index.html"
 test -x "$binary"
 scratch=$(mktemp -d)
 trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
@@ -33,6 +36,9 @@ if [ "$suite" = p8-spec-mcp ]; then
     # Record only the isolated SDK session's two permission settings in the scratch fixture.
     sed -i 's/^      permissionMode: p.permissionMode,$/      get permissionMode() { if (p.isolated) require("node:fs").writeFileSync("\/scratch\/assistant-sdk-mode", JSON.stringify([p.permissionMode, this.settingSources])); return p.permissionMode; },/' "$scratch/source/src/providers/claude-agent-sdk.ts"
 fi
+# A date-time with no offset is local time, so the design suite runs in a zone with daylight saving (override with PPM_CONTRACT_TZ).
+if [ "$suite" = p9-design-crud ]; then : "${PPM_CONTRACT_TZ:=America/New_York}"; fi
+if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- --setenv TZ "$PPM_CONTRACT_TZ"; fi
 if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- --ro-bind "$(command -v node)" /tools/node; fi
 if [ "$suite" = p5-recovery ] || [ "$suite" = p8-spec-mcp ]; then
     tracked="$repo/tests/e2e/fixtures/tracked-claude.sh"
@@ -50,7 +56,7 @@ if [ "$suite" = p1-ui-new ] || [ "$suite" = p7-extensions ]; then
     set -- "$@" --ro-bind "${PLAYWRIGHT_DIR:?}" /playwright --ro-bind "${CHROMIUM_DIR:?}" /chrome --setenv PLAYWRIGHT_MODULE /playwright/index.mjs --setenv CHROME /chrome/chrome
 fi
 if [ "$suite" = p7-extensions ] || [ "$suite" = p7-http ]; then
-    set -- "$@" --ro-bind "$repo/dist/web" /app/dist/web --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages --ro-bind "$repo/scripts" /app/scripts --ro-bind "$repo/node_modules" /app/node_modules
+    set -- "$@" --ro-bind "$dist" /app/dist/web --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages --ro-bind "$repo/scripts" /app/scripts --ro-bind "$repo/node_modules" /app/node_modules
 fi
 if [ "$suite" = p7-lsp ]; then
     set -- "$@" --ro-bind "$repo/ppm-server/src/lsp/servers.json" /registry.json
@@ -59,11 +65,11 @@ fi
   --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
   --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp \
   --bind "$scratch" /scratch --ro-bind "$scratch/source" /oracle \
-  --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$repo/dist/web" /oracle/dist/web \
+  --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$dist" /oracle/dist/web \
   --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
   --ro-bind "$repo/tests/e2e" /fixtures --ro-bind "$reference/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude" /tools/claude --ro-bind "$repo/scripts/converters" /oracle/scripts/converters --ro-bind "$repo/tests/contracts" /contracts --chdir /oracle \
   --setenv SHELL /bin/bash --setenv PPM_CONTRACT "$suite" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
-  --setenv PPM_RS_PORT 8303 --setenv PPM_REF_PORT 8305 --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
+  --setenv PPM_RS_PORT "$rust_port" --setenv PPM_REF_PORT "$ts_port" --setenv PPM_TS_PORT "$ts_port" --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
   "$@" /bin/sh -ec '
     if [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p1-ui-new ]; then
       python3 /contracts/p6-app-server.py --serve &
@@ -71,7 +77,7 @@ fi
       trap "kill $codex_fake 2>/dev/null || true" EXIT
       for i in $(seq 1 100); do [ -s /scratch/codex/config.toml ] && break; sleep .05; done
     fi
-    if [ "$PPM_CONTRACT" = p8-settings-mcp ] || [ "$PPM_CONTRACT" = p8-assistant ] || [ "$PPM_CONTRACT" = p8-telegram ] || [ "$PPM_CONTRACT" = p8-spec-mcp ] || [ "$PPM_CONTRACT" = p8-specs ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-group ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-notify-manager ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p1-ui-new ] || [ "$PPM_CONTRACT" = p5-missing ] || [ "$PPM_CONTRACT" = p5-recovery ] || [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-approval ] || [ "$PPM_CONTRACT" = p5-mcp ] || [ "$PPM_CONTRACT" = p5-stop ] || case "$PPM_CONTRACT" in basic-sessions|basic-chat*|basic-probe*) true;; *) false;; esac; then
+    if [ "$PPM_CONTRACT" = p8-settings-mcp ] || [ "$PPM_CONTRACT" = p8-assistant ] || [ "$PPM_CONTRACT" = p8-telegram ] || [ "$PPM_CONTRACT" = p8-spec-mcp ] || [ "$PPM_CONTRACT" = p8-specs ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-group ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-notify-manager ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p1-ui-new ] || [ "$PPM_CONTRACT" = p5-missing ] || [ "$PPM_CONTRACT" = p5-recovery ] || [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-approval ] || [ "$PPM_CONTRACT" = p5-mcp ] || [ "$PPM_CONTRACT" = p5-stop ] || case "$PPM_CONTRACT" in basic-sessions|basic-chat*|basic-probe*) true;; *) false;; esac || [ "$PPM_CONTRACT" = p9-db-mcp ] || [ "$PPM_CONTRACT" = p9-design-mcp ]; then
       bun /fixtures/start-chat-fixture.ts &
       fake=$!
       trap "kill $fake 2>/dev/null || true" EXIT
@@ -98,7 +104,7 @@ fi
       chmod +x /scratch/bin/go
       export PATH=/scratch/bin:$PATH
     fi
-    bun src/server/index.ts __serve__ 8305 127.0.0.1 >/scratch/reference.log 2>&1 &
+    bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >/scratch/reference.log 2>&1 &
     old=$!
     if [ "$PPM_CONTRACT" = p7-http ]; then cd /app; fi
     if [ "$PPM_CONTRACT" = p7-extensions ]; then
@@ -112,7 +118,7 @@ fi
     new=$!
     trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
     for i in $(seq 1 100); do
-      if curl -fs http://127.0.0.1:8305/api/health >/dev/null && curl -fs http://127.0.0.1:8303/api/health >/dev/null; then break; fi
+      if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
       sleep 0.1
     done
     if [ "$PPM_CONTRACT" = p1-ui-new ]; then
@@ -145,13 +151,13 @@ fi
       chmod +x /scratch/bin/go
       export PATH=/scratch/bin:$PATH
     fi
-    bun src/server/index.ts __serve__ 8305 127.0.0.1 >>/scratch/reference.log 2>&1 &
+    bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >>/scratch/reference.log 2>&1 &
       old=$!
       ppm-server >>/scratch/rust.log 2>&1 &
       new=$!
       trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
       for i in $(seq 1 100); do
-        if curl -fs http://127.0.0.1:8305/api/health >/dev/null && curl -fs http://127.0.0.1:8303/api/health >/dev/null; then break; fi
+        if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
         sleep .1
       done
       RESTARTED=1 bun "/contracts/$PPM_CONTRACT.mjs"

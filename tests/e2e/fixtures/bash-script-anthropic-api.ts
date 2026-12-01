@@ -91,6 +91,8 @@ function callsOf(kind: string, rest: string): ToolCall[] {
     {name:"mcp__ppm-specs__task_start",input:{task:rest}},
     {name:"mcp__ppm-specs__spec_run_sessions",input:{}},
   ];
+  if (kind === "CANVAS") return [{name:"mcp__ppm-design__design_check",input:{screenshot:rest==="image"}}];
+  if (kind === "DBTOOL") { const {name,input}=JSON.parse(rest); return [{name:"mcp__ppm-db__"+name,input}]; }
   if (kind === "SPEC") return [
     {name:"mcp__ppm-specs__spec_create",input:{title:rest}},
     {name:"mcp__ppm-specs__spec_status",input:{}},
@@ -140,7 +142,7 @@ export function startBashScriptApi(): BashScriptApi {
       let calls: ToolCall[] = [];
       messages.forEach((m, i) => {
         const found = m.role === "user"
-          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|MCP|EXT|SPEC|SPECTASK|ASSISTANT): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
+          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|MCP|EXT|SPEC|SPECTASK|ASSISTANT|DBTOOL|CANVAS): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
           : [];
         if (found.length) [scriptAt, calls] = [i, found];
       });

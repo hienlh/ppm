@@ -1,0 +1,7 @@
+{
+  "engine": "mysql",
+  "suite": "structure-edit",
+  "image": "mysql:8.4",
+  "steps": 37,
+  "pending": []
+}

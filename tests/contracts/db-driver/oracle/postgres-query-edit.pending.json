@@ -1,0 +1,2083 @@
+{
+  "engine": "postgres",
+  "suite": "query-edit",
+  "image": "postgres:17-alpine",
+  "steps": 103,
+  "pending": [
+    {
+      "label": "connect rw",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "Read write",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 0
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "connect ro",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "Read only",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 400
+      },
+      "rust": "{\"status\":400,\"type\":\"application/json\",\"body\":{\"error\":\"Expected SQLite connection\",\"ok\":false}}"
+    },
+    {
+      "label": "select books",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT id, author_id, title, price, published, in_print, cover, uid, big, rating FROM books ORDER BY id"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "select authors",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT id, name, born, meta, mood FROM authors ORDER BY id"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "select arrays and casts",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT tags, '{1,2}'::int[] AS ints, 1.5::numeric AS n, now() IS NOT NULL AS has_now, '\\xdeadbeef'::bytea AS raw FROM authors ORDER BY id"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "select literals",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT 9223372036854775807::bigint AS big, NULL AS missing, 2.25::float8 AS price, 'x'::text AS t, true AS b, interval '1 day' AS iv, '2020-02-03'::date AS d, 1e400::numeric AS huge"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "update",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "UPDATE books SET rating = 1 WHERE id = 3"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "select after update",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT id, rating FROM books ORDER BY id"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "syntax error",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELEC 1"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "unknown table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT * FROM nope"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "unique violation",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "INSERT INTO authors (name) VALUES ('Ada Lovelace')"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "check violation",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "INSERT INTO books (title, price) VALUES ('Bad', -1)"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "foreign key violation",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "INSERT INTO books (title, author_id) VALUES ('Lost', 999)"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "not null violation",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "INSERT INTO books (author_id) VALUES (1)"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 500,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "empty sql",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": ""
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "readonly refuses a write",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query",
+        "body": {
+          "sql": "INSERT INTO numbers VALUES (9001, 'x')"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "readonly allows a select",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query",
+        "body": {
+          "sql": "SELECT count(*) AS n FROM numbers"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "readonly refuses a hidden write",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query",
+        "body": {
+          "sql": "WITH x AS (SELECT 1) DELETE FROM numbers"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "readonly refuses select-for-update",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query",
+        "body": {
+          "sql": "SELECT * FROM numbers FOR UPDATE"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "query on an unknown connection",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/query",
+        "body": {
+          "sql": "SELECT 1"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "query in a named database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query?database=postgres",
+        "body": {
+          "sql": "SELECT current_database() AS d"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script statements",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-statements",
+          "sql": "SELECT 1 AS one; SELECT n FROM numbers WHERE n < 3 ORDER BY n; UPDATE numbers SET label = 'z' WHERE n = 1"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script stops at an error",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-stops-at-an-error",
+          "sql": "SELECT 1; SELECT * FROM nope; SELECT 2"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script continues on error",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-continues-on-error",
+          "sql": "SELECT 1; SELECT * FROM nope; SELECT 2",
+          "continueOnError": true
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script row limit",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-row-limit",
+          "sql": "SELECT n FROM numbers ORDER BY n",
+          "maxRows": 100
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script row limit is brought within bounds",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-row-limit-is-brought-within-bounds",
+          "sql": "SELECT n FROM numbers ORDER BY n",
+          "maxRows": 7
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script explain",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-explain",
+          "sql": "SELECT * FROM books WHERE id = 1",
+          "explain": true
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script explain refuses several statements",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-explain-refuses-several-statements",
+          "sql": "SELECT 1; SELECT 2",
+          "explain": true
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script empty",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-empty",
+          "sql": "   "
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script only a comment",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-only-a-comment",
+          "sql": "-- nothing"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script bad run id",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "sql": "SELECT 1",
+          "runId": "bad id!"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script no run id",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "sql": "SELECT 1"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script on readonly",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "sql": "SELECT 1; DELETE FROM numbers",
+          "runId": "ro-1"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script on an unknown connection",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/query/script",
+        "body": {
+          "sql": "SELECT 1",
+          "runId": "x"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script notices",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-notices",
+          "sql": "DO $body$ BEGIN RAISE NOTICE 'hello'; END $body$"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script dollar quoting and comments",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-dollar-quoting-and-comments",
+          "sql": "SELECT $q$a;b$q$ AS t; /* c; */ SELECT 'it''s; fine' AS u"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script set and show",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-set-and-show",
+          "sql": "SET search_path TO extra, public; SHOW search_path; SELECT current_schema()"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script copy is refused by the driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "run-script-copy-is-refused-by-the-driver",
+          "sql": "COPY authors TO STDOUT"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "cancel an unknown run",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/cancel",
+        "body": {
+          "runId": "nobody"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "cancel without a run id",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/cancel",
+        "body": {}
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "script stopped by cancel",
+      "request": {
+        "overlapped": true
+      },
+      "diff": {
+        "path": "$.stopped",
+        "ts": true,
+        "rs": false
+      },
+      "rust": "{\"stopped\":false,\"response\":{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}}"
+    },
+    {
+      "label": "grid first page",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "limit": 2
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid second page",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "limit": 2,
+          "offset": 2
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid sort two columns",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "sort": [
+            {
+              "column": "in_print",
+              "dir": "DESC"
+            },
+            {
+              "column": "id",
+              "dir": "DESC"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid contains",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "title",
+              "anyOf": [
+                [
+                  {
+                    "op": "contains",
+                    "value": "COMP"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid starts and ends",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "title",
+              "anyOf": [
+                [
+                  {
+                    "op": "startsWith",
+                    "value": "n"
+                  }
+                ],
+                [
+                  {
+                    "op": "endsWith",
+                    "value": "s"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid eq number",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "id",
+              "anyOf": [
+                [
+                  {
+                    "op": "eq",
+                    "value": 3
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid gt and lt",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "price",
+              "anyOf": [
+                [
+                  {
+                    "op": "gt",
+                    "value": 1
+                  },
+                  {
+                    "op": "lt",
+                    "value": 100000000
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid in list",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "id",
+              "anyOf": [
+                [
+                  {
+                    "op": "in",
+                    "values": [
+                      1,
+                      3,
+                      null
+                    ]
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid null and not null",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "cover",
+              "anyOf": [
+                [
+                  {
+                    "op": "isNull"
+                  }
+                ]
+              ]
+            },
+            {
+              "column": "price",
+              "anyOf": [
+                [
+                  {
+                    "op": "notNull"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid empty and not empty",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "title",
+              "anyOf": [
+                [
+                  {
+                    "op": "notEmpty"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid boolean",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "in_print",
+              "anyOf": [
+                [
+                  {
+                    "op": "isFalse"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid date range",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "published",
+              "anyOf": [
+                [
+                  {
+                    "op": "dateRange",
+                    "from": "2020-01-01 00:00:00",
+                    "to": "2020-02-01 00:00:00",
+                    "offset": "+00:00"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid raw sql",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "id",
+              "anyOf": [
+                [
+                  {
+                    "op": "rawSql",
+                    "sql": "$$ > 1"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid any column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "anyColumn": [
+            {
+              "column": "*",
+              "anyOf": [
+                [
+                  {
+                    "op": "contains",
+                    "value": "ada"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid unknown column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "nope",
+              "anyOf": [
+                [
+                  {
+                    "op": "eq",
+                    "value": 1
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid bad operator",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "id",
+              "anyOf": [
+                [
+                  {
+                    "op": "nope",
+                    "value": 1
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid no table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": ""
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid missing table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "nope"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid no key table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "no_key"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid composite key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "book_tags"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid view",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "book_titles"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid limit over the maximum",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "numbers",
+          "limit": 1000000
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid with an injection in a filter value",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "title",
+              "anyOf": [
+                [
+                  {
+                    "op": "eq",
+                    "value": "x'; DROP TABLE books; --"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid count",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/count",
+        "body": {
+          "table": "numbers"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid count filtered exact",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/count",
+        "body": {
+          "table": "numbers",
+          "exact": true,
+          "filters": [
+            {
+              "column": "n",
+              "anyOf": [
+                [
+                  {
+                    "op": "le",
+                    "value": 10
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid values",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/values",
+        "body": {
+          "table": "books",
+          "column": "in_print"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid values searched",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/values",
+        "body": {
+          "table": "authors",
+          "column": "name",
+          "search": "GRACE"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid values unknown column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/values",
+        "body": {
+          "table": "books",
+          "column": "nope"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "grid on readonly is allowed",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/grid",
+        "body": {
+          "table": "books",
+          "limit": 1
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset preview",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/preview",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Preview"
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "set": {
+                "price": 1
+              }
+            }
+          ],
+          "deletes": [
+            {
+              "key": {
+                "id": 4
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset apply insert update delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Typed",
+              "price": "7.25",
+              "published": "2021-05-06T07:08:09Z",
+              "in_print": false,
+              "big": 123,
+              "rating": 0.5,
+              "cover": {
+                "$binary": "/wCr",
+                "size": 3
+              }
+            }
+          ],
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "original": {
+                "title": "Notes"
+              },
+              "set": {
+                "title": "Notes 2",
+                "rating": null
+              }
+            }
+          ],
+          "deletes": [
+            {
+              "key": {
+                "id": 4
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "rows after typed changeset",
+      "request": {
+        "dbCheck": "SELECT id, title, price, in_print, big, rating FROM books ORDER BY id"
+      },
+      "diff": {
+        "path": "$[0].rating",
+        "ts": null,
+        "rs": 4.25
+      },
+      "rust": "[{\"big\":\"9007199254740993\",\"id\":\"1\",\"in_print\":true,\"price\":\"12.50\",\"rating\":4.25,\"title\":\"Notes\"},{\"big\":null,\"id\":\"2\",\"in_print\":false,\"price\":\"0.00\",\"rating\":null,\"title\":\"Comma, \\\"quote\\\"\\nnewline\"},{\"big\":\"-9223372036854775808\",\"id\":\"3\",\"in_print\":true,\"price\":\"99999999.99\",\"rating\":1e-7,\"title\":\"Compilers\"},{\"big\":\"0\",\"id\":\"4\",\"in_print\":true,\"price\":null,\"rating\":null,\"title\":\"Orphan\"}]"
+    },
+    {
+      "label": "changeset with an ISO timestamp",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "title": "Iso",
+              "published": "2021-05-06T07:08:09Z"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "books after the iso timestamp",
+      "request": {
+        "dbCheck": "SELECT id, title, published FROM books ORDER BY id"
+      },
+      "diff": {
+        "path": "$[0].title",
+        "ts": "Notes 2",
+        "rs": "Notes"
+      },
+      "rust": "[{\"id\":\"1\",\"published\":\"2020-01-02T03:04:05.678Z\",\"title\":\"Notes\"},{\"id\":\"2\",\"published\":null,\"title\":\"Comma, \\\"quote\\\"\\nnewline\"},{\"id\":\"3\",\"published\":\"1952-06-01T00:00:00.000Z\",\"title\":\"Compilers\"},{\"id\":\"4\",\"published\":null,\"title\":\"Orphan\"}]"
+    },
+    {
+      "label": "changeset composite key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "book_tags",
+          "inserts": [
+            {
+              "book_id": 2,
+              "tag": "c"
+            }
+          ],
+          "deletes": [
+            {
+              "key": {
+                "book_id": 1,
+                "tag": "a"
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset json and array values",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "authors",
+          "updates": [
+            {
+              "key": {
+                "id": 2
+              },
+              "set": {
+                "meta": {
+                  "a": [
+                    1,
+                    "two",
+                    null
+                  ]
+                },
+                "tags": [
+                  "x",
+                  "y"
+                ],
+                "mood": "ok"
+              }
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "authors after json update",
+      "request": {
+        "dbCheck": "SELECT id, meta, tags, mood FROM authors ORDER BY id"
+      },
+      "diff": {
+        "path": "$[1].meta",
+        "ts": {
+          "a": [
+            1,
+            "two",
+            null
+          ]
+        },
+        "rs": null
+      },
+      "rust": "[{\"id\":1,\"meta\":{\"k\":[1,2],\"s\":\"x\"},\"mood\":\"happy\",\"tags\":[\"math\",\"poetry\"]},{\"id\":2,\"meta\":null,\"mood\":null,\"tags\":null},{\"id\":3,\"meta\":{},\"mood\":\"sad\",\"tags\":[]}]"
+    },
+    {
+      "label": "changeset empty",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset no table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "inserts": [
+            {
+              "a": 1
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset update with no set",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "set": {}
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset unknown column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "inserts": [
+            {
+              "nope": 1
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset unknown table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "nope",
+          "inserts": [
+            {
+              "a": 1
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 404,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset not json",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply"
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset on readonly",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/changeset/apply",
+        "body": {
+          "table": "numbers",
+          "inserts": [
+            {
+              "n": 9001,
+              "label": "x"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset preview on readonly",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/changeset/preview",
+        "body": {
+          "table": "numbers",
+          "inserts": [
+            {
+              "n": 9001,
+              "label": "x"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "changeset in a named schema",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "notes",
+          "schema": "extra",
+          "inserts": [
+            {
+              "body": "third"
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "notes after schema changeset",
+      "request": {
+        "dbCheck": "SELECT id, body FROM extra.notes ORDER BY id"
+      },
+      "diff": {
+        "path": "$[2]",
+        "ts": {
+          "body": "third",
+          "id": 3
+        }
+      },
+      "rust": "[{\"body\":\"first\",\"id\":1},{\"body\":null,\"id\":2}]"
+    },
+    {
+      "label": "legacy update cell",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 1,
+          "column": "name",
+          "value": "Ada L."
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy update cell by key",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "book_tags",
+          "key": {
+            "book_id": 2,
+            "tag": "c"
+          },
+          "column": "tag",
+          "value": "d"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy update missing row",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 999,
+          "column": "name",
+          "value": "x"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 409,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy update missing fields",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "authors"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy insert row",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "values": {
+            "n": 9001,
+            "label": "added"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 201,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy insert row without values",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "values": {}
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy insert violates a key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "values": {
+            "n": 9001,
+            "label": "again"
+          }
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy delete row",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValue": 9001
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy delete missing row",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValue": 9001
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 409,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy bulk delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValues": [
+            1,
+            2,
+            3
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy bulk delete by keys",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "numbers",
+          "keys": [
+            {
+              "n": 4
+            },
+            {
+              "n": 5
+            }
+          ]
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 200,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy bulk delete without ids",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "numbers"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 400,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "legacy write on readonly",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{ro}/cell",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 1,
+          "column": "name",
+          "value": "x"
+        }
+      },
+      "diff": {
+        "path": "$.status",
+        "ts": 403,
+        "rs": 501
+      },
+      "rust": "{\"status\":501,\"type\":\"application/json\",\"body\":{\"error\":\"Feature unavailable in this build\",\"ok\":false}}"
+    },
+    {
+      "label": "numbers after legacy writes",
+      "request": {
+        "dbCheck": "SELECT count(*) AS n, min(n) AS lo FROM numbers"
+      },
+      "diff": {
+        "path": "$[0].lo",
+        "ts": 6,
+        "rs": 1
+      },
+      "rust": "[{\"lo\":1,\"n\":\"1500\"}]"
+    },
+    {
+      "label": "authors after legacy writes",
+      "request": {
+        "dbCheck": "SELECT id, name FROM authors ORDER BY id"
+      },
+      "diff": {
+        "path": "$[0].name",
+        "ts": "Ada L.",
+        "rs": "Ada Lovelace"
+      },
+      "rust": "[{\"id\":1,\"name\":\"Ada Lovelace\"},{\"id\":2,\"name\":\"Grace Hopper\"},{\"id\":3,\"name\":\"Zoë Ünïcode ✓ 日本\"}]"
+    }
+  ]
+}

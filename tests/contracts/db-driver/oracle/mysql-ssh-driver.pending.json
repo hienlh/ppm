@@ -1,0 +1,7 @@
+{
+  "engine": "mysql",
+  "suite": "ssh-driver",
+  "image": "mysql:8.4",
+  "steps": 60,
+  "pending": []
+}

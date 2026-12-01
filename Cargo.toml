@@ -6,3 +6,11 @@ resolver = "2"
 opt-level = 3
 lto = true
 codegen-units = 1
+
+# Vendored html5ever 0.39.0 with `TreeSink::pop` reported at every stack pop (marked PPM-PATCH):
+# the design-comments source positions need each element's end, which upstream only reports for
+# some pops. See vendor/html5ever/PPM-PATCH.md.
+[patch.crates-io]
+html5ever = { path = "vendor/html5ever" }
+# Vendored mysql_async 0.37.1 that accepts a ready rustls config (marked PPM-PATCH); see vendor/mysql_async/PPM-PATCH.md.
+mysql_async = { path = "vendor/mysql_async" }

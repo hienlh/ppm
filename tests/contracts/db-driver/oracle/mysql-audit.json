@@ -1,0 +1,4357 @@
+{
+  "engine": "mysql",
+  "suite": "audit",
+  "image": "mysql:8.4",
+  "steps": [
+    {
+      "label": "connect rw",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Audited",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Audited",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect ro",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Audited readonly",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Audited readonly",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect other",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "mysql",
+          "name": "Other",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 3,
+            "logged_in": false,
+            "name": "Other",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "mysql",
+            "user": "root"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history starts empty",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/history"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "select",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT id, title FROM books ORDER BY id"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "title",
+                "type": "varchar"
+              }
+            ],
+            "rows": [
+              [
+                "1",
+                "Notes"
+              ],
+              [
+                "2",
+                "Comma, \"quote\"\nnewline"
+              ],
+              [
+                "3",
+                "Compilers"
+              ],
+              [
+                "4",
+                "Orphan"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "select with an error",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT * FROM nope"
+        }
+      },
+      "response": {
+        "status": 500,
+        "type": "application/json",
+        "body": {
+          "error": "Table '<db>.nope' doesn't exist",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "write",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "UPDATE numbers SET label = 'audited' WHERE n = 1"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "insert",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "INSERT INTO numbers VALUES (5000, 'a')"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "blocked write",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query",
+        "body": {
+          "sql": "DELETE FROM numbers"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "blocked changeset",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/changeset/apply",
+        "body": {
+          "table": "numbers",
+          "inserts": [
+            {
+              "n": 5001,
+              "label": "x"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — saving changes is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "secret in a sql text",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT 'password=hunter2' AS note"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "note",
+                "type": "varchar"
+              }
+            ],
+            "rows": [
+              [
+                "password=hunter2"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "browse a table (not audited)",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "int"
+              },
+              {
+                "name": "title",
+                "type": "varchar(80)"
+              },
+              {
+                "name": "price",
+                "type": "decimal(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "datetime(3)"
+              },
+              {
+                "name": "in_print",
+                "type": "tinyint(1)"
+              },
+              {
+                "name": "cover",
+                "type": "blob"
+              },
+              {
+                "name": "uid",
+                "type": "char(36)"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678",
+                1,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ],
+              [
+                "2",
+                1,
+                "Comma, \"quote\"\nnewline",
+                "0.00",
+                null,
+                0,
+                null,
+                null,
+                null,
+                null
+              ],
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00",
+                1,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1e-7
+              ],
+              [
+                "4",
+                null,
+                "Orphan",
+                null,
+                null,
+                1,
+                null,
+                null,
+                "0",
+                null
+              ]
+            ],
+            "sql": "SELECT `id`, `author_id`, `title`, `price`, `published`, `in_print`, `cover`, `uid`, `big`, `rating`\nFROM `books`"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "filter a table (audited)",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "title",
+              "anyOf": [
+                [
+                  {
+                    "op": "contains",
+                    "value": "no"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "int"
+              },
+              {
+                "name": "title",
+                "type": "varchar(80)"
+              },
+              {
+                "name": "price",
+                "type": "decimal(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "datetime(3)"
+              },
+              {
+                "name": "in_print",
+                "type": "tinyint(1)"
+              },
+              {
+                "name": "cover",
+                "type": "blob"
+              },
+              {
+                "name": "uid",
+                "type": "char(36)"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678",
+                1,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ]
+            ],
+            "sql": "SELECT `id`, `author_id`, `title`, `price`, `published`, `in_print`, `cover`, `uid`, `big`, `rating`\nFROM `books`\nWHERE `title` LIKE '%no%' ESCAPE CHAR(92)"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "blocked raw sql filter on readonly",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/grid",
+        "body": {
+          "table": "books",
+          "filters": [
+            {
+              "column": "id",
+              "anyOf": [
+                [
+                  {
+                    "op": "rawSql",
+                    "sql": "$$ > 0"
+                  }
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "columns": [
+              {
+                "name": "id",
+                "type": "bigint"
+              },
+              {
+                "name": "author_id",
+                "type": "int"
+              },
+              {
+                "name": "title",
+                "type": "varchar(80)"
+              },
+              {
+                "name": "price",
+                "type": "decimal(10,2)"
+              },
+              {
+                "name": "published",
+                "type": "datetime(3)"
+              },
+              {
+                "name": "in_print",
+                "type": "tinyint(1)"
+              },
+              {
+                "name": "cover",
+                "type": "blob"
+              },
+              {
+                "name": "uid",
+                "type": "char(36)"
+              },
+              {
+                "name": "big",
+                "type": "bigint"
+              },
+              {
+                "name": "rating",
+                "type": "double"
+              }
+            ],
+            "hasMore": false,
+            "rowKey": [
+              "id"
+            ],
+            "rows": [
+              [
+                "1",
+                1,
+                "Notes",
+                "12.50",
+                "2020-01-02 03:04:05.678",
+                1,
+                {
+                  "$binary": "/wCr",
+                  "size": 3
+                },
+                "11111111-2222-3333-4444-555555555555",
+                "9007199254740993",
+                4.25
+              ],
+              [
+                "2",
+                1,
+                "Comma, \"quote\"\nnewline",
+                "0.00",
+                null,
+                0,
+                null,
+                null,
+                null,
+                null
+              ],
+              [
+                "3",
+                2,
+                "Compilers",
+                "99999999.99",
+                "1952-06-01 00:00:00",
+                1,
+                {
+                  "$binary": "",
+                  "size": 0
+                },
+                null,
+                "-9223372036854775808",
+                1e-7
+              ],
+              [
+                "4",
+                null,
+                "Orphan",
+                null,
+                null,
+                1,
+                null,
+                null,
+                "0",
+                null
+              ]
+            ],
+            "sql": "SELECT `id`, `author_id`, `title`, `price`, `published`, `in_print`, `cover`, `uid`, `big`, `rating`\nFROM `books`\nWHERE (\n`id` > 0\n)"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "changeset ok",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "updates": [
+            {
+              "key": {
+                "id": 1
+              },
+              "set": {
+                "rating": 2
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "cascaded": 0,
+            "deleted": 0,
+            "inserted": 0,
+            "updated": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "changeset error",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "authors",
+          "inserts": [
+            {
+              "name": "Ada Lovelace"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "sql": "INSERT INTO `authors` (`name`) VALUES ('Ada Lovelace')",
+            "statementCount": 1,
+            "statementIndex": 0
+          },
+          "error": "Statement 1 of 1 failed: Duplicate entry 'Ada Lovelace' for key 'authors.name'. Nothing was saved.\nINSERT INTO `authors` (`name`) VALUES ('Ada Lovelace')",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "changeset conflict",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/changeset/apply",
+        "body": {
+          "table": "books",
+          "updates": [
+            {
+              "key": {
+                "id": 999
+              },
+              "set": {
+                "rating": 1
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "affected": 0,
+            "sql": "UPDATE `books` SET `rating` = 1 WHERE `id` = 999",
+            "statementCount": 1,
+            "statementIndex": 0
+          },
+          "error": "Statement 1 of 1 failed: The row was changed or deleted by someone else since it was loaded. Nothing was saved. Reload to see its current values.\nUPDATE `books` SET `rating` = 1 WHERE `id` = 999",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "legacy cell",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{rw}/cell",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 2,
+          "column": "name",
+          "value": "Grace B. Hopper"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "updated": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "legacy insert",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "values": {
+            "n": 5002,
+            "label": "legacy"
+          }
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "inserted": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "legacy delete",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/db/connections/{rw}/row",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValue": 5002
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "deleted": true
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "legacy bulk delete",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/rows/delete",
+        "body": {
+          "table": "numbers",
+          "pkColumn": "n",
+          "pkValues": [
+            2,
+            3
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "deleted": 2
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "legacy blocked",
+      "request": {
+        "method": "PUT",
+        "path": "/api/db/connections/{ro}/cell",
+        "body": {
+          "table": "authors",
+          "pkColumn": "id",
+          "pkValue": 2,
+          "column": "name",
+          "value": "x"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — cell editing is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script of one statement",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "a-1",
+          "sql": "SELECT count(*) AS n FROM numbers"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "n",
+                      "type": "bigint"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "1499"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT count(*) AS n FROM numbers",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script of several statements",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "a-2",
+          "sql": "SELECT 1; UPDATE numbers SET label = 's' WHERE n = 4; SELECT 2"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "1",
+                      "type": "bigint"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "1"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 1,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 's' WHERE n = 4",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 2,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 2,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "2",
+                      "type": "bigint"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "2"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 2",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script that fails",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "a-3",
+          "sql": "SELECT 1; SELECT * FROM nope"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              },
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "1",
+                      "type": "bigint"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "1"
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "index": 1,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "error": "Table '<db>.nope' doesn't exist",
+              "index": 1,
+              "resultSets": [],
+              "sql": "SELECT * FROM nope",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script blocked on readonly",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "a-4",
+          "sql": "UPDATE numbers SET label = 'x'"
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script explain",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query/script",
+        "body": {
+          "runId": "a-5",
+          "sql": "SELECT * FROM books WHERE id = 1",
+          "explain": true
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [
+                {
+                  "columns": [
+                    {
+                      "name": "id",
+                      "type": "bigint unsigned"
+                    },
+                    {
+                      "name": "select_type",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "table",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "partitions",
+                      "type": "mediumtext"
+                    },
+                    {
+                      "name": "type",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "possible_keys",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "key",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "key_len",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "ref",
+                      "type": "varchar"
+                    },
+                    {
+                      "name": "rows",
+                      "type": "bigint unsigned"
+                    },
+                    {
+                      "name": "filtered",
+                      "type": "double"
+                    },
+                    {
+                      "name": "Extra",
+                      "type": "varchar"
+                    }
+                  ],
+                  "rows": [
+                    [
+                      "1",
+                      "SIMPLE",
+                      "books",
+                      null,
+                      "const",
+                      "PRIMARY",
+                      "PRIMARY",
+                      "8",
+                      "const",
+                      "1",
+                      100,
+                      null
+                    ]
+                  ]
+                }
+              ],
+              "sql": "SELECT * FROM books WHERE id = 1",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "script write once refused",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "a-6",
+          "sql": "UPDATE numbers SET label = 'x'",
+          "writeOnce": {
+            "password": "wrong"
+          }
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Wrong password",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "script write once",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/query/script",
+        "body": {
+          "runId": "a-7",
+          "sql": "UPDATE numbers SET label = 'once' WHERE n = 6",
+          "writeOnce": {
+            "password": "%TOKEN%"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/x-ndjson",
+        "events": [
+          {
+            "statements": [
+              {
+                "endLine": 1,
+                "startLine": 1
+              }
+            ],
+            "type": "start"
+          },
+          {
+            "index": 0,
+            "type": "running"
+          },
+          {
+            "result": {
+              "endLine": 1,
+              "index": 0,
+              "resultSets": [],
+              "rowsAffected": 1,
+              "sql": "UPDATE numbers SET label = 'once' WHERE n = 6",
+              "startLine": 1
+            },
+            "type": "statement"
+          },
+          {
+            "type": "done"
+          }
+        ]
+      }
+    },
+    {
+      "label": "query in a named database",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query?database=mysql",
+        "body": {
+          "sql": "SELECT 1 AS one"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "This connection uses only database \"<db>\".",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "grid export (audited when the file is read)",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/grid/export",
+        "body": {
+          "table": "authors",
+          "columns": [
+            "id",
+            "name"
+          ],
+          "format": "csv"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "fileName": "authors.csv"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "another connection's query",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 'other' AS who"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "who",
+                "type": "varchar"
+              }
+            ],
+            "rows": [
+              [
+                "other"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history of the audited connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/history"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 22,
+                "rowCount": 1,
+                "sql": "SELECT * FROM books WHERE id = 1",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": "Table '<db>.nope' doesn't exist",
+                "id": 20,
+                "rowCount": 1,
+                "sql": "SELECT 1; SELECT * FROM nope",
+                "status": "error"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 19,
+                "rowCount": 3,
+                "sql": "SELECT 1; UPDATE numbers SET label = 's' WHERE n = 4; SELECT 2",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 18,
+                "rowCount": 1,
+                "sql": "SELECT count(*) AS n FROM numbers",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 7,
+                "rowCount": 1,
+                "sql": "SELECT 'password=hunter2' AS note",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 4,
+                "rowCount": 1,
+                "sql": "INSERT INTO numbers VALUES (5000, 'a')",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 3,
+                "rowCount": 1,
+                "sql": "UPDATE numbers SET label = 'audited' WHERE n = 1",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": "Table '<db>.nope' doesn't exist",
+                "id": 2,
+                "rowCount": null,
+                "sql": "SELECT * FROM nope",
+                "status": "error"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 1,
+                "rowCount": 4,
+                "sql": "SELECT id, title FROM books ORDER BY id",
+                "status": "ok"
+              }
+            ],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history of the readonly connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{ro}/history"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 24,
+                "rowCount": 1,
+                "sql": "UPDATE numbers SET label = 'once' WHERE n = 6",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": "Wrong password",
+                "id": 23,
+                "rowCount": null,
+                "sql": "UPDATE numbers SET label = 'x'",
+                "status": "blocked"
+              },
+              {
+                "byAgent": true,
+                "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+                "id": 21,
+                "rowCount": null,
+                "sql": "UPDATE numbers SET label = 'x'",
+                "status": "blocked"
+              },
+              {
+                "byAgent": true,
+                "error": "Connection is readonly — only SELECT queries allowed. Change this in PPM web UI.",
+                "id": 5,
+                "rowCount": null,
+                "sql": "DELETE FROM numbers",
+                "status": "blocked"
+              }
+            ],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history of the other connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{other}/history"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 26,
+                "rowCount": 1,
+                "sql": "SELECT 'other' AS who",
+                "status": "ok"
+              }
+            ],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history search for a word",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/history?search=numbers"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 19,
+                "rowCount": 3,
+                "sql": "SELECT 1; UPDATE numbers SET label = 's' WHERE n = 4; SELECT 2",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 18,
+                "rowCount": 1,
+                "sql": "SELECT count(*) AS n FROM numbers",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 4,
+                "rowCount": 1,
+                "sql": "INSERT INTO numbers VALUES (5000, 'a')",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 3,
+                "rowCount": 1,
+                "sql": "UPDATE numbers SET label = 'audited' WHERE n = 1",
+                "status": "ok"
+              }
+            ],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history search for nothing",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/history?search=zzzzzz"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history offset",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/history?offset=5"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 4,
+                "rowCount": 1,
+                "sql": "INSERT INTO numbers VALUES (5000, 'a')",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 3,
+                "rowCount": 1,
+                "sql": "UPDATE numbers SET label = 'audited' WHERE n = 1",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": "Table '<db>.nope' doesn't exist",
+                "id": 2,
+                "rowCount": null,
+                "sql": "SELECT * FROM nope",
+                "status": "error"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 1,
+                "rowCount": 4,
+                "sql": "SELECT id, title FROM books ORDER BY id",
+                "status": "ok"
+              }
+            ],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history offset past the end",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/history?offset=1000"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history offset is clamped",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/history?offset=-4"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 22,
+                "rowCount": 1,
+                "sql": "SELECT * FROM books WHERE id = 1",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": "Table '<db>.nope' doesn't exist",
+                "id": 20,
+                "rowCount": 1,
+                "sql": "SELECT 1; SELECT * FROM nope",
+                "status": "error"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 19,
+                "rowCount": 3,
+                "sql": "SELECT 1; UPDATE numbers SET label = 's' WHERE n = 4; SELECT 2",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 18,
+                "rowCount": 1,
+                "sql": "SELECT count(*) AS n FROM numbers",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 7,
+                "rowCount": 1,
+                "sql": "SELECT 'password=hunter2' AS note",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 4,
+                "rowCount": 1,
+                "sql": "INSERT INTO numbers VALUES (5000, 'a')",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 3,
+                "rowCount": 1,
+                "sql": "UPDATE numbers SET label = 'audited' WHERE n = 1",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": "Table '<db>.nope' doesn't exist",
+                "id": 2,
+                "rowCount": null,
+                "sql": "SELECT * FROM nope",
+                "status": "error"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 1,
+                "rowCount": 4,
+                "sql": "SELECT id, title FROM books ORDER BY id",
+                "status": "ok"
+              }
+            ],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history of an unknown connection",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/99999/history"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "history keeps its page size",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{rw}/history?search=select"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 22,
+                "rowCount": 1,
+                "sql": "SELECT * FROM books WHERE id = 1",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": "Table '<db>.nope' doesn't exist",
+                "id": 20,
+                "rowCount": 1,
+                "sql": "SELECT 1; SELECT * FROM nope",
+                "status": "error"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 19,
+                "rowCount": 3,
+                "sql": "SELECT 1; UPDATE numbers SET label = 's' WHERE n = 4; SELECT 2",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 18,
+                "rowCount": 1,
+                "sql": "SELECT count(*) AS n FROM numbers",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 7,
+                "rowCount": 1,
+                "sql": "SELECT 'password=hunter2' AS note",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": "Table '<db>.nope' doesn't exist",
+                "id": 2,
+                "rowCount": null,
+                "sql": "SELECT * FROM nope",
+                "status": "error"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 1,
+                "rowCount": 4,
+                "sql": "SELECT id, title FROM books ORDER BY id",
+                "status": "ok"
+              }
+            ],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 0",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 0 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "0"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 1",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 1 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "1"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 2",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 2 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "2"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 3",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 3 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "3"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 4",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 4 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "4"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 5",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 5 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "5"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 6",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 6 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "6"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 7",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 7 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "7"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 8",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 8 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "8"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 9",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 9 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "9"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 10",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 10 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "10"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 11",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 11 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "11"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 12",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 12 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "12"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 13",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 13 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "13"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 14",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 14 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "14"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 15",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 15 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "15"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 16",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 16 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "16"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 17",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 17 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "17"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 18",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 18 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "18"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 19",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 19 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "19"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 20",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 20 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "20"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 21",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 21 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "21"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 22",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 22 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "22"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 23",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 23 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "23"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 24",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 24 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "24"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 25",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 25 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "25"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 26",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 26 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "26"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 27",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 27 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "27"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 28",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 28 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "28"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 29",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 29 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "29"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 30",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 30 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "30"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 31",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 31 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "31"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 32",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 32 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "32"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 33",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 33 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "33"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 34",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 34 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "34"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 35",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 35 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "35"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 36",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 36 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "36"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 37",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 37 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "37"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 38",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 38 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "38"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 39",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 39 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "39"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 40",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 40 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "40"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 41",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 41 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "41"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 42",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 42 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "42"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 43",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 43 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "43"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 44",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 44 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "44"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 45",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 45 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "45"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 46",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 46 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "46"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 47",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 47 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "47"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 48",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 48 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "48"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 49",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 49 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "49"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 50",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 50 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "50"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 51",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 51 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "51"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 52",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 52 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "52"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 53",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 53 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "53"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 54",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 54 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "54"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 55",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 55 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "55"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 56",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 56 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "56"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 57",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 57 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "57"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 58",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 58 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "58"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "fill 59",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{other}/query",
+        "body": {
+          "sql": "SELECT 59 AS n"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "bigint"
+              }
+            ],
+            "rows": [
+              [
+                "59"
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history first page of many",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{other}/history"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 86,
+                "rowCount": 1,
+                "sql": "SELECT 59 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 85,
+                "rowCount": 1,
+                "sql": "SELECT 58 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 84,
+                "rowCount": 1,
+                "sql": "SELECT 57 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 83,
+                "rowCount": 1,
+                "sql": "SELECT 56 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 82,
+                "rowCount": 1,
+                "sql": "SELECT 55 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 81,
+                "rowCount": 1,
+                "sql": "SELECT 54 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 80,
+                "rowCount": 1,
+                "sql": "SELECT 53 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 79,
+                "rowCount": 1,
+                "sql": "SELECT 52 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 78,
+                "rowCount": 1,
+                "sql": "SELECT 51 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 77,
+                "rowCount": 1,
+                "sql": "SELECT 50 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 76,
+                "rowCount": 1,
+                "sql": "SELECT 49 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 75,
+                "rowCount": 1,
+                "sql": "SELECT 48 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 74,
+                "rowCount": 1,
+                "sql": "SELECT 47 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 73,
+                "rowCount": 1,
+                "sql": "SELECT 46 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 72,
+                "rowCount": 1,
+                "sql": "SELECT 45 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 71,
+                "rowCount": 1,
+                "sql": "SELECT 44 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 70,
+                "rowCount": 1,
+                "sql": "SELECT 43 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 69,
+                "rowCount": 1,
+                "sql": "SELECT 42 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 68,
+                "rowCount": 1,
+                "sql": "SELECT 41 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 67,
+                "rowCount": 1,
+                "sql": "SELECT 40 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 66,
+                "rowCount": 1,
+                "sql": "SELECT 39 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 65,
+                "rowCount": 1,
+                "sql": "SELECT 38 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 64,
+                "rowCount": 1,
+                "sql": "SELECT 37 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 63,
+                "rowCount": 1,
+                "sql": "SELECT 36 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 62,
+                "rowCount": 1,
+                "sql": "SELECT 35 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 61,
+                "rowCount": 1,
+                "sql": "SELECT 34 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 60,
+                "rowCount": 1,
+                "sql": "SELECT 33 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 59,
+                "rowCount": 1,
+                "sql": "SELECT 32 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 58,
+                "rowCount": 1,
+                "sql": "SELECT 31 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 57,
+                "rowCount": 1,
+                "sql": "SELECT 30 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 56,
+                "rowCount": 1,
+                "sql": "SELECT 29 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 55,
+                "rowCount": 1,
+                "sql": "SELECT 28 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 54,
+                "rowCount": 1,
+                "sql": "SELECT 27 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 53,
+                "rowCount": 1,
+                "sql": "SELECT 26 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 52,
+                "rowCount": 1,
+                "sql": "SELECT 25 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 51,
+                "rowCount": 1,
+                "sql": "SELECT 24 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 50,
+                "rowCount": 1,
+                "sql": "SELECT 23 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 49,
+                "rowCount": 1,
+                "sql": "SELECT 22 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 48,
+                "rowCount": 1,
+                "sql": "SELECT 21 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 47,
+                "rowCount": 1,
+                "sql": "SELECT 20 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 46,
+                "rowCount": 1,
+                "sql": "SELECT 19 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 45,
+                "rowCount": 1,
+                "sql": "SELECT 18 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 44,
+                "rowCount": 1,
+                "sql": "SELECT 17 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 43,
+                "rowCount": 1,
+                "sql": "SELECT 16 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 42,
+                "rowCount": 1,
+                "sql": "SELECT 15 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 41,
+                "rowCount": 1,
+                "sql": "SELECT 14 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 40,
+                "rowCount": 1,
+                "sql": "SELECT 13 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 39,
+                "rowCount": 1,
+                "sql": "SELECT 12 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 38,
+                "rowCount": 1,
+                "sql": "SELECT 11 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 37,
+                "rowCount": 1,
+                "sql": "SELECT 10 AS n",
+                "status": "ok"
+              }
+            ],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "history second page of many",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{other}/history?offset=50"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "items": [
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 36,
+                "rowCount": 1,
+                "sql": "SELECT 9 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 35,
+                "rowCount": 1,
+                "sql": "SELECT 8 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 34,
+                "rowCount": 1,
+                "sql": "SELECT 7 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 33,
+                "rowCount": 1,
+                "sql": "SELECT 6 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 32,
+                "rowCount": 1,
+                "sql": "SELECT 5 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 31,
+                "rowCount": 1,
+                "sql": "SELECT 4 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 30,
+                "rowCount": 1,
+                "sql": "SELECT 3 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 29,
+                "rowCount": 1,
+                "sql": "SELECT 2 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 28,
+                "rowCount": 1,
+                "sql": "SELECT 1 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 27,
+                "rowCount": 1,
+                "sql": "SELECT 0 AS n",
+                "status": "ok"
+              },
+              {
+                "byAgent": true,
+                "error": null,
+                "id": 26,
+                "rowCount": 1,
+                "sql": "SELECT 'other' AS who",
+                "status": "ok"
+              }
+            ],
+            "maxSizeMb": 500,
+            "retentionDays": 30
+          },
+          "ok": true
+        }
+      }
+    }
+  ]
+}

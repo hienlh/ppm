@@ -1,3 +1,4 @@
+mod approval_queue;
 pub mod headless;
 pub mod prepare;
 mod codex_usage;

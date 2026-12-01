@@ -81,3 +81,11 @@ reserved name.
 | Weather Icons | [github.com/erikflowers/weather-icons](https://github.com/erikflowers/weather-icons) | 2.0.10 | [OFL-1.1](licenses/OFL-1.1.txt) | © Erik Flowers, artwork by Lukas Bischoff |
 
 <!-- END nerd-font -->
+
+## html5ever
+
+html5ever 0.39.0 is available under the [MIT](vendor/html5ever/LICENSE-MIT) or [Apache-2.0](vendor/html5ever/LICENSE-APACHE) license. It is locally patched, see [vendor/html5ever/PPM-PATCH.md](vendor/html5ever/PPM-PATCH.md).
+
+## mysql_async
+
+mysql_async 0.37.1 is locally patched to use the configured TLS verifier. See the [patch and upstream checksum](vendor/mysql_async/PPM-PATCH.md) and the [MIT](vendor/mysql_async/LICENSE-MIT) or [Apache-2.0](vendor/mysql_async/LICENSE-APACHE) license.

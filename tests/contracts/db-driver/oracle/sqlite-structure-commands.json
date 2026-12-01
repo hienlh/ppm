@@ -1,0 +1,442 @@
+{
+  "engine": "sqlite",
+  "suite": "structure-commands",
+  "image": "none",
+  "steps": [
+    {
+      "label": "connect rw",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "sqlite",
+          "name": "Table commands",
+          "connectionConfig": {
+            "path": "%FILE%"
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": null,
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "Table commands",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<data>/library.sqlite",
+            "single_database": true,
+            "type": "sqlite",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect ro",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "sqlite",
+          "name": "Read only",
+          "connectionConfig": {
+            "path": "%FILE%"
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": null,
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Read only",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<data>/library.sqlite",
+            "single_database": true,
+            "type": "sqlite",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "truncate preview",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "numbers"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "DELETE FROM \"numbers\";",
+            "statements": [
+              {
+                "sql": "DELETE FROM \"numbers\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "refuse stale script",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "numbers"
+          },
+          "sql": "SELECT 1"
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "DELETE FROM \"numbers\";",
+            "statements": [
+              {
+                "sql": "DELETE FROM \"numbers\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "error": "The table has changed since this script was made. Review the new script and save again.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "original row count",
+      "request": {
+        "dbCheck": "SELECT count(*) AS n FROM numbers"
+      },
+      "response": [
+        {
+          "n": 1500
+        }
+      ]
+    },
+    {
+      "label": "truncate apply",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "numbers"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "truncated row count",
+      "request": {
+        "dbCheck": "SELECT count(*) AS n FROM numbers"
+      },
+      "response": [
+        {
+          "n": 0
+        }
+      ]
+    },
+    {
+      "label": "rename preview",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "rename-table",
+            "table": "numbers",
+            "newName": "numbers renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "ALTER TABLE \"numbers\" RENAME TO \"numbers renamed\";",
+            "statements": [
+              {
+                "sql": "ALTER TABLE \"numbers\" RENAME TO \"numbers renamed\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "reject occupied name",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "rename-table",
+            "table": "numbers",
+            "newName": "authors"
+          }
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "error": "There is already a table or view named authors",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "rename apply",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "rename-table",
+            "table": "numbers",
+            "newName": "numbers renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "drop preview",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "numbers renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "DROP TABLE \"numbers renamed\";",
+            "statements": [
+              {
+                "sql": "DROP TABLE \"numbers renamed\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "drop apply",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "numbers renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "refuse missing table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "numbers renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table numbers renamed not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "drop referenced table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "authors"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "books has a foreign key onto authors: remove it in the Structure tab first, or drop books",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "foreign key refuses truncate",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "authors"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "applied": 0,
+            "index": 0,
+            "statement": "DELETE FROM \"authors\"",
+            "total": 1
+          },
+          "error": "Statement 1 of 1 failed: FOREIGN KEY constraint failed. Nothing was saved.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "referenced rows survived",
+      "request": {
+        "dbCheck": "SELECT count(*) AS n FROM authors"
+      },
+      "response": [
+        {
+          "n": 3
+        }
+      ]
+    },
+    {
+      "label": "readonly apply",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "authors"
+          }
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — changing the structure is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "readonly preview",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "authors"
+          }
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — changing the structure is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    }
+  ]
+}

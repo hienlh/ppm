@@ -1,0 +1,21 @@
+[
+  {
+    "name": "design_check",
+    "title": "Check the design canvas",
+    "description": "Check the live design canvas open in the user's browser and report what is wrong with the rendered page: grid items pushed into implicit tracks, content overflowing the page or cut off by a parent, elements squeezed to nothing, blocks drawn over each other, and script or loading errors. Also returns the frame size and, unless screenshot is false, a screenshot. Call it after changing the design and fix every finding before saying you are done. Needs the design's tab to be open in PPM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "screenshot": {
+          "type": "boolean",
+          "description": "Include a screenshot of the canvas (default true)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  }
+]

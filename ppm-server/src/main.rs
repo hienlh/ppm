@@ -29,6 +29,14 @@ mod git;
 mod import;
 mod storage;
 mod protected;
+mod design_comments;
+mod design_crud;
+mod design_edit;
+mod design_share;
+mod design_mcp;
+mod design_shots;
+mod design_preview;
+mod database;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -58,6 +66,9 @@ pub struct Server {
     assistant_approvals:assistant::approval_broker::Broker,
     full_mode:assistant::full_mode::FullMode,
     assistant_saves:assistant::save_listeners::SaveBus,
+    design_checks:design_mcp::Checks,
+    db_approvals:database::mcp::Broker,
+    db_tokens:database::mcp::Tokens,
     spec_tokens:specs::mcp::Tokens,
     spec_runs:specs::testing::Runs,
     spec_schedulers:specs::scheduler::Controllers,
@@ -74,6 +85,12 @@ pub struct Server {
     usage:chat::usage::Usage,
     players:files::media::Players,
     previews:files::preview::Sessions,
+    design_previews:design_preview::Tokens,
+    design_comments:design_comments::State,
+    uploads:std::sync::Arc<database::uploads::Uploads>,
+    impexp_jobs:std::sync::Arc<database::Jobs>,
+    table_opens:std::sync::Arc<database::TableOpens>,
+    share_limits:design_share::limits::Limits,
     downloads:files::system::Downloads,
     indexes: files::index::Cache,
     watches: files::watch::Registry,
@@ -153,6 +170,9 @@ async fn run() -> storage::Result<()> {
         assistant_approvals:Default::default(),
         full_mode:Default::default(),
         assistant_saves:Default::default(),
+        design_checks:Default::default(),
+        db_approvals:Default::default(),
+        db_tokens:Default::default(),
         spec_tokens:Default::default(),
         spec_runs:Default::default(),
         spec_schedulers:Default::default(),
@@ -169,6 +189,12 @@ async fn run() -> storage::Result<()> {
         usage:Default::default(),
         players:Default::default(),
         previews:Default::default(),
+        design_previews:Default::default(),
+        design_comments:Default::default(),
+        uploads:Default::default(),
+        impexp_jobs:Default::default(),
+        table_opens:Default::default(),
+        share_limits:Default::default(),
         downloads:Default::default(),
         indexes: Default::default(),
         watches: Default::default(),
@@ -178,9 +204,22 @@ async fn run() -> storage::Result<()> {
         events: tokio::sync::broadcast::channel(128).0,
     });
     let state=(*root).clone();
+    state.design_comments.notifier().set_sink(std::sync::Arc::new(design_comments::notify_dispatch::Dispatch(root.weak.clone())));
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(basic::routes())
+        .merge(database::routes())
+        .merge(design_comments::owner::routes())
+        .merge(design_crud::routes())
+        .merge(design_edit::routes())
+        .route("/api/design-shares/address",get(design_share::address::get))
+        .route("/api/project/{name}/designs/{slug}/history",get(design_share::restore::list))
+        .route("/api/project/{name}/designs/{slug}/history/{id}/restore",axum::routing::post(design_share::restore::apply))
+        .route("/api/design-shots/{name}",get(design_shots::content))
+        .route("/api/project/{name}/designs/{slug}/shares",axum::routing::post(design_share::links::create).get(design_share::links::list))
+        .route("/api/project/{name}/designs/{slug}/shares/{id}",axum::routing::delete(design_share::links::delete).patch(design_share::links::update))
+        .route("/api/project/{name}/designs/{slug}/shares/{id}/changes",get(design_share::links::changes))
+        .route("/api/design-preview",axum::routing::post(design_preview::mint))
         .merge(journal::routes())
         .merge(notifications::routes())
         .merge(schedules::routes())
@@ -230,6 +269,7 @@ async fn run() -> storage::Result<()> {
             })
             .put(api::prefs),
         )
+        .route("/api/project/{name}/designs/{slug}/check/{id}",axum::routing::post(design_mcp::answer))
         .route("/api/{*path}",axum::routing::any(||async{(axum::http::StatusCode::NOT_IMPLEMENTED,Json(json!({"ok":false,"error":"Feature unavailable in this build"})))}))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -242,7 +282,11 @@ async fn run() -> storage::Result<()> {
     let app=protected
         .route("/api/assistant-mcp",axum::routing::any(assistant::mcp::handle))
         .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
+        .route("/api/design-mcp",axum::routing::any(design_mcp::handle))
+        .route("/api/db-tools-mcp",axum::routing::any(database::mcp::handle))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
+        .merge(design_share::routes())
+        .route("/api/design-preview/content/{token}/{*asset}",get(design_preview::content))
         .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
@@ -254,9 +298,10 @@ async fn run() -> storage::Result<()> {
         .route("/ws/project/{name}/lsp",get(lsp::socket::upgrade))
         .route("/ws/extensions",get(extensions::upgrade))
         .route("/ws/global",get(api::socket))
-        .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).with_state(state);
+        .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).layer(axum::middleware::from_fn(design_share::protect_shell)).with_state(state);
     let listener = tokio::net::TcpListener::bind(address).await?;
     assistant::chat_control::install((*root).clone());
+    tokio::spawn(database::audit_retention::schedule((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
     axum::serve(listener, app).await?;
