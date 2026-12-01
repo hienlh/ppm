@@ -2,9 +2,11 @@ use crate::{api, basic::settings_store, Server};
 use axum::{body::Bytes,extract::{Path,State},http::StatusCode,routing::{get,patch,post,put},Router};
 use rusqlite::Connection;
 use serde_json::{json,Value};
+mod login;
 
 pub fn routes()->Router<Server> {
     Router::new()
+        .merge(login::routes())
         .route("/api/antigravity-accounts",get(list))
         .route("/api/antigravity-accounts/strategy",put(strategy))
         .route("/api/antigravity-accounts/usage",get(usage))
@@ -14,7 +16,9 @@ pub fn routes()->Router<Server> {
 
 fn executable(home:&std::path::Path)->Option<std::path::PathBuf> {
     std::env::var_os("ANTIGRAVITY_AGY_EXE").map(std::path::PathBuf::from).into_iter()
-        .chain([home.join(".local/bin/agy"),std::path::PathBuf::from("/usr/local/bin/agy"),"/usr/bin/agy".into()])
+        .chain([home.join(".local/bin/agy")])
+        .chain(std::env::var_os("HOME").map(|dir| std::path::PathBuf::from(dir).join(".local/bin/agy")))
+        .chain([std::path::PathBuf::from("/usr/local/bin/agy"),"/usr/bin/agy".into()])
         .find(|p|p.is_file())
 }
 

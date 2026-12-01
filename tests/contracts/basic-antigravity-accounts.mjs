@@ -1,5 +1,6 @@
 import {Database} from "bun:sqlite";
-import {compare,finish,HOMES} from "/contracts/basic-lib.mjs";
+import {compare,call,finish,HOMES} from "/contracts/basic-lib.mjs";
+import assert from "node:assert/strict";
 const root="/api/antigravity-accounts";
 await compare("empty account table",root,"GET");
 for(const side of ["ts","rs"]){
@@ -30,4 +31,21 @@ for(const status of ["invalid","disabled","active"]){
 await compare("missing account",root+"/missing","PATCH",{status:"active"});
 await compare("remove account",root+"/fixture-account","DELETE");
 await compare("list after removal",root,"GET");
+for(const side of ["ts","rs"]){
+  const start=await call(side,root+"/login","POST",{label:"Login fixture"});
+  assert.equal(start.status,200);
+  assert.equal(start.body.data.authUrl,"https://accounts.google.com/o/oauth2/auth?state=fixture");
+  const path=root+"/login/"+start.body.data.id;
+  assert.deepEqual((await call(side,path+"/status")).body.data,{state:"pending"});
+  const denied=await call(side,path+"/callback","POST",{code:"fixture-invalid"});
+  assert.equal(denied.status,400);
+  assert.equal(denied.body.error,"fixture rejected the code");
+  const retry=await call(side,root+"/login","POST",{label:"Login fixture"});
+  const retryId=retry.body.data.id;
+  const done=await call(side,root+"/login/"+retryId+"/callback","POST",{code:"fixture-code"});
+  assert.equal(done.status,200,JSON.stringify(done.body));
+  assert.equal(done.body.data.state,"done");
+  assert.equal(done.body.data.account.id,retryId);
+  assert.equal(done.body.data.account.label,"Login fixture");
+}
 finish("basic-antigravity-accounts");
