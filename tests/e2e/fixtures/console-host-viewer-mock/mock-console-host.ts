@@ -1,0 +1,383 @@
+/**
+ * A console host service written in TypeScript, for the viewer's tests before the real binary
+ * exists. It runs the service's side of `PROTOCOL.md` for real — handshake, static-key signature,
+ * sealed frames, passkey checks (`mock-passkey-verify.ts`, pinned to `passkeys.json`), enrolment
+ * codes, resume tickets — and plays a scripted desktop: pictures from fixture files, a surface the
+ * test can change, view-only until `control{enabled:true}`, and the relay's limits.
+ *
+ * One `MockConsoleHost` serves any number of connections; `accept()` takes a minimal socket so
+ * the same code runs over an in-memory pair (unit tests) and a Bun WebSocket (the e2e server).
+ */
+import {
+  FRAME_LIMITS, FrameKind, VIDEO_FLAG_KEY, VIDEO_FLAG_RESET, VideoCodec,
+  type Bytes, type ConsoleCaps, type ConsoleDisplay, type Path, type ServiceMsg, type SurfaceKind,
+} from "../../../../src/web/remote-viewer/transport/sealed-channel-format";
+import {
+  SealedChannel, deriveDirectionKeys, ecdhShared, generateEphemeralKeyPair, labelled, sessionKeysFor,
+} from "../../../../src/web/remote-viewer/transport/sealed-channel";
+import {
+  authChallenge, encodeAudioHeader, encodeVideoHeader, enrollChallenge, enrollProofs, isValidViewerMessage,
+  normalizeEnrollCode, proofsEqual, resumeProof, transcriptHash,
+} from "../../../../src/web/remote-viewer/transport/service-protocol";
+import { fromBase64Url, toBase64Url } from "../../../../src/web/remote-viewer/transport/webauthn";
+import { LABELS } from "../../../../src/web/remote-viewer/transport/sealed-channel-format";
+import { verifyAssertion, verifyRegistration, type StoredCredential } from "./mock-passkey-verify";
+
+export interface MockSocket {
+  send(data: Bytes): void;
+  close(): void;
+}
+
+export interface MockPicture {
+  codec: "jpeg" | "h264";
+  key: boolean;
+  data: Bytes;
+}
+
+export interface MockConsoleHostOptions {
+  /** Direct path names: the MagicDNS name and `https://<name>:8444`. */
+  directRpId: string;
+  directOrigin: string;
+  /** Codes accepted for each path, as the installer would have printed them. */
+  enrollCodes: Partial<Record<Path, string>>;
+  /** Pictures sent in a loop once a session is open. */
+  pictures: MockPicture[];
+  width: number;
+  height: number;
+  fps?: number;
+  displays?: ConsoleDisplay[];
+}
+
+export interface MockEvent { at: number; path: Path; kind: string; detail?: unknown }
+
+const json = (msg: unknown) => new TextEncoder().encode(JSON.stringify(msg));
+const plainFrame = (msg: unknown) => { const b = json(msg); const out = new Uint8Array(b.length + 1); out[0] = FrameKind.plain; out.set(b, 1); return out; };
+
+export class MockConsoleHost {
+  private staticKey!: CryptoKeyPair;
+  private staticRaw!: Bytes;
+  readonly credentials: StoredCredential[] = [];
+  readonly events: MockEvent[] = [];
+  surface: SurfaceKind = "desktop";
+  private tickets = new Map<string, { secret: string; path: Path; expiresAt: number }>();
+  private live = new Set<Connection>();
+
+  constructor(readonly opts: MockConsoleHostOptions) {}
+
+  async init(): Promise<this> {
+    this.staticKey = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]) as CryptoKeyPair;
+    this.staticRaw = new Uint8Array(await crypto.subtle.exportKey("raw", this.staticKey.publicKey));
+    return this;
+  }
+
+  get serviceStatic(): string {
+    return toBase64Url(this.staticRaw);
+  }
+
+  /** Replace the long-term key, as a reinstall would. */
+  async rotateStaticKey(): Promise<void> {
+    await this.init();
+  }
+
+  log(path: Path, kind: string, detail?: unknown): void {
+    this.events.push({ at: Date.now(), path, kind, detail });
+  }
+
+  /** A new viewer connection on `doorPath`. Feed it every message, and call `dropped` when the
+   *  viewer's socket closes. */
+  accept(socket: MockSocket, doorPath: Path): { receive: (data: Bytes) => void; dropped: () => void } {
+    const conn = new Connection(this, socket, doorPath);
+    return { receive: (data) => conn.receive(data), dropped: () => conn.dropped() };
+  }
+
+  /** Change what the console shows; every live session hears about it. */
+  setSurface(kind: SurfaceKind): void {
+    this.surface = kind;
+    for (const c of this.live) c.surfaceChanged();
+  }
+
+  register(c: Connection): void {
+    // A newly authenticated viewer replaces the session in force.
+    for (const other of this.live) if (other !== c) other.bye("replaced");
+    this.live.add(c);
+  }
+  unregister(c: Connection): void { this.live.delete(c); }
+
+  issueTicket(path: Path): { ticketId: string; secret: string } {
+    const ticketId = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+    const secret = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+    this.tickets.set(ticketId, { secret, path, expiresAt: Date.now() + 60_000 });
+    return { ticketId, secret };
+  }
+
+  takeTicket(ticketId: string): { secret: string; path: Path; expiresAt: number } | null {
+    const t = this.tickets.get(ticketId);
+    this.tickets.delete(ticketId);
+    return t && t.expiresAt > Date.now() ? t : null;
+  }
+
+  signStatic(th: Bytes): Promise<ArrayBuffer> {
+    return crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, this.staticKey.privateKey, labelled(LABELS.staticSig, th));
+  }
+}
+
+class Connection {
+  private channel: SealedChannel | null = null;
+  private th: Bytes | null = null;
+  private inSession = false;
+  private control = false;
+  private enrollCode: string | null = null;
+  private enrollRp: { rpId: string; origin: string } | null = null;
+  private seq = 0;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private chain: Promise<void> = Promise.resolve();
+  private sendChain: Promise<void> = Promise.resolve();
+  private closed = false;
+
+  constructor(private readonly host: MockConsoleHost, private readonly socket: MockSocket, private readonly path: Path) {}
+
+  receive(data: Bytes): void {
+    this.chain = this.chain.then(() => this.onFrame(data)).catch((e) => {
+      this.host.log(this.path, "refused", (e as Error).message);
+      this.bye("auth-failed");
+    });
+  }
+
+  private async onFrame(data: Bytes): Promise<void> {
+    if (this.closed) return;
+    if (data[0] === FrameKind.plain) {
+      if (this.channel) throw new Error("plain frame after keys");
+      const msg = JSON.parse(new TextDecoder().decode(data.subarray(1)));
+      if (!isValidViewerMessage(msg) || msg.t !== "hello") throw new Error("expected hello");
+      if (msg.path !== this.path) throw new Error("path does not match the door");
+      return this.onHello(fromBase64Url(msg.clientEph));
+    }
+    if (!this.channel) throw new Error("sealed frame before keys");
+    const opened = await this.channel.open(data);
+    if (opened.kind !== FrameKind.control) throw new Error("viewer sent media");
+    const limit = this.inSession ? FRAME_LIMITS.viewerFrameBytes : FRAME_LIMITS.preAuthFrameBytes;
+    if (data.length > limit) throw new Error("frame too large");
+    const msg = JSON.parse(new TextDecoder().decode(opened.payload));
+    if (!isValidViewerMessage(msg)) throw new Error(`refused message ${String((msg as { t?: unknown }).t)}`);
+    return this.inSession ? this.onSessionMsg(msg as never) : this.onPreSession(msg as never);
+  }
+
+  private async onHello(clientEph: Bytes): Promise<void> {
+    const eph = await generateEphemeralKeyPair();
+    const nonce = crypto.getRandomValues(new Uint8Array(32));
+    const challengeFields = { serviceEph: toBase64Url(eph.publicRaw), serviceStatic: this.host.serviceStatic, nonce: toBase64Url(nonce) };
+    const th = await transcriptHash(this.path, clientEph, challengeFields);
+    const sig = new Uint8Array(await this.host.signStatic(th));
+    const direct = this.path === "direct";
+    this.socket.send(plainFrame({
+      t: "challenge", v: 1, ...challengeFields, staticSig: toBase64Url(sig),
+      rpId: direct ? this.host.opts.directRpId : null, origin: direct ? this.host.opts.directOrigin : null,
+      active: false, coreVersion: "0.0.0-mock",
+    }));
+    const keys = await deriveDirectionKeys(await ecdhShared(eph.privateKey, clientEph), th);
+    this.channel = new SealedChannel(await sessionKeysFor(keys, "service"), FRAME_LIMITS.viewerFrameBytes);
+    this.th = th;
+  }
+
+  private async onPreSession(msg: { t: string; [k: string]: unknown }): Promise<void> {
+    const th = this.th!;
+    switch (msg.t) {
+      case "auth": {
+        const cred = this.host.credentials.find((c) => c.id === msg.credId);
+        const count = await verifyAssertion({
+          credential: cred, path: this.path, challenge: await authChallenge(th),
+          authenticatorData: msg.authenticatorData as string, clientDataJSON: msg.clientDataJSON as string,
+          signature: msg.signature as string,
+        });
+        cred!.signCount = count;
+        this.host.log(this.path, "auth", cred!.id);
+        return this.openSession();
+      }
+      case "enroll-begin": {
+        const code = normalizeEnrollCode(this.host.opts.enrollCodes[this.path] ?? "");
+        if (!code) throw new Error("no enrolment code for this path");
+        const proofs = await enrollProofs(code, th);
+        if (!proofsEqual(msg.codeProof as string, proofs.client)) throw new Error("wrong code");
+        const rp = this.path === "direct"
+          ? { rpId: this.host.opts.directRpId, origin: this.host.opts.directOrigin }
+          : { rpId: msg.rpId as string, origin: msg.origin as string };
+        if (!rp.rpId || !rp.origin) throw new Error("relay enrolment needs its own names");
+        this.enrollCode = code;
+        this.enrollRp = rp;
+        return this.sendControl({
+          t: "enroll-options", serviceProof: proofs.service, rpId: rp.rpId, rpName: "PPM Console Host",
+          userId: toBase64Url(new TextEncoder().encode("mock-user")), userName: "mock-host",
+          userDisplayName: "PPM Console Host on MOCK", algs: [-7, -8], timeoutMs: 120_000,
+        });
+      }
+      case "enroll-finish": {
+        if (!this.enrollCode || !this.enrollRp) throw new Error("enroll-finish before enroll-begin");
+        const cred = await verifyRegistration({
+          path: this.path, ...this.enrollRp, challenge: await enrollChallenge(th),
+          credId: msg.credId as string, authenticatorData: msg.authenticatorData as string,
+          clientDataJSON: msg.clientDataJSON as string, alg: msg.alg as number, publicKey: msg.publicKey as string,
+          enrolledAt: Math.floor(Date.now() / 1000),
+        });
+        this.host.credentials.push(cred);
+        this.host.log(this.path, "enrolled", { id: cred.id, name: msg.name });
+        await this.sendControl({ t: "enrolled", credId: cred.id });
+        return this.openSession();
+      }
+      case "resume": {
+        const t = this.host.takeTicket(msg.ticketId as string);
+        if (!t || t.path !== this.path || !proofsEqual(msg.proof as string, await resumeProof(t.secret, th))) {
+          throw new Error("bad resume ticket");
+        }
+        this.host.log(this.path, "resumed");
+        return this.openSession();
+      }
+      default:
+        throw new Error(`${msg.t} before the session`);
+    }
+  }
+
+  private get capped(): boolean { return this.path === "relay"; }
+
+  private async openSession(): Promise<void> {
+    this.inSession = true;
+    this.host.register(this);
+    const caps: ConsoleCaps = { codecs: ["h264", "jpeg"], audio: true, clipboard: true, privacy: true, sas: !this.capped, enrollCode: !this.capped };
+    const displays = this.host.opts.displays ?? [{ id: "\\\\.\\DISPLAY1", label: "Mock Monitor", primary: true, x: 0, y: 0, width: this.host.opts.width, height: this.host.opts.height }];
+    await this.sendControl({
+      t: "session", sessionId: toBase64Url(crypto.getRandomValues(new Uint8Array(12))), path: this.path, capped: this.capped,
+      control: false, displays, display: 0, caps, quality: { tier: "balanced", fps: this.host.opts.fps ?? 15 },
+      expiresAt: Date.now() + 8 * 3600_000, coreVersion: "0.0.0-mock", uiVersion: null,
+    });
+    await this.sendControl({ t: "resume-ticket", ...this.host.issueTicket(this.path), expiresInMs: 60_000 });
+    await this.sendControl({ t: "surface", kind: this.host.surface, desktop: this.host.surface === "desktop" ? "Default" : "Winlogon" });
+    let i = 0;
+    const pics = this.host.opts.pictures;
+    const sendNext = () => {
+      if (!pics.length) return;
+      const pic = pics[i % pics.length]!;
+      void this.sendVideo(pic, i === 0);
+      i++;
+    };
+    sendNext();
+    this.timer = setInterval(sendNext, 1000 / (this.host.opts.fps ?? 15));
+  }
+
+  surfaceChanged(): void {
+    void this.sendControl({ t: "surface", kind: this.host.surface, desktop: this.host.surface === "desktop" ? "Default" : "Winlogon" });
+  }
+
+  /** Whether input may reach the console now, and why not. */
+  private inputVerdict(): string | null {
+    if (!this.control) return "view-only";
+    if (this.capped && this.host.surface !== "desktop") return "needs-direct";
+    return null;
+  }
+
+  private async onSessionMsg(msg: { t: string; [k: string]: unknown }): Promise<void> {
+    switch (msg.t) {
+      case "input": {
+        const e = msg.e as { k: string; down?: boolean };
+        const release = e.k === "release-all" || e.down === false;
+        const why = this.inputVerdict();
+        if (why && !release) {
+          this.host.log(this.path, "input-dropped", { why, e });
+          return this.sendControl({ t: "blocked", reason: why as never, surface: this.host.surface });
+        }
+        this.host.log(this.path, "input", e);
+        return;
+      }
+      case "sas":
+        if (this.capped || !this.control) {
+          this.host.log(this.path, "sas-dropped");
+          return this.sendControl({ t: "blocked", reason: this.capped ? "needs-direct" : "view-only", surface: this.host.surface });
+        }
+        this.host.log(this.path, "sas");
+        return;
+      case "control":
+        this.control = msg.enabled === true;
+        this.host.log(this.path, "control", this.control);
+        return this.sendControl({ t: "control", enabled: this.control });
+      case "quality":
+        this.host.log(this.path, "quality", msg);
+        return this.sendControl({ t: "quality", ...(msg.tier ? { tier: msg.tier } : { percent: msg.percent }), fps: (msg.fps as number) ?? 30 } as ServiceMsg);
+      case "audio":
+        return this.sendControl({ t: "audio", on: msg.on === true });
+      case "privacy":
+        return this.sendControl({ t: "privacy", on: msg.on === true });
+      case "clipboard":
+        this.host.log(this.path, "clipboard", (msg.text as string).length);
+        return;
+      case "clipboard-pull":
+        return this.sendControl({ t: "clipboard", text: "copied on the mock host" });
+      case "ping":
+        return this.sendControl({ t: "pong", n: msg.n as number });
+      case "enroll-code-request":
+        return this.sendControl({ t: "enroll-code", code: "7K3M-9QXR-2ABP", path: "relay", expiresAt: Date.now() + 600_000 });
+      case "display": case "ack": case "keyframe":
+        return;
+      default:
+        throw new Error(`unexpected ${msg.t}`);
+    }
+  }
+
+  private sendControl(msg: ServiceMsg): Promise<void> {
+    return this.sendSealed(FrameKind.control, json(msg));
+  }
+
+  private sendVideo(pic: MockPicture, first: boolean): Promise<void> {
+    const header = encodeVideoHeader({
+      codec: pic.codec === "h264" ? VideoCodec.h264 : VideoCodec.jpeg,
+      flags: (pic.key ? VIDEO_FLAG_KEY : 0) | (first ? VIDEO_FLAG_RESET : 0),
+      display: 0, seq: this.seq++, tsUs: BigInt(Math.round(performance.now() * 1000)),
+      width: this.host.opts.width, height: this.host.opts.height,
+    });
+    const payload = new Uint8Array(header.length + pic.data.length);
+    payload.set(header);
+    payload.set(pic.data, header.length);
+    return this.sendSealed(FrameKind.video, payload);
+  }
+
+  /** Not used by the scripted desktop yet; kept so audio frames can be exercised the same way. */
+  sendAudio(packet: Bytes, seq: number): Promise<void> {
+    const header = encodeAudioHeader({ codec: 1, channels: 2, seq, tsUs: BigInt(seq * 20_000) });
+    const payload = new Uint8Array(header.length + packet.length);
+    payload.set(header);
+    payload.set(packet, header.length);
+    return this.sendSealed(FrameKind.audio, payload);
+  }
+
+  private sendSealed(kind: number, payload: Bytes): Promise<void> {
+    const channel = this.channel;
+    if (!channel || this.closed) return Promise.resolve();
+    this.sendChain = this.sendChain.then(async () => {
+      if (this.closed) return;
+      this.socket.send(await channel.seal(kind, payload));
+    }).catch(() => { /* the socket is gone */ });
+    return this.sendChain;
+  }
+
+  bye(reason: string): void {
+    if (this.closed) return;
+    const done = () => {
+      this.closed = true;
+      if (this.timer) clearInterval(this.timer);
+      this.host.unregister(this);
+      try { this.socket.close(); } catch { /* already closed */ }
+    };
+    if (this.channel && !this.channel.isClosed) {
+      void this.sendSealed(FrameKind.control, json({ t: "bye", reason })).then(done);
+    } else {
+      try { this.socket.send(plainFrame({ t: "bye", reason })); } catch { /* closed */ }
+      done();
+    }
+  }
+
+  /** The socket went away from the viewer's side. */
+  dropped(): void {
+    this.closed = true;
+    if (this.timer) clearInterval(this.timer);
+    this.host.unregister(this);
+  }
+}
+
+export type { Connection as MockConnection };

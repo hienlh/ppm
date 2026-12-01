@@ -1,0 +1,191 @@
+/**
+ * `ServiceTransport` end to end against the TypeScript console host, over an in-memory socket
+ * pair: enrolment with a code, a passkey scan, view-only until control is turned on, the relay's
+ * limits, resume without a scan, a replaced key, and a wrong code.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { ServiceTransport, type SocketLike, type TransportState } from "../../../../src/web/remote-viewer/transport/service-transport";
+import { memoryPinStore } from "../../../../src/web/remote-viewer/transport/service-key-pins";
+import type { Bytes, Path, ServiceMsg, SessionMsg } from "../../../../src/web/remote-viewer/transport/sealed-channel-format";
+import { MockConsoleHost } from "../../../e2e/fixtures/console-host-viewer-mock/mock-console-host";
+import { SoftwareAuthenticator } from "../../../e2e/fixtures/console-host-viewer-mock/software-authenticator";
+
+const DIRECT_ORIGIN = "https://mock-pc.tail0000.ts.net:8444";
+const RELAY_ORIGIN = "https://ppm.example.com";
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+async function until(cond: () => boolean, ms = 3000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out");
+    await tick(5);
+  }
+}
+
+/** A socket factory wiring the viewer straight into the mock host's door for `path`. */
+function wire(host: MockConsoleHost, path: Path) {
+  const sockets: SocketLike[] = [];
+  const factory = () => {
+    let peer: { receive: (d: Bytes) => void; dropped: () => void } | null = null;
+    const client: SocketLike = {
+      binaryType: "arraybuffer", readyState: 0,
+      send: (data) => { const copy = data.slice(); queueMicrotask(() => peer?.receive(copy)); },
+      close: () => { if (client.readyState === 3) return; client.readyState = 3; peer?.dropped(); queueMicrotask(() => client.onclose?.({})); },
+      onopen: null, onmessage: null, onclose: null, onerror: null,
+    };
+    peer = host.accept({
+      send: (data) => { const buf = data.slice().buffer; queueMicrotask(() => client.onmessage?.({ data: buf })); },
+      close: () => { if (client.readyState !== 3) { client.readyState = 3; queueMicrotask(() => client.onclose?.({})); } },
+    }, path);
+    queueMicrotask(() => { client.readyState = 1; client.onopen?.({}); });
+    sockets.push(client);
+    return client;
+  };
+  return { factory, sockets };
+}
+
+let transports: ServiceTransport[] = [];
+afterEach(() => { for (const t of transports) t.close(); transports = []; });
+
+async function setup(path: Path, opts: { code?: string } = {}) {
+  const host = await new MockConsoleHost({
+    directRpId: "mock-pc.tail0000.ts.net", directOrigin: DIRECT_ORIGIN,
+    enrollCodes: { [path]: opts.code ?? "7K3M-9QXR-2ABP" },
+    pictures: [{ codec: "jpeg", key: true, data: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) }],
+    width: 640, height: 360, fps: 50,
+  }).init();
+  const pageOrigin = path === "direct" ? DIRECT_ORIGIN : RELAY_ORIGIN;
+  const auth = await new SoftwareAuthenticator(pageOrigin).init();
+  const pins = memoryPinStore();
+  const states: TransportState[] = [];
+  const messages: ServiceMsg[] = [];
+  let session: SessionMsg | null = null;
+  let videos = 0;
+  let closedWith: string | null = null;
+  const { factory } = wire(host, path);
+  const make = () => {
+    const t = new ServiceTransport(
+      { url: "mock://", path, pageOrigin, pins, socketFactory: factory, signer: auth.sign, creator: auth.create },
+      {
+        onState: (s) => states.push(s), onSession: (s) => { session = s; }, onMessage: (m) => messages.push(m),
+        onVideo: () => { videos++; }, onClose: (r) => { closedWith = r; },
+      },
+    );
+    transports.push(t);
+    return t;
+  };
+  return { host, auth, pins, states, messages, make, session: () => session, videos: () => videos, closedWith: () => closedWith };
+}
+
+describe("service transport against the mock console host", () => {
+  for (const path of ["direct", "relay"] as const) {
+    test(`${path}: enrol with a code, then a later connection opens with a scan`, async () => {
+      const s = await setup(path);
+      const t = s.make();
+      await t.connect();
+      await until(() => t.currentState === "needs-enroll");
+      await t.enroll("7k3m 9qxr 2abp", "Test phone");
+      expect(t.currentState).toBe("session");
+      expect(s.session()!.path).toBe(path);
+      expect(s.session()!.capped).toBe(path === "relay");
+      expect(s.host.events.some((e) => e.kind === "enrolled")).toBe(true);
+      await until(() => s.videos() > 2);
+      t.close();
+
+      const t2 = s.make();
+      await t2.connect();
+      await until(() => t2.currentState === "ready-to-scan");
+      await t2.scan();
+      await until(() => t2.currentState === "session");
+      expect(s.host.events.filter((e) => e.kind === "auth").length).toBe(1);
+    });
+  }
+
+  test("input is dropped while view-only, and passes once control is on", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    await t.send({ t: "input", e: { k: "key", code: "KeyA", down: true } });
+    await until(() => s.messages.some((m) => m.t === "blocked"));
+    expect(s.messages.find((m) => m.t === "blocked")).toMatchObject({ reason: "view-only" });
+    await t.send({ t: "control", enabled: true });
+    await until(() => s.messages.some((m) => m.t === "control" && m.enabled));
+    await t.send({ t: "input", e: { k: "key", code: "KeyA", down: true } });
+    await until(() => s.host.events.some((e) => e.kind === "input"));
+  });
+
+  test("the relay is refused input on an admin surface but still sees it", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    await t.send({ t: "control", enabled: true });
+    s.host.setSurface("uac");
+    await until(() => s.messages.some((m) => m.t === "surface" && m.kind === "uac"));
+    await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
+    await until(() => s.messages.some((m) => m.t === "blocked"));
+    expect(s.messages.find((m) => m.t === "blocked")).toMatchObject({ reason: "needs-direct", surface: "uac" });
+    const before = s.videos();
+    await until(() => s.videos() > before + 2);
+  });
+
+  test("a dropped connection resumes with its ticket, without a scan", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    await until(() => t.canResume);
+    await t.connect(); // the old socket goes away, as on a network change
+    await until(() => t.currentState === "session");
+    expect(s.host.events.some((e) => e.kind === "resumed")).toBe(true);
+    expect(s.host.events.filter((e) => e.kind === "auth").length).toBe(0);
+  });
+
+  test("a service whose key changed is not trusted: the device must enrol again", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    t.close();
+    await s.host.rotateStaticKey();
+    const t2 = s.make();
+    await t2.connect();
+    await until(() => t2.currentState === "key-changed");
+  });
+
+  test("a wrong code never pins the service and ends the connection", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await expect(t.enroll("0000-0000-0000")).rejects.toThrow();
+    expect(s.pins.get("relay", RELAY_ORIGIN)).toBeNull();
+  });
+
+  test("a code that is not 12 Crockford characters is refused before anything is sent", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await expect(t.enroll("7K3M-9QXR-2AB")).rejects.toThrow("not a valid code");
+  });
+
+  test("a passkey without user verification does not open the session", async () => {
+    const s = await setup("direct");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    t.close();
+    s.auth.verifyUser = false;
+    const t2 = s.make();
+    await t2.connect();
+    await until(() => t2.currentState === "ready-to-scan");
+    await t2.scan();
+    await until(() => t2.currentState === "closed");
+    expect(s.closedWith()).toBe("auth-failed");
+  });
+});
