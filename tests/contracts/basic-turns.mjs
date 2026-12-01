@@ -81,6 +81,35 @@ const idsOf = async () => {
 
 // ---- the list
 await same("turns", S(ids.main) + "/turns");
+const review = {};
+for (const side of ["ts", "rs"]) {
+  const created = await call(side, c + "/sessions", "POST", { providerId: "claude", title: "Review changes" });
+  const id = created.body.data.id;
+  let parentUuid = null;
+  clock = Date.parse("2026-11-01T10:00:00Z");
+  counter = 0;
+  const steps = [user("Write the note"), reply("msg_write", { type: "tool_use", id: "call_note", name: "Write", input: { file_path: "/scratch/note.txt", content: "hello" } }), result("call_note", "ok"), user("Check it"), reply("msg_check", { type: "text", text: "Done" })];
+  const lines = transcript(id, roots[side], steps).trimEnd().split("\n").map(line => {
+    const entry = JSON.parse(line);
+    entry.parentUuid = parentUuid;
+    parentUuid = entry.uuid;
+    return JSON.stringify(entry);
+  });
+  writeFileSync(fileOf(side, id), lines.join("\n") + "\n");
+  review[side] = S(id) + "/file-changes/turns";
+  for (const request of [{ calls: ["call_note"] }, { calls: ["call_note"], apply: [] }]) {
+    const reverted = await call(side, S(id) + "/file-changes/revert-turn", "POST", request);
+    check(side + " transcript without recorded file history has nothing to revert", reverted.status === 200 &&
+      Array.isArray(reverted.body.data?.files) && reverted.body.data.files.length === 0 && !reverted.body.data.undoId, reverted);
+  }
+}
+for (const suffix of ["", "?limit=1"]) {
+  const [ts, rs] = await Promise.all(["ts", "rs"].map(side => call(side, review[side] + suffix)));
+  check("file review reads tool calls " + suffix, ts.status === 200 && rs.status === 200 &&
+    ts.body.data.total === 2 && ts.body.data.paths.includes("/scratch/note.txt") &&
+    JSON.stringify(ts.body.data.turns) === JSON.stringify(rs.body.data.turns) &&
+    JSON.stringify(ts.body.data.paths) === JSON.stringify(rs.body.data.paths) && rs.body.data.total === 2, {ts, rs});
+}
 await same("turns of an empty transcript", S(ids.empty) + "/turns");
 await same("turns of a short one", S(ids.one) + "/turns");
 await same("turns with the codex provider", S(ids.main) + "/turns?providerId=codex");

@@ -1,11 +1,6 @@
 //! A chat session's file changes: the list, one file's diff, reviewed marks, answers, undo, turn reverts and the turn list.
 //!
-//! ppm-rs keeps no "before" copy of a file when a tool writes it (see docs/deviations.md), so every session it runs has an empty
-//! list and nothing to answer. The routes answer exactly what the reference answers for such a session: the checks on the
-//! session and the body, then "no change" for every file. A file that WOULD be compared (a "before" copy somebody placed in the
-//! session's folder, or a path inside a git repository) needs the reference's line diff, change blocks and edit history, which
-//! are not ported: that request is answered 501 rather than with a guess. So are an Undo whose journal exists and a turn list or
-//! revert for a session that has a transcript. Review marks are the one write done here: unmarking a file.
+//! File comparisons use stored baselines or Git HEAD. Review answers and undo journals live under the session directory.
 use super::resolve;
 use crate::api::{bad, db, ok, project_path, Failure};
 use crate::Server;
@@ -27,6 +22,10 @@ const MAX_KEYS: usize = 2000;
 const MAX_ANCESTORS: usize = 20;
 const CRASH: &str = "\0crash";
 const ANSWER_ERROR: &str = "answer must be keep, open or revert, and files must name each file's path and version";
+mod turn_calls;
+mod comparison;
+mod answers;
+mod turn_revert;
 
 pub fn routes() -> Router<Server> {
     const B: &str = "/api/project/{name}/chat/sessions/{id}/file-changes";
@@ -40,9 +39,6 @@ pub fn routes() -> Router<Server> {
         .route(&format!("{B}/turns"), get(turns))
 }
 
-fn unsupported() -> Failure {
-    Failure(StatusCode::NOT_IMPLEMENTED, "Feature unavailable in this build".into())
-}
 
 /// Hono's answer to a handler that threw: a bare 500.
 fn crash() -> Failure {
@@ -123,26 +119,6 @@ fn inside(project: &str, path: &FsPath) -> bool {
     path.starts_with(resolve(project))
 }
 
-/// Whether the session changed `path`. `Ok(false)` is the reference's "no change"; a file that would need a comparison is not ported.
-fn changed(s: &Session, path: &FsPath) -> Result<bool, Failure> {
-    let text = path.to_string_lossy();
-    let kept = s.chain.iter().any(|id| s.home.join("session-baselines").join(id).join(record_name(&text)).exists());
-    if kept {
-        return Err(unsupported());
-    }
-    if !inside(&s.project_path, path) {
-        return Ok(false);
-    }
-    let mut dir = path.parent().map(FsPath::to_path_buf);
-    while let Some(d) = dir {
-        if d.join(".git").exists() {
-            return Err(unsupported());
-        }
-        dir = d.parent().map(FsPath::to_path_buf);
-    }
-    Ok(false)
-}
-
 fn recorded_paths(s: &Session) -> Vec<String> {
     let mut out = Vec::new();
     for id in s.chain.iter().rev() {
@@ -169,6 +145,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 
 async fn list(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
@@ -176,13 +153,17 @@ async fn list(State(server): State<Server>, Path((name, id)): Path<(String, Stri
             let mut seen = std::collections::HashSet::new();
             let mut candidates = recorded_paths(&s);
             candidates.extend(strings(body.get("paths")));
+            let reader = crate::files::project::Project::system(&home,guard)?;
+            let mut files = Vec::new();
             for raw in candidates.iter().filter(|p| !p.is_empty()) {
                 let path = resolve_in(&s.project_path, raw);
                 if seen.insert(path.clone()) {
-                    changed(&s, &path)?;
+                    if let Ok(Some(change)) = comparison::compare(&s,&reader,&path,false) {
+                        files.push(change);
+                    }
                 }
             }
-            Ok(json!({"files":[]}))
+            Ok(json!({"files":files}))
         })
         .await,
     )
@@ -190,15 +171,15 @@ async fn list(State(server): State<Server>, Path((name, id)): Path<(String, Stri
 
 async fn diff(State(server): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
             let query = super::query_first(raw.as_deref());
             let Some(path) = query.get("path").filter(|p| !p.is_empty()) else { return Err(bad("path is required")) };
-            if !changed(&s, &resolve_in(&s.project_path, path))? {
-                return Err(Failure(StatusCode::NOT_FOUND, "This session has no change to that file".into()));
-            }
-            Err(unsupported())
+            let reader = crate::files::project::Project::system(&home,guard)?;
+            comparison::compare(&s,&reader,&resolve_in(&s.project_path,path),true)?
+                .ok_or_else(|| Failure(StatusCode::NOT_FOUND,"This session has no change to that file".into()))
         })
         .await,
     )
@@ -214,11 +195,15 @@ fn clear_mark(s: &Session, path: &str) -> bool {
     if mark.get("cleared").is_some_and(|c| !c.is_null() && c != &Value::Bool(false)) {
         return false;
     }
-    let dir = s.home.join("session-baselines").join(&s.id).join("reviewed");
-    let file = dir.join(record_name(path));
     let record = json!({"path":path,"existed":false,"cleared":true,"markedAt":now()});
-    let tmp = dir.join(format!("{}.{}.tmp", record_name(path), std::process::id()));
-    std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&tmp, record.to_string()).is_ok() && std::fs::rename(&tmp, &file).is_ok()
+    write_mark(s,path,&record)
+}
+
+fn write_mark(s: &Session,path: &str,record: &Value) -> bool {
+    let dir = s.home.join("session-baselines").join(&s.id).join("reviewed");
+    if std::fs::create_dir_all(&dir).is_err() { return false; }
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir) else { return false };
+    serde_json::to_writer(&mut tmp,record).is_ok() && tmp.persist(dir.join(record_name(path))).is_ok()
 }
 
 fn has_record_in(s: &Session, id: &str, path: &str) -> Option<Value> {
@@ -229,6 +214,7 @@ fn has_record_in(s: &Session, id: &str, path: &str) -> Option<Value> {
 
 async fn reviewed(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
@@ -236,16 +222,17 @@ async fn reviewed(State(server): State<Server>, Path((name, id)): Path<(String, 
             let (Some(Value::Array(files)), Some(Value::Bool(mark))) = (body.get("files"), body.get("reviewed")) else {
                 return Err(bad("files and reviewed are required"));
             };
-            let named: Vec<&str> = files
+            let reader = crate::files::project::Project::system(&home,guard)?;
+            let named: Vec<_> = files
                 .iter()
                 .filter_map(|f| {
                     let (path, version) = (f.get("path")?.as_str()?, f.get("version")?);
-                    (version.is_string() && !path.is_empty()).then_some(path)
+                    (!path.is_empty()).then_some((path,version.as_str()?))
                 })
                 .take(MAX_PATHS)
                 .collect();
             let (mut updated, mut stale) = (Vec::new(), Vec::new());
-            for raw in named {
+            for (raw,version) in named {
                 let path = resolve_in(&s.project_path, raw).to_string_lossy().into_owned();
                 if !*mark {
                     if clear_mark(&s, &path) {
@@ -253,8 +240,11 @@ async fn reviewed(State(server): State<Server>, Path((name, id)): Path<(String, 
                     }
                     continue;
                 }
-                changed(&s, FsPath::new(&path))?;
-                stale.push(path);
+                let mut record = Value::Null;
+                let compared = comparison::evaluate(&s,&reader,FsPath::new(&path),false,Some(&mut record));
+                if compared.ok().flatten().is_some_and(|v| v["version"] == version) && write_mark(&s,&path,&record) {
+                    updated.push(path);
+                } else { stale.push(path); }
             }
             Ok(json!({"updated":updated,"stale":stale}))
         })
@@ -263,14 +253,14 @@ async fn reviewed(State(server): State<Server>, Path((name, id)): Path<(String, 
 }
 
 /// The files of an answer, or None when one of them does not name a file and a version.
-fn answer_files(value: Option<&Value>) -> Option<Vec<String>> {
+fn answer_files(value: Option<&Value>) -> Option<Vec<&Value>> {
     let Some(Value::Array(files)) = value else { return None };
     if files.is_empty() {
         return None;
     }
     let mut out = Vec::new();
     for f in files.iter().take(MAX_PATHS) {
-        let path = f.get("path").and_then(Value::as_str).filter(|p| !p.is_empty())?;
+        f.get("path").and_then(Value::as_str).filter(|p| !p.is_empty())?;
         f.get("version")?.as_str()?;
         match f.get("keys") {
             None => (),
@@ -281,33 +271,39 @@ fn answer_files(value: Option<&Value>) -> Option<Vec<String>> {
             }
             Some(_) => return None,
         }
-        out.push(path.to_string());
+        out.push(f);
     }
     Some(out)
 }
 
 async fn answer(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
             let body = body_of(&body)?;
             let files = answer_files(body.get("files"));
             let kind = body.get("answer").and_then(Value::as_str).filter(|a| ["keep", "open", "revert"].contains(a));
-            let (Some(_), Some(files)) = (kind, files) else { return Err(bad(ANSWER_ERROR)) };
-            let mut named: Vec<String> = Vec::new();
-            for raw in files {
-                let path = resolve_in(&s.project_path, &raw).to_string_lossy().into_owned();
-                if !named.contains(&path) {
-                    named.push(path);
+            let (Some(kind), Some(files)) = (kind, files) else { return Err(bad(ANSWER_ERROR)) };
+            let reader = crate::files::project::Project::system(&home,guard)?;
+            let mut seen = std::collections::HashSet::new();
+            let mut entries = Vec::new();
+            let mut out = Vec::new();
+            let mut reverts = Vec::new();
+            for f in files {
+                let path = resolve_in(&s.project_path,f["path"].as_str().unwrap()).to_string_lossy().into_owned();
+                if !seen.insert(path.clone()) { continue; }
+                if kind == "revert" {
+                    reverts.push((path,f));
+                } else {
+                    out.push(answers::keep(&s,&reader,&path,f,kind=="keep",&mut entries));
                 }
             }
-            let mut out = Vec::new();
-            for path in named {
-                changed(&s, FsPath::new(&path))?;
-                out.push(json!({"path":path,"stale":true,"file":null}));
-            }
-            Ok(json!({"files":out}))
+            if kind=="revert" {return Ok(answers::revert(&s,&reader,&reverts));}
+            let mut result = json!({"files":out});
+            if let Some(id) = answers::journal(&s,&entries) { result["undoId"] = json!(id); }
+            Ok(result)
         })
         .await,
     )
@@ -315,14 +311,16 @@ async fn answer(State(server): State<Server>, Path((name, id)): Path<(String, St
 
 async fn undo(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
             let body = body_of(&body)?;
             let Some(undo_id) = body.get("undoId").and_then(Value::as_str).filter(|u| !u.is_empty()) else { return Err(bad("undoId is required")) };
             let shaped = undo_id.len() == 36 && undo_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-');
-            if shaped && home.join("session-baselines").join(&s.id).join("undo").join(format!("{undo_id}.json")).exists() {
-                return Err(unsupported());
+            if shaped {
+                let reader = crate::files::project::Project::system(&home,guard)?;
+                return answers::undo(&s,&reader,undo_id);
             }
             Ok(json!({"stale":true,"files":[]}))
         })
@@ -330,35 +328,24 @@ async fn undo(State(server): State<Server>, Path((name, id)): Path<(String, Stri
     )
 }
 
-/// Whether the session has a transcript to read its turns from; a codex one is looked for by the chat's own reader.
-fn has_history(server: &Server, s: &Session, name: &str, provider: &str) -> bool {
-    match provider {
-        "claude" => super::turns::session_file(&s.project_path, &s.id).is_ok_and(|p| p.is_file()),
-        "codex" => crate::chat::rollout::read(server, name, &s.id).is_ok_and(|m| !m.is_empty()),
-        _ => false,
-    }
-}
-
 async fn revert_turn(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
-    let (home, shared) = (server.home.clone(), server.clone());
+    let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
             let body = body_of(&body)?;
-            let calls = strings(body.get("calls")).into_iter().filter(|c| !c.is_empty()).count();
+            let calls = body.get("calls").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|c| !c.is_empty()).take(2000).collect::<std::collections::HashSet<_>>();
             let apply_ok = match body.get("apply") {
                 None => true,
                 Some(Value::Array(files)) => files.iter().take(MAX_PATHS).all(|f| f.get("path").and_then(Value::as_str).is_some_and(|p| !p.is_empty()) && f.get("version").is_some_and(Value::is_string)),
                 Some(_) => false,
             };
-            if calls == 0 || !apply_ok {
+            if calls.is_empty() || !apply_ok {
                 return Err(bad("calls must name the turn's calls, and apply each file's path and version"));
             }
-            let provider = if s.codex { "codex" } else { "claude" };
-            if has_history(&shared, &s, &name, provider) {
-                return Err(unsupported());
-            }
-            Ok(json!({"files":[]}))
+            let reader = crate::files::project::Project::system(&home,guard)?;
+            turn_revert::run(&s,&reader,&calls,body.get("apply").and_then(Value::as_array))
         })
         .await,
     )
@@ -371,10 +358,16 @@ async fn turns(State(server): State<Server>, Path((name, id)): Path<(String, Str
             let s = session(c, &home, &name, &id)?;
             let query = super::query_first(raw.as_deref());
             let provider = query.get("providerId").filter(|p| !p.is_empty()).cloned().unwrap_or_else(|| (if s.codex { "codex" } else { "claude" }).to_string());
-            if has_history(&shared, &s, &name, &provider) {
-                return Err(unsupported());
-            }
-            Ok(json!({"turns":[],"total":0,"paths":[]}))
+            let messages=match provider.as_str() {
+                "claude"=>super::turns::session_file(&s.project_path,&s.id).ok()
+                    .map(|p|crate::chat::history::parse_transcript(&shared,&p,&s.id)).transpose()?
+                    .flatten().map(|(messages,_)|messages).unwrap_or_default(),
+                "codex"=>crate::chat::rollout::read(&shared,&name,&s.id)?,
+                _=>Vec::new(),
+            };
+            let limit=query.get("limit").and_then(|s|s.trim().parse::<f64>().ok())
+                .filter(|n|n.is_finite() && *n>=1. && n.fract()==0.).map_or(20,|n|n.min(50.) as usize);
+            Ok(turn_calls::summarize(&messages,limit))
         })
         .await,
     )

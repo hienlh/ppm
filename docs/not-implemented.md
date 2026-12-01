@@ -5,14 +5,14 @@ This inventory was taken at `66502256`. Reference paths and line numbers refer t
 | Rust location in ppm-server/src | Condition | Evidence or work remaining |
 | --- | --- | --- |
 | bootstrap/mod.rs:46 | Method other than GET on a bootstrap route | Open. Compare every active route's methods with the reference router. |
-| files/media.rs:191 | Transcode requested with no working H.264 encoder | Reference refusal confirmed. Missing ffmpeg or encoder throws at `src/services/media-transcode/transcode-stream.ts:99`. The HTTP handler returns 501 at `src/server/helpers/media-route-handlers.ts:73`. |
+| files/media.rs:191 | Transcode requested with no working H.264 encoder | TS parity, not a gap. `basic-media-unavailable` opens a fixture WAV and checks the 501 status and error body on both servers. Missing ffmpeg or encoder throws at `src/services/media-transcode/transcode-stream.ts:99`. The HTTP handler returns 501 at `src/server/helpers/media-route-handlers.ts:73`. |
 | accounts.rs:20 | Account route served by the placeholder | Open pending P10 integration and valid account fixtures. |
-| chat/sessions.rs:52 | Session create with a provider other than Claude or Codex | Open. Test supported providers and the reference's unknown-provider response. |
+| chat/sessions.rs:52 | Session create with a provider other than Claude or Codex | `basic-provider-create` pairs mock creation, unavailable Cursor and Antigravity, an unknown provider, and design and Assistant capability errors. See `src/providers/registry.ts`, `src/server/routes/chat.ts:347` and `src/services/chat.service.ts:230`. |
 | chat/sessions.rs:68 | Session create with a non-null spec | Implemented through the spec store. Paired `p8-specs` verifies the returned slug, session binding, kind and checks for a new bugfix spec. An unknown kind creates an ordinary chat on both servers. |
 | assistant/settings_route.rs:85 | In-process settings call reaches its fallback | Open. Compare the allowlist against mounted pane handlers. |
-| basic/file_changes.rs:44 | A real edit requires a snapshot, Git comparison, undo journal or transcript | Open. The existing basic-file-changes fixture explicitly expects Rust-only 501s here. |
+| basic/file_changes.rs | File review and turn revert | `basic-file-changes` compares captured text and Git HEAD, checks review versions, keeps a text change, reverts a file and undoes both operations. With stored write history it pairs preview, stale apply and attribution of later overlapping edits. It verifies apply preserves unrelated lines and undo restores the pre-revert bytes. `basic-turns` covers transcript turns and empty history. These fixtures seed the history files directly. |
 | database/server_routes.rs:27 | Saved SQLite connection reaches the server-connection helper | Open. Exercise each caller with a saved SQLite file and compare the response. |
 | main.rs:275 | Unknown API path or an unmounted feature | Open. Distinguish a genuinely unknown path from an unmounted TypeScript route before changing the fallback. |
-| metrics.rs:125 | Full process metrics requested | Open. Compare a request with processes enabled and disposable fixture children. |
+| metrics.rs:125 | Full process metrics requested | `basic-system-processes` pairs the full stream on disposable processes, including grouping, command redaction and subscription lifetime. Metrics implementation and fixture from `0af0ee1e`. The fixture does not compare GPU or per-device measurements. |
 
 The tab tools endpoint needs a valid chat capability fixture as well. Its guard-only checks cannot verify opening files and previews or calling memory, journal and session-turn tools.

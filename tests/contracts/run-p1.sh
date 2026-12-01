@@ -32,6 +32,9 @@ if [ "$suite" = p1-p7-route-coverage ]; then
     grep -q route-inventory "$scratch/source/src/server/index.ts"
 fi
 set --
+if [ "$suite" = basic-media-unavailable ]; then
+    set -- --ro-bind /usr/bin/false /usr/bin/ffmpeg
+fi
 if [ "$suite" = p8-assistant-tools-git ]; then
     set -- --setenv GIT_AUTHOR_DATE 2025-01-01T00:00:00Z --setenv GIT_COMMITTER_DATE 2025-01-01T00:00:00Z
 fi

@@ -1,9 +1,8 @@
-// Paired fixture: a chat session's file-changes routes (list, diff, reviewed, answer, undo, revert-turn, turns) for every input
-// they refuse or answer with "no change", on sessions that kept no "before" copy. ppm-rs keeps none (docs/deviations.md), so what
-// needs the reference's line diff is not paired: it is asserted to answer 501 on ppm-rs alone (the "gap" checks at the end).
+// Paired file review requests with scratch session records, a Git repository and disposable files.
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, utimesSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { compare, compareIds, compareSides, call, check, finish, maskPaths, HOMES } from "/contracts/basic-lib.mjs";
 
 const roots = { ts: "/scratch/basic-fc/ts/p", rs: "/scratch/basic-fc/rs/p" };
@@ -159,30 +158,94 @@ await ask("unmark through a fork", child, "/reviewed", "POST", { files: [{ path:
 await ask("unmark through a fork again", child, "/reviewed", "POST", { files: [{ path: "a.txt", version: "v" }], reviewed: false });
 await ask("a fork's count", child, "/count", "GET");
 
-// ---- not paired: what needs the reference's line diff answers 501 here (the reference compares), never a made-up answer
-const gap = async (label, method, tail, body) => {
-  const r = await call("rs", P + gapId + "/file-changes" + tail, method, body);
-  check("gap: " + label + " -> 501", r.status === 501 && r.body?.ok === false, { status: r.status, body: r.body });
-};
 const gapIds = await make("p", "Gap");
-const gapId = gapIds.rs;
-mkdirSync(home("rs") + "/" + gapId, { recursive: true });
-writeFileSync(home("rs") + "/" + gapId + "/" + sha(roots.rs + "/a.txt") + ".json", JSON.stringify({ path: roots.rs + "/a.txt", existed: true, content: "zero\n", capturedAt: new Date().toISOString() }));
-await gap("a list with a kept 'before'", "POST", "", {});
-await gap("a diff of a file with a kept 'before'", "GET", "/diff?path=a.txt");
-await gap("an answer on a file with a kept 'before'", "POST", "/answer", { answer: "keep", files: [{ path: "a.txt", version: "x" }] });
-await gap("reviewed on a file with a kept 'before'", "POST", "/reviewed", { files: [{ path: "a.txt", version: "x" }], reviewed: true });
-mkdirSync(home("rs") + "/" + gapId + "/undo", { recursive: true });
-writeFileSync(home("rs") + "/" + gapId + "/undo/00000000-0000-4000-8000-0000000000aa.json", "{}");
-await gap("an undo whose journal exists", "POST", "/undo", { undoId: "00000000-0000-4000-8000-0000000000aa" });
-{
-  // a path inside a git repository would be compared with HEAD
-  const gitRoot = "/scratch/basic-fc/rs/gitp";
-  mkdirSync(gitRoot + "/.git", { recursive: true });
-  writeFileSync(gitRoot + "/f.txt", "x\n");
-  const add = await call("rs", "/api/projects", "POST", { path: gitRoot, name: "gitp" });
-  const id = (await call("rs", "/api/project/gitp/chat/sessions", "POST", { providerId: "claude", title: "G" })).body.data.id;
-  const r = await call("rs", "/api/project/gitp/chat/sessions/" + id + "/file-changes", "POST", { paths: ["f.txt"] });
-  check("gap: a path inside a git repository -> 501", add.status === 201 && r.status === 501, { add: add.status, status: r.status });
+for (const side of ["ts", "rs"]) {
+  const dir = home(side) + "/" + gapIds[side];
+  const path = roots[side] + "/a.txt";
+  mkdirSync(dir, {recursive:true});
+  writeFileSync(dir + "/" + sha(path) + ".json", JSON.stringify({path, existed:true, content:"zero\n", capturedAt:"2026-01-01T00:00:00Z"}));
+  utimesSync(path, 1700000000, 1700000000);
 }
+await ask("list compares with the captured file", gapIds, "", "POST", {});
+await ask("diff includes the captured and current text", gapIds, "/diff?path=a.txt", "GET");
+await ask("stale answer returns the current comparison",gapIds,"/answer","POST",{ answer:"keep",files:[{path:"a.txt",version:"x"}] });
+for (const side of ["ts","rs"]) {
+  const url = P + gapIds[side] + "/file-changes";
+  const answer = await call(side,url + "/answer","POST",{answer:"keep",files:[{path:"a.txt",version:"8:1700000000000"}]});
+  const kept = answer.body.data;
+  check(side + " keep journals the marked file",answer.status === 200 && kept.files[0].file.reviewed && kept.files[0].file.blocks.every(b=>b.kept) && typeof kept.undoId === "string",answer);
+  const undo = await call(side,url + "/undo","POST",{undoId:kept.undoId});
+  check(side + " undo restores open blocks",undo.status === 200 && !undo.body.data.stale && !undo.body.data.files[0].file.reviewed && undo.body.data.files[0].file.blocks.every(b=>!b.kept),undo);
+  const again = await call(side,url + "/undo","POST",{undoId:kept.undoId});
+  check(side + " journal consumed once",again.status === 200 && again.body.data.stale === true,again);
+  const reverted = await call(side,url + "/answer","POST",{answer:"revert",files:[{path:"a.txt",version:"8:1700000000000"}]});
+  check(side + " revert writes the captured bytes",reverted.status===200 && typeof reverted.body.data.undoId==="string" &&
+    reverted.body.data.files[0].file===null && readFileSync(roots[side]+"/a.txt","utf8")==="zero\n",reverted);
+  const restored = await call(side,url + "/undo","POST",{undoId:reverted.body.data.undoId});
+  check(side + " undo restores bytes from the revert journal",restored.status===200 && !restored.body.data.stale &&
+    readFileSync(roots[side]+"/a.txt","utf8")==="one\ntwo\n",restored);
+  utimesSync(roots[side]+"/a.txt",1700000000,1700000000);
+}
+await ask("review rejects a stale version",gapIds,"/reviewed","POST",{files:[{path:"a.txt",version:"x"}],reviewed:true});
+await ask("review marks the shown version",gapIds,"/reviewed","POST",{files:[{path:"a.txt",version:"8:1700000000000"}],reviewed:true});
+await ask("reviewed blocks are kept",gapIds,"/diff?path=a.txt","GET");
+for (const root of Object.values(roots)) {
+  writeFileSync(root + "/a.txt","three\n");
+  utimesSync(root + "/a.txt",1700000001,1700000001);
+}
+await ask("subsequent edit compares against the review mark",gapIds,"/diff?path=a.txt","GET");
+for (const side of ["ts","rs"]) {
+  const dir = home(side) + "/" + gapIds[side] + "/undo";
+  mkdirSync(dir,{recursive:true});
+  writeFileSync(dir + "/00000000-0000-4000-8000-0000000000aa.json","{}");
+}
+await ask("malformed undo journal",gapIds,"/undo","POST",{undoId:"00000000-0000-4000-8000-0000000000aa"});
+{
+  for (const root of Object.values(roots)) {
+    const git = (...args) => execFileSync("/usr/bin/git", ["-C",root,...args], {stdio:"pipe"});
+    git("init","--quiet");
+    writeFileSync(root + "/tracked.txt","before\r\n");
+    git("add","tracked.txt");
+    git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--quiet","-m","fixture");
+    writeFileSync(root + "/tracked.txt","after\r\n");
+    utimesSync(root + "/tracked.txt",1700000000,1700000000);
+  }
+  await ask("diff compares a tracked file against HEAD", gapIds, "/diff?path=tracked.txt","GET");
+  for (const side of ["ts","rs"]) {
+    const r = await call(side,P + gapIds[side] + "/file-changes/diff?path=tracked.txt");
+    check(side + " returns both Git versions", r.status === 200 && r.body.data.original === "before\r\n" && r.body.data.modified === "after\r\n",r);
+  }
+}
+const turnIds = await make("p","Recorded turn");
+for (const side of ["ts","rs"]) {
+  const path=roots[side]+"/turn.txt";
+  const folder=home(side)+"/"+turnIds[side]+"/history";
+  mkdirSync(folder,{recursive:true});
+  const before="left\nold\nright\n", after="left\nnew\nright\n";
+  const log=[{path},{c:"edit",p:"b",t:1,h:sha(before),f:before},
+    {c:"edit",p:"a",t:2,h:sha(after),d:[1,-1,"new\n",1]}];
+  writeFileSync(folder+"/"+sha(path)+".jsonl",log.map(x=>JSON.stringify(x)).join("\n")+"\n");
+  writeFileSync(path,after+"extra\n");
+  utimesSync(path,1700000000,1700000000);
+}
+await ask("preview recorded turn with unrelated later edit",turnIds,"/revert-turn","POST",{calls:["edit"]});
+await ask("stale apply writes nothing",turnIds,"/revert-turn","POST",{calls:["edit"],apply:[]});
+for (const side of ["ts","rs"]) {
+  const path=roots[side]+"/turn.txt";
+  const url=P+turnIds[side]+"/file-changes";
+  const post=(route,body)=>call(side,url+route,"POST",body);
+  const preview=(await post("/revert-turn",{calls:["edit"]})).body.data.files;
+  check(side+" preview identifies the selected write",preview.length===1 && preview[0].action==="edit" && preview[0].changes===1 && preview[0].added===1 && preview[0].removed===1,preview);
+  const applied=await post("/revert-turn",{calls:["edit"],apply:preview});
+  check(side+" turn revert preserves later edit",typeof applied.body.data?.undoId==="string" && readFileSync(path,"utf8")==="left\nold\nright\nextra\n",applied);
+  const undo=await post("/undo",{undoId:applied.body.data.undoId});
+  check(side+" undo restores pre-revert bytes",undo.status===200 && !undo.body.data.stale && readFileSync(path,"utf8")==="left\nnew\nright\nextra\n",undo);
+  const log=home(side)+"/"+turnIds[side]+"/history/"+sha(path)+".jsonl";
+  const next="left\nlater edit\nright\n";
+  const prior="left\nnew\nright\n";
+  writeFileSync(log,[{c:"later",p:"b",t:3,h:sha(prior)},{c:"later",p:"a",t:4,h:sha(next),f:next}].map(x=>JSON.stringify(x)).join("\n")+"\n",{flag:"a"});
+  writeFileSync(path,next);
+  utimesSync(path,1700000001,1700000001);
+}
+await ask("later tool gets credit for the overlapping line",turnIds,"/revert-turn","POST",{calls:["edit"]});
 finish("basic-file-changes");

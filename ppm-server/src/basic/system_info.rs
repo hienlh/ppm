@@ -223,7 +223,11 @@ async fn event_loop_report() -> Json<Value> {
 // ---- resources
 
 /// The latest snapshot for a tier, or null: the reference measures only while somebody is subscribed.
-async fn resources(State(s): State<Server>) -> Json<Value> {
+async fn resources(State(s): State<Server>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    // The full tier answers the last snapshot a full stream produced, however long ago, or null before the first.
+    if matches!(q.get("processes").map(String::as_str), Some("1" | "true")) {
+        return ok(crate::metrics_full::latest());
+    }
     let live = {
         let mut leases = s.leases.lock().unwrap();
         leases.retain(|_, at| at.elapsed() < Duration::from_secs(30));

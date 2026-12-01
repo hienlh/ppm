@@ -45,23 +45,23 @@ async fn create(
     Path(name): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<(axum::http::StatusCode, Json<Value>), api::Failure> {
-    let provider = body["providerId"].as_str().unwrap_or("claude");
+    let provider = body["providerId"].as_str().filter(|p|!p.is_empty()).unwrap_or("claude");
     let codex=provider=="codex";
-    if !codex && provider != "claude" {
-        return Err(api::Failure(
-            axum::http::StatusCode::NOT_IMPLEMENTED,
-            "Provider unavailable in this build".into(),
-        ));
-    }
+    let mock=provider=="mock";
     let assistant=name==crate::assistant::sessions::PROJECT;
     if body.get("assistant").is_some_and(|v|v.as_bool()!=Some(assistant)) {
         return Err(api::bad(if assistant {"Every session in the PPM Assistant project is an Assistant session"} else {"Assistant sessions can only be created in the PPM Assistant project"}));
     }
+    if assistant && !body["designSlug"].is_null(){return Err(api::bad("An Assistant session cannot be a design session"));}
+    let design=body.get("designSlug").filter(|v|!v.is_null()).map(|v|v.as_str().filter(|slug|crate::design_preview::slug_ok(slug)).map(str::to_owned).ok_or_else(||api::bad("Invalid designSlug"))).transpose()?;
+    if !codex && !mock && provider != "claude" {
+        return Err(api::bad(format!("Provider \"{provider}\" not found")));
+    }
+    if mock && design.is_some(){return Err(api::bad("Provider \"mock\" does not support design sessions"));}
+    if mock && assistant{return Err(api::bad("Provider \"mock\" does not support PPM Assistant sessions"));}
     if assistant {
-        if !body["designSlug"].is_null(){return Err(api::bad("An Assistant session cannot be a design session"));}
         return crate::assistant::sessions::create(s,body["title"].as_str().unwrap_or("New Chat").into(),provider.into()).await;
     }
-    let design=body.get("designSlug").filter(|v|!v.is_null()).map(|v|v.as_str().filter(|slug|crate::design_preview::slug_ok(slug)).map(str::to_owned).ok_or_else(||api::bad("Invalid designSlug"))).transpose()?;
     let spec = &body["spec"];
     let start_spec = design.is_none() && matches!(spec["kind"].as_str(),Some("quick"|"feature"|"bugfix"));
     let spec_title = spec["title"].as_str().map(str::trim).filter(|s|!s.is_empty())
@@ -74,10 +74,12 @@ async fn create(
         let tx=db.transaction()?;
         let (id, created)=insert_session(&tx,&name,&title,codex)?;
         if let Some(slug)=design{tx.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?,?)",rusqlite::params![id,slug])?;}
-        let provider=if codex{"codex"}else{"claude"};
+        let provider=if codex{"codex"}else if mock{"mock"}else{"claude"};
+        if mock {tx.execute("INSERT INTO other_chat_providers(id,provider) VALUES(?,?)",rusqlite::params![id,provider])?;}
         if let Some(account)=body["accountId"].as_str(){let _=crate::accounts::bind(&tx,&id,provider,account);}
         tx.commit()?;
         let mut created_session=json!({"id":id,"providerId":provider,"title":title,"projectName":name,"projectPath":path,"createdAt":created});
+        if mock {created_session.as_object_mut().unwrap().remove("projectPath");}
         if start_spec {
             let mut options=spec_options;
             options["sessionId"]=json!(id);
@@ -101,7 +103,7 @@ async fn list(
             EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id=coalesce(c.thread_id,s.id)),
             (SELECT json_object('id',t.id,'name',t.name,'color',t.color) FROM session_tags st JOIN project_tags t ON t.id=st.tag_id WHERE st.session_id=coalesce(c.thread_id,s.id)),
             (SELECT state FROM session_archive a WHERE a.session_id=coalesce(c.thread_id,s.id))
-            FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id WHERE project=? AND ?=CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END AND instr(lower(title),lower(?))>0 ORDER BY 4 DESC,created DESC,s.rowid DESC LIMIT ? OFFSET ?")?;
+            FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id LEFT JOIN other_chat_providers o ON o.id=s.id WHERE project=? AND ?=coalesce(o.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END) AND instr(lower(title),lower(?))>0 ORDER BY 4 DESC,created DESC,s.rowid DESC LIMIT ? OFFSET ?")?;
         let mut rows=query.query_map(rusqlite::params![name,q.get("providerId").map(String::as_str).unwrap_or("claude"),q.get("q").map(|v|v.trim()).unwrap_or(""),limit+1,offset],|r|{
             let tag=r.get::<_,Option<String>>(4)?.and_then(|t|serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
             Ok(json!({"id":r.get::<_,String>(0)?,"providerId":q.get("providerId").map(String::as_str).unwrap_or("claude"),"title":r.get::<_,String>(1)?,"projectName":name,"projectPath":path,"createdAt":r.get::<_,String>(2)?,"pinned":r.get::<_,bool>(3)?,"tag":tag,"archive":r.get::<_,Option<String>>(5)?}))

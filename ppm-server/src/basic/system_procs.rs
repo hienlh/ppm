@@ -35,12 +35,12 @@ const GRACE: Duration = Duration::from_millis(3000);
 // ---- the process table
 
 #[derive(Clone)]
-struct Row {
-    pid: i64,
-    ppid: i64,
-    name: String,
-    command: Option<String>,
-    started_at: i64,
+pub(crate) struct Row {
+    pub(crate) pid: i64,
+    pub(crate) ppid: i64,
+    pub(crate) name: String,
+    pub(crate) command: Option<String>,
+    pub(crate) started_at: i64,
 }
 
 fn read(path: &str) -> Option<String> {
@@ -89,12 +89,12 @@ fn table() -> Vec<Row> {
     rows
 }
 
-struct Maps {
-    by_pid: HashMap<i64, Row>,
+pub(crate) struct Maps {
+    pub(crate) by_pid: HashMap<i64, Row>,
 }
 
 impl Maps {
-    fn of(rows: Vec<Row>) -> Maps {
+    pub(crate) fn of(rows: Vec<Row>) -> Maps {
         let mut by_pid = HashMap::new();
         for row in rows {
             by_pid.entry(row.pid).or_insert(row);
@@ -133,7 +133,7 @@ fn is_ancestor_of(target: i64, pid: i64, maps: &Maps) -> bool {
     }
 }
 
-fn descendants(root: i64, maps: &Maps) -> HashSet<i64> {
+pub(crate) fn descendants(root: i64, maps: &Maps) -> HashSet<i64> {
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
     for (pid, row) in &maps.by_pid {
         children.entry(row.ppid).or_default().push(*pid);
@@ -175,7 +175,7 @@ fn tree_of(root: i64) -> Vec<i64> {
 }
 
 /// The processes the guard never lets go: this server, and the parent it was started by while that is alive.
-fn protected(maps: &Maps) -> HashSet<i64> {
+pub(crate) fn protected(maps: &Maps) -> HashSet<i64> {
     let me = std::process::id() as i64;
     let mut pids = HashSet::from([me]);
     let parent = maps.ppid(me).unwrap_or(0);
@@ -186,7 +186,7 @@ fn protected(maps: &Maps) -> HashSet<i64> {
 }
 
 /// The guard's verdict, the same one for a kill and a signal; Err carries the reason.
-fn allowed(pid: i64, name: &str, tree: bool, maps: &Maps) -> Result<(), String> {
+pub(crate) fn allowed(pid: i64, name: &str, tree: bool, maps: &Maps) -> Result<(), String> {
     let protected = protected(maps);
     if pid <= 0 {
         return Err("Invalid PID".into());

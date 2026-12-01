@@ -26,6 +26,7 @@ icu_normalizer = "2"
 jiff = "0.2"
 zip = { version = "9.6", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
+similar = "2.7"
 hmac = "0.12"
 percent-encoding = "2"
 regex = "1"
