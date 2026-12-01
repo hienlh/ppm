@@ -182,6 +182,13 @@ try {
     check("stats: the box shows the machine's fps, encoder and send queue", !!statsLine && statsLine.includes("machine 10 fps") && statsLine.includes("queue 3 ms"), statsLine ?? "");
     const rtt = await until(() => page.locator('[data-testid="remote-desktop-stats-overlay"]').getAttribute("data-rtt-ms"), 8000);
     check("stats: the round trip is measured", rtt !== null && Number(rtt) >= 0, `${rtt} ms`);
+    // The viewer's own line is sampled every 500 ms and reads 0 until the first sample; once it
+    // has one it must count the JPEG pictures the mock sends (10 fps at 960×540).
+    const ownLine = await until(async () => {
+      const first = (await page.locator('[data-testid="remote-desktop-stats-overlay"]').innerText()).split("\n")[0];
+      return /^[1-9]\d* fps · [1-9]\d* KB\/s · 960×540$/.test(first.trim()) ? first.trim() : null;
+    }, 4000);
+    check("stats: the viewer's own line counts the pictures it draws", !!ownLine, ownLine ?? "");
     await shot(page, "desktop-1440-direct-stats");
     await statsButton.click();
     check("stats: the box goes away when switched off", !!(await until(async () => (await page.locator('[data-testid="remote-desktop-stats-overlay"]').count()) === 0, 3000)));
