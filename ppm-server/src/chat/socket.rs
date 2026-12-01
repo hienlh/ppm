@@ -615,7 +615,7 @@ impl Turn {
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
-        let mut db_calls=std::collections::HashSet::new();
+        let mut ppm_mcp_calls=std::collections::HashSet::new();
         let mut pending = HashMap::new();
         let mut background_request = None::<String>;
         let mut grace = None::<tokio::time::Instant>;
@@ -762,8 +762,8 @@ impl Turn {
                         }else{conn.send(&json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":"Unsupported control request"}})).await?;}
                     }
                     Some("assistant"|"user")=>for block in f["message"]["content"].as_array().into_iter().flatten(){match block["type"].as_str(){
-                        Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());if n.starts_with("mcp__ppm-db__"){if let Some(id)=block["id"].as_str(){db_calls.insert(id.to_owned());}}}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
-                        Some("tool_result")=>self.emit(json!({"type":"tool_result","output":if db_calls.remove(block["tool_use_id"].as_str().unwrap_or("")) && block["content"].is_array(){json!(block["content"].to_string())}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
+                        Some("tool_use")=>{if let Some(n)=block["name"].as_str(){tools.push(n.to_owned());if n.starts_with("mcp__ppm-db__") || n=="mcp__ppm-design__design_check"{if let Some(id)=block["id"].as_str(){ppm_mcp_calls.insert(id.to_owned());}}}self.emit(json!({"type":"tool_use","tool":block["name"],"input":block["input"],"toolUseId":block["id"]}));},
+                        Some("tool_result")=>self.emit(json!({"type":"tool_result","output":if ppm_mcp_calls.remove(block["tool_use_id"].as_str().unwrap_or("")) && block["content"].is_array(){crate::design_mcp::transcript_content(&block["content"])}else{block["content"].clone()},"isError":block["is_error"]==true,"toolUseId":block["tool_use_id"]})),_=>{}
                     }},
                     Some("result")=>{
                         grace=None;background_request=None;

@@ -1,4 +1,5 @@
 mod report;
+pub(crate) use report::transcript_content;
 use crate::{
     api::{self, bad, Failure, Reply},
     design_preview::slug_ok,

@@ -15,5 +15,5 @@ Each item stays open until the paired fixtures pass after rebasing on main. HEAD
 - [x] Valid share links and guest scope
 - [x] Owner and guest comments
 - [x] Design snapshots and restore (history, pre-restore backup, undo and interrupted swap recovery)
-- [ ] Design MCP tools
+- [x] Design MCP tools (session-bound canvas checks, scoped replies, findings and PNG results)
 - [x] Design shots (authenticated PNG route, expiry, missing files, response headers and bytes)

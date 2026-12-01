@@ -149,3 +149,32 @@ pub(super) fn format(v: &Value, slug: &str) -> Option<Value> {
     }
     Some(json!({"content":content}))
 }
+
+pub(crate) fn transcript_content(content: &Value) -> Value {
+    let Some(raw) = content.as_array() else {
+        return content.clone();
+    };
+    let mut blocks = raw.clone();
+    for b in &mut blocks {
+        if b["type"] != "image" {
+            continue;
+        }
+        let text = match b["source"]["data"].as_str().filter(|s| !s.is_empty()) {
+            None => "[image]".into(),
+            Some(data) => {
+                let bytes = (data.len() * 3 / 4)
+                    .saturating_sub(data.len() - data.trim_end_matches('=').len());
+                let size = if bytes >= 1048576 {
+                    format!("{:.1}MB", bytes as f64 / 1048576.)
+                } else if bytes >= 1024 {
+                    format!("{}KB", (bytes + 512) / 1024)
+                } else {
+                    format!("{bytes}B")
+                };
+                format!("[image · {size}]")
+            }
+        };
+        *b = json!({"type":"text","text":text});
+    }
+    Value::String(Value::Array(blocks).to_string())
+}

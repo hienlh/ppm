@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {mkdirSync,writeFileSync} from "node:fs";
+import {mkdirSync,writeFileSync,readFileSync} from "node:fs";
 import {Database} from "bun:sqlite";
 
 async function check(port,home,file,lookup){
@@ -32,11 +32,12 @@ async function check(port,home,file,lookup){
         try{
           const event=JSON.parse(e.data);
           if(event.type!=="design:check_request")return;
-          assert.equal(event.projectName,"studio");assert.equal(event.slug,"demo");assert.equal(event.screenshot,false);
+          assert.equal(event.projectName,"studio");assert.equal(event.slug,"demo");assert.equal(event.screenshot,requests===1);
           const answer=(slug,body)=>post(project+"designs/"+slug+"/check/"+event.requestId,body);
           assert.equal((await answer("wrong",report)).status,404);
           assert.equal((await answer("demo",{})).status,400);
-          assert.equal((await answer("demo",report)).status,200);
+          const body=event.screenshot?{...report,screenshot:{dataUrl:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",width:1,height:1}}:report;
+          assert.equal((await answer("demo",body)).status,200);
           assert.equal((await answer("demo",report)).status,404);requests++;
         }catch(err){clearTimeout(timer);reject(err);}
       };
@@ -44,13 +45,18 @@ async function check(port,home,file,lookup){
       let started=false;
       socket.onmessage=e=>{
         const f=JSON.parse(e.data);
-        if(f.type==="session_state"&&!started){started=true;socket.send(JSON.stringify({type:"message",content:"CANVAS: text",permissionMode:"acceptEdits",clientMessageId:crypto.randomUUID()}));}
+        if(f.type==="session_state"&&!started){started=true;socket.send(JSON.stringify({type:"message",content:"CANVAS: text\nCANVAS: image",permissionMode:"acceptEdits",clientMessageId:crypto.randomUUID()}));}
         if(f.type==="approval_request")socket.send(JSON.stringify({type:"approval_response",requestId:f.requestId,approved:true}));
         if(f.type==="tool_result")outputs.push(typeof f.output==="string"?JSON.parse(f.output):f.output);
         if(f.type==="done"){clearTimeout(timer);resolve();}
       };
     });
-    assert.equal(requests,1);assert.match(outputs[0][0].text,/2 problems found/);return outputs;
+    assert.equal(requests,2);assert.match(outputs[1][1].text,/^\[image/);assert.match(outputs[0][0].text,/2 problems found/);
+    for(const block of outputs[1]){
+      const file=/^\[Image: source: (\/scratch\/home\/\.claude\/projects\/[^\]]+\/tool-results\/mcp-ppm-design-blob-[^/]+\.png)\]$/.exec(block.text);
+      if(file){block.text="[Image: fixture PNG "+readFileSync(file[1]).toString("base64")+"]";}
+    }
+    return outputs;
   }finally{global.close();socket?.close();}
 }
 const ts=await check(process.env.PPM_TS_PORT,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'");
