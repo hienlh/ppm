@@ -3,13 +3,13 @@
 #   scripts/locked-cargo.sh build <dest-dir>   build ppm-server from THIS checkout, copy that exact binary to <dest-dir>
 #   scripts/locked-cargo.sh test [cargo test args]
 #   scripts/locked-cargo.sh fetch              resolve Cargo.lock after a Cargo.toml edit (the only mode without --locked)
-# The target directory is h2's own, $HOME/.cache/ppm-rs-h2-target; results from any shared target do not qualify.
+# A worktree uses a dedicated target and keeps its verified suite binary separately.
 # It takes the one build/copy lock shared by main, h1 and h2 BEFORE the capacity checks and holds it through the
 # copy, so no other checkout can rebuild the shared target (and its debug/ppm-server) between our build and our
 # copy. The lock is released when this script exits; test only the copy, never the shared target.
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd)
-target=${CARGO_TARGET_DIR:-$HOME/.cache/ppm-rs-h2-target}
+target=${CARGO_TARGET_DIR:-$HOME/.cache/ppm-rs-target}
 lockdir=$HOME/.cache/ppm-rs-target   # the one lock shared by main, h1 and h2 lives here, whatever the target
 mode=${1:?build <dest-dir> | test [args] | fetch}
 shift
