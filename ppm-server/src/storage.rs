@@ -71,7 +71,7 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE TABLE IF NOT EXISTS chat_recovery_turns(session TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,turn TEXT NOT NULL,user TEXT NOT NULL,answer TEXT NOT NULL,tools TEXT NOT NULL,UNIQUE(session,turn));
         CREATE TABLE IF NOT EXISTS chat_branches(child TEXT PRIMARY KEY,parent TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS session_designs(session_id TEXT PRIMARY KEY,design_slug TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS chat_sessions(id TEXT PRIMARY KEY,project TEXT NOT NULL REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE,title TEXT NOT NULL,created TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS chat_sessions(id TEXT PRIMARY KEY,project TEXT REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE,title TEXT NOT NULL,created TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_turn_stops(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,stop TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_permission_modes(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,mode TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS claude_started_sessions(id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE);
@@ -92,6 +92,18 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         db.execute_batch("ALTER TABLE projects ADD COLUMN color TEXT;")?;
     }
     crate::basic::schema::ensure(&db)?;
+    if db.query_row("SELECT [notnull] FROM pragma_table_info('chat_sessions') WHERE name='project'", [], |r| r.get::<_,bool>(0))? {
+        // Preserve dependent tables and the schedules delete trigger while replacing the parent.
+        db.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON; BEGIN IMMEDIATE")?;
+        let objects = db.prepare("SELECT sql FROM sqlite_schema WHERE tbl_name='chat_sessions' AND type IN ('trigger','index') AND sql IS NOT NULL")?
+            .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        db.execute_batch("CREATE TABLE chat_sessions_new(id TEXT PRIMARY KEY,project TEXT REFERENCES projects(name) ON UPDATE CASCADE ON DELETE CASCADE,title TEXT NOT NULL,created TEXT NOT NULL);
+            INSERT INTO chat_sessions_new SELECT id,project,title,created FROM chat_sessions;
+            DROP TABLE chat_sessions;
+            ALTER TABLE chat_sessions_new RENAME TO chat_sessions")?;
+        for sql in objects { db.execute_batch(&sql)?; }
+        db.execute_batch("COMMIT; PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON")?;
+    }
     db.execute_batch(include_str!("org/schema.sql"))?;
     db.execute_batch(include_str!("assistant/schema.sql"))?;
     if known.is_none() {

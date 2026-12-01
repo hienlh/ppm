@@ -233,17 +233,25 @@ pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&s
 }
 async fn open_session(s:Server,project:String,session:String,requested_codex:bool,ordinary_existing:bool)->Result<Handle,api::Failure>{
     let project_name=project.clone();
+    let assistant_path=s.home.join("assistant/ppm");
     let info = api::db(s.clone(), move |db| {
         use rusqlite::OptionalExtension;
-        let path = api::project_path(db, &project)?;
         if uuid::Uuid::parse_str(&session).is_err(){
             return Err(api::bad("Invalid session id"));
         }
         let canonical:Option<String>=db.query_row("SELECT id FROM codex_sessions WHERE thread_id=?",[&session],|r|r.get(0)).optional()?;
         let session=canonical.unwrap_or(session);
+        let assistant=db.query_row("SELECT provider,title FROM assistant_sessions WHERE id=?",[&session],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+        let path=if project=="__assistant__"{
+            if assistant.is_none(){return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
+            assistant_path.to_string_lossy().into_owned()
+        }else{
+            if assistant.is_some(){return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
+            api::project_path(db,&project)?
+        };
         let registered_codex=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE id=?)",[&session],|r|r.get::<_,bool>(0))?;
         let row:Option<(String,String)>=db.query_row(
-            "SELECT project,title FROM chat_sessions WHERE id=?",[&session],
+            "SELECT coalesce(project,'__assistant__'),title FROM chat_sessions WHERE id=?",[&session],
             |r| Ok((r.get(0)?,r.get(1)?))
         ).optional()?;
         if ordinary_existing && (row.is_none() || project=="__assistant__" || db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&session],|r|r.get::<_,bool>(0))?){
@@ -252,8 +260,8 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
         if row.as_ref().is_some_and(|(owner,_)|owner!=&project){
             return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));
         }
-        let codex=registered_codex || (row.is_none() && requested_codex);
-        let title=row.map(|(_,t)|t);
+        let codex=assistant.as_ref().map(|(provider,_)|provider=="codex").unwrap_or(registered_codex || (row.is_none() && requested_codex));
+        let title=assistant.or(row).map(|(_,t)|t);
         let started = db.query_row("SELECT EXISTS(SELECT 1 FROM claude_started_sessions WHERE id=?)",[&session],|r| r.get::<_,bool>(0))?;
         let stop:Option<String>=db.query_row("SELECT stop FROM chat_turn_stops WHERE id=?",[&session],|r|r.get(0)).optional()?;
         let stop:Option<Value>=stop.map(|v|serde_json::from_str(&v)).transpose()?;
@@ -456,8 +464,8 @@ impl Turn {
         let project=self.project.clone();
         let (provider,recovery_on,design,binding,sessions_on)=api::db(self.server.clone(),move|db|{
             use rusqlite::OptionalExtension;
-            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,?,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
-            let owner:String=db.query_row("SELECT project FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
+            db.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO NOTHING",rusqlite::params![id,project])?;
+            let owner:String=db.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
             if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()))}
             let blocked=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=? AND closed)",[&id],|r|r.get::<_,bool>(0))?;
             if blocked{return Err(api::bad("Extension binding is unavailable for this turn"));}
@@ -482,7 +490,7 @@ impl Turn {
         let selected_mode=mode;
         let restricted = self.project == "__assistant__";
         let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
-        let mode = if restricted { "plan" } else if policy.is_some() && mode!="default" {"acceptEdits"} else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
+        let mode = if restricted { "default" } else if policy.is_some() && mode!="default" {"acceptEdits"} else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
         self.state.lock().unwrap()["turnStop"]=Value::Null;
         self.preview.lock().unwrap().model=Some(msg["model"].as_str().or(provider["model"].as_str()).unwrap_or("claude-opus-5-5").to_owned());
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
@@ -532,6 +540,8 @@ impl Turn {
             Some(crate::specs::mcp::Access::new(&self.server,&self.project,&self.id,sessions_on)?)
         } else { None };
         if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
+        let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
+        if let Some(access)=&assistant_access{args.extend(["--strict-mcp-config","--setting-sources","","--mcp-config",access.path()]);}
         if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
         if limit!="0"{args.extend(["--max-turns",&limit]);}
@@ -684,7 +694,7 @@ impl Turn {
                             continue;
                         }
                         if f["request"]["subtype"]=="can_use_tool"{
-                            if !restricted && f["request"]["tool_name"]!="AskUserQuestion" {
+                            if (!restricted && f["request"]["tool_name"]!="AskUserQuestion") || (restricted && f["request"]["tool_name"]=="mcp__ppm-assistant__projects_list") {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
                                 continue;
                             }
@@ -692,7 +702,7 @@ impl Turn {
                             self.approval(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
-                            if matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) {
+                            if matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) || (restricted && tool["tool_name"]=="mcp__ppm-assistant__projects_list") {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
@@ -826,7 +836,7 @@ impl Turn {
         let (mode,thread,design,extension,sessions_on)=api::db(self.server.clone(),move|db|{
             let ai:Option<String>=db.query_row("SELECT value FROM settings WHERE key='ai'",[],|r|r.get(0)).optional()?;
             let ai:Value=serde_json::from_str(ai.as_deref().unwrap_or("{}"))?;
-            let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project=?2)",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
+            let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project IS nullif(?2,'__assistant__'))",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
             Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,crate::collab::any_enabled(&ai)))
@@ -847,7 +857,9 @@ impl Turn {
             if sessions_on {params["config"]["mcp_servers.ppm_sessions"] = access.sessions_config();}
             params["config"]["mcp_servers.ppm_specs"] = access.thread_config();
         }
-        let mut rpc=crate::codex::Client::open_with_specs(&self.cwd,spec_access.as_ref()).await?;
+        let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
+        if let Some(access)=&assistant_access{params["config"]["mcp_servers.ppm_assistant"]=access.config();}
+        let mut rpc=crate::codex::Client::open_with_specs(&self.cwd,spec_access.as_ref(),assistant_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
@@ -858,8 +870,8 @@ impl Turn {
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
             api::db(self.server.clone(),move|db|{
                 let tx=db.transaction()?;
-                tx.execute("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES (?,?,'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now'))",rusqlite::params![id,project])?;
-                let owner:String=tx.query_row("SELECT project FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
+                tx.execute("INSERT OR IGNORE INTO chat_sessions(id,project,title,created) VALUES (?,nullif(?,'__assistant__'),'New Chat',strftime('%Y-%m-%dT%H:%M:%fZ','now'))",rusqlite::params![id,project])?;
+                let owner:String=tx.query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?",[&id],|r|r.get(0))?;
                 if owner!=project{return Err(api::Failure(StatusCode::NOT_FOUND,"Session not found".into()));}
                 tx.execute("INSERT INTO codex_sessions VALUES (?,?) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id",rusqlite::params![id,target])?;
                 tx.commit()?;Ok(())

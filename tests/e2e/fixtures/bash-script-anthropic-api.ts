@@ -76,6 +76,7 @@ const textOf = (content: unknown): string =>
 
 /** The tool calls one scripted line stands for; RUN lines are exactly what they always were. */
 function callsOf(kind: string, rest: string): ToolCall[] {
+  if(kind==="ASSISTANT")return [{name:"mcp__ppm-assistant__projects_list",input:{}}];
   if (kind === "SPECTASK") return [
     {name:"mcp__ppm-specs__spec_submit",input:{phase:"requirements"}},
     {name:"mcp__ppm-specs__task_start",input:{task:rest}},
@@ -130,7 +131,7 @@ export function startBashScriptApi(): BashScriptApi {
       let calls: ToolCall[] = [];
       messages.forEach((m, i) => {
         const found = m.role === "user"
-          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|MCP|EXT|SPEC|SPECTASK): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
+          ? [...textOf(m.content).matchAll(/^(RUN|PS|EDIT|MCP|EXT|SPEC|SPECTASK|ASSISTANT): (.*)$/gm)].flatMap((x) => callsOf(x[1]!, x[2]!))
           : [];
         if (found.length) [scriptAt, calls] = [i, found];
       });

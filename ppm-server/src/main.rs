@@ -54,6 +54,7 @@ pub struct Server {
     collab_slots:collab::Slots,
     collab_calls:collab::Calls,
     sessions_tokens:specs::mcp::Tokens,
+    assistant_tokens:assistant::mcp::Tokens,
     spec_tokens:specs::mcp::Tokens,
     spec_runs:specs::testing::Runs,
     spec_schedulers:specs::scheduler::Controllers,
@@ -145,6 +146,7 @@ async fn run() -> storage::Result<()> {
         collab_slots:Default::default(),
         collab_calls:Default::default(),
         sessions_tokens:Default::default(),
+        assistant_tokens:Default::default(),
         spec_tokens:Default::default(),
         spec_runs:Default::default(),
         spec_schedulers:Default::default(),
@@ -232,6 +234,7 @@ async fn run() -> storage::Result<()> {
             api::protect,
         ));
     let app=protected
+        .route("/api/assistant-mcp",axum::routing::any(assistant::mcp::handle))
         .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))

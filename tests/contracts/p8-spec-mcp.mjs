@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port,home,file,query] of [
@@ -32,8 +32,8 @@ for (const [port,home,file,query] of [
     fixtureDb.query("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,?)").run(taskId,"demo","planner","1");
     fixtureDb.close();
   }
-  async function turn(id,content){
-    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/demo/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token));
+  async function turn(id,content,project="demo"){
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/"+project+"/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token));
     const outputs=[];
     try{
       await new Promise((resolve,reject)=>{
@@ -59,5 +59,18 @@ for (const [port,home,file,query] of [
     assert.ok(refusals.some(t=>t.includes(message)),JSON.stringify(refusals));
   }
   console.log("PASS task-chat ownership",port);
+  for(const method of ["POST","GET","PUT","DELETE","OPTIONS","PATCH","HEAD"]){
+    const r=await fetch(base+"/api/assistant-mcp",{method,headers:{Authorization:"Bearer "+token}});
+    if(method==="OPTIONS"){assert.equal(r.status,204);continue;}
+    assert.equal(r.status,401,method);
+    if(method!=="HEAD")assert.deepEqual(await r.json(),{error:"A PPM Assistant session token is required"});
+  }
+  const assistant=await post("project/__assistant__/chat/sessions",{assistant:true,providerId:"claude",title:"Assistant MCP fixture"});
+  const result=await turn(assistant.data.id,"ASSISTANT: projects","__assistant__");
+  const launch = port===8305 ? JSON.parse(readFileSync("/scratch/assistant-sdk-mode","utf8")) : readFileSync("/scratch/assistant-launch-modes","utf8").trim().split("\n").at(-1);
+  console.log(port, "Assistant permission mode and settings sources",launch);
+  assert.deepEqual(launch,port===8305?["default",[]]:"default empty");
+  assert.ok(result.some(t=>t.includes(path)),JSON.stringify(result));
+  console.log("PASS Assistant scoped project listing and login token refusal",port);
   console.log("PASS Claude Specs MCP creation, status, duplicate binding and missing task",port);
 }

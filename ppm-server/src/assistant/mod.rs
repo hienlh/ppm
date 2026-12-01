@@ -1,4 +1,5 @@
 mod settings;
+pub(crate) mod mcp;
 mod cards;
 pub(crate) mod sessions;
 mod managers;
