@@ -112,14 +112,14 @@ if ($dataItem -and ($dataItem.Attributes -band [IO.FileAttributes]::ReparsePoint
 } elseif ($dataTrusted -and (-not $sasRestored -or -not $recordReadable)) {
   Write-Host 'Keeping C:\ProgramData\PPM Console Host: the Ctrl+Alt+Del policy is not back to its recorded value, or the record could not be read.'
 } elseif ($dataItem) {
-  Remove-Item -LiteralPath $DataDir -Recurse -Force
+  Remove-TreeNoFollow $DataDir
 }
 $programItem = Get-Item -LiteralPath $ProgramDir -Force -ErrorAction SilentlyContinue
 if ($programItem -and ($programItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
   # A link: remove the link itself, never what it points to.
   [IO.Directory]::Delete($ProgramDir, $false)
 } elseif ($programItem) {
-  Remove-Item -LiteralPath $ProgramDir -Recurse -Force
+  Remove-TreeNoFollow $ProgramDir
 }
 
 # Self-check.

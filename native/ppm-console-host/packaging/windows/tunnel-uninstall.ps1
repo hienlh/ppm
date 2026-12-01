@@ -38,7 +38,7 @@ function Remove-OwnedFolder([string]$Path) {
   $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
   if (-not $item) { return }
   if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($Path, $false); return }
-  Remove-Item -LiteralPath $Path -Recurse -Force
+  Remove-TreeNoFollow $Path
 }
 
 # 1. Close the door in the core first, so it stops listening and forgets the credentials.

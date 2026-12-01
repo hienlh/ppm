@@ -66,6 +66,27 @@ function Test-TrustedFolder([string]$Path) {
   $true
 }
 
+# Deletes a folder tree without ever following a link or junction at any depth: Windows PowerShell
+# 5.1's Remove-Item -Recurse walks into a junction and deletes what it points to (PowerShell issue
+# #621), and a service allowed to write somewhere inside (the tunnel service in tunnel-log\) could
+# plant one there for an elevated uninstall to follow. Each reparse point is removed as a link.
+function Remove-TreeNoFollow([string]$Path) {
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if (-not $item) { return }
+  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName, $false) } else { [IO.File]::Delete($item.FullName) }
+    return
+  }
+  if ($item.PSIsContainer) {
+    foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction SilentlyContinue)) { Remove-TreeNoFollow $child.FullName }
+    [IO.Directory]::Delete($item.FullName, $false)
+  } else {
+    # A read-only file would refuse deletion.
+    $item.Attributes = [IO.FileAttributes]::Normal
+    [IO.File]::Delete($item.FullName)
+  }
+}
+
 # Users may open the program folder itself (not list what else is in it) and run the exe, so
 # `ppm-console-host.exe off` and `status` work from a normal shell.
 function Grant-UsersRunExe {
