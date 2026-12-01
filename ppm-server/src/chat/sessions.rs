@@ -31,8 +31,9 @@ async fn spec(State(server): State<Server>, Path((name, id)): Path<(String, Stri
     }).await
 }
 async fn design(State(server): State<Server>, Path((name, id)): Path<(String, String)>) -> api::Reply {
+    let home = server.home.clone();
     api::db(server, move |db| {
-        api::project_path(db, &name)?;
+        api::chat_project_path(db, &home, &name)?;
         let slug: Option<String> = db.query_row(
             "SELECT design_slug FROM session_designs WHERE session_id=?",
             [id], |row| row.get(0),
@@ -100,21 +101,35 @@ async fn list(
     Query(q): Query<HashMap<String, String>>,
 ) -> api::Reply {
     api::db(s.clone(),move|db|{
-        let path=api::project_path(db,&name)?;
+        let path=api::chat_project_path(db,&s.home,&name)?;
         let limit=q.get("limit").and_then(|v|v.parse::<i64>().ok()).unwrap_or(50).clamp(1,200);
         let offset=q.get("offset").and_then(|v|v.parse::<i64>().ok()).unwrap_or(0).max(0);
-        let provider_id = q.get("providerId").map(String::as_str).unwrap_or("claude");
+        let provider_filter = q.get("providerId").map(String::as_str).filter(|v| !v.is_empty());
         let search_q = q.get("q").map(|v|v.trim()).unwrap_or("");
-        let mut query=db.prepare("SELECT coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id),title,created,
+        let mut query=db.prepare("SELECT coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id),
+            coalesce(st.title,st_orig.title,a.title,s.title),
+            s.created,
             EXISTS(SELECT 1 FROM session_pins p WHERE p.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
-            (SELECT json_object('id',t.id,'name',t.name,'color',t.color) FROM session_tags st JOIN project_tags t ON t.id=st.tag_id WHERE st.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
-            (SELECT state FROM session_archive a WHERE a.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id))
-            FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id LEFT JOIN antigravity_sessions ag ON s.id=ag.id LEFT JOIN cursor_sessions cur ON s.id=cur.id LEFT JOIN other_chat_providers o ON o.id=s.id WHERE project=? AND ?=coalesce(o.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END) AND instr(lower(title),lower(?))>0 ORDER BY 4 DESC,created DESC,s.rowid DESC LIMIT ? OFFSET ?")?;
-        let mut rows=query.query_map(rusqlite::params![name,provider_id,search_q,limit+1,offset],|r|{
+            (SELECT json_object('id',t.id,'name',t.name,'color',t.color) FROM session_tags stg JOIN project_tags t ON t.id=stg.tag_id WHERE stg.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
+            (SELECT state FROM session_archive ar WHERE ar.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)),
+            coalesce(o.provider,a.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END)
+            FROM chat_sessions s
+            LEFT JOIN assistant_sessions a ON a.id=s.id
+            LEFT JOIN codex_sessions c ON s.id=c.id
+            LEFT JOIN antigravity_sessions ag ON s.id=ag.id
+            LEFT JOIN cursor_sessions cur ON s.id=cur.id
+            LEFT JOIN other_chat_providers o ON o.id=s.id
+            LEFT JOIN session_titles st ON st.session_id=coalesce(c.thread_id,ag.acp_id,cur.cli_id,s.id)
+            LEFT JOIN session_titles st_orig ON st_orig.session_id=s.id
+            WHERE coalesce(s.project,'__assistant__')=?1
+              AND (?2 IS NULL OR ?2=coalesce(o.provider,a.provider,CASE WHEN c.id IS NULL THEN 'claude' ELSE 'codex' END))
+              AND instr(lower(coalesce(st.title,st_orig.title,a.title,s.title)),lower(?3))>0
+            ORDER BY 4 DESC,s.created DESC,s.rowid DESC LIMIT ?4 OFFSET ?5")?;
+        let mut rows=query.query_map(rusqlite::params![name,provider_filter,search_q,limit+1,offset],|r|{
             let tag=r.get::<_,Option<String>>(4)?.and_then(|t|serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
-            Ok(json!({"id":r.get::<_,String>(0)?,"providerId":provider_id,"title":r.get::<_,String>(1)?,"projectName":name,"projectPath":path,"createdAt":r.get::<_,String>(2)?,"pinned":r.get::<_,bool>(3)?,"tag":tag,"archive":r.get::<_,Option<String>>(5)?}))
+            Ok(json!({"id":r.get::<_,String>(0)?,"providerId":r.get::<_,String>(6)?,"title":r.get::<_,String>(1)?,"projectName":name,"projectPath":path,"createdAt":r.get::<_,String>(2)?,"pinned":r.get::<_,bool>(3)?,"tag":tag,"archive":r.get::<_,Option<String>>(5)?}))
         })?.collect::<Result<Vec<_>,_>>()?;
-        if provider_id == "antigravity" && offset == 0 {
+        if name != crate::assistant::sessions::PROJECT && provider_filter == Some("antigravity") && offset == 0 {
             let mut seen: std::collections::HashSet<String> = rows.iter().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect();
             let q_lower = search_q.to_lowercase();
             for (sid, title, created_at, updated_at) in crate::antigravity::history::list_disk_sessions(db, &s.home, &path) {
@@ -122,7 +137,7 @@ async fn list(
                 if !q_lower.is_empty() && !title.to_lowercase().contains(&q_lower) { continue; }
                 rows.push(json!({"id":sid,"providerId":"antigravity","title":title,"projectName":name,"projectPath":path,"createdAt":created_at,"updatedAt":updated_at,"pinned":false,"tag":null,"archive":null}));
             }
-        } else if provider_id == "cursor" && offset == 0 {
+        } else if name != crate::assistant::sessions::PROJECT && provider_filter == Some("cursor") && offset == 0 {
             let mut seen: std::collections::HashSet<String> = rows.iter().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect();
             let q_lower = search_q.to_lowercase();
             for (sid, title, created_at) in crate::cursor::list_disk_sessions() {

@@ -45,7 +45,7 @@ async fn read(
     Query(q): Query<HashMap<String, String>>,
 ) -> api::Reply {
     api::db(s.clone(), move |db| {
-        let project = PathBuf::from(api::project_path(db, &project)?);
+        let project = PathBuf::from(api::chat_project_path(db, &s.home, &project)?);
         if provider != "claude" {
             if ["codex", "antigravity", "cursor"].contains(&provider.as_str()) {
                 return Ok(api::ok(json!({"status":null})));

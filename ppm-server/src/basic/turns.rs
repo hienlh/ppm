@@ -3,7 +3,7 @@
 //! A turn starts at a real prompt (see `prompt_text_of`), takes that record's `promptId` (`u:<uuid>` otherwise), and every other
 //! record belongs to the newest turn by file position. The scan is made again on every request; the reference caches it.
 use super::appearance::js_trim;
-use crate::api::{db, project_path, Failure};
+use crate::api::{chat_project_path, db, Failure};
 use crate::Server;
 use axum::{
     extract::{Path, RawQuery, State},
@@ -475,7 +475,8 @@ fn summaries(s: &Server, session: &Session, scan: &Scan) -> Vec<Value> {
 
 async fn prepare(s: &Server, name: String, id: String, raw: Option<String>) -> Result<(Session, Scan, HashMap<String, String>), TurnError> {
     let query = super::query_first(raw.as_deref());
-    let path = db(s.clone(), move |c| project_path(c, &name).map(|p| (p, name.clone()))).await?;
+    let home = s.home.clone();
+    let path = db(s.clone(), move |c| chat_project_path(c, &home, &name).map(|p| (p, name.clone()))).await?;
     let q = query.clone();
     tokio::task::spawn_blocking(move || {
         let session = resolve(&path.1, &path.0, &q, &id)?;

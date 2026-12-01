@@ -1,5 +1,5 @@
 //! Per-turn token accounting for one chat: recorded when a Claude turn ends, listed by `GET .../sessions/:id/usage`.
-use crate::api::{db, ok, project_path, Failure, Reply};
+use crate::api::{chat_project_path, db, ok, Failure, Reply};
 use crate::Server;
 use axum::{
     extract::{Path, RawQuery, State},
@@ -78,8 +78,9 @@ fn limit_of(text: Option<&str>) -> Result<i64, Failure> {
 async fn list(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Reply {
     let q = super::query_first(raw.as_deref());
     let limit = limit_of(q.get("limit").map(String::as_str))?;
+    let home = s.home.clone();
     db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         let mut st = c.prepare(
             "SELECT id, recorded_at, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start, cold_reason, account_id, account_label
              FROM turn_usage WHERE session_id=?1 ORDER BY id DESC LIMIT ?2",

@@ -15,6 +15,8 @@ for(const [port,home,file,sql] of [
   await post("/api/projects",{name:"other-controls",path:other});
   const foreign=await post("/api/project/other-controls/chat/sessions",{providerId:"codex",title:"Private fixture"});
   writeFileSync(root+"/foreign-peer",foreign.id);
+  const assistantPeer=await post("/api/project/__assistant__/chat/sessions",{providerId:"codex",title:"Assistant peer",assistant:true});
+  writeFileSync(root+"/assistant-peer",assistantPeer.id);
   const settings=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({ppm_tools:{session_status:true,send_to_session:true,create_session:true}})});
   assert.equal(settings.status,200);
   for(const scenario of ["decline","allow","routing","specs","steer","cancel","queue","death"]){
@@ -135,5 +137,84 @@ for(const [port,home,file,sql] of [
     }
     if(scenario==="steer")assert(seen.flat().some(f=>f.type==="text"&&f.content.includes("steered")));
     console.log("PASS port",port,scenario);
+  }
+  // Assistant sessions collaboration integration:
+  // - default session_status lists project managers
+  // - refuses targeting another Assistant session
+  // - send_to_session to a project's manager goes without an approval card
+  // - send_to_session to an ordinary chat requires approval (deny + allow with wait + Assistant envelope)
+  // - create_session requires registered project (rejects missing & __assistant__), creates ordinary & manager chats behind cards
+  {
+    const mgr=await post("/api/assistant/managers/controls/create",{title:"QL controls"});
+    const assistant=await post("/api/project/__assistant__/chat/sessions",{providerId:"codex",title:"Assistant collab",assistant:true});
+    const peerId=readFileSync(root+"/status-peer","utf8");
+    writeFileSync(home+"/assistant/ppm/assistant-collab-targets.json",JSON.stringify({
+      managerId:mgr.sessionId,
+      peerId,
+      otherAssistantId:assistantPeer.id,
+    }));
+    const addr="ws://127.0.0.1:"+port+"/ws/project/__assistant__/chat/"+assistant.id+"?providerId=codex&token="+encodeURIComponent(token);
+    const ws=new WebSocket(addr);
+    const frames=[];
+    const cards=[];
+    let thread=null;
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(Error(port+" assistant-collab timeout "+JSON.stringify(frames.map(f=>f.type==="text"?f.content:f.type)))),25000);
+      ws.onerror=e=>{clearTimeout(timer);reject(e);};
+      ws.onmessage=async e=>{
+        const f=JSON.parse(e.data);frames.push(f);
+        if(f.type==="session_migrated")thread=f.newSessionId;
+        if(f.type==="session_state"){
+          ws.send(JSON.stringify({type:"message",content:"assistant collab fixture",clientMessageId:crypto.randomUUID()}));
+          return;
+        }
+        if(f.type==="approval_request" && f.tool==="ppm:session_collab"){
+          cards.push(f.input);
+          try{
+            if(f.input.kind==="message"){
+              assert.equal(f.input.projectName,"controls");
+              assert.ok(f.input.permissionMode && f.input.modeSource);
+              const deny=f.input.message==="assistant to ordinary denied" || f.input.message.includes("sk-fixture");
+              await post("/api/sessions-collab/approvals/"+f.requestId,{answer:deny?"deny":"allow_once"});
+              return;
+            }
+            if(f.input.kind==="create" && !f.input.manager){
+              assert.equal(f.input.askedBy,"assistant");
+              assert.equal(f.input.projectName,"other-controls");
+              assert.equal(f.input.depth,0);
+              await post("/api/sessions-collab/approvals/"+f.requestId,{answer:"allow_once"});
+              return;
+            }
+            if(f.input.kind==="create" && f.input.manager===true){
+              assert.equal(f.input.askedBy,"assistant");
+              assert.equal(f.input.projectName,"other-controls");
+              assert.equal(f.input.providerId,"claude");
+              await post("/api/sessions-collab/approvals/"+f.requestId,{answer:"allow_once"});
+              return;
+            }
+            if(f.input.kind==="org" && f.input.action==="create_agent"){
+              const facts=Object.fromEntries(f.input.summary.facts.map(x=>[x.label,x.value]));
+              assert.equal(facts["Project"],"other-controls");
+              assert.equal(facts["Asked by"],"PPM Assistant");
+              assert.equal(facts["Reports to"],"The project's manager chat");
+              await post("/api/sessions-collab/approvals/"+f.requestId,{answer:"allow_once"});
+              return;
+            }
+            throw Error("Unexpected assistant collab approval card: "+JSON.stringify(f.input));
+          }catch(err){clearTimeout(timer);reject(err);}
+          return;
+        }
+        if(f.type==="done"){clearTimeout(timer);resolve();}
+      };
+    }).finally(()=>ws.close());
+    assert.ok(frames.some(f=>f.type==="text" && f.content==="assistant collab verified"),JSON.stringify(frames.filter(f=>f.type==="text").map(f=>f.content)));
+    assert.equal(cards.length,6,"expected 6 cards (secret manager deny, deny ordinary, allow ordinary, create ordinary, create manager, create role); plain manager send took 0 cards");
+    assert.ok(thread,"Assistant Codex session migrated");
+    const delivery=JSON.parse(readFileSync(root+"/assistant-delivery.json","utf8"));
+    assert.deepEqual(delivery,{kind:"assistant",projectName:"__assistant__",sessionId:thread});
+    assert.ok(existsSync(other+"/assistant-created-thread"));
+    const mgrs=(await (await fetch("http://127.0.0.1:"+port+"/api/assistant/managers",{headers:{Authorization:"Bearer "+token}})).json()).data.managers;
+    assert.deepEqual(mgrs.map(m=>m.projectName).sort(),["controls","other-controls"]);
+    console.log("PASS port",port,"assistant-collab");
   }
 }

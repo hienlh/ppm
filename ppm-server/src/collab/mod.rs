@@ -1,5 +1,6 @@
 pub(crate) mod unread;
 pub(crate) use create::SpawnSlots;
+pub(crate) use send::ManagerRecent;
 mod create;
 mod send;
 pub(crate) mod waits;
@@ -29,12 +30,19 @@ fn valid(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
+pub(super) fn is_assistant_session(db: &Connection, id: &str) -> Result<bool, Failure> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assistant_sessions a LEFT JOIN codex_sessions c ON c.id=a.id WHERE a.id=?1 OR c.thread_id=?1)",
+        [id],
+        |r| r.get(0),
+    )?)
+}
 pub(crate) fn original(
     db: &Connection,
     project: &str,
     id: &str,
 ) -> Result<Option<String>, Failure> {
-    Ok(db.query_row("SELECT s.id FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id WHERE s.project=?1 AND (s.id=?2 OR c.thread_id=?2)",params![project,id],|r|r.get(0)).optional()?)
+    Ok(db.query_row("SELECT s.id FROM chat_sessions s LEFT JOIN codex_sessions c ON s.id=c.id WHERE coalesce(s.project,'__assistant__')=?1 AND (s.id=?2 OR c.thread_id=?2)",params![project,id],|r|r.get(0)).optional()?)
 }
 pub(crate) fn children(
     db: &Connection,
@@ -70,7 +78,7 @@ async fn stop_children(
         return Err(api::bad("Invalid session id"));
     }
     api::db(s.clone(), move |db| {
-        api::project_path(db, &project)?;
+        api::chat_project_path(db, &s.home, &project)?;
         let mut stopped = Vec::new();
         if let Some(parent) = original(db, &project, &id)? {
             for (original, id) in children(db, &project, &parent)? {
@@ -144,25 +152,52 @@ pub(crate) async fn status(
 ) -> Result<serde_json::Value, Failure> {
     use crate::mcp_http::text_result;
     api::db(s.clone(),move|db|{
+        let is_assistant = project == crate::assistant::sessions::PROJECT;
+        let caller_canonical: String = db
+            .query_row(
+                "SELECT thread_id FROM codex_sessions WHERE id=?1 AND thread_id IS NOT NULL",
+                [&caller],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| caller.clone());
         let mut ids=Vec::new();
         if args["session_ids"].is_null(){
-            let mut q=db.prepare("SELECT parent FROM chat_spawns WHERE child=?1 UNION ALL SELECT child FROM chat_spawns WHERE parent=?1 UNION ALL SELECT CASE WHEN first=?1 THEN second ELSE first END FROM chat_pairs WHERE first=?1 OR second=?1")?;
-            for row in q.query_map([&caller],|r|r.get::<_,String>(0))? {let id=row?; if !ids.contains(&id){ids.push(id)} if ids.len()==20{break}}
+            if is_assistant {
+                let mut q=db.prepare("SELECT session_id FROM manager_chats ORDER BY rowid")?;
+                for row in q.query_map([],|r|r.get::<_,String>(0))? {let id=row?; if !ids.contains(&id){ids.push(id)} if ids.len()==20{break}}
+            } else {
+                let mut q=db.prepare("SELECT parent FROM chat_spawns WHERE child=?1 UNION ALL SELECT child FROM chat_spawns WHERE parent=?1 UNION ALL SELECT CASE WHEN first=?1 THEN second ELSE first END FROM chat_pairs WHERE first=?1 OR second=?1")?;
+                for row in q.query_map([&caller],|r|r.get::<_,String>(0))? {let id=row?; if !ids.contains(&id){ids.push(id)} if ids.len()==20{break}}
+            }
         }else if let Some(raw)=args["session_ids"].as_array().filter(|v|v.len()<=20 && v.iter().all(|x|x.is_string())){
             for v in raw{let id=v.as_str().unwrap().to_owned(); if !ids.contains(&id){ids.push(id)}}
         }else{return Ok(text_result("`session_ids` must list at most 20 session ids.",true))}
         let mut sessions=Vec::new();
         let mut errors=Vec::new();
         for raw in ids{
-            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,c.id IS NOT NULL,t.title FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE s.id=?1 OR c.thread_id=?1",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
+            if !valid(&raw) {
+                errors.push(format!("{}: `session_id` is not a session id.", raw.chars().take(64).collect::<String>()));
+                continue;
+            }
+            if raw == caller || raw == caller_canonical {
+                errors.push(format!("{}: That is your own session; a session cannot message itself.", raw.chars().take(64).collect::<String>()));
+                continue;
+            }
+            if is_assistant_session(db, &raw)? {
+                errors.push(format!("{}: That is a PPM Assistant chat; the session tools never message the Assistant.", raw.chars().take(64).collect::<String>()));
+                continue;
+            }
+            let session=db.query_row("SELECT s.id,coalesce(c.thread_id,s.id),s.project,c.id IS NOT NULL,t.title FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id LEFT JOIN session_titles t ON t.session_id=coalesce(c.thread_id,s.id) WHERE s.id=?1 OR c.thread_id=?1",[&raw],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,bool>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
             let reason=match session {
-                _ if !valid(&raw)=>"`session_id` is not a session id.",
                 None=>"No PPM session with that id is known in this project. Sessions PPM did not open (one running in a terminal, say) cannot be messaged.",
                 Some((ref orig,_,_,_,_)) if orig==&caller=>"That is your own session; a session cannot message itself.",
-                Some((_,_,ref owner,_,_)) if owner!=&project=>"That session belongs to another project; the session tools reach your own project only.",
-                Some((orig,id,_,codex,title))=>{
+                Some((_,_,None,_,_))=>"That is a PPM Assistant chat; the session tools never message the Assistant.",
+                Some((_,_,Some(ref owner),_,_)) if is_assistant && !db.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE name=?1)",[owner],|r|r.get::<_,bool>(0))?=>"That chat's project is not registered in PPM.",
+                Some((_,_,Some(ref owner),_,_)) if !is_assistant && owner!=&project=>"That session belongs to another project; the session tools reach your own project only.",
+                Some((orig,id,Some(owner),codex,title))=>{
                     let (parent,depth)=db.query_row("WITH RECURSIVE ancestry(id,n) AS (SELECT ?1,0 UNION ALL SELECT p.parent,n+1 FROM ancestry a JOIN chat_spawns p ON p.child=a.id WHERE n<64) SELECT (SELECT coalesce(c.thread_id,a.id) FROM ancestry a LEFT JOIN codex_sessions c ON c.id=a.id WHERE n=1),max(n) FROM ancestry",[&orig],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?)))?;
-                    let phase=s.chats.collab_status(&project,&orig);
+                    let phase=s.chats.collab_status(&owner,&orig);
                     sessions.push(json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":if codex{"codex"}else{"claude"},"model":phase["model"],"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":s.collab_unread.count(&orig,&caller,consume),"updatedAt":phase["updatedAt"]}));
                     continue
                 }

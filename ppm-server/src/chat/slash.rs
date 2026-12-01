@@ -37,8 +37,9 @@ pub(super) async fn list(
     Path(name): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> api::Reply {
+    let home = s.home.clone();
     let (path, recent) = api::db(s.clone(), move |db| {
-        let path = api::project_path(db, &name)?;
+        let path = api::chat_project_path(db, &home, &name)?;
         let mut stmt = db
             .prepare("SELECT name FROM slash_recents WHERE project=? ORDER BY used DESC LIMIT 5")?;
         let names = stmt
@@ -165,8 +166,9 @@ async fn record(
     Path(project): Path<String>,
     Json(body): Json<Value>,
 ) -> api::Reply {
+    let home = s.home.clone();
     api::db(s,move|db|{
-        api::project_path(db,&project)?;
+        api::chat_project_path(db,&home,&project)?;
         let name=body["name"].as_str().unwrap_or("");
         if name.is_empty() || body["type"].as_str().unwrap_or("").is_empty(){return Err(api::bad("name and type required"));}
         db.execute("INSERT INTO slash_recents VALUES(?,?,?) ON CONFLICT(project,name) DO UPDATE SET used=excluded.used",rusqlite::params![project,name,jiff::Timestamp::now().as_millisecond()])?;

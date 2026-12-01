@@ -61,6 +61,7 @@ impl Client {
         if let Some(design)=design{design.configure_child(&mut cmd);}
         cmd.env_remove("PPM_DB_TOOLS_MCP_TOKEN");
         if let Some(db)=db { db.configure_child(&mut cmd); }
+        cmd.env_remove("PPM_SESSIONS_MCP_TOKEN");
         cmd.env_remove("PPM_SPECS_MCP_TOKEN");
         cmd.env_remove("PPM_ASSISTANT_MCP_TOKEN");
         if let Some(access)=assistant{access.configure(&mut cmd);}

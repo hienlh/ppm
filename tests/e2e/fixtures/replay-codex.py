@@ -32,6 +32,7 @@ for line in sys.stdin:
     if method=="initialize": reply({"userAgent":"ppm-replay","platformFamily":"unix","platformOs":"linux"})
     elif method in ("thread/start","thread/resume"):
         config=p.get("config") or {}
+        thread_params=dict(p)
         thread=p.get("threadId",str(uuid.uuid4()))
         if method=="thread/resume": (Path.cwd()/"resumed-thread").write_text(thread)
         reply({"thread":{"id":thread,"turns":[],"cwd":str(Path.cwd())},"model":"fixture","reasoningEffort":"low"})
@@ -59,6 +60,130 @@ for line in sys.stdin:
                     print(json.dumps({"type":"event_msg","timestamp":"2026-01-01T00:00:01Z","payload":{"type":role,"message":content}}),file=out)
             (Path.cwd()/"child.pid").write_text(str(os.getpid()))
             notice("item/agentMessage/delta",{"delta":"waiting for kill","itemId":"a","turnId":turn})
+        elif scenario.endswith("assistant lifecycle fixture"):
+            meta_line=json.dumps({"type":"session_meta","timestamp":"2026-01-02T00:00:00Z","payload":{"id":thread,"cwd":str(Path.cwd()),"timestamp":"2026-01-02T00:00:00Z"}})+"\n"
+            body_lines="".join(json.dumps({"type":"event_msg","timestamp":"2026-01-02T00:00:01Z","payload":{"type":role,"message":content}})+"\n" for role, content in [("user_message","assistant lifecycle fixture"),("agent_message","assistant codex ok")])
+            for base in (Path(os.environ["CODEX_HOME"]), Path(os.environ["HOME"])/".codex"):
+                folder=base/"sessions/2026/01/02"
+                folder.mkdir(parents=True,exist_ok=True)
+                (folder/f"rollout-2026-01-02T00-00-00-{thread}.jsonl").write_text(meta_line+body_lines)
+            mcp_keys=sorted(k for k in config.keys() if k.startswith("mcp_servers.") and not k.endswith(".enabled"))
+            (Path.cwd()/"assistant-codex-start.json").write_text(json.dumps({
+                "sandbox":thread_params.get("sandbox"),
+                "approvalPolicy":thread_params.get("approvalPolicy"),
+                "model":thread_params.get("model"),
+                "effort":p.get("effort"),
+                "mcpServers":mcp_keys,
+            },sort_keys=True))
+            notice("item/agentMessage/delta",{"delta":"assistant codex ok","itemId":"a","turnId":turn})
+            done()
+        elif scenario.endswith("assistant resume fixture"):
+            (Path.cwd()/"resumed-turn-thread").write_text(thread)
+            extra="".join(json.dumps({"type":"event_msg","timestamp":"2026-01-02T00:00:02Z","payload":{"type":role,"message":content}})+"\n" for role, content in [("user_message","assistant resume fixture"),("agent_message","assistant codex resumed")])
+            for base in (Path(os.environ["CODEX_HOME"]), Path(os.environ["HOME"])/".codex"):
+                rollout=base/f"sessions/2026/01/02/rollout-2026-01-02T00-00-00-{thread}.jsonl"
+                if rollout.exists():
+                    with rollout.open("a") as out: out.write(extra)
+            notice("item/agentMessage/delta",{"delta":"assistant codex resumed","itemId":"b","turnId":turn})
+            done()
+        elif "assistant to ordinary approved" in scenario and "<ppm-from-session-v1>" in scenario:
+            metadata=scenario.split("<ppm-from-session-v1>")[-1].split("</ppm-from-session-v1>")[0].strip().splitlines()
+            ref=json.loads(metadata[-1])
+            assert "Message from PPM Assistant, another AI" in metadata[0], metadata[0]
+            assert ref["kind"]=="assistant" and ref["projectName"]=="__assistant__", ref
+            (Path.cwd()/"assistant-delivery.json").write_text(json.dumps({"sessionId":ref["sessionId"],"kind":ref["kind"],"projectName":ref["projectName"]},sort_keys=True))
+            notice("item/agentMessage/delta",{"delta":"ordinary ack","itemId":"oa","turnId":turn})
+            done()
+        elif "paired assistant created" in scenario and "<ppm-from-session-v1>" in scenario:
+            metadata=scenario.split("<ppm-from-session-v1>")[-1].split("</ppm-from-session-v1>")[0].strip().splitlines()
+            ref=json.loads(metadata[-1])
+            assert "Message from PPM Assistant, another AI" in metadata[0], metadata[0]
+            assert ref["kind"]=="assistant" and ref["projectName"]=="__assistant__", ref
+            (Path.cwd()/"assistant-created-thread").write_text(thread)
+            notice("item/agentMessage/delta",{"delta":"created ack","itemId":"ca","turnId":turn})
+            done()
+        elif scenario.endswith("assistant collab fixture"):
+            import urllib.request
+            try:
+                assert "mcp_servers.ppm_assistant" in config, config.keys()
+                assert "mcp_servers.ppm_sessions" in config, config.keys()
+                for forbidden in ("mcp_servers.ppm_specs","mcp_servers.ppm_db","mcp_servers.ppm_design","mcp_servers.ppm_tabs"):
+                    assert forbidden not in config, forbidden
+                sessions=config["mcp_servers.ppm_sessions"]
+                session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
+                def call_tool(name,arguments):
+                    wire=json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}).encode()
+                    req=urllib.request.Request(sessions["url"],data=wire,headers=session_headers)
+                    with urllib.request.urlopen(req,timeout=15) as response:
+                        return json.load(response)["result"]
+                fixture_info=json.loads((Path.cwd()/"assistant-collab-targets.json").read_text())
+                mgr_id=fixture_info["managerId"]
+                peer_id=fixture_info["peerId"]
+                other_assistant=fixture_info["otherAssistantId"]
+                # 1. Default session_status lists project managers.
+                res=call_tool("session_status",{})
+                assert not res.get("isError"), res
+                listed=json.loads(res["content"][0]["text"])["sessions"]
+                assert [s["sessionId"] for s in listed]==[mgr_id], listed
+                # 2. session_status refuses targeting another Assistant session.
+                res=call_tool("session_status",{"session_ids":[other_assistant]})
+                assert res.get("isError"), res
+                refused=json.loads(res["content"][0]["text"])
+                assert refused=={"sessions":[],"errors":[other_assistant+": That is a PPM Assistant chat; the session tools never message the Assistant."]}, refused
+                # 3. send_to_session to project manager goes without any approval card.
+                res=call_tool("send_to_session",{"session_id":mgr_id,"message":"assistant to manager check"})
+                assert not res.get("isError"), res
+                sent_mgr=json.loads(res["content"][0]["text"])
+                assert sent_mgr["delivered"] in ("started","queued"), sent_mgr
+                assert sent_mgr["project"]=="controls" and sent_mgr["status"]["sessionId"]==mgr_id, sent_mgr
+                # 3b. Duplicate body to the same manager within an hour is refused.
+                res=call_tool("send_to_session",{"session_id":mgr_id,"message":"assistant to manager check"})
+                assert res.get("isError") and "Already sent:" in res["content"][0]["text"], res
+                # 3c. Secret-looking text to manager requires the ordinary approval card (denied here).
+                res=call_tool("send_to_session",{"session_id":mgr_id,"message":"manager secret sk-fixture01234567890123456789"})
+                assert res.get("isError") and "The message was not sent." in res["content"][0]["text"], res
+                # 4. send_to_session to ordinary chat requires card -> denied.
+                res=call_tool("send_to_session",{"session_id":peer_id,"message":"assistant to ordinary denied"})
+                assert res.get("isError"), res
+                assert "The message was not sent." in res["content"][0]["text"] and "The user said no" in res["content"][0]["text"], res
+                # 5. send_to_session to ordinary chat -> approved with wait.
+                res=call_tool("send_to_session",{"session_id":peer_id,"message":"assistant to ordinary approved","wait":True})
+                assert not res.get("isError"), res
+                sent_ord=json.loads(res["content"][0]["text"])
+                assert sent_ord["delivered"]=="started" and sent_ord["project"]=="controls", sent_ord
+                assert sent_ord["reply"]["reason"]=="turn_ended_without_reply", sent_ord
+                # 6. create_session without project refuses.
+                res=call_tool("create_session",{"title":"Missing","task":"x"})
+                assert res.get("isError") and "`project` is required" in res["content"][0]["text"], res
+                # 7. create_session targeting __assistant__ refuses.
+                res=call_tool("create_session",{"project":"__assistant__","title":"Bad","task":"x"})
+                assert res.get("isError") and "The Assistant's own chats are not a project." in res["content"][0]["text"], res
+                # 8. create_session in other-controls approved -> user chat (depth 0, spawnedBy null).
+                res=call_tool("create_session",{"project":"other-controls","title":"Assistant opened","task":"paired assistant created","provider":"codex","wait":True})
+                assert not res.get("isError"), res
+                created=json.loads(res["content"][0]["text"])
+                assert created["project"]=="other-controls" and created["providerId"]=="codex", created
+                assert created["status"]["spawnedBy"] is None and created["status"]["depth"]==0, created
+                # 9. create_session manager:true in other-controls approved -> manager created; second call refuses.
+                res=call_tool("create_session",{"project":"other-controls","manager":True,"title":"QL other-controls","task":"hello new manager"})
+                assert not res.get("isError"), res
+                created_mgr=json.loads(res["content"][0]["text"])
+                assert created_mgr["project"]=="other-controls" and created_mgr["manager"] is True and created_mgr["providerId"]=="claude", created_mgr
+                res=call_tool("create_session",{"project":"other-controls","manager":True,"title":"Again","task":"dup"})
+                assert res.get("isError") and "other-controls already has a manager chat" in res["content"][0]["text"], res
+                # 10. create_session with role by Assistant reports to the project's manager chat.
+                res=call_tool("create_session",{"project":"other-controls","title":"Assistant Scout","task":"paired assistant created","provider":"codex","role":{"title":"Assistant Scout"}})
+                assert not res.get("isError"), res
+                created_agent=json.loads(res["content"][0]["text"])
+                assert created_agent["project"]=="other-controls", created_agent
+                assert created_agent["agent"]=={"title":"Assistant Scout","icon":"bot","department":None,"reportsTo":"The project's manager chat"}, created_agent
+                notice("item/agentMessage/delta",{"delta":"assistant collab verified","itemId":"ac","turnId":turn})
+                done()
+            except Exception as error:
+                import traceback
+                failure=[frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename==__file__][-1]
+                notice("item/agentMessage/delta",{"delta":f"assistant collab failed at {failure.lineno}: {type(error).__name__}: {error}","itemId":"ac","turnId":turn})
+                done()
         elif scenario.endswith("recovered fixture"):
             notice("item/agentMessage/delta",{"delta":"recovered","itemId":"b","turnId":turn})
             done()
@@ -151,6 +276,20 @@ for line in sys.stdin:
                     assert result["isError"]
                     refused=json.loads(result["content"][0]["text"])
                     assert refused=={"sessions":[],"errors":[foreign+": That session belongs to another project; the session tools reach your own project only."]}
+                if (Path.cwd()/"assistant-peer").exists():
+                    apeer=(Path.cwd()/"assistant-peer").read_text()
+                    message["params"]["arguments"]={"session_ids":[apeer]}
+                    req=urllib.request.Request(sessions["url"],data=json.dumps(message).encode(),headers=session_headers)
+                    with urllib.request.urlopen(req,timeout=5) as response:
+                        result=json.load(response)["result"]
+                        assert result["isError"]
+                        refused=json.loads(result["content"][0]["text"])
+                        assert refused=={"sessions":[],"errors":[apeer+": That is a PPM Assistant chat; the session tools never message the Assistant."]}, refused
+                    send_a={"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_to_session","arguments":{"session_id":apeer,"message":"nope"}}}
+                    req=urllib.request.Request(sessions["url"],data=json.dumps(send_a).encode(),headers=session_headers)
+                    with urllib.request.urlopen(req,timeout=5) as response:
+                        result=json.load(response)["result"]
+                        assert result["isError"] and result["content"][0]["text"]=="That is a PPM Assistant chat; the session tools never message the Assistant.", result
                 peer=(Path.cwd()/"status-peer").read_text()
                 message["params"]["arguments"]={"session_ids":[peer]}
                 req=urllib.request.Request(sessions["url"],data=json.dumps(message).encode(),headers=session_headers)
@@ -276,5 +415,6 @@ for line in sys.stdin:
         notice("turn/completed",{"turn":{"id":turn,"status":"interrupted","items":[]}})
     elif method=="account/rateLimits/read":reply({"rateLimits":limits})
     elif method=="skills/list":reply({"data":[]})
+    elif method=="mcpServerStatus/list":reply({"data":[]})
     elif method=="account/read":reply({"account":None,"requiresOpenaiAuth":False})
     else:reply({})

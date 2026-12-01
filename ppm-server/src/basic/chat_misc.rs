@@ -1,7 +1,7 @@
 //! Chat routes that read or tidy one chat's files: models, prewarm, debug, account, cancel, side question,
 //! uploads and the transcript's images.
 use super::{not_found, parse_int_prefix};
-use crate::api::{bad, db, ok, project_path, Failure, Reply};
+use crate::api::{assistant_work_dir, bad, chat_project_path, db, ok, Failure, Reply};
 use crate::Server;
 use axum::{
     body::{Body, Bytes},
@@ -37,7 +37,8 @@ pub fn routes() -> Router<Server> {
 }
 
 async fn project_exists(s: &Server, name: String) -> Result<String, Failure> {
-    db(s.clone(), move |c| project_path(c, &name)).await
+    let home = s.home.clone();
+    db(s.clone(), move |c| chat_project_path(c, &home, &name)).await
 }
 
 async fn slash_cache(State(s): State<Server>, Path(name): Path<String>) -> Reply {
@@ -80,10 +81,23 @@ struct Known {
 }
 
 /// The chat as PPM stores it: its project, that project's folder, whether Codex runs it, and its thread id.
-fn known(c: &Connection, id: &str) -> rusqlite::Result<Option<Known>> {
+fn known(c: &Connection, home: &std::path::Path, id: &str) -> rusqlite::Result<Option<Known>> {
+    let assistant_path = assistant_work_dir(home).to_string_lossy().into_owned();
+    if let Some(found) = c
+        .query_row(
+            "SELECT coalesce(s.project,'__assistant__'), coalesce(p.path,?2), x.id IS NOT NULL, x.thread_id
+             FROM chat_sessions s LEFT JOIN projects p ON p.name=s.project LEFT JOIN codex_sessions x ON x.id=s.id
+             WHERE s.id=?1 OR x.thread_id=?1 LIMIT 1",
+            rusqlite::params![id, assistant_path],
+            |r| Ok(Known { project: r.get(0)?, project_path: r.get(1)?, codex: r.get(2)?, thread: r.get(3)? }),
+        )
+        .optional()?
+    {
+        return Ok(Some(found));
+    }
     c.query_row(
-        "SELECT s.project, p.path, x.id IS NOT NULL, x.thread_id FROM chat_sessions s JOIN projects p ON p.name=s.project LEFT JOIN codex_sessions x ON x.id=s.id WHERE s.id=?1 OR x.thread_id=?1 LIMIT 1",
-        [id],
+        "SELECT '__assistant__', ?2, provider='codex', NULL FROM assistant_sessions WHERE id=?1 LIMIT 1",
+        rusqlite::params![id, assistant_path],
         |r| Ok(Known { project: r.get(0)?, project_path: r.get(1)?, codex: r.get(2)?, thread: r.get(3)? }),
     )
     .optional()
@@ -128,8 +142,8 @@ fn locate(stored: &str, id: &str) -> Transcript {
 }
 
 /// The transcript of a chat by its id, Claude's by folder and Codex's by rollout.
-pub(crate) fn transcript_of(c: &Connection, id: &str) -> rusqlite::Result<(Transcript, String, bool)> {
-    let k = known(c, id)?;
+pub(crate) fn transcript_of(c: &Connection, home: &std::path::Path, id: &str) -> rusqlite::Result<(Transcript, String, bool)> {
+    let k = known(c, home, id)?;
     let stored = k.as_ref().map(|k| k.project_path.clone()).unwrap_or_default();
     if k.as_ref().is_some_and(|k| k.codex) {
         let thread = k.as_ref().and_then(|k| k.thread.clone()).unwrap_or_else(|| id.to_owned());
@@ -142,9 +156,10 @@ pub(crate) fn transcript_of(c: &Connection, id: &str) -> rusqlite::Result<(Trans
 
 async fn debug(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
     let session = id.clone();
+    let home = s.home.clone();
     let (t, stored, codex) = db(s, move |c| {
-        project_path(c, &name)?;
-        Ok(transcript_of(c, &id)?)
+        chat_project_path(c, &home, &name)?;
+        Ok(transcript_of(c, &home, &id)?)
     })
     .await?;
     let (mut size, mut lines) = (Value::Null, Value::Null);
@@ -189,12 +204,13 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
     if body.is_null() {
         return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "null is not an object (evaluating 'body.accountId')".into()));
     }
+    let home = s.home.clone();
     db(s, move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         if !truthy(&body["accountId"]) {
             return Err(bad("accountId is required"));
         }
-        let provider=if known(c,&id)?.is_some_and(|k|k.codex){"codex"}else{"claude"};
+        let provider=if known(c,&home,&id)?.is_some_and(|k|k.codex){"codex"}else{"claude"};
         crate::accounts::bind(c,&id,provider,body["accountId"].as_str().unwrap_or_default())?;
         Ok(crate::api::ok(json!({"accountId":body["accountId"]})))
     })
@@ -205,9 +221,10 @@ async fn cancel(State(s): State<Server>, Path((name, id)): Path<(String, String)
     let chats = s.chats.clone();
     let events = s.clone();
     let _ = events;
+    let home = s.home.clone();
     let row = db(s, move |c| {
-        let path = project_path(c, &name)?;
-        let k = known(c, &id)?.ok_or_else(|| not_found("Session not found"))?;
+        let path = chat_project_path(c, &home, &name)?;
+        let k = known(c, &home, &id)?.ok_or_else(|| not_found("Session not found"))?;
         if k.project_path != path {
             return Err(bad("Session belongs to a different project"));
         }
@@ -224,9 +241,10 @@ async fn side_question(State(s): State<Server>, Path((name, id)): Path<(String, 
     if question.is_empty() || question.encode_utf16().count() > 8_000 {
         return Err(bad("question must be 1\u{2013}8000 characters"));
     }
+    let home = s.home.clone();
     let codex = db(s, move |c| {
-        project_path(c, &name)?;
-        Ok(known(c, &id)?.is_some_and(|k| k.codex))
+        chat_project_path(c, &home, &name)?;
+        Ok(known(c, &home, &id)?.is_some_and(|k| k.codex))
     })
     .await?;
     if codex {
@@ -479,12 +497,13 @@ fn valid_session_id(id: &str) -> bool {
 /// The conversation file an image route works on, or the refusal it answers with.
 async fn conversation(s: &Server, name: String, id: String) -> Result<PathBuf, Failure> {
     let id2 = id.clone();
+    let home = s.home.clone();
     let (t, _, _) = db(s.clone(), move |c| {
-        project_path(c, &name)?;
+        chat_project_path(c, &home, &name)?;
         if !valid_session_id(&id2) {
             return Err(bad(SESSION_ID_RULE));
         }
-        Ok(transcript_of(c, &id2)?)
+        Ok(transcript_of(c, &home, &id2)?)
     })
     .await?;
     match (t.exists, t.file) {

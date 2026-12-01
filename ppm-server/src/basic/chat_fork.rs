@@ -3,7 +3,7 @@
 //! Without a message the fork is an empty chat that inherits the title. With one, the conversation up to that message is
 //! copied into a new file under fresh record ids, as the reference's SDK does with its `forkSession`.
 use super::{json_body, not_found};
-use crate::api::{db, project_path, Failure};
+use crate::api::{chat_project_path, db, Failure};
 use crate::Server;
 use axum::{
     body::Bytes,
@@ -104,10 +104,12 @@ async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, Strin
         "codex" => true,
         _ => return Err(not_found("Provider not found")),
     };
+    let home = s.home.clone();
     let created = db(s.clone(), move |c| {
-        let path = project_path(c, &name)?;
+        let path = chat_project_path(c, &home, &name)?;
+        let assistant = name == crate::assistant::sessions::PROJECT;
         let inherited: Option<String> = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [&source], |r| r.get(0)).optional()?;
-        let design: Option<String> = c.query_row("SELECT design_slug FROM session_designs WHERE session_id=?1", [&source], |r| r.get(0)).optional()?;
+        let design: Option<String> = if assistant { None } else { c.query_row("SELECT design_slug FROM session_designs WHERE session_id=?1", [&source], |r| r.get(0)).optional()? };
         let title = inherited.clone().unwrap_or_else(|| "Forked Chat".into());
         let now: String = c.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| r.get(0))?;
         let (id, created_at) = if let Some(message) = message_id.as_deref() {
@@ -119,7 +121,15 @@ async fn fork(State(s): State<Server>, Path((name, source)): Path<(String, Strin
             let text = fork_prefix(&from, &source, &path, message, &new_id, &now, inherited.as_deref()).map_err(|e| failed(StatusCode::BAD_REQUEST, format!("Cannot fork at message: {e}")))?;
             let to = from.with_file_name(format!("{new_id}.jsonl"));
             std::fs::write(&to, text).map_err(|e| failed(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            c.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,?2,?3,?4)", rusqlite::params![new_id, name, title, now])?;
+            c.execute("INSERT INTO chat_sessions(id,project,title,created) VALUES (?1,nullif(?2,'__assistant__'),?3,?4)", rusqlite::params![new_id, name, title, now])?;
+            if assistant {
+                c.execute("INSERT OR IGNORE INTO assistant_sessions VALUES(?1,'claude',?2,?3)", rusqlite::params![new_id, title, now])?;
+            }
+            (new_id, now.clone())
+        } else if assistant {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            let provider = if codex { "codex" } else { "claude" };
+            c.execute("INSERT INTO assistant_sessions VALUES(?1,?2,?3,?4)", rusqlite::params![new_id, provider, title, now])?;
             (new_id, now.clone())
         } else {
             let tx = c.transaction()?;

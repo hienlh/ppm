@@ -150,7 +150,11 @@ pub(crate) fn current_or_retired_project(db: &Connection, project: &str) -> Resu
 async fn assign(State(s): State<Server>, Path(project): Path<String>, raw: Bytes) -> Reply {
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let id = valid_id(body["sessionId"].as_str())?.to_owned();
-    set_manager(s,project,Some(id),String::new()).await
+    set_manager_as(s, project, Some(id), String::new(), "user").await
+}
+
+pub(crate) async fn assign_by_assistant(s: Server, project: String, session_id: String) -> Result<(), Failure> {
+    set_manager_as(s, project, Some(session_id), String::new(), "assistant").await.map(|_| ())
 }
 
 async fn create(State(s): State<Server>, Path(project): Path<String>, raw: Bytes) -> Result<(StatusCode,Json<Value>),Failure> {
@@ -161,10 +165,10 @@ async fn create(State(s): State<Server>, Path(project): Path<String>, raw: Bytes
             .ok_or_else(||api::bad("title must be text of at most 200 characters"))?,
     };
     let title=if title.is_empty(){format!("QL {project}")}else{title.to_owned()};
-    Ok((StatusCode::CREATED,set_manager(s,project,None,title).await?))
+    Ok((StatusCode::CREATED,set_manager_as(s,project,None,title,"user").await?))
 }
 
-async fn set_manager(s: Server, project: String, existing: Option<String>, title: String) -> Reply {
+async fn set_manager_as(s: Server, project: String, existing: Option<String>, title: String, assigned_by: &'static str) -> Reply {
     let project_name = project.clone();
     let (key, id, mode, previous, touched) = api::db(s.clone(), move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -207,9 +211,9 @@ async fn set_manager(s: Server, project: String, existing: Option<String>, title
         ).optional()?;
         let now = jiff::Timestamp::now().as_millisecond();
         tx.execute("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at)
-            VALUES(?1,?1,?2,'claude','user',?3) ON CONFLICT(project_key) DO UPDATE SET
+            VALUES(?1,?1,?2,'claude',?3,?4) ON CONFLICT(project_key) DO UPDATE SET
             project_path=excluded.project_path,session_id=excluded.session_id,provider_id=excluded.provider_id,
-            assigned_by=excluded.assigned_by,assigned_at=excluded.assigned_at", params![key,id,now])?;
+            assigned_by=excluded.assigned_by,assigned_at=excluded.assigned_at", params![key,id,assigned_by,now])?;
         let restored=tx.execute("UPDATE manager_chats SET
             (digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)=
             (SELECT digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at

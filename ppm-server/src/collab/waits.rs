@@ -145,7 +145,7 @@ pub(super) async fn stop(
         None => None,
     };
     api::db(s.clone(),move|db|{
-        api::project_path(db,&project)?;
+        api::chat_project_path(db,&s.home,&project)?;
         let caller=original(db,&project,&id)?.ok_or_else(||Failure(StatusCode::NOT_FOUND,"Session not found in this project".into()))?;
         let target=match target {Some(id)=>Some(original(db,&project,&id)?.unwrap_or(id)),None=>None};
         let stopped=s.collab_waits.settle(&caller,target.as_deref(),json!({"replied":false,"reason":"interrupted","by":{"kind":"user","stopped":true},"note":"The user stopped this wait so you can go on with other work. The other session was not stopped and keeps working. If it replies with send_to_session, that arrives as a new message; if it only finishes its turn, its answer shows in session_status. Look there rather than sending the request again or waiting again."}));

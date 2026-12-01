@@ -2,7 +2,7 @@
 //!
 //! File comparisons use stored baselines or Git HEAD. Review answers and undo journals live under the session directory.
 use super::resolve;
-use crate::api::{bad, db, ok, project_path, Failure};
+use crate::api::{bad, chat_project_path, db, ok, Failure};
 use crate::Server;
 use axum::{
     body::Bytes,
@@ -89,11 +89,13 @@ struct Session {
 /// The session as this project's, or the refusal: invalid id 400, another project's 404, and one PPM has no record of passes only
 /// while PPM keeps nothing of its writes (nor of a session it was branched from).
 fn session(c: &rusqlite::Connection, home: &FsPath, name: &str, id: &str) -> Result<Session, Failure> {
-    let project_path = project_path(c, name)?;
+    let project_path = chat_project_path(c, home, name)?;
     if !valid(id) {
         return Err(bad("Invalid session id"));
     }
-    let owner: Option<String> = c.query_row("SELECT project FROM chat_sessions WHERE id=?", [id], |r| r.get(0)).optional()?;
+    let owner: Option<String> = c
+        .query_row("SELECT coalesce(project,'__assistant__') FROM chat_sessions WHERE id=?", [id], |r| r.get(0))
+        .optional()?;
     let mut chain = vec![id.to_string()];
     for depth in 0..MAX_ANCESTORS {
         let parent: Option<String> = c.query_row("SELECT parent FROM chat_branches WHERE child=?", [&chain[depth]], |r| r.get(0)).optional()?;
