@@ -42,7 +42,8 @@ import { holdTokens } from "../../services/mcp-session-tokens.ts";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { CodexJsonRpcClient, CHAT_INITIALIZE_TIMEOUT_MS, CONTROL_REQUEST_TIMEOUT_MS, codexCommand } from "./codex-jsonrpc-client.ts";
-import { assistantTurnPolicy, permissionModeToCodex, type CodexPermission } from "./codex-permission-map.ts";
+import { assistantTurnPolicy, isUncheckedBypass, permissionModeToCodex, type CodexPermission } from "./codex-permission-map.ts";
+import { hardLimitsInBypass } from "../../services/smart-approval/hard-limits-in-bypass.ts";
 import { codexAssistantApprovalAnswer } from "./codex-assistant-command-unwrap.ts";
 import { assistantMayActOnOwn, logAssistantDecision, recordAssistantAutoAllow } from "../../services/assistant/assistant-shell-decision.ts";
 import { assistantWritableRoots } from "../../services/assistant/assistant-tool-policy.ts";
@@ -1017,7 +1018,7 @@ export class CodexAppServerProvider implements AIProvider {
     // ignore the requested mode; they are fixed for the life of this app-server.
     const assistant = !!opts?.assistantSession;
     const permission = permissionModeToCodex(opts?.permissionMode ?? this.config?.permission_mode, {
-      designSession: opts?.designSession, assistantSession: assistant,
+      designSession: opts?.designSession, assistantSession: assistant, hardLimitsInBypass: hardLimitsInBypass(),
     });
     const model = codexModel(opts?.model ?? this.config?.model);
 
@@ -1288,6 +1289,11 @@ export class CodexAppServerProvider implements AIProvider {
    * let those servers act unasked.
    */
   private async planSmartMcpPrompts(live: LiveSession, client: CodexJsonRpcClient): Promise<void> {
+    // Bypass with the always-ask limits off asks for nothing, so nothing is set to ask.
+    if (isUncheckedBypass(live.permission)) {
+      live.promptUserServers = [];
+      return;
+    }
     try {
       live.promptUserServers = await readCodexMcpServerNames(client, live.cwd);
     } catch (e) {

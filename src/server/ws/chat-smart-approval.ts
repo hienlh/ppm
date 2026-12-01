@@ -3,6 +3,7 @@ import { getSessionDesignSlug } from "../../services/db.service.ts";
 import { claudeSmartCall } from "../../services/smart-approval/smart-call.ts";
 import { smartFacts } from "../../services/smart-approval/smart-classifier.ts";
 import { smartContextFor } from "../../services/smart-approval/smart-approval-context.ts";
+import { hardLimitsInBypass } from "../../services/smart-approval/hard-limits-in-bypass.ts";
 import { decideSmart, type SmartDecision } from "../../services/smart-approval/smart-approval-decision.ts";
 import { createLogger } from "../../services/logger.ts";
 
@@ -48,6 +49,9 @@ export function smartDecisionFor(
   if (!chat.projectPath || isAssistantProject(chat.projectName)) return null;
   try {
     const mode = chat.liveMode ?? chat.permissionMode;
+    // Bypass with the always-ask limits off (the default) is Bypass as before Smart: nothing of
+    // Smart applies, and anything a provider still asks about goes to the card flow as it did then.
+    if (mode === "bypassPermissions" && !hardLimitsInBypass()) return null;
     // A Design chat keeps its own policy, except in Bypass, where only the hard limits ask.
     if (getSessionDesignSlug(sessionId) && mode !== "bypassPermissions") return null;
     const unchecked = chat.providerId === "codex" ? uncheckable(tool, input) : null;

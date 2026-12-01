@@ -1,7 +1,7 @@
 /**
  * Smart approvals through the chat socket: per mode, which provider requests run with no card
  * (read-only calls; in Smart, edits inside the project and what the judge allows) and which show one
- * (hard limits in every mode, Bypass included; whatever the judge cannot decide).
+ * (hard limits in every mode, Bypass only with its switch on; whatever the judge cannot decide).
  */
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, mkdirSync } from "node:fs";
@@ -24,7 +24,8 @@ let judged: string[] = [];
 
 beforeEach(() => {
   const config = (configService as any).config;
-  configBefore = { auth: config.auth, projects: config.projects, remembered: config.remembered_approvals };
+  configBefore = { auth: config.auth, projects: config.projects, remembered: config.remembered_approvals, bypass: config.hard_limits_in_bypass };
+  config.hard_limits_in_bypass = false;
   config.auth = { ...config.auth, enabled: false };
   config.projects = [{ name: "app", path: projectPath }];
   config.remembered_approvals = { enabled: true };
@@ -37,6 +38,7 @@ afterEach(() => {
   config.auth = configBefore.auth;
   config.projects = configBefore.projects;
   config.remembered_approvals = configBefore.remembered;
+  config.hard_limits_in_bypass = configBefore.bypass;
   setSmartJudgeAsk(null);
 });
 
@@ -160,7 +162,22 @@ it("in Smart, shows the card when the judge fails or asks", async () => {
   }
 });
 
-it("asks for a hard limit in Bypass, and a remembered waiver of exactly it runs the next one", async () => {
+it("in Bypass with the always-ask switch off, Smart neither judges nor marks a request a provider still makes", async () => {
+  // A real provider asks nothing in Bypass with the switch off (no Claude hook, Codex on `never`);
+  // a request that comes anyway gets the plain card it got before Smart approvals.
+  judgeSays('{"verdict":"allow","hard_limit":null,"reason":"x"}');
+  const chat = await chatAsking("bypassPermissions", [bash("q1", "npm publish --access public")]);
+  try {
+    expect(chat.cards().map((c) => c.requestId)).toEqual(["q1"]);
+    expect(chat.cards()[0].hardLimits).toBeUndefined();
+    expect(judged).toEqual([]);
+  } finally {
+    chat.done();
+  }
+});
+
+it("asks for a hard limit in Bypass with the switch on, and a remembered waiver of exactly it runs the next one", async () => {
+  (configService as any).config.hard_limits_in_bypass = true;
   const first = await chatAsking("bypassPermissions", [bash("p1", "npm publish --access public")]);
   try {
     expect(first.cards()).toEqual([expect.objectContaining({ requestId: "p1", hardLimits: [expect.objectContaining({ category: "production" })] })]);

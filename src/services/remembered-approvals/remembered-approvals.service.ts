@@ -59,6 +59,11 @@ export function setRememberedApprovalsChanged(fn: (() => void) | null): void {
   onChanged = fn;
 }
 
+/** Tell every PPM tab's Settings → Approvals to reload (another switch on that page changed). */
+export function announceApprovalSettingsChanged(): void {
+  try { onChanged?.(); } catch (e) { log.warn(`could not announce an approvals change: ${(e as Error).message}`); }
+}
+
 export function toRule(row: ApprovalRuleRow): RememberedApprovalRule {
   return {
     id: row.id, projectName: row.projectName, kind: row.kind, pattern: row.pattern, label: row.label,

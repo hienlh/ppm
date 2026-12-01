@@ -32,6 +32,8 @@ export interface RememberedApprovalRule {
 export interface RememberedApprovalsState {
   enabled: boolean;
   rules: RememberedApprovalRule[];
+  /** "Always-ask limits also in Bypass": off, Bypass runs every tool with no card. */
+  hardLimitsInBypass: boolean;
 }
 
 /** The chat event a rule's approval leaves in the conversation, in place of a card. */

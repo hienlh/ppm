@@ -56,7 +56,7 @@ export function ProjectApprovalFields({ value, onChange }: { value: ApprovalFiel
           className={inputClass} value={value.hosts} placeholder="db.example.com, api.example.com"
           onChange={(e) => onChange({ ...value, hosts: e.target.value })} aria-label="Production hosts"
         />
-        <span className="text-xs text-text-subtle">A call that names one of these always asks, in every mode, Bypass included.</span>
+        <span className="text-xs text-text-subtle">A call that names one of these always asks in Smart and Ask, and in Bypass when Settings → Approvals says so.</span>
       </label>
     </div>
   );

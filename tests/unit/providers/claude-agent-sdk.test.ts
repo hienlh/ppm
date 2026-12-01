@@ -506,9 +506,9 @@ describe("ClaudeAgentSdkProvider", () => {
         sessionId = session.id;
         for await (const _ of provider.sendMessage(session.id, "hi", { permissionMode: "bypassPermissions" })) { /* consume */ }
         const opts = mockQueryFn.mock.calls[0]![0].options;
-        // Bypass mode spawns no permission hook: the file-write hook comes first, then the shell one,
-        // then the check that asks only about Smart's hard limits.
-        expect(opts.hooks.PreToolUse.map((m: { matcher: string }) => m.matcher)).toEqual(["Write|Edit|MultiEdit|NotebookEdit", "Bash|PowerShell", ".*"]);
+        // Bypass mode spawns no permission hook: the file-write hook comes first, then the shell one.
+        // With "Always-ask limits also in Bypass" off (the default) nothing else: Bypass asks nothing.
+        expect(opts.hooks.PreToolUse.map((m: { matcher: string }) => m.matcher)).toEqual(["Write|Edit|MultiEdit|NotebookEdit", "Bash|PowerShell"]);
         const fileWrite = opts.hooks.PreToolUse[0].hooks[0];
         expect(await fileWrite({ tool_name: "Edit", tool_input: { file_path: `${dir}/a.ts` }, cwd: dir })).toEqual({});
         await Bun.write(`${dir}/a.ts`, "after\n");
@@ -516,6 +516,29 @@ describe("ClaudeAgentSdkProvider", () => {
         expect(readBaseline(session.id, `${dir}/a.ts`)).toMatchObject({ existed: true, content: "before\n" });
       } finally {
         deleteSessionBaselines(sessionId);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("in Bypass, adds the hard-limit check only while the always-ask switch is on, and it stands aside once turned off", async () => {
+      const config = (configService as any).config;
+      const before = config.hard_limits_in_bypass;
+      const dir = mkdtempSync(join(tmpdir(), "ppm-bypass-limits-"));
+      try {
+        config.hard_limits_in_bypass = true;
+        mockQueryFn.mockReturnValue(createMockQueryIterator([{ type: "result" }]));
+        const session = await provider.createSession({ projectPath: dir });
+        for await (const _ of provider.sendMessage(session.id, "hi", { permissionMode: "bypassPermissions" })) { /* consume */ }
+        const opts = mockQueryFn.mock.calls.at(-1)![0].options;
+        expect(opts.hooks.PreToolUse.map((m: { matcher: string }) => m.matcher)).toEqual(["Write|Edit|MultiEdit|NotebookEdit", "Bash|PowerShell", ".*"]);
+        const limits = opts.hooks.PreToolUse[2].hooks[0];
+        // A read-only call passes the hook without a card.
+        expect(await limits({ tool_name: "Read", tool_input: { file_path: `${dir}/a.ts` }, cwd: dir })).toEqual({});
+        // Turned off while the chat runs: even a release passes, with no card.
+        config.hard_limits_in_bypass = false;
+        expect(await limits({ tool_name: "Bash", tool_input: { command: "npm publish" }, cwd: dir })).toEqual({});
+      } finally {
+        config.hard_limits_in_bypass = before;
         rmSync(dir, { recursive: true, force: true });
       }
     });

@@ -303,9 +303,10 @@ export function buildToolHooks(p: {
   /** Refuses or holds a heavy shell command while memory is low or another heavy job runs. */
   heavyGate?: ToolHook;
   /**
-   * Bypass only: asks about a call that hits a Smart hard limit (a message to people, production,
-   * a hard-to-recover delete, money, secrets), which no mode skips. Appended after the hooks bypass
-   * already runs, so their order is unchanged; elsewhere the permission hook covers it.
+   * Bypass with "Always-ask limits also in Bypass" on only: asks about a call that hits a Smart hard
+   * limit (a message to people, production, a hard-to-recover delete, money, secrets). Appended
+   * after the hooks bypass already runs, so their order is unchanged; elsewhere the permission hook
+   * covers it. Left out, Bypass asks for nothing, as it always did.
    */
   hardLimit?: ToolHook;
 }) {

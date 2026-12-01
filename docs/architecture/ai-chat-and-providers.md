@@ -1355,8 +1355,10 @@ as **Smart** and is the default for new installs.
    tell apart from a comment on a real issue. PowerShell commands are split without bash's backslash escapes.
    A `cd` earlier in the command moves the folder deletes are judged from, and `bash -c`/`eval` are
    read as commands of their own. MCP inputs are searched for SQL that deletes, messaging hosts and
-   PPM's permission routes; only PPM's own servers, by exact name, are trusted. Asks in every mode,
-   Bypass included. A remembered rule of kind `hard_limit` waives exactly those categories for
+   PPM's permission routes; only PPM's own servers, by exact name, are trusted. Asks in Smart, Ask
+   and Plan; in Bypass only while Settings → Approvals → **Always-ask limits also in Bypass** is on
+   (`hard_limits_in_bypass`, off by default, `hard-limits-in-bypass.ts`). Off, Bypass is what it was
+   before Smart approvals: no hard-limit check, no judge, no card from this pipeline. A remembered rule of kind `hard_limit` waives exactly those categories for
    **exactly that command** (or that tool with exactly those arguments) in that project: a waiver for
    `kubectl apply -f staging.yaml` never covers production. Nothing waives a message to people, whose
    card shows the exact draft, or a permission change.
@@ -1417,15 +1419,26 @@ retention limits (Settings → Storage) bound how long that lasts.
 
 **Claude.** Outside Bypass the permission hook lets only `READ_ONLY_TOOLS` without a hard limit through
 on its own and sends the rest to the pipeline (this fixed acceptEdits asking before every Edit/Write).
-In Bypass a hook of its own (`hardLimit` in `buildToolHooks`, appended after the file-write and shell
-hooks, forwarded to warm spares) asks only about hard limits; any other Claude request reaching the
-pipeline in Bypass is unexpected and gets a card.
+In Bypass, while the switch is on when the CLI starts, a hook of its own (`hardLimit` in
+`buildToolHooks`, appended after the file-write and shell hooks, forwarded to warm spares) asks only
+about hard limits; it stands aside if the switch is turned off mid-chat, and with the switch off no
+such hook is installed at all. Any other Claude request reaching the pipeline in Bypass is
+unexpected and gets a card.
 
-**Codex.** Same rules. Every mode but Plan is `untrusted` (Smart `workspace-write`, Ask `read-only`,
-Bypass `danger-full-access`), so every command outside codex's own trusted read-only set reaches the
-pipeline; `on-request` would let the model run anything inside its sandbox unasked, hard limits
-included. In Bypass the pipeline runs those without a hard limit at once (`bypassAsksForEverything`);
-PPM's side of that round trip measured p50 0.01 ms, p95 6 ms. The user's own MCP servers are set to
+**What can still show a card in Bypass with the switch off:** Claude's own questions
+(`AskUserQuestion`, `ExitPlanMode`); PPM's own tool cards (`db_execute`, the vault's password cards,
+the PPM Assistant's own cards); session-collaboration cards (creating a chat, the
+pair limit, giving a chat more rights, raising a chat to Bypass through `ppm chat mode` or the mode
+tool); and an MCP approval a Codex server asks for itself in the user's own config. The heavy-command
+gate may still hold or refuse a shell command while memory is low; that is not a card.
+
+**Codex.** Same rules. Smart (`workspace-write`) and Ask (`read-only`) are `untrusted`, so every
+command outside codex's own trusted read-only set reaches the pipeline; `on-request` would let the
+model run anything inside its sandbox unasked, hard limits included. Bypass is `danger-full-access`
+with `never`, as before Smart approvals, and the user's MCP servers are left as they set them
+(`isUncheckedBypass`); with the switch on when the app-server starts it is `untrusted` instead, and
+the pipeline runs commands without a hard limit at once (`bypassAsksForEverything`; PPM's side of
+that round trip measured p50 0.01 ms, p95 6 ms). Outside unchecked Bypass the user's own MCP servers are set to
 ask (`userServersPromptConfig`, names from `config/read`) and MCP approvals reach the pipeline for
 every session. A Codex that cannot report its config, or one naming a server PPM cannot address,
 refuses the chat with that reason (`CodexMcpConfigUnreadableError`), as an Assistant session is

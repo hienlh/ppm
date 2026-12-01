@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { buildThreadParams, userServersPromptConfig } from "../../../src/providers/codex-app-server/codex-thread-params.ts";
 import { CodexMcpConfigUnreadableError, readCodexMcpServerNames } from "../../../src/providers/codex-app-server/codex-assistant-mcp-guard.ts";
-import { permissionModeToCodex } from "../../../src/providers/codex-app-server/codex-permission-map.ts";
+import { isUncheckedBypass, permissionModeToCodex } from "../../../src/providers/codex-app-server/codex-permission-map.ts";
 import { decideSmart } from "../../../src/services/smart-approval/smart-approval-decision.ts";
 import { claudeSmartCall } from "../../../src/services/smart-approval/smart-call.ts";
 
@@ -25,8 +25,17 @@ describe("Codex under Smart approvals", () => {
     await expect(readCodexMcpServerNames(failing, "/p")).rejects.toThrow(/will not start this chat/);
   });
 
-  it("brings every untrusted command to PPM in Bypass, which runs those without a hard limit", () => {
-    expect(permissionModeToCodex("bypassPermissions").approvalPolicy).toBe("untrusted");
+  it("asks for nothing in Bypass by default, and leaves the user's MCP servers as they are", () => {
+    const bypass = permissionModeToCodex("bypassPermissions");
+    expect(bypass.approvalPolicy).toBe("never");
+    expect(isUncheckedBypass(bypass)).toBe(true);
+    expect(isUncheckedBypass(permissionModeToCodex("bypassPermissions", { hardLimitsInBypass: true }))).toBe(false);
+    expect(isUncheckedBypass(permissionModeToCodex("acceptEdits"))).toBe(false);
+    expect(isUncheckedBypass(permissionModeToCodex("plan"))).toBe(false);
+  });
+
+  it("with the switch on, brings every untrusted command to PPM in Bypass, which runs those without a hard limit", () => {
+    expect(permissionModeToCodex("bypassPermissions", { hardLimitsInBypass: true }).approvalPolicy).toBe("untrusted");
     const none = { hardLimits: [], readOnly: null, projectEdit: null };
     expect(decideSmart(none, "bypassPermissions", { bypassAsksForEverything: true })).toMatchObject({ action: "allow", source: "bypass" });
     expect(decideSmart({ ...none, hardLimits: [{ category: "production", reason: "x" }] }, "bypassPermissions", { bypassAsksForEverything: true }))
