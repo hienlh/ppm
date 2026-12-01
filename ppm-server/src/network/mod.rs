@@ -1,3 +1,4 @@
+pub mod cloud;
 pub mod cloudflared;
 pub mod forward_hop;
 pub mod frame_ancestors;
@@ -29,6 +30,7 @@ pub struct NetworkState {
     pub named_tunnel: named_tunnel::NamedTunnelState,
     pub share_host: share_host::ShareHostState,
     pub tailscale: tailscale::TailscaleState,
+    pub cloud: cloud::CloudState,
 }
 
 impl NetworkState {
@@ -66,4 +68,5 @@ pub fn routes() -> Router<Server> {
         )
         .nest("/api/share-host", finish(share_host::routes()))
         .nest("/api/tailscale", finish(tailscale::routes()))
+        .nest("/api/cloud", finish(cloud::routes()))
 }

@@ -1,0 +1,676 @@
+use crate::{
+    api,
+    basic::settings_store,
+    network::supervisor_state::read_status,
+    notifications::http,
+    Server,
+};
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+    Router,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use uuid::Uuid;
+
+pub const DEFAULT_CLOUD_URL: &str = "https://cloud.ppm.sh";
+const HEARTBEAT_INTERVAL_SECS: u64 = 5 * 60;
+const PPM_VERSION: &str = "0.26.48";
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudAuth {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub email: String,
+    pub cloud_url: String,
+    pub saved_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudDevice {
+    pub device_id: String,
+    pub secret_key: String,
+    pub name: String,
+    pub machine_id: String,
+    pub cloud_url: String,
+    pub linked_at: String,
+}
+
+#[derive(Clone, Default)]
+pub struct CloudState {
+    heartbeat: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+}
+
+impl CloudState {
+    pub fn start_heartbeat(&self, home: PathBuf, tunnel_url: String) {
+        let handle = tokio::spawn(async move {
+            let _ = send_heartbeat(&home, &tunnel_url).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+            interval.tick().await; // skip immediate first tick
+            loop {
+                interval.tick().await;
+                let _ = send_heartbeat(&home, &tunnel_url).await;
+            }
+        });
+        let mut g = self.heartbeat.lock().unwrap();
+        if let Some(prev) = g.replace(handle.abort_handle()) {
+            prev.abort();
+        }
+    }
+
+    pub fn stop_heartbeat(&self) {
+        let mut g = self.heartbeat.lock().unwrap();
+        if let Some(prev) = g.take() {
+            prev.abort();
+        }
+    }
+}
+
+fn auth_file(home: &Path) -> PathBuf {
+    home.join("cloud-auth.json")
+}
+
+fn device_file(home: &Path) -> PathBuf {
+    home.join("cloud-device.json")
+}
+
+fn machine_id_file(home: &Path) -> PathBuf {
+    home.join("machine-id")
+}
+
+fn atomic_write_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id(),
+        seq,
+    ));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    if let Err(e) = f.write_all(content) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn get_machine_id(home: &Path) -> Result<String, String> {
+    let p = machine_id_file(home);
+    if let Ok(raw) = fs::read_to_string(&p) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let id = Uuid::new_v4().simple().to_string();
+    atomic_write_private(&p, id.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+pub fn get_cloud_auth(home: &Path) -> Option<CloudAuth> {
+    let raw = fs::read_to_string(auth_file(home)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_cloud_auth(home: &Path, auth: &CloudAuth) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(auth).map_err(|e| e.to_string())?;
+    atomic_write_private(&auth_file(home), body.as_bytes()).map_err(|e| e.to_string())
+}
+
+pub fn remove_cloud_auth(home: &Path) {
+    let _ = fs::remove_file(auth_file(home));
+}
+
+pub fn get_cloud_device(home: &Path) -> Option<CloudDevice> {
+    let raw = fs::read_to_string(device_file(home)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_cloud_device(home: &Path, device: &CloudDevice) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(device).map_err(|e| e.to_string())?;
+    atomic_write_private(&device_file(home), body.as_bytes()).map_err(|e| e.to_string())
+}
+
+pub fn remove_cloud_device(home: &Path) {
+    let _ = fs::remove_file(device_file(home));
+}
+
+fn os_hostname() -> String {
+    if let Ok(s) = fs::read_to_string("/proc/sys/kernel/hostname") {
+        let t = s.trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown Machine".to_owned())
+}
+
+async fn config_cloud_url(s: &Server) -> String {
+    api::db(s.clone(), |c| {
+        Ok(settings_store::get(c, "cloud_url")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .filter(|u| !u.is_empty()))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| DEFAULT_CLOUD_URL.to_owned())
+}
+
+async fn config_device_name(s: &Server) -> Option<String> {
+    api::db(s.clone(), |c| {
+        Ok(settings_store::get(c, "device_name")
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .filter(|n| !n.is_empty()))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn refresh_access_token(home: &Path, auth: &CloudAuth) -> Option<CloudAuth> {
+    if auth.refresh_token.is_empty() {
+        return None;
+    }
+    let url = format!("{}/auth/refresh", auth.cloud_url);
+    let body = json!({ "refresh_token": auth.refresh_token }).to_string();
+    let reply = http::request(
+        "POST",
+        &url,
+        &[("Content-Type", "application/json")],
+        Some(&body),
+        15,
+    )
+    .await
+    .ok()?;
+    if !(200..300).contains(&reply.status) {
+        return None;
+    }
+    let data: Value = serde_json::from_slice(&reply.body).ok()?;
+    if data.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let access_token = data
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let refreshed = CloudAuth {
+        access_token,
+        refresh_token: data
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| auth.refresh_token.clone()),
+        email: data
+            .get("email")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| auth.email.clone()),
+        cloud_url: auth.cloud_url.clone(),
+        saved_at: Utc::now().to_rfc3339(),
+    };
+    let _ = save_cloud_auth(home, &refreshed);
+    Some(refreshed)
+}
+
+async fn cloud_fetch(
+    home: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<http::Reply, String> {
+    let creds = get_cloud_auth(home)
+        .ok_or_else(|| "Not logged in. Run 'ppm cloud login' first.".to_owned())?;
+    let url = format!("{}{path}", creds.cloud_url);
+    let auth_header = format!("Bearer {}", creds.access_token);
+    let reply = http::request(
+        method,
+        &url,
+        &[
+            ("Authorization", &auth_header),
+            ("Content-Type", "application/json"),
+        ],
+        body,
+        20,
+    )
+    .await?;
+
+    if reply.status == 401 && !creds.refresh_token.is_empty() {
+        if let Some(refreshed) = refresh_access_token(home, &creds).await {
+            let new_auth = format!("Bearer {}", refreshed.access_token);
+            return http::request(
+                method,
+                &url,
+                &[
+                    ("Authorization", &new_auth),
+                    ("Content-Type", "application/json"),
+                ],
+                body,
+                20,
+            )
+            .await;
+        }
+    }
+    Ok(reply)
+}
+
+fn describe_tunnel_health(home: &Path) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    let s = read_status(home);
+    let warning = s
+        .get("tunnelWarning")
+        .and_then(|v| v.as_str())
+        .filter(|w| !w.is_empty());
+    let mode = s
+        .get("tunnelMode")
+        .and_then(|v| v.as_str())
+        .filter(|m| *m == "named" || *m == "quick");
+    map.insert(
+        "status".into(),
+        json!(if warning.is_some() { "degraded" } else { "online" }),
+    );
+    if let Some(m) = mode {
+        map.insert("tunnel_mode".into(), json!(m));
+    }
+    if let Some(w) = warning {
+        map.insert("tunnel_warning".into(), json!(w));
+    }
+    map
+}
+
+pub async fn send_heartbeat(home: &Path, tunnel_url: &str) -> bool {
+    let Some(device) = get_cloud_device(home) else {
+        return false;
+    };
+    let mut payload = describe_tunnel_health(home);
+    payload.insert("secret_key".into(), json!(device.secret_key));
+    payload.insert("tunnel_url".into(), json!(tunnel_url));
+    payload.insert("name".into(), json!(device.name));
+    let url = format!("{}/api/devices/{}/heartbeat", device.cloud_url, device.device_id);
+    let body = Value::Object(payload).to_string();
+    match http::request(
+        "POST",
+        &url,
+        &[("Content-Type", "application/json")],
+        Some(&body),
+        15,
+    )
+    .await
+    {
+        Ok(r) => (200..300).contains(&r.status),
+        Err(_) => false,
+    }
+}
+
+// --- Route Handlers ---
+
+async fn status(State(s): State<Server>) -> api::Reply {
+    let auth = get_cloud_auth(&s.home);
+    let device = get_cloud_device(&s.home);
+    let tunnel_url = s.network.tunnel_service.get_tunnel_url(&s.home);
+    let cloud_url = match auth.as_ref().map(|a| a.cloud_url.clone()) {
+        Some(u) => u,
+        None => config_cloud_url(&s).await,
+    };
+    Ok(api::ok(json!({
+        "logged_in": auth.is_some(),
+        "email": auth.as_ref().map(|a| a.email.as_str()),
+        "cloud_url": cloud_url,
+        "linked": device.is_some(),
+        "device_name": device.as_ref().map(|d| d.name.as_str()),
+        "device_id": device.as_ref().map(|d| d.device_id.as_str()),
+        "tunnel_active": tunnel_url.is_some(),
+        "tunnel_url": tunnel_url,
+    })))
+}
+
+async fn login(State(s): State<Server>, raw: Bytes) -> api::Reply {
+    let body: Value = serde_json::from_slice(&raw)
+        .map_err(|_| api::bad("access_token and email required"))?;
+    let access_token = body
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|t| !t.is_empty());
+    let email = body
+        .get("email")
+        .and_then(|v| v.as_str())
+        .filter(|e| !e.is_empty());
+    let (Some(access_token), Some(email)) = (access_token, email) else {
+        return Err(api::bad("access_token and email required"));
+    };
+    let cloud_url = match body.get("cloud_url").and_then(|v| v.as_str()) {
+        Some(u) => u.to_owned(),
+        None => config_cloud_url(&s).await,
+    };
+    let auth = CloudAuth {
+        access_token: access_token.to_owned(),
+        refresh_token: String::new(),
+        email: email.to_owned(),
+        cloud_url,
+        saved_at: Utc::now().to_rfc3339(),
+    };
+    save_cloud_auth(&s.home, &auth).map_err(|e| api::Failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(api::ok(json!({ "email": email })))
+}
+
+async fn logout(State(s): State<Server>) -> api::Reply {
+    remove_cloud_auth(&s.home);
+    Ok(api::ok(json!(true)))
+}
+
+async fn link(State(s): State<Server>, raw: Bytes) -> api::Reply {
+    let body: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    let req_name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|n| !n.is_empty())
+        .map(ToOwned::to_owned);
+
+    let auth = get_cloud_auth(&s.home).ok_or_else(|| {
+        api::Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Not logged in. Run 'ppm cloud login' first.".to_owned(),
+        )
+    })?;
+    let machine_id = get_machine_id(&s.home)
+        .map_err(|e| api::Failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let device_name = match req_name {
+        Some(n) => n,
+        None => config_device_name(&s).await.unwrap_or_else(os_hostname),
+    };
+
+    let payload = json!({
+        "machine_id": machine_id,
+        "name": device_name,
+        "version": PPM_VERSION,
+    })
+    .to_string();
+
+    let reply = cloud_fetch(&s.home, "POST", "/api/devices", Some(&payload))
+        .await
+        .map_err(|e| api::Failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    if !(200..300).contains(&reply.status) {
+        let text = String::from_utf8_lossy(&reply.body).into_owned();
+        return Err(api::Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to register device: {text}"),
+        ));
+    }
+
+    let data: Value = serde_json::from_slice(&reply.body).map_err(|e| {
+        api::Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Invalid cloud response: {e}"),
+        )
+    })?;
+    let device_id = data
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let secret_key = data
+        .get("secret_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+
+    let device = CloudDevice {
+        device_id: device_id.clone(),
+        secret_key,
+        name: device_name.clone(),
+        machine_id,
+        cloud_url: auth.cloud_url,
+        linked_at: Utc::now().to_rfc3339(),
+    };
+    save_cloud_device(&s.home, &device)
+        .map_err(|e| api::Failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let tunnel_url = s.network.tunnel_service.get_tunnel_url(&s.home);
+    let synced = if let Some(url) = tunnel_url {
+        s.network.cloud.start_heartbeat((*s.home).clone(), url);
+        true
+    } else {
+        false
+    };
+
+    Ok(api::ok(json!({
+        "device_id": device_id,
+        "name": device_name,
+        "synced": synced,
+    })))
+}
+
+async fn unlink(State(s): State<Server>) -> api::Reply {
+    if let Some(device) = get_cloud_device(&s.home) {
+        let _ = cloud_fetch(
+            &s.home,
+            "DELETE",
+            &format!("/api/devices/{}", device.device_id),
+            None,
+        )
+        .await;
+    }
+    remove_cloud_device(&s.home);
+    s.network.cloud.stop_heartbeat();
+    Ok(api::ok(json!(true)))
+}
+
+async fn get_alias(State(s): State<Server>) -> api::Reply {
+    let device = get_cloud_device(&s.home)
+        .ok_or_else(|| api::bad("Not linked to PPM Cloud. Run: ppm cloud link"))?;
+    let auth = get_cloud_auth(&s.home)
+        .ok_or_else(|| api::bad("Not logged in. Run: ppm cloud login"))?;
+    let url = format!("{}/api/devices/{}/slug", device.cloud_url, device.device_id);
+    let auth_header = format!("Bearer {}", auth.access_token);
+    let reply = http::request("GET", &url, &[("Authorization", &auth_header)], None, 20)
+        .await
+        .map_err(api::bad)?;
+    if !(200..300).contains(&reply.status) {
+        if reply.status == 401 {
+            return Err(api::bad("Session expired. Run: ppm cloud login"));
+        }
+        return Err(api::bad(format!("HTTP {}", reply.status)));
+    }
+    let data: Value = serde_json::from_slice(&reply.body).map_err(|e| api::bad(e.to_string()))?;
+    let slug = data
+        .get("slug")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    Ok(api::ok(json!({ "slug": slug })))
+}
+
+async fn patch_alias(State(s): State<Server>, raw: Bytes) -> api::Reply {
+    let body: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    let Some(slug_val) = body.get("slug") else {
+        return Err(api::bad("slug required — send null to remove the alias"));
+    };
+    if slug_val.as_str() == Some("") {
+        return Err(api::bad("slug required — send null to remove the alias"));
+    }
+
+    let device = get_cloud_device(&s.home)
+        .ok_or_else(|| api::bad("Not linked to PPM Cloud. Run: ppm cloud link"))?;
+    let url = format!("{}/api/devices/{}/slug", device.cloud_url, device.device_id);
+
+    if slug_val.is_null() {
+        let payload = json!({ "slug": null, "secret_key": device.secret_key }).to_string();
+        let reply = http::request(
+            "PATCH",
+            &url,
+            &[("Content-Type", "application/json")],
+            Some(&payload),
+            20,
+        )
+        .await
+        .map_err(api::bad)?;
+        if !(200..300).contains(&reply.status) {
+            let msg = serde_json::from_slice::<Value>(&reply.body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(ToOwned::to_owned))
+                .unwrap_or_else(|| format!("HTTP {}", reply.status));
+            return Err(api::bad(msg));
+        }
+        return Ok(api::ok(json!({ "slug": null })));
+    }
+
+    let slug_str = slug_val
+        .as_str()
+        .ok_or_else(|| api::bad("slug required — send null to remove the alias"))?;
+    let payload = json!({ "slug": slug_str, "secret_key": device.secret_key }).to_string();
+    let reply = http::request(
+        "PATCH",
+        &url,
+        &[("Content-Type", "application/json")],
+        Some(&payload),
+        20,
+    )
+    .await
+    .map_err(api::bad)?;
+    let data: Value = serde_json::from_slice(&reply.body).unwrap_or_else(|_| json!({}));
+    if !(200..300).contains(&reply.status) {
+        let msg = data
+            .get("error")
+            .and_then(|e| e.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("HTTP {}", reply.status));
+        return Err(api::bad(msg));
+    }
+    let out_slug = data
+        .get("slug")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    Ok(api::ok(json!({ "slug": out_slug })))
+}
+
+async fn login_url(State(s): State<Server>) -> api::Reply {
+    let cloud_url = config_cloud_url(&s).await;
+    let url = format!("{cloud_url}/auth/google/login");
+    Ok(api::ok(json!({
+        "url": url,
+        "cloud_url": cloud_url,
+    })))
+}
+
+pub fn routes() -> Router<Server> {
+    Router::new()
+        .route("/status", get(status))
+        .route("/login", post(login))
+        .route("/logout", post(logout))
+        .route("/link", post(link))
+        .route("/unlink", post(unlink))
+        .route("/alias", get(get_alias).patch(patch_alias))
+        .route("/login-url", get(login_url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn saves_auth_and_device_with_0600_and_persists_machine_id() {
+        let dir = std::env::temp_dir().join(format!("ppm-cloud-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let id1 = get_machine_id(&dir).unwrap();
+        let id2 = get_machine_id(&dir).unwrap();
+        assert_eq!(id1.len(), 32);
+        assert_eq!(id1, id2);
+
+        let auth = CloudAuth {
+            access_token: "tok".into(),
+            refresh_token: "ref".into(),
+            email: "a@b.test".into(),
+            cloud_url: "http://127.0.0.1:9999".into(),
+            saved_at: "2026-12-01T00:00:00Z".into(),
+        };
+        save_cloud_auth(&dir, &auth).unwrap();
+        let mode = fs::metadata(auth_file(&dir)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(get_cloud_auth(&dir).unwrap().email, "a@b.test");
+
+        let dev = CloudDevice {
+            device_id: "dev-1".into(),
+            secret_key: "sec-1".into(),
+            name: "box".into(),
+            machine_id: id1,
+            cloud_url: "http://127.0.0.1:9999".into(),
+            linked_at: "2026-12-01T00:00:00Z".into(),
+        };
+        save_cloud_device(&dir, &dev).unwrap();
+        let dmode = fs::metadata(device_file(&dir)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dmode, 0o600);
+        assert_eq!(get_cloud_device(&dir).unwrap().device_id, "dev-1");
+
+        remove_cloud_auth(&dir);
+        remove_cloud_device(&dir);
+        assert!(get_cloud_auth(&dir).is_none());
+        assert!(get_cloud_device(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn describes_tunnel_health_online_and_degraded() {
+        let dir = std::env::temp_dir().join(format!("ppm-cloud-health-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let h1 = describe_tunnel_health(&dir);
+        assert_eq!(h1.get("status"), Some(&json!("online")));
+        assert!(h1.get("tunnel_mode").is_none());
+
+        fs::write(
+            dir.join("status.json"),
+            r#"{"tunnelMode":"named","tunnelWarning":"DNS failed"}"#,
+        )
+        .unwrap();
+        let h2 = describe_tunnel_health(&dir);
+        assert_eq!(h2.get("status"), Some(&json!("degraded")));
+        assert_eq!(h2.get("tunnel_mode"), Some(&json!("named")));
+        assert_eq!(h2.get("tunnel_warning"), Some(&json!("DNS failed")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
