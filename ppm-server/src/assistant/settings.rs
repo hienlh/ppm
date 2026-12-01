@@ -7,10 +7,14 @@ pub(super) async fn get(State(s): State<Server>) -> Reply {
         if let Some(raw)=stored{
             let saved:Value=serde_json::from_str(&raw)?;
             for (key,value) in settings.as_object_mut().unwrap(){
-                if let Some(v)=saved.get(key){*value=v.clone();}
+                if let Some(v)=saved.get(key){
+                    if !value.is_boolean() || v.is_boolean(){*value=v.clone();}
+                }
             }
             if saved.get("main_session")==Some(&Value::Null){settings["main_session"]=Value::Null;}
-            for key in ["settings_tools","permission_mode","timezone"]{if let Some(v)=saved.get(key){settings[key]=v.clone();}}
+            if let Some(enabled)=saved["settings_tools"].as_bool(){settings["settings_tools"]=json!(enabled);}
+            if let Some(mode @ ("ask"|"full"))=saved["permission_mode"].as_str(){settings["permission_mode"]=json!(mode);}
+            if let Some(zone)=saved["timezone"].as_str(){settings["timezone"]=json!(zone);}
         }
         let servers=settings["mcp_servers"].as_array().into_iter().flatten().filter_map(mask_server).collect::<Vec<_>>();
         settings["mcp_servers"]=json!(servers);

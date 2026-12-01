@@ -117,6 +117,15 @@ for (const [port,home,file,query] of [
   assert.equal(masked[1].headers.Authorization,"");
   assert.ok(!JSON.stringify(masked).includes(synthetic));
   for(const server of transcript.at(-1)[3].data.settings.mcp_servers)server.id="<generated>";
+  for (const answer of ["off","on"]) {
+    const res=await fetch(base+"feature-intros/assistant-full-mode-2026-11/answer",{
+      method:"POST",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify({answer})
+    });
+    assert.equal(res.status,200);
+    const view=(await request("GET","settings")).data.settings;
+    assert.equal(view.permission_mode,"ask");
+    for(const server of transcript.at(-1)[3].data.settings.mcp_servers)server.id="<generated>";
+  }
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant",port,transcript.length,"steps");
