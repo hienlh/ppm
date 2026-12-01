@@ -16,3 +16,5 @@ This inventory was taken at `66502256`. Reference paths and line numbers refer t
 | metrics.rs:125 | Full process metrics requested | `basic-system-processes` pairs the full stream on disposable processes, including grouping, command redaction and subscription lifetime. Metrics implementation and fixture from `0af0ee1e`. The fixture does not compare GPU or per-device measurements. |
 
 The tab tools endpoint needs a valid chat capability fixture as well. Its guard-only checks cannot verify opening files and previews or calling memory, journal and session-turn tools.
+
+`basic-provider-file-capture` starts a chat on each server with a fixture CLI. Its Edit tool sends the registered pre-write callback, edits the scratch file, then sends the post-write callback. The fixture compares the captured snapshot, tool ID, phases, hashes and text, then applies turn revert and undo and checks the bytes on disk.
