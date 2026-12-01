@@ -299,6 +299,11 @@ impl Gatekeeper {
     }
 
     /// Why this connection must stop, if it must: replaced by a newer sign-in, or past eight hours.
+    /// Whether `g` is still the open session (expired or not): false once another sign-in has replaced it.
+    pub fn holds(&self, g: &Grant) -> bool {
+        self.lock().current.as_ref().is_some_and(|c| c.id == g.session_id && c.holder == g.holder)
+    }
+
     pub fn still_holds(&self, g: &Grant, now_ms: u64) -> Result<(), ByeReason> {
         let st = self.lock();
         match &st.current {

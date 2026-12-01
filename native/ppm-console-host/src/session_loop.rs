@@ -144,21 +144,32 @@ impl Out<'_> {
     }
 }
 
+/// What a session turned on at the machine, for it to turn off again when it ends.
+#[derive(Default)]
+struct TurnedOn {
+    audio: bool,
+    privacy: bool,
+}
+
 /// Runs until the connection ends, the session is replaced or expires, or the service stops.
 /// Returns why it ended.
 pub fn run(link: &mut dyn FrameLink, mut g: Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> ByeReason {
-    let reason = serve(link, &mut g, gate, screen, clock, stopping, log);
-    // Sound is off at the start of every session (security design D14); stop capturing it.
-    if screen.has_audio() {
-        screen.audio(false);
+    let mut turned = TurnedOn::default();
+    let reason = serve(link, &mut g, gate, screen, clock, stopping, log, &mut turned);
+    // A session another sign-in replaced leaves the screen alone: it is the new session's now, and
+    // stopping its pictures, its sound or its privacy mode here would undo what it just turned on.
+    if gate.holds(&g) {
+        // Sound and privacy mode never outlive the session that turned them on (D14, D16).
+        if turned.audio {
+            screen.audio(false);
+        }
+        if turned.privacy && screen.view().privacy {
+            screen.privacy(false);
+            log("privacy mode turned off: the session ended");
+        }
+        screen.streaming(false);
+        screen.input(protocol::InputEvent::ReleaseAll, None);
     }
-    // Privacy mode never outlives the session that asked for it (security design D16).
-    if screen.view().privacy {
-        screen.privacy(false);
-        log("privacy mode turned off: the session ended");
-    }
-    screen.streaming(false);
-    screen.input(protocol::InputEvent::ReleaseAll, None);
     gate.connection_closed(&g, clock());
     reason
 }
@@ -181,7 +192,8 @@ fn apply_quality(screen: &dyn Screen, choice: Choice) -> QualityState {
     }
 }
 
-fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> ByeReason {
+#[allow(clippy::too_many_arguments)]
+fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str), turned: &mut TurnedOn) -> ByeReason {
     let view = screen.view();
     let path = g.path;
     let quality = apply_quality(screen, Choice::Tier(DEFAULT_TIER));
@@ -202,6 +214,14 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     let mut out = Out { link, g };
     if !out.msg(&session) || !out.msg(&ticket) {
         return ByeReason::Closed;
+    }
+    // Every session starts with sound and privacy mode off, whatever a replaced session left on.
+    if screen.has_audio() {
+        screen.audio(false);
+    }
+    if view.privacy {
+        screen.privacy(false);
+        log("privacy mode turned off: a new session started");
     }
     // Every session starts with the pointer shown, whatever the previous viewer chose.
     if screen.draws_cursor() {
@@ -461,11 +481,13 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 Err(reason) => blocked(&mut out, reason),
                 Ok(()) => {
                     log("privacy mode asked for");
+                    turned.privacy = true;
                     screen.privacy(true);
                 }
             },
             ViewerMsg::Audio { on } if screen.has_audio() => {
                 screen.audio(*on);
+                turned.audio |= *on;
                 // Only sound from now on: a backlog from before would only arrive late.
                 audio_seen = on.then(|| screen.audio_last());
                 log(&format!("sound turned {}", if *on { "on" } else { "off" }));

@@ -48,7 +48,10 @@ struct FakeScreen {
     clipboard: Mutex<Option<String>>,
     clipboard_reply: Mutex<Option<Option<String>>>,
     privacy: Mutex<(bool, u64)>,
-    audio_on: Mutex<bool>,
+    /// Every `audio`, `privacy` and `streaming` call, in order.
+    audio_calls: Mutex<Vec<bool>>,
+    privacy_calls: Mutex<Vec<bool>>,
+    streaming_calls: Mutex<Vec<bool>>,
     audio: Mutex<ppm_console_host::audio_feed::AudioFeed>,
 }
 
@@ -69,6 +72,7 @@ impl Screen for FakeScreen {
     }
     /// Like a real encoder, starting to stream begins with a key frame.
     fn streaming(&self, on: bool) {
+        self.streaming_calls.lock().unwrap().push(on);
         if on {
             self.push(true);
         }
@@ -97,7 +101,7 @@ impl Screen for FakeScreen {
         true
     }
     fn audio(&self, on: bool) {
-        *self.audio_on.lock().unwrap() = on;
+        self.audio_calls.lock().unwrap().push(on);
     }
     fn audio_last(&self) -> u64 {
         self.audio.lock().unwrap().last()
@@ -107,6 +111,7 @@ impl Screen for FakeScreen {
     }
     /// Like the worker, which answers every privacy command with the state it ended in.
     fn privacy(&self, on: bool) {
+        self.privacy_calls.lock().unwrap().push(on);
         let mut p = self.privacy.lock().unwrap();
         *p = (on, p.1 + 1);
     }
@@ -156,7 +161,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)), audio_on: Mutex::new(false), audio: Mutex::new(Default::default()) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)), audio_calls: Mutex::new(vec![]), privacy_calls: Mutex::new(vec![]), streaming_calls: Mutex::new(vec![]), audio: Mutex::new(Default::default()) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
 
     fn now(&self) -> u64 {
@@ -569,7 +574,7 @@ fn sound_is_off_by_default_and_sent_in_audio_frames_once_asked_for() {
     w.screen.audio.lock().unwrap().push(vec![0xAA]);
     link.send(&v.seal(&json!({"t":"audio","on":true}))).unwrap();
     assert_eq!(next(&mut link, &mut v, "audio")["on"], true);
-    assert!(*w.screen.audio_on.lock().unwrap());
+    assert_eq!(w.screen.audio_calls.lock().unwrap().last(), Some(&true));
     w.screen.audio.lock().unwrap().push(vec![0xFC, 1, 2]);
     let end = Instant::now() + Duration::from_secs(5);
     let frame = loop {
@@ -586,5 +591,48 @@ fn sound_is_off_by_default_and_sent_in_audio_frames_once_asked_for() {
     assert_eq!(&frame[16..], &[0xFC, 1, 2]);
     drop(link);
     svc.join().unwrap();
-    assert!(!*w.screen.audio_on.lock().unwrap(), "the session ended, so capture stopped");
+    assert_eq!(w.screen.audio_calls.lock().unwrap().last(), Some(&false), "the session ended, so capture stopped");
+}
+/// A newer sign-in replaces a session that had sound and privacy mode on. The replaced session
+/// ending must not stop the new session's pictures, sound or privacy mode: only the new session
+/// decides those, and the viewer never has to turn them on again.
+#[test]
+fn a_replaced_session_leaves_the_new_sessions_screen_alone() {
+    let w = World::new(SurfaceKind::None);
+    let auth = Authenticator::new(13);
+    let (mut a, mut av, _, a_svc) = enroll(&w, Path::Direct, Some("nPHONE"), 13, &auth);
+    a.send(&av.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut a, &mut av, "control");
+    a.send(&av.seal(&json!({"t":"audio","on":true}))).unwrap();
+    next(&mut a, &mut av, "audio");
+    a.send(&av.seal(&json!({"t":"privacy","on":true}))).unwrap();
+    assert_eq!(next(&mut a, &mut av, "privacy")["on"], true);
+
+    // The same passkey signs in again from a second connection.
+    let (mut b, theirs) = memory_pair();
+    let _b_svc = w.serve(theirs, Path::Direct, Some("nPHONE"));
+    let mut bv = Viewer::new(Path::Direct, 14);
+    handshake(&mut b, &mut bv);
+    let mut auth = auth;
+    b.send(&bv.seal(&auth.assert(&bv.th(), RP, ORIGIN))).unwrap();
+    next(&mut b, &mut bv, "session");
+    // The new session starts with sound and privacy mode off, as every session does, and says so.
+    assert_eq!(next(&mut b, &mut bv, "privacy")["on"], false);
+    b.send(&bv.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut b, &mut bv, "control");
+    b.send(&bv.seal(&json!({"t":"audio","on":true}))).unwrap();
+    next(&mut b, &mut bv, "audio");
+    b.send(&bv.seal(&json!({"t":"privacy","on":true}))).unwrap();
+    assert_eq!(next(&mut b, &mut bv, "privacy")["on"], true);
+
+    // Only now let the replaced session finish: whatever order the two ran in, it must not have
+    // touched anything after its replacement.
+    assert_eq!(next(&mut a, &mut av, "bye")["reason"], "replaced");
+    assert_eq!(a_svc.join().unwrap(), Some(ByeReason::Replaced));
+    assert!(w.screen.privacy.lock().unwrap().0, "the new session's privacy mode is still on");
+    // Exact call lists: the old session's end used to add a `false` to each, in whatever order the
+    // threads happened to run, so these fail on that code every time and not only on unlucky timing.
+    assert_eq!(*w.screen.streaming_calls.lock().unwrap(), vec![true, true], "A starts, B starts: A's end stopped nothing");
+    assert_eq!(*w.screen.audio_calls.lock().unwrap(), vec![false, true, false, true], "A's fresh start, A on, B's fresh start, B on");
+    assert_eq!(*w.screen.privacy_calls.lock().unwrap(), vec![true, false, true], "A on, B's fresh start, B on: nothing from A's end");
 }
