@@ -278,7 +278,7 @@ async fn ingest(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Res
 }
 
 /// `Number(text)` as JavaScript reads it: surrounding space ignored, empty is 0, `0x` hex, `Infinity`; anything else NaN.
-fn js_number(text: &str) -> f64 {
+pub(crate) fn js_number(text: &str) -> f64 {
     let t = text.trim();
     if t.is_empty() {
         return 0.0;

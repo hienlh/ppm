@@ -289,3 +289,92 @@ pub(crate) async fn session_login(
     })
     .await
 }
+
+/// Resolve the Claude account for a one-shot call (Logs AI issues/report), matching TS
+/// `claudeCompleteOnce`: returns `Ok(None)` when no managed accounts exist (fall back to
+/// environment credentials), else picks via the configured account router and ensures a
+/// fresh access token.
+pub(crate) async fn claude_one_shot_login(s: Server) -> Result<Option<(String, String)>, String> {
+    let managed = api::db(s.clone(), |db| Ok(!store::all(db, "claude")?.is_empty()))
+        .await
+        .map_err(|e| e.1)?;
+    if !managed {
+        return Ok(None);
+    }
+    let picked = pick_account(s.clone(), "claude").await.map_err(|e| e.1)?;
+    let Some(id) = picked["id"].as_str().map(str::to_owned) else {
+        return Err("No Claude account can take a request right now".into());
+    };
+    let home = s.home.clone();
+    let check_id = id.clone();
+    let (needs_refresh, has_refresh, expired) = api::db(s.clone(), move |db| {
+        let now = chrono::Utc::now().timestamp();
+        let a = store::account(db, "claude", &check_id)?;
+        let t = store::tokens(db, &home, "claude", &check_id)?.unwrap_or_default();
+        let exp = a.as_ref().and_then(|v| v["expiresAt"].as_i64());
+        let has_rt = t["refreshToken"].as_str().is_some_and(|r| !r.is_empty());
+        Ok((
+            exp.is_some_and(|e| e <= now + 60),
+            has_rt,
+            exp.is_some_and(|e| e <= now),
+        ))
+    })
+    .await
+    .map_err(|e| e.1)?;
+    if needs_refresh && has_refresh {
+        if oauth::refresh(s.clone(), id.clone(), false).await.is_err() && expired {
+            return Err("The Claude account's sign-in has expired".into());
+        }
+    }
+    let home = s.home.clone();
+    let read_id = id.clone();
+    let token = api::db(s, move |db| {
+        let now = chrono::Utc::now().timestamp();
+        let Some(a) = store::account(db, "claude", &read_id)? else {
+            return Ok(None);
+        };
+        if a["reauthRequired"] == true
+            || a["expiresAt"].as_i64().is_some_and(|e| e <= now)
+        {
+            return Ok(None);
+        }
+        let t = store::tokens(db, &home, "claude", &read_id)?.unwrap_or_default();
+        Ok(t["accessToken"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned))
+    })
+    .await
+    .map_err(|e| e.1)?;
+    let Some(token) = token else {
+        return Err("The Claude account's sign-in has expired".into());
+    };
+    Ok(Some((id, token)))
+}
+
+pub(crate) async fn record_claude_success(s: Server, id: String) {
+    let _ = api::db(s, move |db| {
+        if let Some(mut a) = store::account(db, "claude", &id)? {
+            let prev = a["totalRequests"].as_i64().unwrap_or(0);
+            a["totalRequests"] = json!(prev + 1);
+            a["lastUsedAt"] = json!(chrono::Utc::now().timestamp());
+            store::update(db, "claude", &a)?;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+pub(crate) async fn record_claude_problem(s: Server, id: String, failure: retry::Failure) {
+    match failure {
+        retry::Failure::Auth => {
+            let _ = retry::auth_failed(s, id).await;
+        }
+        retry::Failure::Limit(_, until) => {
+            let _ = retry::park(s, id, until).await;
+        }
+        retry::Failure::Transient | retry::Failure::Overloaded => {
+            let _ = retry::rate_limited(s, id, 0).await;
+        }
+    }
+}
