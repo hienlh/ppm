@@ -293,6 +293,7 @@ async fn call(
         return Err(bad("`max_rows` must be a whole number from 1 to 1000."));
     }
     let expected = args["expected_rows"].as_u64();
+    let mut audit_params = None;
     if write {
         let reason = args["reason"].as_str().unwrap_or("").trim();
         if reason.is_empty() {
@@ -324,7 +325,11 @@ async fn call(
                 return Err(bad(format!("Take `{control}` out of the script: PPM runs the whole script in one transaction it opens and ends itself.")));
             }
         }
-        approval::ask(&s, &project, &session, &conn, sql, reason, expected).await?;
+        let mut params = json!({"reason": reason});
+        if let Some(n) = expected { params["expectedRows"] = json!(n); }
+        approval::ask(&s, &project, &session, &conn, sql, reason, expected, &params).await?;
+        params["approved"] = json!(true);
+        audit_params = Some(params);
     }
     let home = s.home.clone();
     let name = name.to_owned();
@@ -354,6 +359,7 @@ async fn call(
                 write,
                 limit as usize,
                 expected,
+                audit_params,
                 hint,
             )
         },

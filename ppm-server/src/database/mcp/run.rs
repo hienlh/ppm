@@ -63,6 +63,7 @@ pub(super) fn script(
     write: bool,
     limit: usize,
     expected: Option<u64>,
+    mut audit_params: Option<Value>,
     hint: &str,
 ) -> Result<Value, Failure> {
     let start = Instant::now();
@@ -225,6 +226,9 @@ pub(super) fn script(
     } else {
         "error"
     };
+    if let Some(params) = &mut audit_params {
+        params["committed"] = json!(err.is_none());
+    }
     if let Err(e) = audit::record_saved(
         home,
         id,
@@ -233,7 +237,7 @@ pub(super) fn script(
             sql,
             source: "ai",
             operation: audit::operation(sql),
-            params: None,
+            params: audit_params,
             status,
             error: err,
             count: Some(if write { changed } else { rows_seen }),
@@ -296,7 +300,7 @@ mod tests {
         let report = script(
             &mut db, home.path(), 1, "scratch",
             "INSERT INTO parent VALUES(1); INSERT INTO child VALUES(2)",
-            true, 100, Some(2), "",
+            true, 100, Some(2), None, "",
         ).map_err(|failure| failure.1).unwrap();
         assert_eq!(report["isError"], true);
         assert!(report["content"][0]["text"].as_str().unwrap().contains("COMMIT failed"));

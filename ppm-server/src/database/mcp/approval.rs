@@ -37,6 +37,7 @@ pub(super) async fn ask(
     sql: &str,
     reason: &str,
     expected: Option<u64>,
+    params: &Value,
 ) -> Result<(), Failure> {
     if reason.encode_utf16().count() > 2000 {
         return Err(bad(
@@ -70,19 +71,29 @@ pub(super) async fn ask(
     ) {
         return Err(bad("This chat is not open in PPM's web UI, so the user cannot be asked to approve the change. Nothing ran; give the user the SQL to run themselves."));
     }
-    match tokio::time::timeout(Duration::from_secs(1800), recv).await {
+    let message = match tokio::time::timeout(Duration::from_secs(1800), recv).await {
         Ok(Ok(true)) => {
             guard.approved = true;
-            Ok(())
+            return Ok(());
         }
-        Ok(Ok(false)) => Err(bad("The user declined the change, so nothing ran.")),
-        Err(_) => Err(bad(
-            "The user did not answer within 30 minutes, so nothing ran.",
-        )),
-        _ => Err(bad(
+        Ok(Ok(false)) => "The user declined the change, so nothing ran.",
+        Err(_) => "The user did not answer within 30 minutes, so nothing ran.",
+        _ => return Err(bad(
             "The call was cancelled before the user answered, so nothing ran.",
         )),
-    }
+    };
+    let home = s.home.clone();
+    let id = conn["id"].as_i64().unwrap();
+    let name = conn["name"].as_str().unwrap().to_owned();
+    let sql = sql.to_owned();
+    let params = params.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = audit::record_saved(&home,id,&name,audit::Entry {
+            sql:&sql, source:"ai", operation:audit::operation(&sql), params:Some(params),
+            status:"blocked", error:Some(message), count:None, duration:0, result:None,
+        }) { eprintln!("Database tool audit write failed: {}",e.1); }
+    }).await.map_err(|e| bad(e.to_string()))?;
+    Err(bad(message))
 }
 
 pub(crate) async fn answer(

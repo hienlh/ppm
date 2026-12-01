@@ -69,7 +69,12 @@ async function exercise(port,home,file,lookup){
     });
     assert.equal(approved,2,JSON.stringify(outputs));assert.equal(tabs,1);
     assert.equal(db.query("SELECT label FROM items").get().label,"done");
-    return outputs;
+    const audit=new Database(home+"/query-audit.db",{readonly:true});
+    try {
+      const writes=audit.query("SELECT sql,status,error,row_count,params_json,caller_ua FROM query_log WHERE source='ai' AND (sql LIKE 'UPDATE %' OR sql LIKE 'DELETE %') ORDER BY id").all();
+      assert.deepEqual(writes.map(w=>w.status),["error","ok","blocked"]);
+      return {outputs,writes:writes.map(({params_json,...row})=>({...row,params:JSON.parse(params_json)}))};
+    } finally {audit.close();}
   }finally{ws.close();db.close();}
 }
 const ts=await exercise(process.env.PPM_TS_PORT,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'");
