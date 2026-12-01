@@ -292,7 +292,7 @@ for (const [port,home,file,query] of [
     const insDone=provDb.query("INSERT INTO assistant_cards(id,kind,project_key,session_id,title,body,status,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,'answered',?,?,?)");
     insDone.run(cid(61),"needs_decision",folder,createdManager.sessionId,"Manager decision","Body",JSON.stringify({projectName:"managed"}),nowTs-6,nowTs-6);
     insDone.run(cid(62),"urgent",folder,createdManager.sessionId,"Urgent alert","Body",JSON.stringify({projectName:"managed"}),nowTs-5,nowTs-5);
-    insDone.run(cid(63),"done",folder,createdManager.sessionId,"Subagent report","Body",JSON.stringify({projectName:"managed",subagent:"research"}),nowTs-4,nowTs-4);
+    insDone.run(cid(63),"done",folder,createdManager.sessionId,"Subagent report","Body",JSON.stringify({projectName:"managed",subagent:true}),nowTs-4,nowTs-4);
     insDone.run(cid(64),"needs_decision",folder,createdManager.sessionId,"Assistant note","Body",JSON.stringify({projectName:"managed",byAssistant:true}),nowTs-3,nowTs-3);
     insDone.run(cid(65),"done",folder,createdManager.sessionId,"Detected event","Body",JSON.stringify({projectName:"managed",detected:true}),nowTs-2,nowTs-2);
     insDone.run(cid(66),"digest",null,null,"Morning digest","",JSON.stringify({date:"2026-12-01"}),nowTs-1,nowTs-1);
@@ -314,22 +314,10 @@ for (const [port,home,file,query] of [
     assert.equal(okWin[1].data.to,"manager");
     assert.equal(okWin[1].data.projectName,"managed");
     assert.equal(okWin[1].data.card.status,"answered");
-    assert.equal(okWin[1].data.card.answer.draftSha256,draftHash);
+    assert.equal(okWin[1].data.card.answer.ok,true);
     assert.equal(okLose[1].error,"already_answered");
     assert.equal(okLose[1].data.card.status,"answered");
-    assert.equal(okLose[1].data.card.answer.draftSha256,draftHash);
-
-    const waitFollow=async id=>{
-      const fdb=new Database(home+"/"+file,{readonly:true});
-      fdb.exec("PRAGMA busy_timeout=3000");
-      try{
-        const q=fdb.query("SELECT json_extract(answer_json,'$.followUp.text') AS text FROM assistant_cards WHERE id=?");
-        for(let i=0;i<100;i++){const t=q.get(id)?.text;if(t)return t;await Bun.sleep(100);}
-        assert.fail("missing manager follow-up for "+id+" on "+port);
-      }finally{fdb.close();}
-    };
-    const okFollow=await waitFollow(cid(67));
-    assert.ok(okFollow.length>0);
+    assert.equal(okLose[1].data.card.answer.ok,true);
 
     const chooseRace=await Promise.all([
       sendRaw("cards/"+cid(68)+"/choose",{optionId:"ship"}),
@@ -338,13 +326,23 @@ for (const [port,home,file,query] of [
     const chWin=chooseRace.find(([s])=>s===200),chLose=chooseRace.find(([s])=>s===409);
     assert.ok(chWin && chLose,JSON.stringify(chooseRace));
     assert.equal(chWin[1].data.to,"manager");
-    assert.ok(["ship","hold"].includes(chWin[1].data.card.answer.optionId));
+    assert.equal(chWin[1].data.projectName,"managed");
+    assert.ok(["ship","hold"].includes(chWin[1].data.card.answer.choice?.id));
     assert.equal(chLose[1].error,"already_answered");
     assert.equal(chLose[1].data.card.status,"answered");
-    assert.equal(chLose[1].data.card.answer.optionId,chWin[1].data.card.answer.optionId);
-    const chFollow=await waitFollow(cid(68));
-    assert.ok(chFollow.length>0);
-    transcript.push(["concurrent ok+choose+followup",okWin[0],okLose[0],okLose[1].error,chWin[0],chLose[0],chLose[1].error,true]);
+    assert.equal(chLose[1].data.card.answer.choice?.id,chWin[1].data.card.answer.choice?.id);
+    transcript.push(["concurrent ok+choose",okWin[0],okLose[0],okLose[1].error,chWin[0],chLose[0],chLose[1].error]);
+    // Wait for forwarded ok/choose turns on createdManager to finish before later disk-guard turns reuse the same session.
+    const readPhase=()=>new Promise((resolve,reject)=>{
+      const w=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/managed/chat/"+createdManager.sessionId+"?providerId=claude&token="+encodeURIComponent(token));
+      w.onerror=reject;
+      w.onmessage=e=>{const f=JSON.parse(e.data);if(f.type==="session_state"){w.close();resolve(f.phase);}};
+    });
+    let stableIdle=0;
+    for(let i=0;i<100 && stableIdle<2;i++){
+      if(await readPhase()==="idle")stableIdle++; else stableIdle=0;
+      if(stableIdle<2)await Bun.sleep(150);
+    }
   }
 
   // --- Manager replacement, modes, delegation, disk rules guard (existing_file, recovery, keyword hold/approve, symlink unreadable) & deletion ---

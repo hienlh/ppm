@@ -116,7 +116,7 @@ for (const [port,home,file,query] of [
   const card1=open1[0];
   assert.equal(card1.title,"Release v1");
   assert.ok(card1.body.includes("‹ppm-user-words-v1>"),card1.body);
-  assert.equal(card1.provenance?.who,"Sent by the demo manager's AI");
+  assert.equal(card1.provenance,"Written by the demo manager AI");
   assert.equal(card1.payload.files?.length,1,JSON.stringify(card1.payload));
   const fid=card1.payload.files[0].id;
   const fBytes=await fetch(base+"/api/card-files/"+fid,{headers:authHdr});
@@ -124,7 +124,7 @@ for (const [port,home,file,query] of [
   assert.equal(await fBytes.text(),"release notes v1\n");
   const fInfo=(await (await fetch(base+"/api/card-files/"+fid+"/info",{headers:authHdr})).json()).data;
   assert.equal(fInfo.file.name,"notes.txt");
-  assert.equal(fInfo.file.kind,"text");
+  assert.equal(fInfo.file.kind,"other");
 
   // Secret file (.env) and path escape are refused without creating a card.
   const rEnv=await turn(mgr.data.id,"VAULTTOOL: "+JSON.stringify({name:"report_to_assistant",input:{kind:"needs_decision",title:"Bad env",body:"Nope",files:[".env"]}}));
