@@ -11,7 +11,7 @@ use axum::{
 };
 use rusqlite::{params, OptionalExtension};
 
-fn refuse(status: StatusCode, message: &str) -> Response {
+pub(super) fn refuse(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"ok":false,"error":message}))).into_response()
 }
 fn found(db: &Connection, id: &str) -> Result<Result<Row, Response>, Failure> {
@@ -28,7 +28,7 @@ fn found(db: &Connection, id: &str) -> Result<Result<Row, Response>, Failure> {
 }
 
 type Pre = Result<Opened, Response>;
-async fn opened(s: &Server, id: String, database: Option<String>, is_login: bool) -> Result<Pre, Failure> {
+pub(super) async fn opened(s: &Server, id: String, database: Option<String>, is_login: bool) -> Result<Pre, Failure> {
     let state = s.clone();
     api::db(s.clone(), move |db| {
         servers::schema(db)?;

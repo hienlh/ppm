@@ -8,6 +8,10 @@ mod url;
 mod config;
 mod tls;
 mod driver;
+mod rows;
+mod catalog_pg;
+mod catalog_my;
+mod introspect_routes;
 mod audit;
 mod changeset;
 mod export;
@@ -45,6 +49,13 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/{id}/login", axum::routing::post(server_routes::login))
         .route("/api/db/connections/{id}/disconnect", axum::routing::post(server_routes::disconnect))
         .route("/api/db/connections/{id}/tables", get(server_routes::tables))
+        .route("/api/db/connections/{id}/databases", get(introspect_routes::databases))
+        .route("/api/db/connections/{id}/objects", get(introspect_routes::objects))
+        .route("/api/db/connections/{id}/columns", get(introspect_routes::columns))
+        .route("/api/db/connections/{id}/structure", get(introspect_routes::structure))
+        .route("/api/db/connections/{id}/object-sql", get(introspect_routes::object_sql))
+        .route("/api/db/connections/{id}/schema", get(introspect_routes::schema))
+        .route("/api/db/connections/{id}/data", get(introspect_routes::data))
         .route("/api/db/test", axum::routing::post(servers::test_unsaved))
         .route("/api/db/search", get(server_routes::search))
         .route("/api/db/drivers", get(servers::drivers))
