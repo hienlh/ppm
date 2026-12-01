@@ -95,31 +95,8 @@ pub(crate) async fn mint(State(s): State<Server>, Json(body): Json<Value>) -> Re
         if selected!=entry && !(safe_entry(selected) && manifest["variants"].as_array().is_some_and(|vs|vs.iter().any(|v|v["file"]==selected)) && project.file(selected).is_ok()){
             return Err(missing("That page is not a variant of this design"));
         }
-        let canvas=body["purpose"]=="canvas";
-        let at=now();
-        let ttl=if canvas{1800000}else{600000};
-        let mut tokens=state.design_previews.0.lock().unwrap();
-        tokens.retain(|c|c.expires>at);
-        let mut previous=None;
-        if let Some(token)=body["token"].as_str(){
-            if !canvas{return Err(bad("Only a canvas preview can be refreshed"));}
-            let cur=tokens.iter_mut().find(|c|c.token==token).ok_or_else(||missing("Preview expired; mint a new one"))?;
-            if !cur.canvas||cur.dir!=dir{return Err(Failure(StatusCode::FORBIDDEN,"This token belongs to another preview".into()));}
-            cur.expires=(at+ttl).min(cur.hard);
-            let keep=cur.hard>at+3600000;
-            let old=cur.clone();
-            if let Some(p)=tokens.iter_mut().find(|c|Some(&c.token)==old.previous.as_ref()){p.expires=(at+ttl).min(p.hard);}
-            let reply=|c:&Cap,rotated:bool|api::ok(json!({"url":format!("/api/design-preview/content/{}/{slug}/{selected}",c.token),"token":c.token,"expiresAt":c.expires,"rotated":rotated}));
-            if keep{return Ok(reply(&old,false));}
-            if let Some(next)=tokens.iter_mut().find(|c|Some(&c.token)==old.next.as_ref()){next.expires=(at+ttl).min(next.hard);return Ok(reply(next,true));}
-            previous=Some(token.to_owned());
-        }
-        let cap=Cap{token:uuid::Uuid::new_v4().to_string(),dir,slug:slug.into(),expires:at+ttl,hard:at+if canvas{28800000}else{ttl},print:body["purpose"]=="print",canvas,previous:previous.clone(),next:None};
-        if let Some(old)=tokens.iter_mut().find(|c|Some(&c.token)==previous.as_ref()){old.next=Some(cap.token.clone());}
-        let data=json!({"url":format!("/api/design-preview/content/{}/{slug}/{selected}",cap.token),"token":cap.token,"expiresAt":cap.expires,"rotated":previous.is_some()});
-        if tokens.len()>=128 {if let Some(i)=tokens.iter().position(|c|Some(&c.token)!=previous.as_ref()){tokens.remove(i);}}
-        tokens.push_back(cap);
-        Ok(api::ok(data))
+        let (cap,rotated)=state.design_previews.issue_at(dir,slug,body["purpose"].as_str().unwrap(),body["token"].as_str(),now())?;
+        Ok(api::ok(json!({"url":format!("/api/design-preview/content/{}/{slug}/{selected}",cap.token),"token":cap.token,"expiresAt":cap.expires,"rotated":rotated})))
     }).await
 }
 fn expired(asset: &str, nonce: Option<&String>) -> Response {
@@ -150,14 +127,7 @@ pub(crate) async fn content(
     Query(q): Query<HashMap<String, String>>,
     req: Request,
 ) -> Response {
-    let cap = s
-        .design_previews
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|c| c.token == token && c.expires > now())
-        .cloned();
+    let cap = s.design_previews.resolve_at(&token, now());
     let mut res = match cap {
         None => expired(&asset, q.get("n")),
         Some(cap) => serve(s, cap, asset, q.get("n").cloned(), req)
@@ -342,4 +312,134 @@ fn print_page(mut html: String, slides: bool) -> String {
     let at = crate::files::preview::head_offset(&html);
     html.insert_str(at, &injection);
     html
+}
+
+impl Tokens {
+    fn issue_at(
+        &self,
+        dir: PathBuf,
+        slug: &str,
+        purpose: &str,
+        token: Option<&str>,
+        at: u64,
+    ) -> Result<(Cap, bool), Failure> {
+        let canvas = purpose == "canvas";
+        let ttl = if canvas { 1800000 } else { 600000 };
+        let mut tokens = self.0.lock().unwrap();
+        tokens.retain(|c| c.expires > at);
+        let mut previous = None;
+        if let Some(token) = token {
+            if !canvas {
+                return Err(bad("Only a canvas preview can be refreshed"));
+            }
+            let cur = tokens
+                .iter_mut()
+                .find(|c| c.token == token)
+                .ok_or_else(|| missing("Preview expired; mint a new one"))?;
+            if !cur.canvas || cur.dir != dir {
+                return Err(Failure(
+                    StatusCode::FORBIDDEN,
+                    "This token belongs to another preview".into(),
+                ));
+            }
+            cur.expires = (at + ttl).min(cur.hard);
+            let keep = cur.hard > at + 3600000;
+            let old = cur.clone();
+            if let Some(p) = tokens
+                .iter_mut()
+                .find(|c| Some(&c.token) == old.previous.as_ref())
+            {
+                p.expires = (at + ttl).min(p.hard);
+            }
+            if keep {
+                return Ok((old, false));
+            }
+            if let Some(next) = tokens
+                .iter_mut()
+                .find(|c| Some(&c.token) == old.next.as_ref())
+            {
+                next.expires = (at + ttl).min(next.hard);
+                return Ok((next.clone(), true));
+            }
+            previous = Some(token.to_owned());
+        }
+        let cap = Cap {
+            token: uuid::Uuid::new_v4().to_string(),
+            dir,
+            slug: slug.into(),
+            expires: at + ttl,
+            hard: at + if canvas { 28800000 } else { ttl },
+            print: purpose == "print",
+            canvas,
+            previous: previous.clone(),
+            next: None,
+        };
+        if let Some(old) = tokens
+            .iter_mut()
+            .find(|c| Some(&c.token) == previous.as_ref())
+        {
+            old.next = Some(cap.token.clone());
+        }
+        if tokens.len() >= 128 {
+            if let Some(i) = tokens
+                .iter()
+                .position(|c| Some(&c.token) != previous.as_ref())
+            {
+                tokens.remove(i);
+            }
+        }
+        tokens.push_back(cap.clone());
+        Ok((cap, previous.is_some()))
+    }
+    fn resolve_at(&self, token: &str, at: u64) -> Option<Cap> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.token == token && at < c.expires && at < c.hard)
+            .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn canvas_rotates_and_old_token_expires_at_hard_cap() {
+        const MINUTE: u64 = 60000;
+        let store = Tokens::default();
+        let issue = |token, at| {
+            store.issue_at(
+                PathBuf::from("/designs/sample"),
+                "sample",
+                "canvas",
+                token,
+                at,
+            )
+        };
+        let (original, _) = issue(None, 0).ok().unwrap();
+        let old = original.token.as_str();
+        for minute in (20..420).step_by(20) {
+            let (cap, rotated) = issue(Some(old), minute * MINUTE).ok().unwrap();
+            assert!(!rotated);
+            assert_eq!(cap.token, old);
+        }
+        let (next, rotated) = issue(Some(old), 420 * MINUTE).ok().unwrap();
+        assert!(rotated);
+        assert_ne!(old, next.token);
+        assert_eq!(
+            issue(Some(old), 421 * MINUTE).ok().unwrap().0.token,
+            next.token
+        );
+        for minute in [440, 460, 479] {
+            assert!(issue(Some(&next.token), minute * MINUTE).is_ok());
+        }
+        assert!(store.resolve_at(old, 480 * MINUTE - 1).is_some());
+        assert!(store.resolve_at(old, 480 * MINUTE).is_none());
+        assert!(matches!(
+            issue(Some(old), 480 * MINUTE),
+            Err(Failure(StatusCode::NOT_FOUND, _))
+        ));
+        assert!(store.resolve_at(&next.token, 481 * MINUTE).is_some());
+    }
 }
