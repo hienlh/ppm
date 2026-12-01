@@ -61,8 +61,30 @@ function summary(view: SpecView) {
     sessionId:view.sessionId,updatedAt:view.updatedAt
   };
 }
+export function formatSpecStatus(v: SpecView): string {
+  const lines = [`Spec "${v.title}" — ${v.folder}/ — ${v.kind}, ${v.checks}. Phase: ${v.current}.`];
+  for (const p of v.order) {
+    const ph = v.phases[p];
+    const issues = ph.issues.filter((i) => i.severity === "error").slice(0, 3).map((i) => `line ${i.line}: ${i.message}`);
+    lines.push(`- ${ph.file}: ${ph.status}${issues.length ? ` — ${issues.join("; ")}` : ""}`);
+  }
+  if (v.needsDrawing) lines.push(`- UI drawing: ${v.drawing}`);
+  if (v.testCommand) lines.push(`Test commands — task: ${v.testCommand.task}; suite: ${v.testCommand.suite}`);
+  if (v.tasks.length) {
+    lines.push("Tasks (wave = which run side by side):");
+    for (const t of v.tasks) {
+      const why = t.blockedReason ? ` — ${t.blockedReason}` : "";
+      lines.push(`- ${t.id}${t.optional ? "*" : ""}. ${t.title} [${t.done ? "done" : t.status}] wave ${t.wave === null ? "-" : t.wave + 1}, next: ${t.next}${why}`);
+    }
+    for (const m of v.waves.moved) lines.push(`  (task ${m.id} moved to a later wave: ${m.reason})`);
+  }
+  if (v.baseline) lines.push(`Baseline: ${v.baseline.outcome}, ${v.baseline.failing.length} failing before the work.`);
+  if (v.suite) lines.push(`Last suite: ${v.suite.outcome}; new failures: ${v.suite.newFailures.join("; ") || "none"}.`);
+  return lines.join("\n");
+}
+
 const input = await Bun.stdin.json();
 const result = Array.isArray(input)
   ? input.map(({state,docs})=>summary(toView(state,docs))).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
-  : toView(input.state,input.docs);
+  : input.format === "status" ? formatSpecStatus(toView(input.state,input.docs) as SpecView) : toView(input.state,input.docs);
 await Bun.write(Bun.stdout, JSON.stringify(result));

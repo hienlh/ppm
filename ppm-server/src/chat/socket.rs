@@ -313,6 +313,10 @@ impl Turn {
         let extension_access=if binding["toolsets"].as_array().is_some_and(|v|!v.is_empty()){
             Some(crate::extensions::mcp::Access::new(&self.server,&self.id,binding["extensionId"].as_str().ok_or_else(||io::Error::other("Invalid extension binding"))?,if msg["_extension"].is_string(){"extension"}else{"ws"})?)
         }else{None};
+        let spec_access = if !restricted && !design && binding.is_null() {
+            Some(crate::specs::mcp::Access::new(&self.server,&self.project,&self.id)?)
+        } else { None };
+        if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
         if limit!="0"{args.extend(["--max-turns",&limit]);}

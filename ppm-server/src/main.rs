@@ -41,6 +41,7 @@ pub struct Server {
     lsp_install:std::sync::Arc<tokio::sync::Mutex<()>>,
     languages:lsp::catalog::Running,
     extension_changes:std::sync::Arc<tokio::sync::Mutex<()>>,
+    spec_tokens:specs::mcp::Tokens,
     ext_tokens:extensions::mcp::Tokens,
     extensions:extensions::Runtime,
     extension_browser:extensions::chat_tab::Recent,
@@ -121,6 +122,7 @@ async fn run() -> storage::Result<()> {
         lsp_install:Default::default(),
         languages:Default::default(),
         extension_changes:Default::default(),
+        spec_tokens:Default::default(),
         ext_tokens:Default::default(),
         extensions:Default::default(),
         extension_browser:Default::default(),
@@ -196,6 +198,7 @@ async fn run() -> storage::Result<()> {
             api::protect,
         ));
     let app=protected
+        .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))

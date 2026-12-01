@@ -1,0 +1,61 @@
+[
+  {
+    "name": "spec_status",
+    "title": "Spec status",
+    "description": "This chat's spec: the phase it is at, each document's state and problems, the tasks with their wave, status and next step, and the last test runs. Call it when unsure what to do next.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "spec_create",
+    "title": "Start a spec",
+    "description": "Start a spec (Spec mode) for this chat when the user asks for one: PPM creates specs/<slug>/ with the first document's template and binds this chat to it. kind: feature (requirements → design → tasks), bugfix (bug analysis → design → tasks) or quick (all three documents, no approval stops). checks: standard (you mark tasks done) or thorough (PPM runs the tests: red, then green). Ask the user which checks they want when they have not said.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Short name of the feature or bug."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "feature",
+            "bugfix",
+            "quick"
+          ]
+        },
+        "workflow": {
+          "type": "string",
+          "enum": [
+            "requirements-first",
+            "design-first"
+          ],
+          "description": "Feature specs only; default requirements-first."
+        },
+        "checks": {
+          "type": "string",
+          "enum": [
+            "standard",
+            "thorough"
+          ]
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
+  }
+]

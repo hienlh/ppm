@@ -1,0 +1,158 @@
+use super::*;
+use crate::mcp_http::{bearer, err, message, text_result};
+use axum::{
+    extract::Request,
+    response::{IntoResponse, Response},
+};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Default)]
+pub(crate) struct Tokens(Arc<Mutex<HashMap<String, (String, String)>>>);
+
+pub(crate) struct Access {
+    tokens: Tokens,
+    token: String,
+    file: tempfile::NamedTempFile,
+}
+impl Access {
+    pub(crate) fn new(s: &Server, project: &str, session: &str) -> io::Result<Self> {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
+        let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
+        serde_json::to_writer(
+            &mut file,
+            &json!({"mcpServers":{"ppm-specs":{"type":"http","url":format!("http://127.0.0.1:{port}/api/specs-mcp"),"headers":{"Authorization":format!("Bearer {token}")}}}}),
+        )?;
+        let mut store = s.spec_tokens.0.lock().unwrap();
+        if store.len() >= 256 {
+            return Err(io::Error::other("Too many active spec MCP sessions"));
+        }
+        store.insert(token.clone(), (project.into(), session.into()));
+        Ok(Self {
+            tokens: s.spec_tokens.clone(),
+            token,
+            file,
+        })
+    }
+    pub(crate) fn path(&self) -> &str {
+        self.file.path().to_str().unwrap()
+    }
+}
+impl Drop for Access {
+    fn drop(&mut self) {
+        self.tokens.0.lock().unwrap().remove(&self.token);
+    }
+}
+
+pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
+    let token = match bearer(&req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let binding = token.and_then(|t| s.spec_tokens.0.lock().unwrap().get(t).cloned());
+    let Some((project, session)) = binding else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"A chat session token is required"})),
+        )
+            .into_response();
+    };
+    let msg = match message(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = &msg["id"];
+    let params = &msg["params"];
+    let result = match msg["method"].as_str().unwrap() {
+        "initialize" => {
+            json!({"protocolVersion":match params["protocolVersion"].as_str(){Some(v@("2025-03-26"|"2024-11-05"))=>v,_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ppm-specs","version":"1.0.0"}})
+        }
+        "ping" => json!({}),
+        method @ ("tools/list" | "tools/call") => {
+            let defs: Vec<Value> = serde_json::from_str(include_str!("mcp-tools.json")).unwrap();
+            let settings = api::db(s.clone(), |db| {
+                let raw: Option<String> = db
+                    .query_row("SELECT value FROM settings WHERE key='ai'", [], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                Ok(serde_json::from_str::<Value>(
+                    raw.as_deref().unwrap_or("{}"),
+                )?)
+            })
+            .await;
+            let Ok(ai) = settings else {
+                return Json(err(id, -32603, "Internal error")).into_response();
+            };
+            if method == "tools/list" {
+                json!({"tools":defs.iter().filter(|d|ai["ppm_tools"][d["name"].as_str().unwrap()]!=false).collect::<Vec<_>>()})
+            } else {
+                let tool = params["name"].as_str().unwrap_or("undefined");
+                if !defs.iter().any(|d| d["name"] == tool) {
+                    return Json(err(
+                        id,
+                        -32602,
+                        &format!(
+                            "Unknown tool: {}",
+                            tool.chars().take(60).collect::<String>()
+                        ),
+                    ))
+                    .into_response();
+                }
+                if ai["ppm_tools"][tool] == false {
+                    text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
+                } else {
+                    match call(s, project, session, tool, params["arguments"].clone()).await {
+                        Ok(v) => v,
+                        Err(Failure(status, reason)) if status.is_client_error() => {
+                            text_result(&reason, true)
+                        }
+                        Err(_) => return Json(err(id, -32603, "Internal error")).into_response(),
+                    }
+                }
+            }
+        }
+        _ => return Json(err(id, -32601, "Method not found")).into_response(),
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+async fn call(
+    s: Server,
+    project: String,
+    session: String,
+    tool: &str,
+    args: Value,
+) -> Result<Value, Failure> {
+    let create = tool == "spec_create";
+    let data=api::db(s.clone(),move|db|{
+        let path=api::project_path(db,&project)?;
+        let bound:Option<String>=db.query_row("SELECT slug FROM spec_session_bindings WHERE project=? AND session_id=?",rusqlite::params![project,session],|r|r.get(0)).optional()?;
+        if create{
+            if let Some(slug)=bound{return Ok(text_result(&format!("This chat already works on spec \"{slug}\"; finish it, or ask the user to start a new chat for another."),true));}
+            let title:String=field(&args,"title").chars().take(120).collect();
+            if title.is_empty(){return Ok(text_result("A spec needs a title.",true));}
+            let body=json!({"sessionId":session,"kind":args["kind"],"workflow":args["workflow"],"checks":args["checks"]});
+            let v=create_in_project(db,&s,&project,&path,&body,&title)?;
+            let first=&v["phases"][v["order"][0].as_str().unwrap()]["file"];
+            Ok(text_result(&format!("Spec \"{title}\" started in {}/ ({}, checks: {}). Next: write {} — the template is already there.",v["folder"].as_str().unwrap(),v["kind"].as_str().unwrap(),v["checks"].as_str().unwrap(),first.as_str().unwrap()),false))
+        }else if let Some(slug)=bound{
+            let mut input=read::load(&s,&project,&path,&slug)?;
+            input["format"]=json!("status");
+            Ok(input)
+        }else{Ok(text_result("This chat is not in Spec mode. Start a spec with spec_create when the user asks for one.",true))}
+    }).await?;
+    if data["format"] == "status" {
+        let text = read::view(data).await?;
+        Ok(text_result(
+            text.as_str()
+                .ok_or_else(|| internal("Invalid spec status"))?,
+            false,
+        ))
+    } else {
+        Ok(data)
+    }
+}

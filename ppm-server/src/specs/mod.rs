@@ -1,3 +1,4 @@
+pub(crate) mod mcp;
 mod read;
 mod tasks;
 use crate::{
