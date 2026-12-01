@@ -81,7 +81,7 @@ pub(super) async fn execute(
             Err(e) if e.1=="not authorized"=>(StatusCode::BAD_REQUEST,Json(json!({"ok":false,"error":"ATTACH and DETACH are not allowed","code":"EINVAL"}))).into_response(),
             Err(e)=>Failure(e.0,e.1.clone()).into_response(),
         };
-        audit::record(&home,db.path().unwrap_or(""),&headers,audit::Entry{
+        audit::record(&home,&audit::Subject::file(db.path().unwrap_or("")),&headers,audit::Entry{
             sql,source:if body["source"]=="filter"{"filter"}else{"editor"},operation:audit::operation(sql),params:None,
             status:if error.is_some(){"error"}else{"ok"},error,count:data.and_then(|v|if v["changeType"]=="select"{Some(v["rows"].as_array()?.len() as u64)}else{v["rowsAffected"].as_u64()}),
             duration:started.elapsed().as_millis(),result:data

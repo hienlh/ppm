@@ -6,6 +6,36 @@ use axum::{
 use rusqlite::params;
 use std::{fs, os::unix::fs::MetadataExt, time::Duration};
 
+/// Who the entry is about: a saved connection (id, name, engine) or a database file (its path, "sqlite").
+pub(super) struct Subject<'a> {
+    pub id: Option<i64>,
+    pub name: &'a str,
+    pub db_type: &'a str,
+}
+impl<'a> Subject<'a> {
+    pub(super) fn file(path: &'a str) -> Self {
+        Self { id: None, name: path, db_type: "sqlite" }
+    }
+}
+
+/// Who made a request, read once: a script is logged long after its request was answered.
+#[derive(Clone)]
+pub(super) struct Caller {
+    actor: &'static str,
+    ip: Option<String>,
+    ua: Option<String>,
+}
+impl Caller {
+    pub(super) fn of(headers: &HeaderMap) -> Self {
+        let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
+        Self {
+            actor: if header("x-ppm-client") == Some("web") { "human" } else { "agent" },
+            ip: header("x-forwarded-for").and_then(|v| v.split(',').next()).map(|s| s.trim().to_string()),
+            ua: header("user-agent").map(str::to_string),
+        }
+    }
+}
+
 pub(super) struct Entry<'a> {
     pub sql: &'a str,
     pub source: &'a str,
@@ -55,6 +85,26 @@ pub(super) fn operation(sql: &str) -> &'static str {
         _ => "other",
     }
 }
+/// The pinned `uniqueColumnKeys`: a repeated name becomes `name (2)`, skipping any that is a real column's.
+pub(super) fn unique_column_keys(names: &[String]) -> Vec<String> {
+    let taken: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut used: std::collections::HashSet<String> = Default::default();
+    names
+        .iter()
+        .map(|name| {
+            if used.insert(name.clone()) {
+                return name.clone();
+            }
+            let mut n = 2;
+            while used.contains(&format!("{name} ({n})")) || taken.contains(format!("{name} ({n})").as_str()) {
+                n += 1;
+            }
+            let key = format!("{name} ({n})");
+            used.insert(key.clone());
+            key
+        })
+        .collect()
+}
 fn cap(text: &str, size: usize) -> String {
     String::from_utf8_lossy(&text.as_bytes()[..text.len().min(size)]).into_owned()
 }
@@ -65,27 +115,19 @@ fn sample(result: Option<&Value>) -> (Option<String>, Option<String>, bool) {
     else {
         return (None, None, false);
     };
-    let columns = result.unwrap()["columns"].as_array().unwrap();
+    let names: Vec<String> = result.unwrap()["columns"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap_or("").to_owned()).collect();
+    let keys = unique_column_keys(&names);
     let many = rows.len() > 10;
+    // Written by hand: a record keeps its columns in the order the query named them, which a sorted map would not.
     let encode = |rows: &[Value]| {
-        let records = rows
+        let records: Vec<String> = rows
             .iter()
             .map(|row| {
-                Value::Object(
-                    columns
-                        .iter()
-                        .enumerate()
-                        .map(|(i, col)| {
-                            (
-                                col["name"].as_str().unwrap_or("").to_owned(),
-                                row[i].clone(),
-                            )
-                        })
-                        .collect(),
-                )
+                let fields: Vec<String> = keys.iter().enumerate().map(|(i, key)| format!("{}:{}", Value::String(key.clone()), row[i])).collect();
+                format!("{{{}}}", fields.join(","))
             })
-            .collect::<Vec<_>>();
-        serde_json::to_string(&records).unwrap_or_default()
+            .collect();
+        format!("[{}]", records.join(","))
     };
     let head = encode(if many { &rows[..5] } else { rows });
     let tail = many.then(|| encode(&rows[rows.len() - 5..]));
@@ -96,33 +138,24 @@ fn sample(result: Option<&Value>) -> (Option<String>, Option<String>, bool) {
         many || head.len() > budget,
     )
 }
-pub(super) fn record(
-    home: &Path,
-    path: &str,
-    headers: &HeaderMap,
-    e: Entry,
-    response: &mut Response,
-) {
-    let write = || -> Result<(), Failure> {
-        let db = open(home)?;
-        let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
-        let actor = if header("x-ppm-client") == Some("web") {
-            "human"
-        } else {
-            "agent"
-        };
-        let (head, tail, truncated) = sample(e.result);
-        let bytes = head.as_ref().map_or(0, String::len) + tail.as_ref().map_or(0, String::len);
-        db.execute("INSERT INTO query_log(connection_name,db_type,source,actor,operation,sql,params_json,status,error,row_count,duration_ms,bytes,result_head,result_tail,result_truncated,caller_ip,caller_ua) VALUES(?,'sqlite',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![path,e.source,actor,e.operation,cap(e.sql,16384),e.params.map(|v|cap(&v.to_string(),16384)),e.status,e.error,e.count.map(|n|n as i64),e.duration as i64,bytes as i64,head,tail,truncated,header("x-forwarded-for").and_then(|v|v.split(',').next()).map(str::trim),header("user-agent")])?;
-        Ok(())
-    };
-    if let Err(e) = write() {
-        let msg: String =
-            e.1.chars()
-                .filter(|c| c.is_ascii_graphic() || *c == ' ')
-                .take(200)
-                .collect();
-        if let Ok(value) = HeaderValue::from_str(&msg) {
+/// Writes the entry; the caller decides how to surface a failure (an audit that breaks must not break the query).
+pub(super) fn insert(home: &Path, subject: &Subject, caller: &Caller, e: &Entry) -> Result<(), Failure> {
+    let db = open(home)?;
+    let (head, tail, truncated) = sample(e.result);
+    let bytes = head.as_ref().map_or(0, String::len) + tail.as_ref().map_or(0, String::len);
+    let params_json = e.params.as_ref().map(|v| cap(&v.to_string(), 16384));
+    db.execute("INSERT INTO query_log(connection_id,connection_name,db_type,source,actor,operation,sql,params_json,status,error,row_count,duration_ms,bytes,result_head,result_tail,result_truncated,caller_ip,caller_ua) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![subject.id,subject.name,subject.db_type,e.source,caller.actor,e.operation,cap(e.sql,16384),params_json,e.status,e.error,e.count.map(|n|n as i64),e.duration as i64,bytes as i64,head,tail,truncated,caller.ip,caller.ua])?;
+    Ok(())
+}
+
+pub(super) fn audit_error_header(failure: &Failure) -> Option<HeaderValue> {
+    let msg: String = failure.1.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(200).collect();
+    HeaderValue::from_str(&msg).ok()
+}
+
+pub(super) fn record(home: &Path, subject: &Subject, headers: &HeaderMap, e: Entry, response: &mut Response) {
+    if let Err(failure) = insert(home, subject, &Caller::of(headers), &e) {
+        if let Some(value) = audit_error_header(&failure) {
             response.headers_mut().insert("x-ppm-audit-error", value);
         }
     }

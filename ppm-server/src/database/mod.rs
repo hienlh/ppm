@@ -12,6 +12,11 @@ mod rows;
 mod catalog_pg;
 mod catalog_my;
 mod introspect_routes;
+mod sqlsplit;
+mod readonly;
+mod query_session;
+mod script_run;
+mod query_routes;
 mod audit;
 mod changeset;
 mod export;
@@ -56,6 +61,9 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/{id}/object-sql", get(introspect_routes::object_sql))
         .route("/api/db/connections/{id}/schema", get(introspect_routes::schema))
         .route("/api/db/connections/{id}/data", get(introspect_routes::data))
+        .route("/api/db/connections/{id}/query", axum::routing::post(query_routes::query))
+        .route("/api/db/connections/{id}/query/script", axum::routing::post(query_routes::script))
+        .route("/api/db/connections/{id}/query/cancel", axum::routing::post(query_routes::cancel))
         .route("/api/db/test", axum::routing::post(servers::test_unsaved))
         .route("/api/db/search", get(server_routes::search))
         .route("/api/db/drivers", get(servers::drivers))

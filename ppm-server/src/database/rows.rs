@@ -126,6 +126,16 @@ fn parse_pg_array(text: &str, delimiter: char, element: &dyn Fn(&str) -> Value) 
     (i == chars.len()).then_some(v)
 }
 
+/// A value as the Query tab and the grid receive it (`toJsonValue`): `bytea` is a `$binary` preview, not a Node `Buffer`.
+pub(crate) fn pg_scalar_grid(ty: &Type, text: &str) -> Value {
+    if ty.oid() == 17 {
+        if let Some(bytes) = hex_bytes(text) {
+            return binary_value(&bytes);
+        }
+    }
+    pg_scalar(ty, text)
+}
+
 /// One non-NULL value of a PostgreSQL column, from the text the server printed.
 pub(crate) fn pg_scalar(ty: &Type, text: &str) -> Value {
     match ty.oid() {
@@ -305,6 +315,10 @@ pub(crate) fn my_value(v: MyValue, c: &Column) -> Value {
             MYSQL_TYPE_LONGLONG => Value::String(text_of(&bytes)),
             MYSQL_TYPE_FLOAT => text_of(&bytes).parse::<f32>().map(shortest_f32).unwrap_or(Value::Null),
             MYSQL_TYPE_DOUBLE => text_of(&bytes).parse::<f64>().map(number_from_f64).unwrap_or(Value::Null),
+            // dateStrings: the server's own text, a binary character set notwithstanding.
+            MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE | MYSQL_TYPE_DATETIME | MYSQL_TYPE_DATETIME2 | MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_TIMESTAMP2 | MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => {
+                Value::String(text_of(&bytes))
+            }
             MYSQL_TYPE_GEOMETRY => binary_value(&bytes),
             _ if is_binary_string(c) => binary_value(&bytes),
             _ => Value::String(text_of(&bytes)),

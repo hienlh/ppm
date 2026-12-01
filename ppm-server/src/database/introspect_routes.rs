@@ -20,10 +20,13 @@ use std::time::Duration;
 /// A catalog read that has not answered by now is a connection that will not.
 const STRUCTURE_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct Ready {
-    cfg: Cfg,
-    readonly: bool,
-    postgres: bool,
+pub(super) struct Ready {
+    pub cfg: Cfg,
+    pub readonly: bool,
+    pub postgres: bool,
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
 }
 
 fn failure(message: impl Into<String>) -> Response {
@@ -34,7 +37,7 @@ fn ok(data: Value) -> Response {
 }
 
 /// The checks of `resolveTargetConn` and the config of `connTarget(conn, database?)`.
-async fn ready(s: &Server, id: String, q: &Params, with_database: bool) -> Result<Ready, Response> {
+pub(super) async fn ready(s: &Server, id: String, q: &Params, with_database: bool) -> Result<Ready, Response> {
     let database = q.get("database").cloned();
     let o = saved_opened(s, id, database.clone(), false).await.map_err(|e| e.into_response())??;
     let Some(mut cfg) = o.cfg else {
@@ -45,7 +48,7 @@ async fn ready(s: &Server, id: String, q: &Params, with_database: bool) -> Resul
             cfg = config::with_database(&cfg, &d).map_err(|m| refuse(StatusCode::BAD_REQUEST, &m))?;
         }
     }
-    Ok(Ready { postgres: o.row.kind == "postgres", readonly: o.row.readonly != 0, cfg })
+    Ok(Ready { postgres: o.row.kind == "postgres", readonly: o.row.readonly != 0, cfg, id: o.row.id, name: o.row.name.clone(), kind: o.row.kind.clone() })
 }
 
 /// Opens the session and runs `body` under the structure timeout; a failure is the 500 the pinned routes answer.

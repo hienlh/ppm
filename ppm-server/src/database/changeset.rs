@@ -231,7 +231,7 @@ pub(super) async fn apply(
         let ops:Vec<_>=["insert","update","delete"].into_iter().filter(|op|audit_params[format!("{op}s")].as_u64().unwrap_or(0)>0).collect();
         let op=if ops.len()==1{ops[0]}else{"script"};
         let log=|error:Option<&str>,count:Option<u64>,mut response:Response|{
-            if total>0 { audit::record(&home,&path,&headers,audit::Entry{sql:&script,source:"grid",operation:op,params:Some(audit_params.clone()),status:if error.is_some(){"error"}else{"ok"},error,count,duration:started.elapsed().as_millis(),result:None},&mut response); }
+            if total>0 { audit::record(&home,&audit::Subject::file(&path),&headers,audit::Entry{sql:&script,source:"grid",operation:op,params:Some(audit_params.clone()),status:if error.is_some(){"error"}else{"ok"},error,count,duration:started.elapsed().as_millis(),result:None},&mut response); }
             response
         };
         for(index,change) in changes.into_iter().enumerate(){

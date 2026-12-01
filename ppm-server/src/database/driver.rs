@@ -200,13 +200,75 @@ pub(crate) async fn connect(cfg: &Cfg, readonly: bool) -> Result<Session, Driver
     let t = Target::of(cfg)?;
     let address = t.address();
     if t.engine == Engine::Postgres {
-        connect_pg(&t, &address, readonly).await.map(Session::Pg)
+        connect_pg(&t, &address, readonly).await.map(|(client, _)| Session::Pg(client))
     } else {
         connect_my(&t, &address, readonly).await.map(Session::My)
     }
 }
 
-async fn connect_pg(t: &Target, address: &str, readonly: bool) -> Result<tokio_postgres::Client, DriverError> {
+/// What the server said beside an answer: a PostgreSQL notice (`RAISE NOTICE`), with its level and SQLSTATE.
+#[derive(Clone, Debug)]
+pub(crate) struct Notice {
+    pub severity: String,
+    pub message: String,
+    pub code: String,
+}
+pub(crate) type Notices = std::sync::Arc<std::sync::Mutex<Vec<Notice>>>;
+
+/// Stops the statement a PostgreSQL session is running, from another task, over a connection of its own.
+#[derive(Clone)]
+pub(crate) enum Canceller {
+    Plain(tokio_postgres::CancelToken),
+    Tls(tokio_postgres::CancelToken, tokio_postgres_rustls::MakeRustlsConnect),
+}
+impl Canceller {
+    pub(crate) async fn cancel(&self) {
+        let _ = match self {
+            Canceller::Plain(t) => t.cancel_query(tokio_postgres::NoTls).await,
+            Canceller::Tls(t, c) => t.cancel_query(c.clone()).await,
+        };
+    }
+}
+
+pub(crate) struct PgExtras {
+    pub notices: Notices,
+    pub cancel: Canceller,
+}
+
+/// Drives the connection and keeps its notices; ends when the connection does.
+fn drive<S, T>(mut conn: tokio_postgres::Connection<S, T>, notices: Notices)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use futures_util::StreamExt;
+    tokio::spawn(async move {
+        let mut messages = futures_util::stream::poll_fn(move |cx| conn.poll_message(cx));
+        while let Some(message) = messages.next().await {
+            match message {
+                Ok(tokio_postgres::AsyncMessage::Notice(n)) => {
+                    if let Ok(mut heard) = notices.lock() {
+                        heard.push(Notice { severity: n.severity().to_string(), message: n.message().to_string(), code: n.code().code().to_string() });
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// A PostgreSQL session, and what a Query tab run needs of it beside the client.
+pub(crate) async fn connect_pg_session(cfg: &Cfg, readonly: bool) -> Result<(tokio_postgres::Client, PgExtras), DriverError> {
+    let t = Target::of(cfg)?;
+    if t.engine != Engine::Postgres {
+        return Err(DriverError::plain("Not a PostgreSQL connection"));
+    }
+    let address = t.address();
+    connect_pg(&t, &address, readonly).await
+}
+
+async fn connect_pg(t: &Target, address: &str, readonly: bool) -> Result<(tokio_postgres::Client, PgExtras), DriverError> {
     use tokio_postgres::config::SslMode;
     let p = &t.parts;
     let mut c = tokio_postgres::Config::new();
@@ -252,27 +314,35 @@ async fn connect_pg(t: &Target, address: &str, readonly: bool) -> Result<tokio_p
         Some((_, v)) => pg_ssl(v)?,
         None => None,
     };
-    let client = match mode {
+    let notices: Notices = Default::default();
+    let extras = match mode {
         None => {
             c.ssl_mode(SslMode::Disable);
             let (client, conn) = c.connect(tokio_postgres::NoTls).await.map_err(|e| add_hint(pg_error(&e, address)))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            client
+            drive(conn, notices.clone());
+            let cancel = Canceller::Plain(client.cancel_token());
+            (client, PgExtras { notices, cancel })
         }
         Some((required, verify)) => {
             c.ssl_mode(if required { SslMode::Require } else { SslMode::Prefer });
             let config = tls::client_config(verify, &t.files).map_err(DriverError::plain)?;
             let connector = tokio_postgres_rustls::MakeRustlsConnect::new(config);
-            let (client, conn) = c.connect(connector).await.map_err(|e| add_hint(pg_error(&e, address)))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            client
+            let (client, conn) = c.connect(connector.clone()).await.map_err(|e| add_hint(pg_error(&e, address)))?;
+            drive(conn, notices.clone());
+            let cancel = Canceller::Tls(client.cancel_token(), connector);
+            (client, PgExtras { notices, cancel })
         }
     };
-    Ok(client)
+    Ok(extras)
+}
+
+pub(crate) async fn connect_my_session(cfg: &Cfg, readonly: bool) -> Result<mysql_async::Conn, DriverError> {
+    let t = Target::of(cfg)?;
+    if t.engine == Engine::Postgres {
+        return Err(DriverError::plain("Not a MySQL connection"));
+    }
+    let address = t.address();
+    connect_my(&t, &address, readonly).await
 }
 
 async fn connect_my(t: &Target, address: &str, readonly: bool) -> Result<mysql_async::Conn, DriverError> {
@@ -312,7 +382,8 @@ async fn connect_my(t: &Target, address: &str, readonly: bool) -> Result<mysql_a
     if readonly {
         init.push("SET SESSION TRANSACTION READ ONLY".into());
     }
-    let opts: mysql_async::Opts = b.init(init).into();
+    // mysql2 connects with FOUND_ROWS: an UPDATE counts the rows it matched, not only the ones it changed.
+    let opts: mysql_async::Opts = b.init(init).client_found_rows(true).into();
     match tokio::time::timeout(CONNECT_TIMEOUT, mysql_async::Conn::new(opts)).await {
         Ok(Ok(conn)) => Ok(conn),
         Ok(Err(e)) => Err(add_hint(my_error(&e, address))),

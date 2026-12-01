@@ -202,7 +202,7 @@ function firstDifference(a, b, path = "$") {
 function record(label, request, ts, rs) {
   // The upstream transcript is kept whole. For the driver catalogue, `same` compares the facts a user acts on and
   // `nativeMetadata` labels, apart, what differs because the Rust server links its drivers in (package name, version, size).
-  const catalogue = rs !== undefined && request.path.startsWith("/api/db/drivers");
+  const catalogue = rs !== undefined && request.path?.startsWith("/api/db/drivers");
   const diff = rs === undefined ? null : firstDifference(catalogue ? driverFacts(ts) : ts, catalogue ? driverFacts(rs) : rs);
   const native = catalogue && !firstDifference(ts, rs) ? undefined : catalogue ? { ts: ts.body?.data, rs: rs.body?.data, note: "implementation metadata, excluded from `same`" } : undefined;
   steps.push({ label, request, ts, ...(rs === undefined ? {} : { rs }), same: rs === undefined ? null : diff === null, ...(diff ? { diff } : {}), ...(native ? { nativeMetadata: native } : {}) });
