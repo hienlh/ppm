@@ -65,6 +65,52 @@ for (const [port,home,file,query] of [
   withdrawn.query("UPDATE assistant_cards SET answer_json=? WHERE kind='budget'").run(JSON.stringify({by:"manager",withdrawn:true}));
   withdrawn.close();
   assert.equal((await request("POST",cardRoute+"4/restore")).data.card.status,"open");
+  // The four answering routes, on the requests that never reach a chat: what each refuses and how it says so.
+  {
+    const answers=new Database(home+"/"+file);
+    const add=answers.query("INSERT INTO assistant_cards(id,kind,status,title,body,payload_json,created_at,updated_at) VALUES(?,?, 'open',?,?,?,1,1)");
+    const id=n=>"00000000-0000-4000-8000-"+String(n).padStart(12,"0");
+    add.run(id(21),"needs_decision","Plain","Ready.",JSON.stringify({projectName:"alpha"}));
+    add.run(id(22),"needs_decision","Choose","",JSON.stringify({projectName:"alpha",options:[{id:"a",label:"Ship now"},{id:"b",label:"Wait"}]}));
+    add.run(id(23),"needs_decision","Draft","",JSON.stringify({projectName:"alpha",draft:{to:"x@example.com",text:"Hello",sha256:"0".repeat(64)}}));
+    add.run(id(24),"digest","Digest","",JSON.stringify({date:"2026-12-01"}));
+    add.run(id(25),"approval","Approve","",JSON.stringify({projectName:"alpha",requestId:"r1"}));
+    answers.close();
+    const raw=async(path,text,headers={})=>{
+      const res=await fetch("http://127.0.0.1:"+port+"/api/assistant/"+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json",...headers},body:text});
+      transcript.push(["POST",path+" (raw)",res.status,JSON.parse(JSON.stringify(await res.json(),(k,v)=>["createdAt","updatedAt"].includes(k)&&v!=null?"<time>":v))]);
+    };
+    for(const action of ["answer","ok","choose","reply"]){
+      await request("POST","cards/not-a-card/"+action,{});
+      await request("POST","cards/"+id(99)+"/"+action,{});
+      await raw("cards/"+id(21)+"/"+action,"{");
+      await raw("cards/"+id(21)+"/"+action,"");
+    }
+    await request("POST","cards/"+id(21)+"/answer",{});
+    await request("POST","cards/"+id(21)+"/answer","x");
+    await request("POST","cards/"+id(25)+"/answer",{approved:"yes"});
+    await request("POST","cards/"+id(24)+"/ok",{});
+    await request("POST","cards/"+id(22)+"/ok",{});
+    await request("POST","cards/"+id(23)+"/ok",{});
+    await request("POST","cards/"+id(23)+"/ok",{draftSha256:"1".repeat(64)});
+    await request("POST","cards/"+id(21)+"/ok",{draftSha256:"0".repeat(64)});
+    await request("POST","cards/"+id(22)+"/choose",{});
+    await request("POST","cards/"+id(22)+"/choose",{optionId:"zzz"});
+    await request("POST","cards/"+id(21)+"/choose",{optionId:"a"});
+    await request("POST","cards/"+id(24)+"/choose",{optionId:"a"});
+    await request("POST","cards/"+id(21)+"/reply",{});
+    await request("POST","cards/"+id(21)+"/reply",{text:7});
+    await request("POST","cards/"+id(21)+"/reply",{text:"a".repeat(8001)});
+    await request("POST","cards/"+id(21)+"/reply",{text:"hi",force:"yes"});
+    await request("POST","cards/"+id(21)+"/reply",{text:"hi",confirmAge:1});
+    await request("POST","cards/"+id(21)+"/reply",{text:"hi",images:"x"});
+    await request("POST","cards/"+id(21)+"/reply",{text:"hi",images:[{data:"abc",mediaType:"image/png"}]});
+    await request("POST","cards/"+id(21)+"/reply",{text:"hi",voice:{path:"/home/me/.ppm/uploads/v.webm",durationSec:3}});
+    await request("POST","cards/"+id(21)+"/reply",{text:"   "});
+    await request("POST","cards/"+id(24)+"/reply",{text:"to a digest from PPM"});
+    await raw("cards/"+id(21)+"/reply",JSON.stringify({text:"x".repeat(41*1024*1024)}));
+    await request("GET","cards/open");
+  }
   const base="http://127.0.0.1:"+port+"/api/";
   assert.deepEqual((await request("GET","managers")).data.managers,[]);
   const post=async(path,body)=>(await (await fetch(base+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)})).json()).data;

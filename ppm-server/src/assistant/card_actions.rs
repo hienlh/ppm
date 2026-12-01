@@ -386,7 +386,7 @@ pub async fn dismiss_card<C: Cards, E: Env>(id: &str, cards: &C, env: &E) -> Res
 /// waits already, is refused.
 pub async fn restore_card<C: Cards>(id: &str, cards: &C) -> Result<Changed, Fail> {
     let Some(card) = cards.get(id).await else { return Err(fail(404, "No such card")) };
-    if card["status"] != "dismissed" || !card["answer"]["withdrawn"].is_object() {
+    if card["status"] != "dismissed" || !super::card_store::truthy(&card["answer"]["withdrawn"]) {
         return Err(Fail { status: 409, error: "This card was not withdrawn".into(), card: Some(card), question: None });
     }
     match cards.restore(id).await {

@@ -29,12 +29,12 @@ pub struct ForwardTarget {
 pub trait ForwardEnv: Send + Sync {
     fn now(&self) -> i64;
     /// The card's manager chat as it is now; `None` when the chat or its project is gone.
-    fn manager_target(&self, card: &Value) -> Option<ForwardTarget>;
+    fn manager_target(&self, card: &Value) -> BoxFut<Option<ForwardTarget>>;
     fn deliver(&self, words: DeliverWords) -> BoxFut<Result<Delivered, String>>;
     /// An ordinary message from the user to the main Assistant session, typed on Telegram; `card` is the one it replies to.
     fn send_to_assistant(&self, text: String, card: Value, images: Vec<Image>) -> BoxFut<Result<(), String>>;
     fn user_wrote(&self, session_id: &str);
-    fn main_session(&self) -> Option<String>;
+    fn main_session(&self) -> BoxFut<Option<String>>;
     fn note(&self, main_session: &str, line: &str);
     fn trace(&self, session_id: &str, provider_id: &str, payload: Value);
     /// Writes a reply's images where the manager chat can read them.
@@ -67,16 +67,7 @@ fn where_(channel: &str) -> &'static str {
     }
 }
 
-/// JavaScript truthiness of a stored value.
-fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
-        Value::String(s) => !s.is_empty(),
-        _ => true,
-    }
-}
+use super::card_store::truthy;
 
 /// The card's own block for words forwarded on it: only a card PPM raised itself, which no chat filed.
 pub fn forwarded_card_context(card: &Value) -> Option<CardContext> {
@@ -114,7 +105,7 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
             Err(e) => Forwarded::Failed(e),
         };
     }
-    let Some(target) = env.manager_target(card) else { return Forwarded::Failed("The manager chat this card came from cannot be found any more.".into()) };
+    let Some(target) = env.manager_target(card).await else { return Forwarded::Failed("The manager chat this card came from cannot be found any more.".into()) };
     let user_words = UserWords {
         card_id: Some(card_id.to_owned()),
         channel: actor.channel.clone(),
@@ -176,7 +167,7 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
         }
     }
     env.trace(&delivered.session_id, &target.provider_id, trace);
-    if let Some(main) = env.main_session() {
+    if let Some(main) = env.main_session().await {
         let what = if how.ok {
             "gave their OK on".to_owned()
         } else if let Some((id, _)) = &how.choice {
@@ -284,14 +275,16 @@ mod tests {
         fn now(&self) -> i64 {
             self.case["now"].as_i64().unwrap_or(1796119200000)
         }
-        fn manager_target(&self, card: &Value) -> Option<ForwardTarget> {
+        fn manager_target(&self, card: &Value) -> BoxFut<Option<ForwardTarget>> {
             self.push(json!({"managerTarget":card["id"]}));
             let t = &self.env()["target"];
-            if self.env().get("target").is_some_and(Value::is_null) {
-                return None;
-            }
-            let s = |k: &str, d: &str| if t.is_object() { t[k].as_str().unwrap_or(d).to_owned() } else { d.to_owned() };
-            Some(ForwardTarget { session_id: s("sessionId", "mgr-1"), provider_id: s("providerId", "claude"), project_name: s("projectName", "ppm"), project_path: s("projectPath", "/work/ppm") })
+            let target = if self.env().get("target").is_some_and(Value::is_null) {
+                None
+            } else {
+                let s = |k: &str, d: &str| if t.is_object() { t[k].as_str().unwrap_or(d).to_owned() } else { d.to_owned() };
+                Some(ForwardTarget { session_id: s("sessionId", "mgr-1"), provider_id: s("providerId", "claude"), project_name: s("projectName", "ppm"), project_path: s("projectPath", "/work/ppm") })
+            };
+            Box::pin(async move { target })
         }
         fn deliver(&self, w: DeliverWords) -> BoxFut<Result<Delivered, String>> {
             let mut d = json!({"targetSessionId":w.target_session_id,"providerId":w.provider_id,"projectName":w.project_name,"projectPath":w.project_path,
@@ -327,12 +320,9 @@ mod tests {
         fn user_wrote(&self, session_id: &str) {
             self.push(json!({"userWrote":session_id}));
         }
-        fn main_session(&self) -> Option<String> {
-            if self.env().get("main").is_some_and(Value::is_null) {
-                None
-            } else {
-                Some(self.env()["main"].as_str().unwrap_or("main-1").to_owned())
-            }
+        fn main_session(&self) -> BoxFut<Option<String>> {
+            let main = if self.env().get("main").is_some_and(Value::is_null) { None } else { Some(self.env()["main"].as_str().unwrap_or("main-1").to_owned()) };
+            Box::pin(async move { main })
         }
         fn note(&self, main: &str, line: &str) {
             self.push(json!({"note":{"session":main,"line":line}}));

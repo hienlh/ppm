@@ -3,6 +3,7 @@ mod cards;
 mod card_ok;
 pub(crate) mod card_actions;
 pub(crate) mod card_forward;
+pub(crate) mod card_live;
 pub(crate) mod forward_blocks;
 mod card_images;
 pub(crate) mod card_store;

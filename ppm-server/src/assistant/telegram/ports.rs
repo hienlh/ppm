@@ -75,6 +75,8 @@ pub trait ChatControl: Send + Sync {
     }
     /// The user wrote to this chat: its pair counts and send guards start again.
     fn user_wrote(&self, _session_id: &str) {}
+    /// Records an event PPM itself caused in a session's trace (TS `traceServerEvent`).
+    fn server_trace(&self, _session_id: &str, _provider_id: &str, _kind: &str, _payload: &Value) {}
 }
 
 /// What `deliver_user_words` sends.
