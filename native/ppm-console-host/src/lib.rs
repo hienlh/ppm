@@ -44,6 +44,7 @@ pub mod surface;
 pub mod tailscale_api;
 pub mod video_feed;
 pub mod video_pacer;
+pub mod ui_package;
 pub mod viewer_messages;
 pub mod vk_map;
 pub mod webauthn_verify;

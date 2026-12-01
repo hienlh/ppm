@@ -14,6 +14,7 @@ use super::relay_pipe;
 use super::worker_link;
 use crate::config::{InstallPaths, Mode, SpikeConfig, CONTROL_PIPE, SERVICE_NAME};
 use crate::control_api;
+use crate::ui_package::UiPackage;
 use crate::credential_store::{load_or_create_static_key, CredentialStore};
 use crate::expiry::{run_deadline, unix_now, unix_now_ms};
 use crate::gatekeeper::{Gatekeeper, StateFiles};
@@ -101,8 +102,21 @@ pub fn run(signal: &StopSignal) -> StopReason {
         Ok(p) => p,
         Err(e) => return stop(signal, StopReason::Fatal(format!("control pipe: {e}"))),
     };
+    // The viewer page, next to the program (only administrators can change that folder). Checked
+    // against its manifest now and served from memory; without it the direct port serves no page.
+    let ui_dir = exe.parent().map(|d| d.join("ui")).unwrap_or_default();
+    let ui = match UiPackage::load(&ui_dir, control_api::PROTOCOL_VERSION) {
+        Ok(p) => {
+            log::line(&format!("viewer page {} from {}", p.version, ui_dir.display()));
+            Some(Arc::new(p))
+        }
+        Err(e) => {
+            log::line(&format!("no viewer page ({}): {e}", ui_dir.display()));
+            None
+        }
+    };
     let s = signal.clone();
-    let answer = control_answers(gate.clone(), cfg.clone(), deadline);
+    let answer = control_answers(gate.clone(), cfg.clone(), deadline, ui.as_ref().map(|p| p.version.clone()));
     std::thread::spawn(move || pipes::serve_control(control, CONTROL_PIPE, SDDL_CONTROL, s, answer, log::line));
 
     let method = if cfg.capture == "dxgi" { CaptureMethod::Dxgi } else { CaptureMethod::Gdi };
@@ -122,7 +136,8 @@ pub fn run(signal: &StopSignal) -> StopReason {
     std::thread::spawn(move || admin_pipe::serve(admin_pipe::ADMIN_PIPE, admin_pipe::SDDL_ADMIN, g, Arc::new(|l: &str| log::line(l))));
     let (h, s, g) = (hub.clone(), signal.clone(), gate.clone());
     let port = cfg.port;
-    std::thread::spawn(move || net::serve(NetConfig { port, gate: g }, h, s));
+    let ui = ui.clone();
+    std::thread::spawn(move || net::serve(NetConfig { port, gate: g, ui }, h, s));
     let (g, s) = (gate.clone(), signal.clone());
     std::thread::spawn(move || {
         // A dropped session waits a minute for its resume; after that it is forgotten.
@@ -143,13 +158,13 @@ pub fn run(signal: &StopSignal) -> StopReason {
 }
 
 /// The control pipe's answers, from the live gatekeeper and this run's configuration.
-fn control_answers(gate: Arc<Gatekeeper>, cfg: SpikeConfig, deadline: Option<u64>) -> pipes::ControlAnswer {
+fn control_answers(gate: Arc<Gatekeeper>, cfg: SpikeConfig, deadline: Option<u64>, ui_version: Option<String>) -> pipes::ControlAnswer {
     Arc::new(move |line: &str| {
         control_api::answer(line, || {
             let o = gate.overview(unix_now_ms());
             control_api::Facts {
                 core_version: env!("CARGO_PKG_VERSION").into(),
-                ui_version: None,
+                ui_version: ui_version.clone(),
                 real: cfg.mode == Mode::Real,
                 expires_at_ms: (cfg.mode == Mode::Test).then_some(cfg.expires_at * 1000),
                 run_ends_at_ms: deadline.map(|d| d * 1000),

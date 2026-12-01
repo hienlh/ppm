@@ -64,9 +64,10 @@ pub fn read_head(stream: &mut impl Read) -> Result<RequestHead, String> {
     parse_head(&buf[..buf.len() - 4])
 }
 
-/// Content-Security-Policy for the spike page: nothing but its own script, its own WebSocket,
-/// and no framing (the embedded frame comes in a later phase).
-pub const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+/// Content-Security-Policy for the viewer page: only its own files, its own WebSocket, decoded
+/// pictures (blob:), and framing by an HTTPS page only (PPM frames `/embed`; security design D3).
+/// Matches the policy the viewer package carries in its own `index.html`.
+pub const PAGE_CSP: &str = "default-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self'; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors https:";
 
 pub fn response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
     let mut out = format!(
@@ -123,6 +124,6 @@ mod tests {
     #[test]
     fn responses_carry_the_page_policy() {
         let r = String::from_utf8(response("200 OK", "text/html", b"hi")).unwrap();
-        assert!(r.contains("Content-Length: 2\r\n") && r.contains("frame-ancestors 'none'") && r.ends_with("\r\n\r\nhi"));
+        assert!(r.contains("Content-Length: 2\r\n") && r.contains("frame-ancestors https:") && r.contains("font-src 'self'") && r.ends_with("\r\n\r\nhi"));
     }
 }

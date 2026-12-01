@@ -12,6 +12,7 @@ use crate::expiry::unix_now_ms;
 use crate::gatekeeper::Gatekeeper;
 use crate::handshake::Path;
 use crate::http::{self, RequestHead};
+use crate::ui_package::UiPackage;
 use crate::session_loop;
 use crate::lifecycle::{StopReason, StopSignal};
 use crate::peer::{precheck, verdict, PeerVerdict};
@@ -76,6 +77,8 @@ impl Drop for Slot<'_> {
 pub struct NetConfig {
     pub port: u16,
     pub gate: Arc<Gatekeeper>,
+    /// The viewer page, checked against its manifest at start; None = no page (WebSocket only).
+    pub ui: Option<Arc<UiPackage>>,
 }
 
 fn tls_config(me: &SelfInfo) -> Result<Arc<ServerConfig>, String> {
@@ -140,14 +143,14 @@ pub fn serve(cfg: NetConfig, hub: Hub, signal: StopSignal) {
                     log::throttled(&format!("refused {peer}: too many connections"));
                     continue;
                 }
-                let (me, tls, hub, signal, gate, origin, active) =
-                    (me.clone(), tls.clone(), hub.clone(), signal.clone(), cfg.gate.clone(), origin.clone(), active.clone());
+                let (me, tls, hub, signal, gate, origin, active, ui) =
+                    (me.clone(), tls.clone(), hub.clone(), signal.clone(), cfg.gate.clone(), origin.clone(), active.clone(), cfg.ui.clone());
                 std::thread::spawn(move || {
                     let release = || {
                         active.fetch_sub(1, Ordering::SeqCst);
                     };
                     let _slot = Slot(&release);
-                    handle(stream, peer, &me, tls, hub, signal, gate, &origin);
+                    handle(stream, peer, &me, tls, hub, signal, gate, &origin, ui.as_deref());
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
@@ -161,7 +164,7 @@ pub fn serve(cfg: NetConfig, hub: Hub, signal: StopSignal) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle(stream: TcpStream, peer: SocketAddr, me: &SelfInfo, tls: Arc<ServerConfig>, hub: Hub, signal: StopSignal, gate: Arc<Gatekeeper>, origin: &str) {
+fn handle(stream: TcpStream, peer: SocketAddr, me: &SelfInfo, tls: Arc<ServerConfig>, hub: Hub, signal: StopSignal, gate: Arc<Gatekeeper>, origin: &str, ui: Option<&UiPackage>) {
     if let PeerVerdict::Refuse(why) = precheck(&peer.ip(), me) {
         log::throttled(&format!("refused {peer}: {why}"));
         return;
@@ -189,11 +192,11 @@ fn handle(stream: TcpStream, peer: SocketAddr, me: &SelfInfo, tls: Arc<ServerCon
             return;
         }
     };
-    route(head, tls_stream, peer, &who.node_name, &who.node_id, hub, signal, gate, origin);
+    route(head, tls_stream, peer, &who.node_name, &who.node_id, hub, signal, gate, origin, ui);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn route(head: RequestHead, mut s: StreamOwned<ServerConnection, TcpStream>, peer: SocketAddr, device: &str, node_id: &str, hub: Hub, signal: StopSignal, gate: Arc<Gatekeeper>, origin: &str) {
+fn route(head: RequestHead, mut s: StreamOwned<ServerConnection, TcpStream>, peer: SocketAddr, device: &str, node_id: &str, hub: Hub, signal: StopSignal, gate: Arc<Gatekeeper>, origin: &str, ui: Option<&UiPackage>) {
     let reply = |s: &mut StreamOwned<ServerConnection, TcpStream>, body: Vec<u8>| {
         let _ = s.write_all(&body);
         let _ = s.flush();
@@ -222,6 +225,10 @@ fn route(head: RequestHead, mut s: StreamOwned<ServerConnection, TcpStream>, pee
                 link.close();
             }
         }
+        ("GET", path) => match ui.and_then(|u| u.file_for(path)) {
+            Some((body, ctype)) => reply(&mut s, http::response("200 OK", ctype, body)),
+            None => reply(&mut s, http::response("404 Not Found", "text/plain", b"not found")),
+        },
         _ => reply(&mut s, http::response("404 Not Found", "text/plain", b"not found")),
     }
 }
