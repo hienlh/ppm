@@ -29,6 +29,7 @@ pub mod limits;
 pub mod media_header;
 pub mod nv12;
 pub mod picture_encoder;
+pub mod launcher_state;
 pub mod lifecycle;
 pub mod log_rotation;
 pub mod path_lockout;

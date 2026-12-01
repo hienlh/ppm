@@ -15,6 +15,8 @@ pub enum StopReason {
     ServiceStop,
     /// Something the service cannot run without failed.
     Fatal(String),
+    /// A newer core was staged (`stage-core`); the launcher starts it.
+    Update,
 }
 
 #[derive(Clone, Default)]

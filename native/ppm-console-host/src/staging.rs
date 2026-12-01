@@ -118,6 +118,55 @@ impl UiStaging {
     }
 }
 
+/// The core package's name and the program it must carry.
+pub const CORE_PACKAGE: &str = "ppm-console-host";
+pub const CORE_EXE: &str = "ppm-console-host.exe";
+
+/// Installing a staged core (`stage-core`): only when the launcher runs this core, which is the one
+/// that can switch to it. The package goes to `<program folder>\core\<version>\` and becomes the
+/// launcher's `pending`; this core then exits with `EXIT_UPDATE` and the launcher starts the new one
+/// (going back by itself if it does not come up).
+pub struct CoreStaging {
+    pub program_dir: PathBuf,
+    pub versions_file: PathBuf,
+    pub launcher_file: PathBuf,
+}
+
+impl CoreStaging {
+    /// The version a new core must beat: the running one or the highest ever recorded.
+    pub fn installed_version(&self, running: &str) -> Option<String> {
+        let recorded = Versions::load(&self.versions_file);
+        highest(Some(running), recorded.core.as_deref()).map(str::to_string)
+    }
+
+    pub fn install(&self, v: Verified) -> Result<String, String> {
+        if v.name != CORE_PACKAGE {
+            return Err(format!("{} is not a core package", v.name));
+        }
+        if !v.files.contains_key(CORE_EXE) {
+            return Err(format!("the package has no {CORE_EXE}"));
+        }
+        let mut launcher = crate::launcher_state::LauncherState::load(&self.launcher_file)?;
+        if compare_versions(&v.version, &launcher.current) != Some(Ordering::Greater) {
+            return Err(format!("version {} is not newer than the running core {}", v.version, launcher.current));
+        }
+        let dir = self.program_dir.join("core").join(&v.version);
+        if dir.exists() {
+            if launcher.current == v.version || launcher.previous.as_deref() == Some(v.version.as_str()) {
+                return Err(format!("core {} is in use", v.version));
+            }
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
+        }
+        v.write_to(&dir)?;
+        launcher.pending = Some(v.version.clone());
+        launcher.save(&self.launcher_file)?;
+        let mut versions = Versions::load(&self.versions_file);
+        versions.core = Some(v.version.clone());
+        versions.save(&self.versions_file)?;
+        Ok(v.version)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +219,41 @@ mod tests {
         assert!(s.load_current(&[k.verify_key()], 1).is_err());
         std::fs::write(s.program_dir.join("ui-staged").join("current"), b"..\\..\\x").unwrap();
         assert!(s.load_current(&[k.verify_key()], 1).is_err(), "the pointer must name a version");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn core_place(current: &str) -> (CoreStaging, PathBuf) {
+        let (s, root) = place();
+        let c = CoreStaging { program_dir: s.program_dir.clone(), versions_file: s.versions_file.clone(), launcher_file: root.join("data").join("state").join("launcher.json") };
+        std::fs::create_dir_all(c.launcher_file.parent().unwrap()).unwrap();
+        crate::launcher_state::LauncherState { current: current.into(), previous: None, pending: None, failures: 0 }.save(&c.launcher_file).unwrap();
+        (c, root)
+    }
+
+    #[test]
+    fn a_staged_core_lands_in_its_version_folder_and_becomes_the_launchers_pending() {
+        let (c, root) = core_place("1.0.0");
+        let k = TestKey::new();
+        let installed = c.installed_version("1.0.0");
+        let v = verify(&package(&k, CORE_PACKAGE, "1.1.0", &[(CORE_EXE, b"MZ...")]), &[k.verify_key()], CORE_PACKAGE, installed.as_deref(), 1).unwrap();
+        assert_eq!(c.install(v).unwrap(), "1.1.0");
+        assert_eq!(std::fs::read(c.program_dir.join("core").join("1.1.0").join(CORE_EXE)).unwrap(), b"MZ...");
+        let l = crate::launcher_state::LauncherState::load(&c.launcher_file).unwrap();
+        assert_eq!((l.current.as_str(), l.pending.as_deref()), ("1.0.0", Some("1.1.0")));
+        assert_eq!(Versions::load(&c.versions_file).core.as_deref(), Some("1.1.0"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_core_package_without_its_exe_or_not_newer_than_the_running_one_is_refused() {
+        let (c, root) = core_place("1.2.0");
+        let k = TestKey::new();
+        let no_exe = verify(&package(&k, CORE_PACKAGE, "1.3.0", &[("readme.txt", b"x")]), &[k.verify_key()], CORE_PACKAGE, None, 1).unwrap();
+        assert!(c.install(no_exe).unwrap_err().contains(CORE_EXE));
+        let older = verify(&package(&k, CORE_PACKAGE, "1.1.0", &[(CORE_EXE, b"MZ")]), &[k.verify_key()], CORE_PACKAGE, None, 1).unwrap();
+        assert!(c.install(older).unwrap_err().contains("not newer"));
+        let ui = verify(&package(&k, PACKAGE_NAME, "9.0.0", &[("index.html", b"x")]), &[k.verify_key()], PACKAGE_NAME, None, 1).unwrap();
+        assert!(c.install(ui).unwrap_err().contains("not a core package"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
