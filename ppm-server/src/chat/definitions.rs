@@ -165,9 +165,16 @@ fn roots(project: &Path, data: &Path, protected: &Protected) -> Vec<Root> {
     roots
 }
 pub fn discover(project: &Path, data: &Path, protected: &Protected) -> Vec<Value> {
+    discover_with(project, data, protected, false)
+}
+/// `discover` with each item's `source`, `rootPath` and `filePath`: what a caller needs to tell which runtime can load it.
+pub(crate) fn discover_detailed(project: &Path, data: &Path, protected: &Protected) -> Vec<Value> {
+    discover_with(project, data, protected, true)
+}
+fn discover_with(project: &Path, data: &Path, protected: &Protected, detailed: bool) -> Vec<Value> {
     let mut out: Vec<(usize, Value)> = Vec::new();
     let mut seen = HashMap::new();
-    for (priority, item) in items(roots(project, data, protected), protected, false) {
+    for (priority, item) in items(roots(project, data, protected), protected, detailed) {
         let key = (
             item["type"].as_str().unwrap().to_owned(),
             item["name"].as_str().unwrap().to_owned(),

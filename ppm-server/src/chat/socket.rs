@@ -160,7 +160,7 @@ pub async fn upgrade(
     Query(q): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if q.get("token") != Some(s.token.as_ref()) {
+    if !s.token.is(q.get("token").map(String::as_str)) {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
     let requested_codex=q.get("providerId").is_some_and(|v|v=="codex");

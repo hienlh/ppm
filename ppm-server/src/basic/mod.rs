@@ -12,6 +12,8 @@ pub mod json_error;
 pub mod projects;
 pub mod schema;
 pub mod sessions;
+pub mod settings_access;
+pub mod settings_ai;
 pub mod settings_store;
 pub mod tags;
 pub mod turn_usage;
@@ -25,6 +27,8 @@ pub fn routes() -> axum::Router<crate::Server> {
         .merge(approvals::routes())
         .merge(turn_usage::routes())
         .merge(appearance::routes())
+        .merge(settings_access::routes())
+        .merge(settings_ai::routes())
 }
 
 /// What Hono's `c.req.json()` gives: any body parses, the content type is not looked at, a failure is a 400

@@ -122,7 +122,7 @@ pub(crate) async fn upgrade(
     Query(q): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if q.get("token") != Some(s.token.as_ref()) {
+    if !s.token.is(q.get("token").map(String::as_str)) {
         return api::Failure(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
     ws.on_upgrade(move |ws| attach(s, ws, project, id, q.get("cwd").cloned()))

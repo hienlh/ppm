@@ -94,7 +94,7 @@ pub async fn activate(s: &Server, h: &Host, e: &Entry) -> io::Result<()> {
                 folder,
                 saved,
                 format!("http://127.0.0.1:{port}"),
-                s.token.as_str(),
+                s.token.get().as_str(),
                 s.home.join("extension-data").join(id)
             ]),
         )

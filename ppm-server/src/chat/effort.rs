@@ -55,6 +55,14 @@ async fn read(
                 format!("Provider \"{provider}\" not found"),
             ));
         }
+        claude_status(&s, Some(&project), q.get("model").map(String::as_str)).map(api::ok)
+    })
+    .await
+}
+
+/// What overrides Claude's effort outside PPM: the user's settings, the environment and, given a project, its own settings.
+pub(crate) fn claude_status(s: &Server, project: Option<&std::path::Path>, model: Option<&str>) -> Result<Value, api::Failure> {
+    {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let user = std::env::var_os("CLAUDE_CONFIG_DIR")
             .map(PathBuf::from)
@@ -69,14 +77,11 @@ async fn read(
             .map(|v| json!({"value":v,"source":"environment"}));
         let mut cap = None;
         let mut min = 4;
-        for (source, path, file) in [
-            ("userSettings", user, shown),
-            (
-                "projectSettings",
-                project.join(".claude/settings.json"),
-                ".claude/settings.json".into(),
-            ),
-        ] {
+        let mut sources = vec![("userSettings", user, shown)];
+        if let Some(project) = project {
+            sources.push(("projectSettings", project.join(".claude/settings.json"), ".claude/settings.json".into()));
+        }
+        for (source, path, file) in sources {
             let Ok(input) = std::fs::File::options()
                 .read(true)
                 .custom_flags(
@@ -102,7 +107,7 @@ async fn read(
             if let Some(v) = settings["env"]["CLAUDE_CODE_EFFORT_LEVEL"].as_str() {
                 env = Some(json!({"source":source,"file":file,"value":v}))
             }
-            let model = q.get("model").map(|m| model_key(m));
+            let model = model.map(model_key);
             let local = settings["modelSettings"]
                 .as_object()
                 .into_iter()
@@ -132,7 +137,6 @@ async fn read(
         if let Some(v) = cap {
             status["cap"] = v
         }
-        Ok(api::ok(json!({"status":status})))
-    })
-    .await
+        Ok(json!({"status":status}))
+    }
 }

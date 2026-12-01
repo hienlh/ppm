@@ -75,7 +75,7 @@ pub struct Server {
     watches: files::watch::Registry,
     leases: metrics::Leases,
     home: std::sync::Arc<std::path::PathBuf>,
-    token: std::sync::Arc<String>,
+    token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
 }
 fn main() -> storage::Result<()> {
@@ -166,7 +166,7 @@ async fn run() -> storage::Result<()> {
         watches: Default::default(),
         leases: Default::default(),
         home: home.into(),
-        token: token.into(),
+        token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
     });
     let state=(*root).clone();
