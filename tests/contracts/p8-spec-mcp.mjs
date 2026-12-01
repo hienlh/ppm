@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 for (const [port,home,file,query] of [
@@ -21,24 +21,43 @@ for (const [port,home,file,query] of [
   mkdirSync(path);
   assert.ok((await post("projects",{name:"demo",path})).ok);
   const chat=await post("project/demo/chat/sessions",{providerId:"claude",title:"Spec tools fixture"});
-  const id=chat.data.id;
-  const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/demo/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token));
-  const outputs=[];
-  try{
-    await new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>reject(Error("spec tools turn timed out")),30000);
-      ws.onmessage=e=>{
-        const f=JSON.parse(e.data);
-        if(f.type==="session_state") ws.send(JSON.stringify({type:"message",content:"SPEC: Planner",permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));
-        if(f.type==="approval_request") ws.send(JSON.stringify({type:"approval_response",requestId:f.requestId,approved:true}));
-        if(f.type==="tool_result") outputs.push(JSON.stringify(f.output));
-        if(f.type==="done"){clearTimeout(timer);resolve();}
-      };
-    });
-  } finally { ws.close(); }
+  const taskChat=await post("project/demo/chat/sessions",{providerId:"claude",title:"Task fixture"});
+  const taskId=taskChat.data.id;
+  // Seed the scheduler's persisted binding before either chat opens its first turn.
+  if(port===8305){
+    mkdirSync(home+"/specs",{recursive:true});
+    writeFileSync(home+"/specs/sessions.json",JSON.stringify({[taskId]:{projectPath:path,slug:"planner",taskId:"1"}}));
+  }else{
+    const fixtureDb=new Database(home+"/"+file);
+    fixtureDb.query("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,?)").run(taskId,"demo","planner","1");
+    fixtureDb.close();
+  }
+  async function turn(id,content){
+    const ws=new WebSocket("ws://127.0.0.1:"+port+"/ws/project/demo/chat/"+id+"?providerId=claude&token="+encodeURIComponent(token));
+    const outputs=[];
+    try{
+      await new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>reject(Error("spec tools turn timed out")),30000);
+        ws.onmessage=e=>{
+          const f=JSON.parse(e.data);
+          if(f.type==="session_state") ws.send(JSON.stringify({type:"message",content,permissionMode:"bypassPermissions",clientMessageId:crypto.randomUUID()}));
+          if(f.type==="approval_request") ws.send(JSON.stringify({type:"approval_response",requestId:f.requestId,approved:true}));
+          if(f.type==="tool_result") outputs.push(JSON.stringify(f.output));
+          if(f.type==="done"){clearTimeout(timer);resolve();}
+        };
+      });
+    } finally { ws.close(); }
+    return outputs;
+  }
+  const outputs=await turn(chat.data.id,"SPEC: Planner");
   assert.ok(outputs.some(t=>t.includes("started in specs/planner/")),JSON.stringify(outputs));
   assert.ok(outputs.some(t=>t.includes("Phase: requirements.") && t.includes("requirements.md: draft")),JSON.stringify(outputs));
   assert.ok(outputs.some(t=>t.includes("finish it, or ask the user to start a new chat")),JSON.stringify(outputs));
   assert.ok(outputs.some(t=>t.includes("Name the task")),JSON.stringify(outputs));
+  const refusals=await turn(taskId,"SPECTASK: 2");
+  for(const message of ["A task chat does not submit documents","This chat runs task 1 only; task 2 belongs to another chat.","A task chat does not start a run"]){
+    assert.ok(refusals.some(t=>t.includes(message)),JSON.stringify(refusals));
+  }
+  console.log("PASS task-chat ownership",port);
   console.log("PASS Claude Specs MCP creation, status, duplicate binding and missing task",port);
 }
