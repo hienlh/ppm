@@ -5,8 +5,8 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const listeners = [
-  [8305, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
-  [8303, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+  [Number(process.env.PPM_TS_PORT || 8305), process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  [Number(process.env.PPM_RS_PORT || 8303), process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
 ];
 const clients = listeners.map(([port, home, file, query]) => {
   assert(home?.startsWith("/scratch/"), "run in the scratch namespace");

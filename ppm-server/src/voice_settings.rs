@@ -26,7 +26,7 @@ const SURFACES: [&str; 2] = ["composer", "telegram"];
 const MAX_LIST_ITEMS: usize = 1_000;
 const WHISPER_PROMPT_MAX_CHARS: usize = 600;
 const WHISPER_PROMPT_MAX_TOKENS: usize = 200;
-const FADE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+pub(crate) const FADE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 const GLOBAL_WORDS: usize = 300;
 const PROJECT_WORDS: usize = 300;
@@ -70,7 +70,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 /// `Date.parse` for the ISO-8601 spellings a stored timestamp has (`toISOString()` and its shorter forms): the epoch
 /// milliseconds, or `None` where JavaScript would answer NaN. Legacy spellings ("Jan 1 2025", "1/2/2025") are not read.
-fn date_ms(text: &str) -> Option<i64> {
+pub(crate) fn date_ms(text: &str) -> Option<i64> {
     let t: Vec<char> = text.trim_matches(is_space).chars().collect();
     let mut i = 0;
     let digits = |i: &mut usize, min: usize, max: usize| -> Option<i64> {
@@ -253,7 +253,7 @@ fn kind_of(item: &Value) -> Option<&'static str> {
     }
 }
 
-fn clean_learned(raw: &Value) -> Vec<Value> {
+pub(crate) fn clean_learned(raw: &Value) -> Vec<Value> {
     let Some(items) = raw.as_array() else { return vec![] };
     let mut by_word = Ordered::new();
     for item in items.iter().filter(|i| is_obj(i)) {
@@ -279,11 +279,11 @@ fn clean_learned(raw: &Value) -> Vec<Value> {
     last(by_word.into_values(), LEARNED)
 }
 
-fn candidate_key(from: &str, to: &str, chat: bool) -> String {
+pub(crate) fn candidate_key(from: &str, to: &str, chat: bool) -> String {
     format!("{}{}\u{0}{}", if chat { "chat\u{0}" } else { "" }, lower(from), lower(to))
 }
 
-fn clean_candidates(raw: &Value) -> Vec<Value> {
+pub(crate) fn clean_candidates(raw: &Value) -> Vec<Value> {
     let Some(items) = raw.as_array() else { return vec![] };
     let mut by_pair = Ordered::new();
     for item in items.iter().filter(|i| is_obj(i)) {
@@ -384,7 +384,7 @@ fn clean_fix(raw: &Value) -> Value {
 }
 
 /// The stored row in a shape every reader can trust; anything missing takes its default.
-fn normalize(raw: &Value) -> Value {
+pub(crate) fn normalize(raw: &Value) -> Value {
     let empty = Value::Object(Map::new());
     let v = if is_obj(raw) { raw } else { &empty };
     let mut c = Map::new();
@@ -408,7 +408,7 @@ pub(crate) fn read_config(db: &Connection) -> Value {
     normalize(&notifications::read(db, "voice_message").unwrap_or(Value::Null))
 }
 
-fn project_words(config: &Value, project: &str) -> Value {
+pub(crate) fn project_words(config: &Value, project: &str) -> Value {
     config["projects"].as_object().and_then(|m| m.get(project)).cloned().unwrap_or_else(|| json!({"words": [], "learned": []}))
 }
 fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
@@ -420,7 +420,7 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 fn self_taught(l: &Value) -> bool {
     matches!(l["source"].as_str(), Some("cleanup" | "chat"))
 }
-fn is_faded(l: &Value, now_ms: i64) -> bool {
+pub(crate) fn is_faded(l: &Value, now_ms: i64) -> bool {
     if !self_taught(l) {
         return false;
     }
@@ -448,7 +448,7 @@ fn is_string_list(v: &Value) -> Option<Vec<String>> {
     a.iter().map(|x| x.as_str().map(str::to_owned)).collect()
 }
 
-fn project_known(db: &Connection, project: &str) -> bool {
+pub(crate) fn project_known(db: &Connection, project: &str) -> bool {
     project == ASSISTANT_PROJECT || db.query_row("SELECT 1 FROM projects WHERE name=?1", [project], |_| Ok(())).optional().ok().flatten().is_some()
 }
 
@@ -596,9 +596,9 @@ fn apply(config: &mut Value, patch: &Patch, now: &str) {
 // ---- the picked-up words ----------------------------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct Ranked {
-    term: String,
-    strong: bool,
+pub(crate) struct Ranked {
+    pub(crate) term: String,
+    pub(crate) strong: bool,
 }
 
 const STOPWORDS: &str = "a an and are as at be but by can do does for from has have how if in into is it its
@@ -644,7 +644,7 @@ fn trim_edges(raw: &str) -> &str {
     t.trim_end_matches(|c: char| is_space(c) || "\"'`)]}>*_~.,:;!?…".contains(c))
 }
 
-fn term_of(raw: &str) -> Option<Ranked> {
+pub(crate) fn term_of(raw: &str) -> Option<Ranked> {
     let token = trim_edges(raw);
     let n = units(token);
     if !(2..=30).contains(&n) {
@@ -864,7 +864,7 @@ fn read_sources(s: &Server, db: &Connection, project: &str, now: i64) -> Sources
 static AUTO_CACHE: LazyLock<Mutex<HashMap<String, (i64, Vec<Ranked>)>>> = LazyLock::new(Mutex::default);
 const AUTO_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
-fn auto_vocabulary(s: &Server, db: &Connection, project: &str, now: i64) -> Vec<Ranked> {
+pub(crate) fn auto_vocabulary(s: &Server, db: &Connection, project: &str, now: i64) -> Vec<Ranked> {
     if let Some((at, words)) = AUTO_CACHE.lock().unwrap().get(project) {
         if now - at < AUTO_TTL_MS {
             return words.clone();
@@ -893,7 +893,7 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
 
-fn whisper_words(config: &Value, project: &str, self_learning: bool, auto: &[Ranked], now: i64) -> Vec<String> {
+pub(crate) fn whisper_words(config: &Value, project: &str, self_learning: bool, auto: &[Ranked], now: i64) -> Vec<String> {
     let own = project_words(config, project);
     let fresh: Vec<&Value> = list(&own, "learned").iter().filter(|l| !is_faded(l, now)).collect();
     let mut learned: Vec<&Value> = fresh.iter().copied().filter(|l| self_learning || !self_taught(l)).collect();
@@ -935,7 +935,7 @@ fn estimate_tokens(word: &str) -> usize {
 }
 
 /// The words Whisper's prompt keeps, in order: each once, until the character or token budget is spent.
-fn prompt_words(words: &[String]) -> Vec<String> {
+pub(crate) fn prompt_words(words: &[String]) -> Vec<String> {
     let (mut seen, mut kept) = (HashSet::new(), vec![]);
     let (mut length, mut tokens) = (0, 0);
     for raw in words {
@@ -1013,7 +1013,7 @@ fn view(s: &Server, db: &Connection, project: Option<&str>) -> Value {
         })).collect::<Vec<_>>(),
         "whisperPrompt": prompt,
         "whisperPromptMaxChars": WHISPER_PROMPT_MAX_CHARS,
-        "whisperReady": crate::assistant::telegram::voice_live::Speech::new(&s.home).ready(),
+        "whisperReady": crate::speech::voice::whisper_ready(&s.home),
     })
 }
 

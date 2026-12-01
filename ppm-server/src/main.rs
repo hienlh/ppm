@@ -50,6 +50,7 @@ mod database;
 mod vault;
 mod proxy;
 mod jira;
+mod speech;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -118,6 +119,7 @@ pub struct Server {
     vault: vault::VaultState,
     proxy: proxy::ProxyState,
     jira: jira::JiraState,
+    speech: speech::SpeechState,
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
@@ -239,6 +241,7 @@ async fn run() -> storage::Result<()> {
         vault: Default::default(),
         proxy: Default::default(),
         jira: Default::default(),
+        speech: Default::default(),
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
@@ -302,6 +305,7 @@ async fn run() -> storage::Result<()> {
         .merge(git::routes())
         .merge(metrics::routes())
         .merge(voice_settings::routes())
+        .merge(speech::routes())
         .merge(vault::routes())
         .merge(jira::routes())
         .route("/api/project/{name}/shell/run",axum::routing::post(terminal::run::run))
