@@ -7104,6 +7104,612 @@
           "ok": false
         }
       }
+    },
+    {
+      "label": "save a binary cell",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "id": 1
+          },
+          "fileName": "cover.bin"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "fileName": "cover.bin"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "download binary cell",
+      "request": {
+        "download": "cover.bin"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/octet-stream",
+        "disposition": "attachment; filename*=UTF-8''cover.bin",
+        "hex": "ff00ab"
+      }
+    },
+    {
+      "label": "save a text cell",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "title",
+          "key": {
+            "id": 2
+          },
+          "fileName": "title.txt"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "fileName": "title.txt"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "download text cell",
+      "request": {
+        "download": "title.txt"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/octet-stream",
+        "disposition": "attachment; filename*=UTF-8''title.txt",
+        "hex": "436f6d6d612c202271756f7465220a6e65776c696e65"
+      }
+    },
+    {
+      "label": "save an empty binary cell",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "id": 3
+          },
+          "fileName": "empty.bin"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "fileName": "empty.bin"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "download empty cell",
+      "request": {
+        "download": "empty.bin"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/octet-stream",
+        "disposition": "attachment; filename*=UTF-8''empty.bin",
+        "hex": ""
+      }
+    },
+    {
+      "label": "save with an unsafe file name",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "id": 1
+          },
+          "fileName": "a/b:c*?.bin"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "fileName": "a_b_c__.bin"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "download unsafe name",
+      "request": {
+        "download": "a_b_c__.bin"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/octet-stream",
+        "disposition": "attachment; filename*=UTF-8''a_b_c__.bin",
+        "hex": "ff00ab"
+      }
+    },
+    {
+      "label": "save with a blank file name",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "id": 1
+          },
+          "fileName": ""
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "fileName": "cell.bin"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "download blank name",
+      "request": {
+        "download": "cell.bin"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/octet-stream",
+        "disposition": "attachment; filename*=UTF-8''cell.bin",
+        "hex": "ff00ab"
+      }
+    },
+    {
+      "label": "cell ticket second use",
+      "request": {
+        "download": "again"
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "disposition": null,
+        "sha256": "695432b1e7109083d64f1bbbb4f76ba5acff52f3139cb571b81b41a64f7eb554",
+        "text": "{\"ok\":false,\"error\":\"This export has been downloaded already, or waited too long. Export again.\"}"
+      }
+    },
+    {
+      "label": "save a number as text",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "price",
+          "key": {
+            "id": 1
+          },
+          "fileName": "price.txt"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "fileName": "price.txt"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "save a cell holding NULL",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "id": 2
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "error": "The cell no longer holds bytes or text: refresh the table to see what it holds",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save a cell holding a boolean",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "in_print",
+          "key": {
+            "id": 1
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "error": "The cell no longer holds bytes or text: refresh the table to see what it holds",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save a cell of a row that is gone",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "id": 424242
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "The row is no longer there: refresh the table to see it",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save a cell whose key names two rows",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "no_key",
+          "column": "b",
+          "key": {
+            "a": 1
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "error": "More than one row has this key, so its cell cannot be told apart",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save a cell with a key on a null value",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "no_key",
+          "column": "a",
+          "key": {
+            "b": null
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "error": "The cell no longer holds bytes or text: refresh the table to see what it holds",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save an unknown column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "nope",
+          "key": {
+            "id": 1
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"books\" has no column \"nope\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save with an unknown key column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "nope": 1
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"books\" has no column \"nope\"",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save without a key",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {},
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "key must name the row",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save with a key that is a list",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": [
+            1
+          ],
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "key must name the row",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save without a column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "key": {
+            "id": 1
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "column is required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save without a table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "column": "cover",
+          "key": {
+            "id": 1
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "table is required",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save without a file name",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "id": 1
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "fileName must be text of at most 255 characters",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save with a file name too long",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "id": 1
+          },
+          "fileName": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "fileName must be text of at most 255 characters",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save with a schema that is not text",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "id": 1
+          },
+          "fileName": "x.bin",
+          "schema": 5
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "schema must be text",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save from a missing table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": {
+          "table": "nope",
+          "column": "cover",
+          "key": {
+            "id": 1
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table \"public.nope\" not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save on a body that is a list",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{main}/grid/cell",
+        "body": [
+          1,
+          2
+        ]
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "Request body must be an object",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "save on an unknown connection",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/grid/cell",
+        "body": {
+          "table": "books",
+          "column": "cover",
+          "key": {
+            "id": 1
+          },
+          "fileName": "x.bin"
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
     }
   ]
 }

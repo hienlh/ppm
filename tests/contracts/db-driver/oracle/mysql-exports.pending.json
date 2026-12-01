@@ -2,6 +2,6 @@
   "engine": "mysql",
   "suite": "exports",
   "image": "mysql:8.4",
-  "steps": 46,
+  "steps": 75,
   "pending": []
 }

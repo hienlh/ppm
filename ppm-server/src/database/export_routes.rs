@@ -612,6 +612,11 @@ pub(super) async fn cell(State(s): State<Server>, Param(id): Param<String>, Quer
             let loaded = load_table(&mut conn, &req.table, req.schema.as_deref()).await?;
             let table = CsTable { schema: req.schema.clone(), name: req.table.clone(), columns: loaded.columns };
             let statement = cs_build::select_cell(dialect_of(&r), &table, &req.column, &req.key).map_err(|e| Fail::Request(e.0))?;
+            match &mut conn {
+                Conn::Pg(client) => client.batch_execute("BEGIN READ ONLY").await.map_err(|e| pg_err(&e))?,
+                Conn::My(client) => client.query_drop("START TRANSACTION READ ONLY").await.map_err(|e| my_err(&e))?,
+            }
+            // This connection is dedicated to one download. Closing it ends the read transaction.
             Ok::<_, Fail>(read_rows(&mut conn, &statement).await?)
         }
         .await;
