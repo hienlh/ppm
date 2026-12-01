@@ -27,6 +27,7 @@ import { escapeTelegramHtml, truncateText } from "../notification-format.ts";
 import { markdownToTelegramHtml, redactSecretsForTelegram, splitTelegramHtml } from "../telegram/telegram-html-format.ts";
 import { REVIEW_FIT_MAX, TOO_LONG_NOTE } from "./assistant-telegram-card-format.ts";
 import { rulesChangeAppPath } from "../../shared/rules-change-review.ts";
+import { cardTimeText } from "../../shared/card-time-text.ts";
 
 export type CardDetail = "full" | "title";
 export type CardButtonOp = "ok" | "choose" | "approve" | "revert";
@@ -250,10 +251,11 @@ function fileLines(files: readonly CardFile[], counter: { hidden: number }, base
  * The choices as the card's text lists them, right under its body: one line per choice, "N. label"
  * in bold as its button says it, then what it does. `cap` cuts each description to that length.
  */
-function choiceLines(options: readonly CardOption[], counter: { hidden: number }, cap?: number): string[] {
+function choiceLines(options: readonly CardOption[], counter: { hidden: number }, cap?: number, chosenId?: string): string[] {
   let cut = false;
   const lines = options.map((o, i) => {
-    const label = `<b>${i + 1}. ${clean(oneLine(o.label), counter)}</b>`;
+    // The one the user pressed is marked where it is listed, so a mis-tap shows at a glance.
+    const label = `${o.id === chosenId ? "✅ " : ""}<b>${i + 1}. ${clean(oneLine(o.label), counter)}</b>`;
     if (!o.description) return label;
     const whole = oneLine(o.description);
     if (cap === undefined || whole.length <= cap) return `${label}: ${clean(whole, counter)}`;
@@ -280,7 +282,8 @@ function renderCard(card: CardForTelegram, detail: CardDetail, offerWhole: boole
   const options = decision ? card.payload.options ?? [] : [];
   // Right under the body, so they are read with it rather than found under everything else: a
   // button holds a short label, the text says what each one does.
-  if (full && options.length) lines.push("", ...choiceLines(options, counter, descriptionCap));
+  const chosenId = card.status === "answered" && card.answer?.by === "user" ? card.answer.choice?.id : undefined;
+  if (full && options.length) lines.push("", ...choiceLines(options, counter, descriptionCap, chosenId));
   const pictures = card.payload.images?.length ?? 0;
   if (full && pictures) lines.push(`<i>🖼 ${pictures} picture${pictures === 1 ? "" : "s"} above, numbered as listed.</i>`);
   if (full && card.payload.files?.length) lines.push(...fileLines(card.payload.files, counter, card.fileLinkBase ?? null));
@@ -334,8 +337,42 @@ function renderCard(card: CardForTelegram, detail: CardDetail, offerWhole: boole
   return { html: lines.join("\n"), buttons };
 }
 
+/** How the end line places the answer in time, and how much of the card the project shows on Telegram. */
+export interface CardEndLineOptions {
+  detail?: CardDetail;
+  zone?: string;
+  now?: number;
+}
+
+/**
+ * The user's own press (OK or a choice), said plainly under the card: what was chosen, where and
+ * when, so a mis-tap is obvious at once. Null for any other ending. A project that shows titles
+ * only on Telegram gets no label or draft recipient here either.
+ */
+function pressedLine(card: AssistantCard, opts: CardEndLineOptions): string | null {
+  const a = card.answer;
+  if (card.status !== "answered" || !a || a.by !== "user" || (!a.ok && !a.choice)) return null;
+  const counter = { hidden: 0 };
+  // A caller that does not say gets the cautious level: a label never reaches a title-only phone by omission.
+  const full = (opts.detail ?? "title") === "full";
+  const where = a.channel === "telegram" ? "on Telegram" : a.channel === "chat" ? "in the manager chat" : "in PPM";
+  const when = `<i>${where} · ${escapeTelegramHtml(cardTimeText(a.at, opts.now ?? Date.now(), opts.zone))}</i>`;
+  let what: string;
+  if (a.choice) {
+    const n = (card.payload.options ?? []).findIndex((o) => o.id === a.choice!.id);
+    what = full ? `<b>You chose: ${n >= 0 ? `${n + 1}. ` : ""}${clean(oneLine(a.choice.label), counter)}</b>` : "<b>You chose one of its choices</b>";
+  } else if (card.payload.draft) {
+    what = full ? `<b>You gave your OK:</b> send this draft to ${clean(oneLine(card.payload.draft.to), counter)}` : "<b>You gave your OK on its draft</b>";
+  } else {
+    what = `<b>You gave your OK:</b> ${clean(oneLine(card.title), counter)}`;
+  }
+  return `✅ ${what}\n${when}`;
+}
+
 /** The line under a card's Telegram copy once it no longer waits. */
-export function cardEndLine(card: AssistantCard): string {
+export function cardEndLine(card: AssistantCard, opts: CardEndLineOptions = {}): string {
+  const pressed = pressedLine(card, opts);
+  if (pressed) return pressed;
   const note = card.answer?.note;
   const withdrawn = cardWithdrawal(card);
   if (withdrawn?.supersededBy) return `↪️ <i>Replaced by: ${escapeTelegramHtml(withdrawn.supersededBy.title)}</i>`;
