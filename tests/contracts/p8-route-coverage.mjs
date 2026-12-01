@@ -6,7 +6,7 @@ const db = new Database("/scratch/rust/ppm-rs.db", { readonly: true });
 const { token } = db.query("SELECT token FROM auth").get();
 db.close();
 const routes = await Bun.file("/scratch/route-inventory.json").json();
-const family = /^\/api\/(?:tasks|org|journal|memory|schedules|teams|group-chat|sessions-collab|sessions-mcp|specs-mcp|assistant|assistant-mcp|card-files|ai-resources|notifications|settings\/telegram|project\/:[^/]+\/specs)(?:\/|$)/;
+const family = /^\/api\/(?:tasks|org|journal|memory|schedules|teams|group-chat|sessions-collab|sessions-mcp|specs-mcp|assistant|assistant-mcp|card-files|ai-resources|notifications|settings\/(?:telegram|clawbot)|project\/:[^/]+\/specs)(?:\/|$)/;
 const probes = new Set();
 for (const {method, path} of routes) {
   if (!family.test(path)) continue;

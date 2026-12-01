@@ -1,8 +1,8 @@
 # P8 route coverage
 
-**Gate open.** Of 185 HTTP method and route pairs, 44 returned 501. Two mounted methods returned 405, PUT on `/api/assistant/settings` and POST on `/api/tasks/notify-manager`. The group WebSocket upgraded successfully.
+**Gate open.** Of 193 HTTP method and route pairs, 40 returned 501. Three mounted methods returned 405: PUT on `/api/assistant/settings`, PUT on `/api/settings/clawbot` and POST on `/api/tasks/notify-manager`. The group socket upgraded successfully. GET on `/api/settings/clawbot` returned 404 through the generic settings handler; the bridge settings contract remains open.
 
-The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `1b17c80fe266e67e15b1c34e03c9632cde66a9b163c8c6e14c80d3e8c66a5c2a`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
+The fixture reads the flattened Hono router from TypeScript pin `b22b8718` after registration, expands the three MCP mounts across seven HTTP methods, and probes the isolated Rust listener on port 8303. The server binary SHA-256 was `5428ef26bc8a16ace69bdf1cd2f854f1f18a7d28ead86083ec97e24e450634c4`. Each row names the fixture that issued that request. Ordinary API probes use fixture authentication, synthetic path parameters and empty JSON objects for writes. Rejections such as 400, 401 and 404 record reachability only. Family contract fixtures remain responsible for successful operations and state changes.
 
 Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-coverage`. It exits nonzero on a 501, unexpected method rejection or HTML fallback, or a failed WebSocket upgrade.
 
@@ -115,7 +115,7 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/org/members/:sessionId` | PATCH | 409 | p8-route-coverage |
 | `/api/org/members/:sessionId/archive` | POST | 409 | p8-route-coverage |
 | `/api/org/members/:sessionId/restore` | POST | 409 | p8-route-coverage |
-| `/api/org/rules/history` | GET | 501 | p8-route-coverage |
+| `/api/org/rules/history` | GET | 409 | p8-route-coverage |
 | `/api/org/rules/layer` | GET | 501 | p8-route-coverage |
 | `/api/org/rules/layer` | PUT | 501 | p8-route-coverage |
 | `/api/org/rules/layer/decision` | POST | 501 | p8-route-coverage |
@@ -133,7 +133,7 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/project/:projectName/specs/:slug/submit/:phase` | POST | 400 | p8-route-coverage |
 | `/api/project/:projectName/specs/:slug/suite/check` | POST | 404 | p8-route-coverage |
 | `/api/project/:projectName/specs/:slug/tasks/:id/:action` | POST | 404 | p8-route-coverage |
-| `/api/project/:projectName/specs/:slug/undo-manager-approval/:phase` | POST | 501 | p8-route-coverage |
+| `/api/project/:projectName/specs/:slug/undo-manager-approval/:phase` | POST | 400 | p8-route-coverage |
 | `/api/project/:projectName/specs/by-session/:sessionId` | GET | 404 | p8-route-coverage |
 | `/api/schedules` | GET | 200 | p8-route-coverage |
 | `/api/schedules` | POST | 400 | p8-route-coverage |
@@ -141,16 +141,16 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/schedules/:id{[0-9]+}` | GET | 404 | p8-route-coverage |
 | `/api/schedules/:id{[0-9]+}` | PATCH | 404 | p8-route-coverage |
 | `/api/schedules/:id{[0-9]+}/dismiss` | POST | 404 | p8-route-coverage |
-| `/api/schedules/:id{[0-9]+}/export` | GET | 501 | p8-route-coverage |
-| `/api/schedules/:id{[0-9]+}/logs` | GET | 501 | p8-route-coverage |
+| `/api/schedules/:id{[0-9]+}/export` | GET | 404 | p8-route-coverage |
+| `/api/schedules/:id{[0-9]+}/logs` | GET | 404 | p8-route-coverage |
 | `/api/schedules/:id{[0-9]+}/owner` | PATCH | 404 | p8-route-coverage |
 | `/api/schedules/:id{[0-9]+}/run-now` | POST | 404 | p8-route-coverage |
 | `/api/schedules/:id{[0-9]+}/runs` | GET | 404 | p8-route-coverage |
-| `/api/schedules/:id{[0-9]+}/state` | GET | 501 | p8-route-coverage |
-| `/api/schedules/:id{[0-9]+}/state` | PUT | 501 | p8-route-coverage |
-| `/api/schedules/import` | POST | 501 | p8-route-coverage |
-| `/api/schedules/owners` | GET | 501 | p8-route-coverage |
-| `/api/schedules/owners` | POST | 501 | p8-route-coverage |
+| `/api/schedules/:id{[0-9]+}/state` | GET | 404 | p8-route-coverage |
+| `/api/schedules/:id{[0-9]+}/state` | PUT | 404 | p8-route-coverage |
+| `/api/schedules/import` | POST | 400 | p8-route-coverage |
+| `/api/schedules/owners` | GET | 200 | p8-route-coverage |
+| `/api/schedules/owners` | POST | 200 | p8-route-coverage |
 | `/api/sessions-collab/approvals/:requestId` | POST | 404 | p8-route-coverage |
 | `/api/sessions-mcp` | DELETE | 401 | p8-route-coverage |
 | `/api/sessions-mcp` | GET | 401 | p8-route-coverage |
@@ -159,6 +159,14 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/sessions-mcp` | PATCH | 401 | p8-route-coverage |
 | `/api/sessions-mcp` | POST | 401 | p8-route-coverage |
 | `/api/sessions-mcp` | PUT | 401 | p8-route-coverage |
+| `/api/settings/clawbot` | GET | 404 | p8-route-coverage |
+| `/api/settings/clawbot` | PUT | 405 | p8-route-coverage |
+| `/api/settings/clawbot/paired` | GET | 501 | p8-route-coverage |
+| `/api/settings/clawbot/paired/:chatId` | DELETE | 501 | p8-route-coverage |
+| `/api/settings/clawbot/telegram` | GET | 501 | p8-route-coverage |
+| `/api/settings/clawbot/telegram` | PUT | 501 | p8-route-coverage |
+| `/api/settings/clawbot/telegram/connect` | DELETE | 501 | p8-route-coverage |
+| `/api/settings/clawbot/telegram/connect` | POST | 501 | p8-route-coverage |
 | `/api/settings/telegram` | GET | 200 | p8-route-coverage |
 | `/api/settings/telegram` | PUT | 200 | p8-route-coverage |
 | `/api/settings/telegram/test` | POST | 400 | p8-route-coverage |
@@ -171,7 +179,7 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/specs-mcp` | PUT | 401 | p8-route-coverage |
 | `/api/tasks` | GET | 200 | p8-route-coverage |
 | `/api/tasks` | POST | 404 | p8-route-coverage |
-| `/api/tasks/:id/reminders` | POST | 501 | p8-route-coverage |
+| `/api/tasks/:id/reminders` | POST | 404 | p8-route-coverage |
 | `/api/tasks/:id{[0-9a-fA-F-]+}` | GET | 404 | p8-route-coverage |
 | `/api/tasks/:id{[0-9a-fA-F-]+}` | PATCH | 400 | p8-route-coverage |
 | `/api/tasks/:id{[0-9a-fA-F-]+}/close` | POST | 400 | p8-route-coverage |
