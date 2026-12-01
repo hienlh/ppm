@@ -40,6 +40,7 @@ pub mod sealed_frame;
 pub mod service_messages;
 pub mod session_loop;
 pub mod session_policy;
+pub mod signed_package;
 pub mod surface;
 pub mod tailscale_api;
 pub mod video_feed;

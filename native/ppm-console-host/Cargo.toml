@@ -28,6 +28,8 @@ p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 hkdf = "0.12"
 hmac = "0.12"
+# Release signatures on staged packages (verify only; signing is the release script's, with minisign).
+minisign-verify = "0.3"
 aes-gcm = "0.10"
 base64 = "0.22"
 
@@ -66,3 +68,7 @@ features = [
 [profile.release]
 opt-level = 2
 debug = 1
+
+[dev-dependencies]
+# Signs test packages; never part of the service.
+minisign = "0.10"
