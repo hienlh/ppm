@@ -170,4 +170,15 @@ for(const [port,home,file,sql] of [
         assert.deepEqual(both.sort(),["same-title","same-title-2"]);
         console.log("PASS full-length explicit slug and concurrent directory reservation",port);
     }
+    for (const [slug,quick] of [["fixture",false],["fixture-2",true]]) {
+        const testSlug="submission-"+slug;
+        assert.equal((await create({title:testSlug,...(quick?{kind:"quick"}:{})}))[0],201);
+        const send=phase=>post("project/demo/specs/"+testSlug+"/submit/"+phase,{});
+        assert.deepEqual(await send("bogus"),[400,{ok:false,error:"Unknown phase"}]);
+        const [status,body]=await send("requirements");
+        assert.equal(status,200,JSON.stringify(body));
+        assert.equal(body.data.spec.phases.requirements.submitted,!quick);
+        assert.equal(body.data.spec.phases.requirements.status,quick?"approved":"draft");
+        assert.deepEqual(body.data.spec,(await get(testSlug))[1].data);
+    }
 }

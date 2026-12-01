@@ -83,8 +83,24 @@ export function formatSpecStatus(v: SpecView): string {
   return lines.join("\n");
 }
 
+function submission(state: SpecState, docs: GateDocs, phase: SpecPhase) {
+  const ev = evaluateSpec(docs, state, {drawingHash: null});
+  const quick = state.kind === "quick" && !(phase === "design" && state.checks === "thorough");
+  const check = quick ? ev.canApprove(phase) : ev.canSubmit(phase);
+  if (!check.ok) return {error: check.reason};
+  const hash = ev.phases[phase].hash;
+  if (quick) {
+    state.approvals[phase] = {hash: hash!, at: new Date().toISOString(),
+      ...(phase === "tasks" ? {preDone: ev.tasks?.topLevel.filter(t => t.done).map(t => t.id) ?? []} : {})};
+  } else if (hash) {
+    (state.submitted ??= {})[phase] = hash;
+  }
+  return {state, quick};
+}
+
 const input = await Bun.stdin.json();
 const result = Array.isArray(input)
   ? input.map(({state,docs})=>summary(toView(state,docs))).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
+  : input.format === "submit" ? submission(input.state,input.docs,input.phase)
   : input.format === "status" ? formatSpecStatus(toView(input.state,input.docs) as SpecView) : toView(input.state,input.docs);
 await Bun.write(Bun.stdout, JSON.stringify(result));

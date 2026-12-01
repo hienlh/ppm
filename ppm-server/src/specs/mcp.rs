@@ -140,19 +140,30 @@ async fn call(
     args: Value,
 ) -> Result<Value, Failure> {
     let create = tool == "spec_create";
+    let submit = tool == "spec_submit";
     let data=api::db(s.clone(),move|db|{
         let path=api::project_path(db,&project)?;
         let session=db.query_row("SELECT c.thread_id FROM codex_sessions c JOIN chat_sessions s ON s.id=c.id WHERE c.id=? AND s.project=? AND c.thread_id IS NOT NULL",rusqlite::params![session,project],|r|r.get::<_,String>(0)).optional()?.unwrap_or(session);
-        let bound:Option<String>=db.query_row("SELECT slug FROM spec_session_bindings WHERE project=?1 AND session_id IN (?2,(SELECT id FROM codex_sessions WHERE thread_id=?2))",rusqlite::params![project,session],|r|r.get(0)).optional()?;
+        let bound:Option<(String,Option<String>)>=db.query_row("SELECT slug,task_id FROM spec_session_bindings WHERE project=?1 AND session_id IN (?2,(SELECT id FROM codex_sessions WHERE thread_id=?2))",rusqlite::params![project,session],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if create{
-            if let Some(slug)=bound{return Ok(text_result(&format!("This chat already works on spec \"{slug}\"; finish it, or ask the user to start a new chat for another."),true));}
+            if let Some((slug,_))=bound{return Ok(text_result(&format!("This chat already works on spec \"{slug}\"; finish it, or ask the user to start a new chat for another."),true));}
             let title:String=field(&args,"title").chars().take(120).collect();
             if title.is_empty(){return Ok(text_result("A spec needs a title.",true));}
             let body=json!({"sessionId":session,"kind":args["kind"],"workflow":args["workflow"],"checks":args["checks"]});
             let v=create_in_project(db,&s,&project,&path,&body,&title)?;
             let first=&v["phases"][v["order"][0].as_str().unwrap()]["file"];
             Ok(text_result(&format!("Spec \"{title}\" started in {}/ ({}, checks: {}). Next: write {} — the template is already there.",v["folder"].as_str().unwrap(),v["kind"].as_str().unwrap(),v["checks"].as_str().unwrap(),first.as_str().unwrap()),false))
-        }else if let Some(slug)=bound{
+        }else if let Some((slug,task))=bound{
+            if submit {
+                if task.is_some() { return Ok(text_result("A task chat does not submit documents; the spec's own chat does.",true)); }
+                let phase=field(&args,"phase");
+                if !matches!(phase,"requirements"|"design"|"tasks") {return Ok(text_result(r#"phase must be "requirements", "design" or "tasks"."#,true));}
+                let result=super::submit::apply(db,&s,&project,&slug,phase)?;
+                let message=result["message"].as_str().unwrap();
+                return Ok(if message==format!("{phase} approved.") {
+                    text_result(&format!("{phase} approved (Quick spec). Continue with the next document."),false)
+                } else {text_result(message,false)});
+            }
             let mut input=read::load(&s,&project,&path,&slug)?;
             input["format"]=json!("status");
             Ok(input)

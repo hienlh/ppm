@@ -57,5 +57,31 @@
       "readOnlyHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "spec_submit",
+    "title": "Submit for approval",
+    "description": "Say a document is ready: PPM checks it parses and follows the rules, then shows it to the user to approve. On success stop and wait for the user — never continue to the next phase on your own. On failure fix what it names and submit again.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "phase": {
+          "type": "string",
+          "enum": [
+            "requirements",
+            "design",
+            "tasks"
+          ]
+        }
+      },
+      "required": [
+        "phase"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
   }
 ]

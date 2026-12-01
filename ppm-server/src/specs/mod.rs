@@ -1,6 +1,7 @@
 pub(crate) mod mcp;
 mod read;
 mod tasks;
+mod submit;
 use crate::{
     api::{self, Failure},
     files::project::Project,
@@ -25,6 +26,7 @@ use std::{
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/specs/{slug}/submit/{phase}", post(submit::route))
         .route("/api/project/{name}/specs/{slug}/tasks/{id}/run", post(tasks::run))
         .route("/api/project/{name}/specs/{slug}/request-changes/{phase}", post(request_changes))
         .route("/api/project/{name}/specs/{slug}/checks", axum::routing::put(checks))
