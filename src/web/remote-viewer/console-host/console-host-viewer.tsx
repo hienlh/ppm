@@ -104,6 +104,7 @@ export function ConsoleHostViewer({
           onScan={ch.scan}
           onEnroll={ch.enroll}
           onReconnect={ch.reconnect}
+          preferScan={embedded}
         />
       </div>
     );

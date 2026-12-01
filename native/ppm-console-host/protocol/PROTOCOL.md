@@ -104,7 +104,11 @@ omitted or must equal the service's. The service tries each live code for this p
 The viewer pins `serviceStatic` **only after** `serviceProof` checks out.
 
 `enroll-options` carries what `credentials.create` needs: `rpId`, `rpName`, `userId`, `userName`,
-`userDisplayName`, `algs` (`[-7, -8]`), `timeoutMs`. Use `challenge = enroll`, `residentKey:"required"`,
+`userDisplayName`, `algs` (`[-7, -8]`), `timeoutMs`. `userId` is always
+`SHA-256("ppm-console-host/1 user-handle" || 0x00 || serviceStatic)`, so a viewer with no pin yet (a frame
+inside PPM, a new browser profile) can compare the `userHandle` an assertion returns with
+`SHA-256(label || 0x00 || challenge.serviceStatic)` and pin from that instead of enrolling again
+(`vectors/handshake.json`, `userHandle`). Use `challenge = enroll`, `residentKey:"required"`,
 `userVerification:"required"`, `attestation:"none"`.
 
 `enroll-finish`: `credId`, `authenticatorData` (`response.getAuthenticatorData()`), `clientDataJSON`, `alg`
@@ -132,18 +136,36 @@ Whole handshake budget: 120 s. At most 4 handshakes in flight per path; more →
 and answers `blocked{reason:"view-only"}` until the viewer sends `control{enabled:true}`. Releases
 (key-up, button-up, `release-all`) always pass, so nothing stays held down.
 
-**Relay limit (`capped: true`)**, applied by the service, not by PPM: input only goes through when the
-input desktop is `Default`, the foreground window **and** the window under the pointer run at Medium
-integrity or below, and neither is LockApp. Otherwise the input is dropped and the service sends
-`blocked{reason:"needs-direct", surface}`. No `sas`, no typing on sign-in, lock, UAC or elevated windows.
-Viewing every surface still works.
+**Both paths reach the same surfaces; the relay confirms each sensitive action.** The relay clicks and
+types on sign-in, lock, UAC and elevated windows and sends `sas`, like the direct path, but only inside a
+confirmation window (section 3.1). `capped` is always `false`; `needs-direct` stays in the protocol unused.
+
+### 3.1 Confirming an action on the relay
+
+On the relay (`caps.confirm: true`), input and `sas` on a **sensitive** surface (`login`, `lock`, `uac`,
+`secure`, `elevated`) are dropped with `blocked{reason:"needs-confirm", surface}` unless a confirmation for
+that surface is open. Releases always pass. The direct path never asks.
+
+1. Viewer → `confirm-begin` (no fields: the service confirms the surface it sees, not one the viewer names).
+2. Service → `confirm-challenge{n, nonce, surface, windowMs}`. `n` counts confirmations in this session
+   from 1; `nonce` is 32 random bytes, valid 60 s, one use.
+3. Viewer computes `challenge = SHA-256("ppm-console-host/1 confirm" || 0x00 || th || sessionId || surfaceByte || n (u32 BE) || nonce)`,
+   where `th` is **this connection's** transcript hash, `sessionId` is `session.sessionId` base64url-decoded
+   (16 bytes) and `surfaceByte` is desktop 0, login 1, lock 2, uac 3, cad 4, elevated 5, secure 6, unknown 7
+   (`vectors/confirm.json`). It calls `credentials.get` with that challenge (`userVerification:"required"`),
+   with the passkey that opened the session.
+4. Viewer → `confirm{n, credId, authenticatorData, clientDataJSON, signature}`.
+5. Service checks it like `auth` (section 2.1) against that challenge, then answers
+   `confirmed{n, surface, untilMs}`: input on `surface` is accepted until `untilMs` (10 s) **or until the
+   surface changes**, whichever comes first. A wrong confirmation is `bye{reason:"auth-failed"}` and counts
+   as a failed sign-in on the relay.
 
 ### Viewer → service (sealed control)
 
 | Message | Meaning / limits |
 |---|---|
 | `input{e}` | `e.k`: `pointer{x,y,button?,down?}` (x, y fractions 0..1 of the shown display; `button` ∈ left/right/middle, with `down`), `wheel{dy,dx?}` (\|v\| ≤ 12000), `key{code,down}` (`KeyboardEvent.code`, ASCII alnum ≤ 32), `text{text}` (1-256 chars, no control chars except `\n` `\t`), `release-all`. ≤ 120 events/s |
-| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, never on the relay |
+| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, on either path |
 | `control{enabled}` | Turn input on or off |
 | `quality{tier}` or `quality{percent, fps?}` | `tier` ∈ best/balanced/low; `percent` 10-2000 (RustDesk custom quality), `fps` 5-120. Exactly one of `tier`/`percent` |
 | `display{id}` | Choose a display by `displays[].id` |
@@ -155,6 +177,8 @@ Viewing every surface still works.
 | `keyframe` | Ask for a keyframe (decoder reset) |
 | `ping{n}` | Answered by `pong{n}` |
 | `enroll-code-request` | Direct sessions only: get a relay enrollment code |
+| `confirm-begin` | Relay: ask for a confirmation of the current sensitive surface (section 3.1) |
+| `confirm{n, credId, authenticatorData, clientDataJSON, signature}` | Relay: the passkey assertion for confirmation `n` |
 
 ### Service → viewer (sealed control)
 
@@ -163,13 +187,15 @@ Viewing every surface still works.
 | `session{sessionId, path, capped, control, displays, display, caps, quality, expiresAt, coreVersion, uiVersion}` | First message of a session. `expiresAt` = Unix ms of the 8-hour cap |
 | `displays{displays, display}` | The display list changed |
 | `surface{kind, desktop}` | `kind` ∈ desktop, login, lock, uac, cad, elevated, secure, unknown |
-| `blocked{reason, surface}` | `reason` ∈ needs-direct, view-only, rate-limited, not-desktop, unsupported |
+| `blocked{reason, surface}` | `reason` ∈ needs-confirm, view-only, rate-limited, not-desktop, unsupported (needs-direct is reserved, unused) |
 | `control{enabled}`, `quality{tier?, percent?, fps}`, `audio{on}`, `privacy{on}` | State actually in force |
 | `clipboard{text}` | Answer to `clipboard-pull` |
 | `stats{fps, kbps, encoder, width, height, queueMs, dropped}` | About once a second |
 | `resume-ticket{ticketId, secret, expiresInMs}` | Section 2.3 |
 | `enroll-code{code, path, expiresAt}` | Answer to `enroll-code-request` |
 | `pong{n}` | |
+| `confirm-challenge{n, nonce, surface, windowMs}` | Section 3.1 |
+| `confirmed{n, surface, untilMs}` | Section 3.1 |
 | `bye{reason}` | Then close. `reason` ∈ closed, replaced, expired, off, service-stopping, protocol, auth-failed, locked-out, busy, version, timeout, relay-disabled, wrong-user |
 
 `vectors/messages.json` lists accepted and refused viewer messages and the exact JSON of every service message.

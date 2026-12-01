@@ -60,8 +60,10 @@ export function ConsoleHostActionConfirm({ label, onApprove, onCancel, compact }
   return (
     <div
       className={cn(
-        "pointer-events-auto absolute inset-x-2 z-50 mx-auto max-w-sm rounded-xl border border-border bg-panel p-3 text-sm text-text shadow-lg",
-        compact ? "bottom-[calc(env(safe-area-inset-bottom,0px)+4.5rem)]" : "top-1/2 -translate-y-1/2",
+        // Centred on both layouts: on a phone the bottom toolbar (one or two rows, plus the key bar
+        // when open) would cover a prompt placed above it, and the tap would land on the toolbar.
+        "pointer-events-auto absolute inset-x-2 top-1/2 z-50 mx-auto max-w-sm -translate-y-1/2 rounded-xl border border-border bg-panel p-3 text-sm text-text shadow-lg",
+        compact && "text-[13px]",
       )}
       role="dialog"
       aria-label="Approve with your fingerprint"

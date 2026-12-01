@@ -17,7 +17,8 @@
       "serviceStatic": "BK8rak1tbq5NPPG2xoNWD2whrBx9wS-ly-Ec8qU4k20Ld8BhgmKN1NN0wXwZo-_O0k1wtUykW60STzpUGKjo_Ac",
       "serviceStaticPrivate": "33010afbd74362d8573156a424bd76f78df17e5fb2edd948c77103d27a1c888e",
       "staticSig": "gReJaazPQKHOAvJJSgQ8i2BnDm8zNd8EQSubCkX5k6wx0J3UBuuMdlkPJR6yMp4MgCjEIntXWK7fmTjFirLMLA",
-      "transcriptHash": "5648352c224bc605d259f30df607711b6926a17fc6240266e64c0571d942e29c"
+      "transcriptHash": "5648352c224bc605d259f30df607711b6926a17fc6240266e64c0571d942e29c",
+      "userHandle": "tZryX4K-3IXZbY0gxn-cxWCbzdCkQwW0yVUvoAiF8bM"
     },
     {
       "authChallenge": "cO_3NQYDw85fFl2hlouqO3kPR7xI-rYpxZepOlA-gPY",
@@ -35,7 +36,8 @@
       "serviceStatic": "BK8rak1tbq5NPPG2xoNWD2whrBx9wS-ly-Ec8qU4k20Ld8BhgmKN1NN0wXwZo-_O0k1wtUykW60STzpUGKjo_Ac",
       "serviceStaticPrivate": "33010afbd74362d8573156a424bd76f78df17e5fb2edd948c77103d27a1c888e",
       "staticSig": "p_QyXkwqBQFgDRMnCCVtG2NYHNxebAdQcKSIYgVoY86Dn4P616sUjkFmHyImq92r8jNkXHc-qulPxB8MoOJITA",
-      "transcriptHash": "1e5acca67edb276507b9e06b3c44d7c6944bc091937cb4435b63f783616409be"
+      "transcriptHash": "1e5acca67edb276507b9e06b3c44d7c6944bc091937cb4435b63f783616409be",
+      "userHandle": "tZryX4K-3IXZbY0gxn-cxWCbzdCkQwW0yVUvoAiF8bM"
     }
   ]
 }

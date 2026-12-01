@@ -55,6 +55,8 @@ async function until(fn, ms = 10_000, step = 100) {
 const events = async (path) => (await fetch(`${ORIGIN}/mock/events?path=${path}`)).json();
 const surface = (path, kind) => fetch(`${ORIGIN}/mock/surface?path=${path}&kind=${kind}`, { method: "POST" });
 const count = async (path, kind) => (await events(path)).filter((e) => e.kind === kind).length;
+/** Inputs that press something: releases always reach the machine, approved or not. */
+const presses = async (path) => (await events(path)).filter((e) => e.kind === "input" && e.detail?.down !== false && e.detail?.k !== "release-all").length;
 
 // ---- fixtures and builds -----------------------------------------------------------------------
 log("=== preparing pictures and pages");
@@ -185,20 +187,30 @@ try {
     const ready = await until(() => page.evaluate(() => window.__ready > 0), 3000, 50);
     check("embedded: the frame reports ready to its parent within 3 s", !!ready, `${Date.now() - t0} ms`);
     const frame = page.frameLocator("#frame");
-    const frameObj = page.frames().find((f) => f.url().startsWith(`${ORIGIN}/embed`));
-    if (frameObj && frameObj.parentFrame()) { try { await authenticatorFor(context, frameObj); } catch { /* same process; the page's authenticator serves it */ } }
-    const embedState = await until(async () => (await frame.locator('[data-testid="console-host-gate"]').getAttribute("data-gate-state")) ?? null);
-    if (embedState === "needs-enroll") {
-      // Storage is partitioned by the embedding site, so the frame has no pin from the visit above.
-      check("embedded: enrolment works inside the frame", !!(await enrol(frame, CODES.direct)));
-      await page.reload();
-      await until(() => page.evaluate(() => window.__ready > 0), 3000, 50);
-    }
-    check("embedded: the frame asks for a scan", !!(await until(() => frame.locator('[data-testid="console-host-gate"][data-gate-state="ready-to-scan"]').count())));
-    const embedder = await frame.locator('[data-testid="console-host-embedder"]').innerText();
+    // Storage is partitioned by the embedding site, so the frame has no pin from the tab above —
+    // but the passkey is not partitioned, and its user handle vouches for the machine's key.
+    check("embedded: the frame has no pin of its own (partitioned storage)", !!(await until(() => frame.locator('[data-testid="console-host-gate"][data-gate-state="needs-enroll"]').count())));
+    const offered = await frame.locator('[data-testid="console-host-embedder-enrolled"]').innerText();
+    check("embedded: the scan offered beside enrolment names the embedding page", offered.includes(`127.0.0.1:${PARENT_PORT}`), offered.replace(/\s+/g, " "));
+    await shot(page, "desktop-1440-embedded-no-pin");
+    const authsBeforeEmbed = await count("direct", "auth");
+    await frame.locator('[data-testid="console-host-scan-enrolled"]').click();
+    check("embedded: the passkey enrolled in the service's own tab opens the frame, no second code",
+      !!(await until(() => frame.locator('[data-testid="console-host-viewer"]').count(), 15_000)) && (await count("direct", "auth")) === authsBeforeEmbed + 1);
+    await page.reload();
+    await until(() => page.evaluate(() => window.__ready > 0), 3000, 50);
+    // A browser that blocks third-party storage (this incognito-like context does) keeps no pin in
+    // the frame, so a reopened frame offers the scan first; one that allows it asks for the scan.
+    const reopened = await until(async () => (await frame.locator('[data-testid="console-host-gate"]').getAttribute("data-gate-state")) ?? null);
+    check("embedded: a reopened frame goes straight to the scan", reopened === "ready-to-scan" || reopened === "needs-enroll", `gate ${reopened}`);
+    const scanFirst = reopened === "needs-enroll"
+      ? await frame.locator('[data-testid="console-host-gate"] button').first().getAttribute("data-testid")
+      : "console-host-scan";
+    check("embedded: the scan is the first action offered, not the code", scanFirst === "console-host-scan" || scanFirst === "console-host-scan-enrolled", scanFirst ?? "");
+    const embedder = await frame.locator(reopened === "needs-enroll" ? '[data-testid="console-host-embedder-enrolled"]' : '[data-testid="console-host-embedder"]').innerText();
     check("embedded: the scan names the embedding page", embedder.includes(`127.0.0.1:${PARENT_PORT}`), embedder.replace(/\s+/g, " "));
     await shot(page, "desktop-1440-embedded-scan");
-    await frame.locator('[data-testid="console-host-scan"]').click();
+    await frame.locator(`[data-testid="${scanFirst}"]`).click();
     check("embedded: the scan opens the session", !!(await until(() => frame.locator('[data-testid="console-host-viewer"]').count(), 15_000)));
     await frame.locator('[data-testid="console-host-control-toggle"]').click();
 
@@ -229,11 +241,11 @@ try {
     await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true");
     await surface("relay", "uac");
     await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
-    const relayInputs = await count("relay", "input");
+    const relayInputs = await presses("relay");
     check("relay: a fingerprint approval is offered on the administrator prompt", !!(await until(() => page.locator('[data-testid="console-host-approve-action"]').count(), 5000)));
     await page.locator('[data-testid="remote-desktop-canvas"]').click();
     const prompt = await until(() => page.locator('[data-testid="console-host-action-confirm"]').count(), 5000);
-    check("relay: an unapproved click is held and the prompt appears", !!prompt && (await count("relay", "input")) === relayInputs);
+    check("relay: an unapproved click is held and the prompt appears", !!prompt && (await presses("relay")) === relayInputs);
     if (prompt) {
       const label = await page.locator('[data-testid="console-host-action-label"]').innerText();
       check("relay: the prompt names the action", label === "Click the administrator prompt (UAC)", label);
@@ -243,7 +255,7 @@ try {
       check("relay: the fingerprint opens a confirmation", !!(await until(async () => (await count("relay", "confirmed")) >= 1, 10_000)));
     }
     await page.locator('[data-testid="remote-desktop-canvas"]').click();
-    check("relay: after approval the administrator prompt can be clicked", !!(await until(async () => (await count("relay", "input")) > relayInputs)));
+    check("relay: after approval the administrator prompt can be clicked", !!(await until(async () => (await presses("relay")) > relayInputs)));
     await page.locator('[data-testid="console-host-sas"]').click();
     check("relay: Ctrl+Alt+Del works inside the confirmation window", !!(await until(async () => (await count("relay", "sas")) >= 1)));
     await shot(page, "desktop-1440-relay-uac-approved");
@@ -265,11 +277,11 @@ try {
     await picture(page, "phone direct JPEG");
     check("buttons with text are 26px on a phone", (await height(page, "console-host-control-toggle")) === 26, `${await height(page, "console-host-control-toggle")}px`);
     await page.locator('[data-testid="console-host-control-toggle"]').tap();
-    await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true");
-    const before = await count("direct", "input");
+    check("phone: tapping Control turns it on", !!(await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true")));
+    const before = await presses("direct");
     const box = await page.locator('[data-testid="remote-desktop-mobile-stage-container"]').boundingBox();
     await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
-    check("phone: a tap reaches the machine", !!(await until(async () => (await count("direct", "input")) > before)));
+    check("phone: a tap reaches the machine", !!(await until(async () => (await presses("direct")) > before)));
     await shot(page, "phone-390-direct-session");
     await page.getByRole("button", { name: "Keyboard" }).tap();
     await until(() => page.locator('[data-testid="remote-desktop-mobile-key-bar"]').count());
@@ -285,7 +297,7 @@ try {
     await page.locator('[data-testid="console-host-control-toggle"]').tap();
     await surface("relay", "lock");
     await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "lock");
-    const relayBefore = await count("relay", "input");
+    const relayBefore = await presses("relay");
     const b2 = await page.locator('[data-testid="remote-desktop-mobile-stage-container"]').boundingBox();
     await page.touchscreen.tap(b2.x + b2.width / 2, b2.y + b2.height / 2);
     check("phone relay: a tap on the lock screen asks for a fingerprint", !!(await until(() => page.locator('[data-testid="console-host-action-confirm"]').count(), 5000)));
@@ -295,7 +307,11 @@ try {
     await page.locator('[data-testid="console-host-action-approve"]').tap();
     await until(async () => (await count("relay", "confirmed")) > confirmedBefore, 10_000);
     await page.touchscreen.tap(b2.x + b2.width / 2, b2.y + b2.height / 2);
-    check("phone relay: after approval the lock screen can be used", !!(await until(async () => (await count("relay", "input")) > relayBefore)));
+    const usable = await until(async () => (await presses("relay")) > relayBefore);
+    const why = usable ? "" : `confirmed ${await count("relay", "confirmed") - confirmedBefore}, prompt ${await page.locator('[data-testid="console-host-action-confirm"]').count()}, `
+      + `error ${await page.locator('[data-testid="console-host-action-confirm"] [role="alert"]').innerText().catch(() => "-")}, `
+      + `events ${JSON.stringify((await events("relay")).slice(-4).map((e) => e.kind + (e.detail?.why ? ":" + e.detail.why : "")))}`;
+    check("phone relay: after approval the lock screen can be used", !!usable, why);
     await shot(page, "phone-390-relay-lock-approved");
     await context.close();
   }

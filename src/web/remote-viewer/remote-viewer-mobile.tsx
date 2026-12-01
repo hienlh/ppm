@@ -185,7 +185,6 @@ export function RemoteViewerMobile({
 
         {/* Top of the stage: the bottom belongs to the toolbar and the on-screen keyboard. */}
         <RemoteDesktopInputBlockedBar blocked={inputBlocked} />
-        {overlays}
 
         {/* Hidden input the toolbar's Keyboard button focuses to bring up the soft keyboard —
             kept in normal layout flow (not display:none) since a hidden element cannot receive
@@ -208,6 +207,10 @@ export function RemoteViewerMobile({
           data-testid="remote-desktop-virtual-keyboard-input"
         />
       </div>
+
+      {/* Outside the stage container: the touch engine takes every touch inside it (its touchstart
+          calls preventDefault), so a button in there would never get its click on a phone. */}
+      {overlays}
 
       {/* Floats above the on-screen keyboard via `keyboardInset` instead of the sheet shrinking
           to make room — `translateY` rather than `bottom` so it animates smoothly and needs no

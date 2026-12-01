@@ -8,6 +8,7 @@
  */
 import {
   AUDIO_HEADER_BYTES, CONSOLE_HOST_PROTOCOL_VERSION, FRAME_LIMITS, FrameKind, LABELS, PATH_BYTE,
+  CONFIRM_SURFACE_BYTE, SENSITIVE_SURFACES as SENSITIVE_SURFACE_LIST,
   VIDEO_FLAG_KEY, VIDEO_FLAG_RESET, VIDEO_HEADER_BYTES, VideoCodec,
   type AudioHeader, type ChallengeMsg, type HelloMsg, type Path, type ServiceMsg, type SurfaceKind, type VideoHeader,
   type ViewerMsg, type Bytes,
@@ -72,23 +73,16 @@ export async function verifyStaticSignature(serviceStatic: string, staticSig: st
 
 export const authChallenge = (th: Bytes) => sha256(labelled(LABELS.auth, th));
 
-const USER_HANDLE_LABEL = "ppm-console-host/1 user-handle";
-const CONFIRM_LABEL = "ppm-console-host/1 confirm";
-
-/** The byte a relay confirmation carries for each surface. */
-export const CONFIRM_SURFACE_BYTE: Record<SurfaceKind, number> = {
-  desktop: 0, login: 1, lock: 2, uac: 3, cad: 4, elevated: 5, secure: 6, unknown: 7,
-};
+const USER_HANDLE_LABEL = LABELS.userHandle;
+const CONFIRM_LABEL = LABELS.confirm;
 
 /** Surfaces where, on the relay, every action needs its own fingerprint confirmation. */
-export const SENSITIVE_SURFACES: ReadonlySet<SurfaceKind> = new Set(["login", "lock", "uac", "secure", "elevated"]);
+export const SENSITIVE_SURFACES: ReadonlySet<SurfaceKind> = new Set(SENSITIVE_SURFACE_LIST);
 
-/** Viewer ↔ service messages of the per-action confirmation (relay only). */
-export interface ConfirmChallengeMsg { t: "confirm-challenge"; n: number; nonce: string; surface: SurfaceKind; windowMs: number }
-export interface ConfirmedMsg { t: "confirmed"; n: number; surface: SurfaceKind; untilMs: number }
-export type ConfirmViewerMsg =
-  | { t: "confirm-begin" }
-  | { t: "confirm"; n: number; credId: string; authenticatorData: string; clientDataJSON: string; signature: string };
+/** The per-action confirmation messages (relay only), as the service defines them. */
+export type ConfirmChallengeMsg = Extract<ServiceMsg, { t: "confirm-challenge" }>;
+export type ConfirmedMsg = Extract<ServiceMsg, { t: "confirmed" }>;
+export type ConfirmViewerMsg = Extract<ViewerMsg, { t: "confirm-begin" | "confirm" }>;
 
 /**
  * The WebAuthn challenge for one confirmation, bound to this connection (`th`), this session,

@@ -13,7 +13,9 @@ import {
   authChallenge, decodeAudioHeader, decodePlainFrame, decodeVideoHeader, encodeAudioHeader, encodeHelloFrame,
   encodeVideoHeader, enrollChallenge, enrollCodeKey, enrollProofs, formatEnrollCode, isServiceMessage,
   isValidViewerMessage, normalizeEnrollCode, resumeProof, transcriptHash, verifyStaticSignature,
+  confirmChallenge, userHandleFor,
 } from "../../../../src/web/remote-viewer/transport/service-protocol";
+import { CONFIRM_SURFACE_BYTE } from "../../../../src/web/remote-viewer/transport/sealed-channel-format";
 import { fromBase64Url, toBase64Url } from "../../../../src/web/remote-viewer/transport/webauthn";
 
 const VECTORS = join(import.meta.dir, "../../../../native/ppm-console-host/protocol/vectors");
@@ -112,6 +114,27 @@ describe("enrolment code and resume vectors", () => {
   test("resume proof", async () => {
     expect(await resumeProof(v.resumeSecret, th)).toBe(v.resumeProof);
   });
+});
+
+describe("per-action confirmation vectors", () => {
+  const v = load("confirm.json");
+  test("surface bytes match the service's", () => {
+    expect(CONFIRM_SURFACE_BYTE).toEqual(v.surfaceBytes);
+  });
+  for (const c of v.cases) {
+    test(`confirmation ${c.n} on ${c.surface}`, async () => {
+      const ch = await confirmChallenge(hex(v.transcriptHash), v.sessionId, c.surface, c.n, v.nonce);
+      expect(toBase64Url(ch)).toBe(c.challenge);
+    });
+  }
+});
+
+describe("user handle vectors", () => {
+  for (const c of load("handshake.json").cases) {
+    test(`${c.path}: the passkey's user handle is the hash of the service key`, async () => {
+      expect(await userHandleFor(c.serviceStatic)).toBe(c.userHandle);
+    });
+  }
 });
 
 describe("media header vectors", () => {

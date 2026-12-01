@@ -6,6 +6,7 @@
 export {
   CONSOLE_HOST_PROTOCOL_VERSION, FrameKind, FRAME_LIMITS, LABELS, PATH_BYTE,
   VIDEO_HEADER_BYTES, AUDIO_HEADER_BYTES, VideoCodec, VIDEO_FLAG_KEY, VIDEO_FLAG_RESET, AUDIO_CODEC_OPUS,
+  CONFIRM_SURFACE_BYTE, SENSITIVE_SURFACES,
 } from "../../../../native/ppm-console-host/protocol/console-host-protocol";
 export type * from "../../../../native/ppm-console-host/protocol/console-host-protocol";
 

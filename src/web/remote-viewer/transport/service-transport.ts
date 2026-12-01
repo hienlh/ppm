@@ -302,6 +302,9 @@ export class ServiceTransport {
       origin: this.opts.path === "direct" ? this.challenge.origin ?? this.opts.pageOrigin : this.opts.pageOrigin,
       enrolledAt: this.now(),
     });
+    // The passkey just created opens this session: confirmations must come from it.
+    this.sessionCredId = reg.credId;
+    this.sessionRpId = msg.rpId;
     await this.sendPre({ t: "enroll-finish", ...reg, ...(p.name ? { name: p.name.slice(0, 64) } : {}) });
   }
 

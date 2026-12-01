@@ -55,9 +55,11 @@ export interface ConsoleHostGateProps {
   onScan: () => Promise<void>;
   onEnroll: (code: string, deviceName?: string) => Promise<void>;
   onReconnect: () => void;
+  /** Offer the scan before enrolment when there is no pin: the viewer is inside another page. */
+  preferScan?: boolean;
 }
 
-export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onReconnect }: ConsoleHostGateProps) {
+export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onReconnect, preferScan }: ConsoleHostGateProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const run = async (fn: () => Promise<void>) => {
@@ -97,26 +99,38 @@ export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onRecon
             <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
           </>
         )}
-        {state === "needs-enroll" && (
-          <>
-            <Status icon={<KeyRound className="size-5" />} title="Enrol this device" />
-            <p className="text-muted-foreground">
-              {path === "direct"
-                ? "Enter the one-time code the installer showed at the machine, or run the console host's enroll-code command as an administrator."
-                : "Enter a one-time code for Remote Desktop through PPM. Get one from a Remote Desktop session over Tailscale, or from the installer."}
-            </p>
-            <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
-            <div className="flex flex-col gap-1 border-t border-border pt-3">
+        {state === "needs-enroll" && (() => {
+          const enrol = (
+            <div className="flex flex-col gap-2" key="enrol">
+              <Status icon={<KeyRound className="size-5" />} title={preferScan ? "First time on this device? Enrol it" : "Enrol this device"} />
               <p className="text-muted-foreground">
-                Already enrolled this device with this machine, in another tab or app? Scan instead. Opened inside{" "}
-                <span className="font-medium text-foreground">{hostLabel(embeddingOrigin())}</span>.
+                {path === "direct"
+                  ? "Enter the one-time code the installer showed at the machine, or run the console host's enroll-code command as an administrator."
+                  : "Enter a one-time code for Remote Desktop through PPM. Get one from a Remote Desktop session over Tailscale, or from the installer."}
               </p>
-              <Button variant="secondary" className={cn(TEXT_BUTTON, "self-start")} disabled={busy} onClick={() => void run(onScan)} data-testid="console-host-scan-enrolled">
+              <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
+            </div>
+          );
+          const scan = (
+            <div className="flex flex-col gap-1" key="scan">
+              {preferScan && <Status icon={<Fingerprint className="size-5" />} title="Scan your fingerprint to open Remote Desktop" />}
+              <p className="text-muted-foreground" data-testid="console-host-embedder-enrolled">
+                {preferScan ? "If this device is already enrolled with this machine, scan." : "Already enrolled this device with this machine, in another tab or app? Scan instead."}
+                {" "}Opened inside <span className="font-medium text-foreground">{hostLabel(embeddingOrigin())}</span>.
+              </p>
+              <Button variant={preferScan ? "default" : "secondary"} className={cn(TEXT_BUTTON, "self-start")} disabled={busy} onClick={() => void run(onScan)} data-testid="console-host-scan-enrolled">
                 <Fingerprint className="size-3.5" /> Scan fingerprint
               </Button>
             </div>
-          </>
-        )}
+          );
+          // Inside PPM's frame the browser may keep no storage at all (third-party storage blocked),
+          // so a device enrolled before arrives here every time: the scan comes first.
+          return (
+            <div className="flex flex-col gap-3 [&>*+*]:border-t [&>*+*]:border-border [&>*+*]:pt-3">
+              {preferScan ? [scan, enrol] : [enrol, scan]}
+            </div>
+          );
+        })()}
         {state === "closed" && (
           <>
             <Status icon={<MonitorX className="size-5" />} title={byeText(detail)} />
