@@ -174,12 +174,19 @@ pub(crate) async fn install_design_skill_with_pkg(
     let tar_bytes = std::fs::read(&tarball).map_err(|e| e.to_string())?;
     let assets = read_assets(&tar_bytes)?;
 
-    let mut results = Vec::with_capacity(deduped.len());
-    for runtime in &deduped {
-        let skills_dir = design_skills_dir(runtime, home, claude_config_dir);
-        results.push(install_for(runtime, &assets, &skills_dir, home)?);
-    }
-    Ok(results)
+    let home_owned = home.to_path_buf();
+    let claude_cfg_owned = claude_config_dir.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        let mut results = Vec::with_capacity(deduped.len());
+        for runtime in &deduped {
+            let skills_dir =
+                design_skills_dir(runtime, &home_owned, claude_cfg_owned.as_deref());
+            results.push(install_for(runtime, &assets, &skills_dir, &home_owned)?);
+        }
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn read_tar_str(field: &[u8]) -> String {
@@ -410,10 +417,6 @@ fn copy_dir_exclusive_with_hook(
     Ok(())
 }
 
-fn copy_dir_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
-    copy_dir_exclusive_with_hook(src, dst, &mut |_| Ok(()))
-}
-
 enum RenameError {
     AlreadyExists,
     Exdev,
@@ -439,10 +442,11 @@ fn rename_noreplace(_from: &Path, _to: &Path) -> Result<(), RenameError> {
     Err(RenameError::Unsupported)
 }
 
-fn publish_via_dest_volume_copy(
+fn publish_via_dest_volume_copy_with(
     from: &Path,
     to: &Path,
     on_file: &mut dyn FnMut(&Path) -> Result<(), String>,
+    rename_fn: &mut dyn FnMut(&Path, &Path) -> Result<(), RenameError>,
 ) -> Result<(), String> {
     let parent = to
         .parent()
@@ -453,30 +457,93 @@ fn publish_via_dest_volume_copy(
         .map_err(|e| e.to_string())?;
     let staged_copy = sibling_tmp.path().join("staged");
     copy_dir_exclusive_with_hook(from, &staged_copy, on_file)?;
-    match rename_noreplace(&staged_copy, to) {
+    match rename_fn(&staged_copy, to) {
         Ok(()) => Ok(()),
         Err(RenameError::AlreadyExists) => {
             Err(format!("Destination already exists: {}", to.display()))
         }
-        Err(RenameError::Unsupported) => copy_dir_exclusive_with_hook(&staged_copy, to, &mut |_| Ok(())),
+        Err(RenameError::Unsupported) => Err(format!(
+            "This filesystem cannot publish {} atomically without replacing existing files",
+            to.display()
+        )),
         Err(RenameError::Exdev) => Err("Cross-device rename inside destination directory".into()),
         Err(RenameError::Other(msg)) => Err(msg),
     }
 }
 
 /// Publishes `from` to `to` without replacing any existing file, symlink, empty dir, or
-/// non-empty dir. When `from` is already staged on `to`'s volume (the normal path), this is a
-/// single atomic `renameat2(RENAME_NOREPLACE)`. On cross-volume (`EXDEV`), stages into a
-/// sibling tempdir on `to`'s volume first so partial copies never appear at `to`.
-fn publish_dir_noreplace(from: &Path, to: &Path) -> Result<(), String> {
-    match rename_noreplace(from, to) {
+/// non-empty dir. Never creates `to` before all files are staged: uses atomic
+/// `renameat2(RENAME_NOREPLACE)`, staging into a sibling tempdir on `to`'s volume on `EXDEV`,
+/// and failing before exposing `to` if the filesystem lacks atomic non-replacing rename.
+fn publish_dir_noreplace_with(
+    from: &Path,
+    to: &Path,
+    rename_fn: &mut dyn FnMut(&Path, &Path) -> Result<(), RenameError>,
+) -> Result<(), String> {
+    match rename_fn(from, to) {
         Ok(()) => Ok(()),
         Err(RenameError::AlreadyExists) => {
             Err(format!("Destination already exists: {}", to.display()))
         }
-        Err(RenameError::Exdev) => publish_via_dest_volume_copy(from, to, &mut |_| Ok(())),
-        Err(RenameError::Unsupported) => copy_dir_exclusive(from, to),
+        Err(RenameError::Exdev) => {
+            publish_via_dest_volume_copy_with(from, to, &mut |_| Ok(()), rename_fn)
+        }
+        Err(RenameError::Unsupported) => Err(format!(
+            "This filesystem cannot publish {} atomically without replacing existing files",
+            to.display()
+        )),
         Err(RenameError::Other(msg)) => Err(msg),
+    }
+}
+
+fn publish_dir_noreplace(from: &Path, to: &Path) -> Result<(), String> {
+    publish_dir_noreplace_with(from, to, &mut rename_noreplace)
+}
+
+#[cfg(unix)]
+struct SkillsDirLock {
+    _fd: rustix::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+impl SkillsDirLock {
+    /// Exclusive cross-process lock on the destination skills directory itself (`flock` on an
+    /// `O_DIRECTORY | O_CLOEXEC` fd). Serializes existing-state checks, staging, companion and
+    /// main publication, and rollback across threads and independent processes without leaving
+    /// a lockfile behind in the skills folder.
+    fn acquire(skills_dir: &Path) -> Result<Self, String> {
+        use rustix::fs::{flock, open, FlockOperation, Mode, OFlags};
+        use rustix::io::Errno;
+        std::fs::create_dir_all(skills_dir).map_err(|e| e.to_string())?;
+        let fd = open(
+            skills_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("Failed to open skills dir {}: {e}", skills_dir.display()))?;
+        loop {
+            match flock(&fd, FlockOperation::LockExclusive) {
+                Ok(()) => return Ok(Self { _fd: fd }),
+                Err(Errno::INTR) => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to lock skills dir {}: {e}",
+                        skills_dir.display()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct SkillsDirLock;
+
+#[cfg(not(unix))]
+impl SkillsDirLock {
+    fn acquire(skills_dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(skills_dir).map_err(|e| e.to_string())?;
+        Ok(Self)
     }
 }
 
@@ -547,6 +614,12 @@ fn install_for_with_publish(
 
     let skill_name = skill_path.rsplit('/').next().unwrap_or(skill_path);
     let dir = skills_dir.join(skill_name);
+
+    // Hold the per-destination exclusive lock across existing-state checks, staging,
+    // companion+main publication, rollback, and staging cleanup so two independent installers
+    // cannot interleave companion publication and rollback.
+    let _dir_lock = SkillsDirLock::acquire(skills_dir)?;
+
     if std::fs::symlink_metadata(&dir).is_ok() {
         return Ok(json!({
             "runtime": runtime,
@@ -567,8 +640,7 @@ fn install_for_with_publish(
     let skill_md = render_skill_file(&cfg, &skill_tpl, &quick_tpl, &script_path);
 
     // Stage directly on the destination volume so publication is a same-volume atomic rename
-    // without EXDEV partial copies; TempDir cleans up the staging folder on drop.
-    std::fs::create_dir_all(skills_dir).map_err(|e| e.to_string())?;
+    // without EXDEV partial copies; TempDir cleans up the staging folder before `_dir_lock` drops.
     let rt_stage = tempfile::Builder::new()
         .prefix(".ppm-design-skill-staging-")
         .tempdir_in(skills_dir)
@@ -945,12 +1017,17 @@ mod tests {
         // Fail on the last file (`search.py`) while publishing the main skill via dest-volume copy.
         let err = install_for_with_publish("claude", &assets, &skills_dir, &home, &mut |src, dst| {
             if dst.file_name().and_then(|n| n.to_str()) == Some("ui-ux-pro-max") {
-                publish_via_dest_volume_copy(src, dst, &mut |file| {
-                    if file.file_name().and_then(|n| n.to_str()) == Some("search.py") {
-                        return Err("simulated late copy failure on search.py".into());
-                    }
-                    Ok(())
-                })
+                publish_via_dest_volume_copy_with(
+                    src,
+                    dst,
+                    &mut |file| {
+                        if file.file_name().and_then(|n| n.to_str()) == Some("search.py") {
+                            return Err("simulated late copy failure on search.py".into());
+                        }
+                        Ok(())
+                    },
+                    &mut rename_noreplace,
+                )
             } else {
                 publish_dir_noreplace(src, dst)
             }
@@ -1121,12 +1198,18 @@ mod tests {
         let race_parent = dir.path().join("race-parent");
         std::fs::create_dir_all(&race_parent).unwrap();
         let race_dst = race_parent.join("ui-ux-pro-max");
-        let err_race = publish_via_dest_volume_copy(&src_dir, &race_dst, &mut |_| {
-            if !race_dst.exists() {
-                write_file_exclusive(&race_dst.join("SKILL.md"), b"CONCURRENT-SENTINEL").unwrap();
-            }
-            Ok(())
-        })
+        let err_race = publish_via_dest_volume_copy_with(
+            &src_dir,
+            &race_dst,
+            &mut |_| {
+                if !race_dst.exists() {
+                    write_file_exclusive(&race_dst.join("SKILL.md"), b"CONCURRENT-SENTINEL")
+                        .unwrap();
+                }
+                Ok(())
+            },
+            &mut rename_noreplace,
+        )
         .unwrap_err();
         assert!(err_race.contains("Destination already exists"), "unexpected err: {err_race}");
         assert_eq!(
@@ -1135,12 +1218,191 @@ mod tests {
         );
         assert_no_staging_leftovers(&race_parent);
 
-        // Case 5: direct copy_dir_exclusive never overwrites or removes an existing destination.
-        let err_direct = copy_dir_exclusive(&src_dir, &race_dst).unwrap_err();
+        // Case 5: copy_dir_exclusive_with_hook never overwrites or removes an existing destination.
+        let err_direct =
+            copy_dir_exclusive_with_hook(&src_dir, &race_dst, &mut |_| Ok(())).unwrap_err();
         assert!(err_direct.contains("Destination already exists"));
         assert_eq!(
             std::fs::read(race_dst.join("SKILL.md")).unwrap(),
             b"CONCURRENT-SENTINEL"
         );
+    }
+
+    #[test]
+    fn two_independent_installers_serialize_across_barrier_before_main() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Subcase A: Installer A publishes companions and pauses at a barrier before main.
+        // Independent installer B must block on the per-destination lock rather than skipping A's
+        // companions and racing ahead to publish main. Once A publishes main, B observes the
+        // complete install (`installed: false`) and every requested file survives intact.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let skills_dir = home.join(".claude/skills");
+            let assets = sample_assets();
+
+            let (at_main_tx, at_main_rx) = mpsc::channel::<()>();
+            let (release_main_tx, release_main_rx) = mpsc::channel::<()>();
+
+            let assets_a = assets.clone();
+            let skills_a = skills_dir.clone();
+            let home_a = home.clone();
+            let handle_a = std::thread::spawn(move || {
+                install_for_with_publish("claude", &assets_a, &skills_a, &home_a, &mut |src, dst| {
+                    if dst.file_name().and_then(|n| n.to_str()) == Some("ui-ux-pro-max") {
+                        // Companions are published; pause before main so installer B arrives here.
+                        assert!(skills_a.join("alpha/SKILL.md").is_file());
+                        assert!(skills_a.join("brand/SKILL.md").is_file());
+                        at_main_tx.send(()).unwrap();
+                        release_main_rx.recv().unwrap();
+                    }
+                    publish_dir_noreplace(src, dst)
+                })
+            });
+
+            at_main_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let (b_done_tx, b_done_rx) = mpsc::channel();
+            let assets_b = assets.clone();
+            let skills_b = skills_dir.clone();
+            let home_b = home.clone();
+            let handle_b = std::thread::spawn(move || {
+                let res = install_for("claude", &assets_b, &skills_b, &home_b);
+                let _ = b_done_tx.send(());
+                res
+            });
+
+            // B must wait behind A's destination lock while A is paused before main.
+            assert!(
+                b_done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+                "installer B entered install_for while installer A held the destination lock"
+            );
+
+            release_main_tx.send(()).unwrap();
+            let res_a = handle_a.join().unwrap().expect("installer A should succeed");
+            let res_b = handle_b.join().unwrap().expect("installer B should observe completed install");
+            assert_eq!(res_a["installed"], true);
+            assert_eq!(res_a["companions"], json!(["alpha", "brand"]));
+            assert_eq!(res_b["installed"], false);
+            assert_eq!(res_b["companions"], json!([]));
+            assert_all_requested_files(&skills_dir);
+            assert_no_staging_leftovers(&skills_dir);
+        }
+
+        // Subcase B: Installer A publishes companions, pauses before main, then fails on main and
+        // rolls back companions while B is waiting. Because rollback finishes before the lock is
+        // released, B observes a clean state and installs both companions + main completely.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let skills_dir = home.join(".claude/skills");
+            let assets = sample_assets();
+
+            let (at_main_tx, at_main_rx) = mpsc::channel::<()>();
+            let (release_main_tx, release_main_rx) = mpsc::channel::<()>();
+
+            let assets_a = assets.clone();
+            let skills_a = skills_dir.clone();
+            let home_a = home.clone();
+            let handle_a = std::thread::spawn(move || {
+                install_for_with_publish("claude", &assets_a, &skills_a, &home_a, &mut |src, dst| {
+                    if dst.file_name().and_then(|n| n.to_str()) == Some("ui-ux-pro-max") {
+                        assert!(skills_a.join("alpha/SKILL.md").is_file());
+                        assert!(skills_a.join("brand/SKILL.md").is_file());
+                        at_main_tx.send(()).unwrap();
+                        release_main_rx.recv().unwrap();
+                        return Err("simulated main failure after companions".into());
+                    }
+                    publish_dir_noreplace(src, dst)
+                })
+            });
+
+            at_main_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let (b_done_tx, b_done_rx) = mpsc::channel();
+            let assets_b = assets.clone();
+            let skills_b = skills_dir.clone();
+            let home_b = home.clone();
+            let handle_b = std::thread::spawn(move || {
+                let res = install_for("claude", &assets_b, &skills_b, &home_b);
+                let _ = b_done_tx.send(());
+                res
+            });
+
+            assert!(
+                b_done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+                "installer B must wait until A finishes rollback"
+            );
+
+            release_main_tx.send(()).unwrap();
+            let err_a = handle_a.join().unwrap().unwrap_err();
+            assert!(err_a.contains("simulated main failure"));
+            let res_b = handle_b.join().unwrap().expect("installer B should install cleanly after A's rollback");
+            assert_eq!(res_b["installed"], true);
+            assert_eq!(res_b["companions"], json!(["alpha", "brand"]));
+            assert_all_requested_files(&skills_dir);
+            assert_no_staging_leftovers(&skills_dir);
+        }
+    }
+
+    #[test]
+    fn unsupported_atomic_rename_fails_without_exposing_destination_and_retry_installs_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let skills_dir = home.join(".claude/skills");
+        let assets = sample_assets();
+
+        // Direct publish on a filesystem lacking RENAME_NOREPLACE fails BEFORE creating `to`.
+        let src = dir.path().join("staged-unsupported");
+        write_file_exclusive(&src.join("SKILL.md"), b"content").unwrap();
+        let dst = dir.path().join("dst-unsupported");
+        let err_direct =
+            publish_dir_noreplace_with(&src, &dst, &mut |_, _| Err(RenameError::Unsupported))
+                .unwrap_err();
+        assert!(err_direct.contains("cannot publish"), "unexpected err: {err_direct}");
+        assert!(
+            std::fs::symlink_metadata(&dst).is_err(),
+            "unsupported atomic rename must never create or expose final destination"
+        );
+
+        // EXDEV copy path on a filesystem lacking RENAME_NOREPLACE also fails BEFORE exposing `to`
+        // and cleans up its sibling staging dir.
+        let copy_parent = dir.path().join("exdev-unsupported");
+        std::fs::create_dir_all(&copy_parent).unwrap();
+        let copy_dst = copy_parent.join("ui-ux-pro-max");
+        let err_exdev = publish_via_dest_volume_copy_with(
+            &src,
+            &copy_dst,
+            &mut |_| Ok(()),
+            &mut |_, _| Err(RenameError::Unsupported),
+        )
+        .unwrap_err();
+        assert!(err_exdev.contains("cannot publish"), "unexpected err: {err_exdev}");
+        assert!(std::fs::symlink_metadata(&copy_dst).is_err());
+        assert_no_staging_leftovers(&copy_parent);
+
+        // Full install hitting Unsupported on main rolls back companions without exposing main,
+        // and retry succeeds installing every requested file.
+        let err_install = install_for_with_publish("claude", &assets, &skills_dir, &home, &mut |s, d| {
+            if d.file_name().and_then(|n| n.to_str()) == Some("ui-ux-pro-max") {
+                publish_dir_noreplace_with(s, d, &mut |_, _| Err(RenameError::Unsupported))
+            } else {
+                publish_dir_noreplace(s, d)
+            }
+        })
+        .unwrap_err();
+        assert!(err_install.contains("cannot publish"));
+        assert!(std::fs::symlink_metadata(skills_dir.join("ui-ux-pro-max")).is_err());
+        assert!(std::fs::symlink_metadata(skills_dir.join("alpha")).is_err());
+        assert!(std::fs::symlink_metadata(skills_dir.join("brand")).is_err());
+        assert_no_staging_leftovers(&skills_dir);
+
+        let res = install_for("claude", &assets, &skills_dir, &home).expect("retry should succeed");
+        assert_eq!(res["installed"], true);
+        assert_eq!(res["companions"], json!(["alpha", "brand"]));
+        assert_all_requested_files(&skills_dir);
+        assert_no_staging_leftovers(&skills_dir);
     }
 }
