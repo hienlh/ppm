@@ -1,6 +1,11 @@
 mod settings;
 pub(crate) mod mcp;
 pub(crate) mod approval_broker;
+// The Assistant's screen tools reach the user's device through these; the chat sockets register with `requesting_device`.
+#[allow(dead_code)]
+pub(crate) mod device_broker;
+#[allow(dead_code)]
+pub(crate) mod requesting_device;
 pub(crate) mod full_mode;
 pub(crate) mod save_listeners;
 mod settings_read;
