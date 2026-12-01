@@ -1,4 +1,6 @@
-# P10 multi-account
+# P10 devices and operations
+
+## Multi-account
 
 | Item | Status | Evidence |
 | --- | --- | --- |
@@ -10,3 +12,36 @@
 | Codex quota and revoked login | Verified | The paired fixture checks the public error, turn stop, done subtype, signed-out flag and next-turn account. With one account, pinned TS reports a quota error followed by a done subtype of `success`. |
 | Integrated server unit suite | Verified | 554 tests passed with `SHELL` unset on `51e9b17c`, based on main `4fea310b`. |
 | Replay an in-flight request under a different account after a provider rejection | Pending owner decision | The owner is deciding whether to support automatic switching within a turn. |
+ 
+## Remaining families
+
+The counts below are unique HTTP registrations in the [pinned inventory](api-inventory.md). For system and settings the counts include routes already implemented in earlier phases. Each owner must identify and pair the remaining valid requests before closing their family.
+
+| HTTP family | Inventory count | Owner | Status |
+| --- | ---: | --- | --- |
+| remote-desktop | 12 | Devices | Pending family gate |
+| android | 19 | Devices | Pending family gate |
+| web-browser | 10 | Devices | Pending family gate |
+| preview | 3 | Main | Pending family gate |
+| tunnel | 11 | Main | Pending family gate |
+| tunnels | 5 | Main | Pending family gate |
+| share-host | 5 | Main | Pending family gate |
+| tailscale | 4 | Main | Pending family gate |
+| cloud | 8 | Main | Pending family gate |
+| loopback | 1 | Main | Pending family gate |
+| speech | 11 | Settings and integrations | Pending family gate |
+| vault | 18 | Settings and integrations | Pending family gate |
+| proxy | 10 | Settings and integrations | Pending family gate |
+| antigravity-accounts | 10 | B | Pending family gate |
+| jira | 32 | Settings and integrations | Pending family gate |
+| cli | 1 | Operations | Pending family gate |
+| logs | 14 | Operations | Pending family gate |
+| trace | 2 | Operations | Pending family gate |
+| upgrade | 2 | Operations | Pending family gate |
+| debug | 1 | Operations | Pending family gate |
+| system | 14 | Operations | Pending family gate |
+| settings | 52 | Settings and integrations | Pending family gate |
+
+Main owns preview and network services. Devices is the device-broker helper (9da42f6d) after tab tools. Settings and integrations is the settings helper (3417b3bf) after the settings and SQLite audit. Operations is the basic-routes helper (34979362), starting with logs and trace. B owns Antigravity and Cursor provider integration after the valid-request audit. The providers share chat routes and have no separate HTTP count beyond the account family above.
+
+Pair the three additional WebSockets (`/ws/android`, `/ws/web-browser`, `/ws/remote-desktop`) on disposable peers, including disconnect, stale nonces and revocation. Service and upgrade operations require a VM fixture.
