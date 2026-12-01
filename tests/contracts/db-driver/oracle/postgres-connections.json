@@ -2202,35 +2202,25 @@
         "body": {
           "data": [
             {
+              "id": "mysql",
               "displayName": "MySQL / MariaDB",
               "engines": [
                 "mysql",
                 "mariadb"
               ],
-              "homepage": "https://sidorares.github.io/node-mysql2/docs",
-              "id": "mysql",
-              "installed": null,
-              "installing": false,
-              "license": "MIT",
-              "package": "mysql2",
-              "removing": false,
-              "state": "missing",
               "usedFor": "MySQL and MariaDB connections",
-              "version": "3.24.4"
+              "installing": false,
+              "removing": false
             },
             {
+              "id": "ssh",
               "displayName": "SSH tunnel",
               "engines": [],
-              "homepage": "https://github.com/mscdex/ssh2",
-              "id": "ssh",
-              "installed": null,
-              "installing": false,
-              "license": "MIT",
-              "package": "ssh2",
-              "removing": false,
-              "state": "missing",
               "usedFor": "connections through an SSH tunnel",
-              "version": "1.17.0"
+              "state": "missing",
+              "installing": false,
+              "removing": false,
+              "installed": null
             }
           ],
           "ok": true

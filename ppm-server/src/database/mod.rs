@@ -1,8 +1,13 @@
 pub(crate) mod mcp;
 mod saved;
+mod servers;
+mod server_routes;
+mod ppm_password;
 mod secret_box;
 mod url;
 mod config;
+mod tls;
+mod driver;
 mod audit;
 mod changeset;
 mod export;
@@ -32,6 +37,19 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections", get(saved::list).post(saved::create))
         .route("/api/db/connections/{id}", get(saved::get).delete(saved::remove).put(saved::update))
         .route("/api/db/connections/{id}/config", get(saved::config))
+        .route("/api/db/connections/folder", axum::routing::post(server_routes::folder))
+        .route("/api/db/connections/export", axum::routing::post(server_routes::export))
+        .route("/api/db/connections/import", axum::routing::post(server_routes::import))
+        .route("/api/db/connections/{id}/duplicate", axum::routing::post(server_routes::duplicate))
+        .route("/api/db/connections/{id}/test", axum::routing::post(server_routes::test_saved))
+        .route("/api/db/connections/{id}/login", axum::routing::post(server_routes::login))
+        .route("/api/db/connections/{id}/disconnect", axum::routing::post(server_routes::disconnect))
+        .route("/api/db/connections/{id}/tables", get(server_routes::tables))
+        .route("/api/db/test", axum::routing::post(servers::test_unsaved))
+        .route("/api/db/search", get(server_routes::search))
+        .route("/api/db/drivers", get(servers::drivers))
+        .route("/api/db/drivers/{id}", axum::routing::delete(servers::uninstall_driver))
+        .route("/api/db/drivers/{id}/install", axum::routing::post(servers::install_driver))
         .route("/api/db/connections/file/history", get(audit::history))
         .route("/api/db/connections/{id}/history", get(audit::saved_history))
         .route(
