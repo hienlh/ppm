@@ -309,7 +309,10 @@ async fn run() -> storage::Result<()> {
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
         .route("/api/loopback/callback",axum::routing::post(loopback::callback))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
-        .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))
+        .route("/api/info",get(|axum::extract::State(s): axum::extract::State<Server>|async move{
+            let active = s.network.tunnel_service.get_tunnel_url(&s.home).is_some();
+            api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":active}))
+        }))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
         .route("/ws/project/{project}/terminal/{id}",get(terminal::upgrade))
         .route("/ws/project/{project}/group/{id}",get(group_chat::socket::upgrade))

@@ -1,10 +1,15 @@
 pub mod cloudflared;
 pub mod forward_hop;
 pub mod frame_ancestors;
+pub mod named_tunnel;
+pub mod named_tunnel_core;
 pub mod preview;
+pub mod supervisor_state;
 pub mod tailscale_cli;
 pub mod tailscale_forward;
+pub mod tunnel;
 pub mod tunnel_registry;
+pub mod tunnel_service;
 pub mod tunnel_spawn;
 pub mod tunnels;
 
@@ -17,10 +22,14 @@ pub struct NetworkState {
     pub frame_ancestors: frame_ancestors::FrameAncestors,
     pub registry: tunnel_registry::TunnelRegistry,
     pub tailscale_forwards: tailscale_forward::TailscaleForwards,
+    pub tunnel_service: tunnel_service::TunnelService,
+    pub named_tunnel: named_tunnel::NamedTunnelState,
 }
 
 pub fn routes() -> Router<Server> {
     Router::new()
         .merge(preview::routes())
         .merge(tunnels::routes())
+        .merge(tunnel::routes())
+        .merge(named_tunnel::routes())
 }
