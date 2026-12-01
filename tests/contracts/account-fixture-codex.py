@@ -50,8 +50,10 @@ for line in sys.stdin:
         label={"fixture-next":"next","fixture-full":"full","fixture-room":"room","fixture-reset":"reset"}.get(label,"unbound")
         send({"id":request["id"],"result":{"turn":{"id":turn,"status":"inProgress","items":[]}}})
         prompt=json.dumps(params.get("input",[]))
-        if "fixture-codex-auth" in prompt or "fixture-codex-limit" in prompt:
-            auth_error="fixture-codex-auth" in prompt
+        # Only the "next" account gets through a switch scenario.
+        switch=next((kind for kind in ("auth","limit") if "fixture-codex-switch-"+kind in prompt),None)
+        if "fixture-codex-auth" in prompt or "fixture-codex-limit" in prompt or (switch and label!="next"):
+            auth_error="fixture-codex-auth" in prompt or switch=="auth"
             error={"message":"Reconnecting...","additionalDetails":"401 Unauthorized"} if auth_error else {"message":"You have hit your usage limit. Try again in 3 minutes"}
             send({"method":"error","params":{"threadId":thread,"turnId":turn,"willRetry":auth_error,"error":error}})
             send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"failed","error":error,"items":[]}}})

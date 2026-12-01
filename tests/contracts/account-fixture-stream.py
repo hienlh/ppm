@@ -43,6 +43,16 @@ for line in sys.stdin:
             seen.touch()
             send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":[retry_once]})
             break
+        # Only bob's key gets through: every other credential is refused the same way each time.
+        switch=next((kind for kind in ("429","401","limit") if "fixture-switch-"+kind in prompt),None)
+        if switch and key!="fixture-bob":
+            if switch=="limit":
+                message["content"][0]["text"]="You've hit your session limit · resets at 10:10am"
+                send(answer)
+                send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":[]})
+                continue
+            send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["API Error: 401 Unauthorized" if switch=="401" else "API Error: 429 rate limited"]})
+            break
         if "fixture-401" in prompt and "fixture-401-rejected" not in prompt and oauth.endswith("-renewed"):
             label="same-account-renewed"
             message["content"][0]["text"]=label
