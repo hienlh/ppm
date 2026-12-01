@@ -243,7 +243,9 @@ fn consume_idle_restart(
     }
     let busy = state["phase"] != "idle"
         || !state["pendingApproval"].is_null()
-        || state["queue"].as_array().is_some_and(|q| !q.is_empty());
+        || state["queue"].as_array().is_some_and(|q| !q.is_empty())
+        || !preview.running_tasks.is_empty()
+        || preview.background_followup_active;
     if busy {
         return None;
     }
@@ -291,6 +293,10 @@ struct Preview {
     restart_why: Option<String>,
     /// Why the session was last torn down; reported once as `coldReason` on the next turn's usage.
     teardown_reason: Option<String>,
+    /// SDK background task ids currently running in the live CLI subprocess (mirrors TS `runningTaskIds`).
+    running_tasks: std::collections::HashSet<String>,
+    /// Set once a background task notification arrives after `done` until the follow-up turn ends.
+    background_followup_active: bool,
 }
 
 /// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
@@ -383,6 +389,34 @@ fn assistant_permissions_restart_fires_immediately_when_idle_and_defers_while_bu
         Some(("s-busy".into(), "claude", "assistant_permissions".into()))
     );
     assert_eq!(busy.teardown_reason.as_deref(), Some("assistant_permissions"));
+
+    // Background task outstanding after `done` (phase == "idle"): neither a first cold turn nor an
+    // already-warm session may consume or drop the pending restart until background work completes.
+    for (label, initial_warm) in [("bg-cold", false), ("bg-warm", true)] {
+        let mut bg = Preview { warm: initial_warm, ..Default::default() };
+        bg.running_tasks.insert("task-1".into());
+        bg.binding_restart_pending = true;
+        bg.restart_why = Some("assistant_permissions".into());
+        assert_eq!(consume_idle_restart(&idle, &mut bg, "claude", label), None);
+        assert!(bg.binding_restart_pending, "{label}: pending restart was dropped while task ran");
+        assert_eq!(bg.teardown_reason, None);
+        // Task notification transitions to follow-up turn before result arrives: still deferred.
+        bg.running_tasks.remove("task-1");
+        bg.background_followup_active = true;
+        assert_eq!(consume_idle_restart(&idle, &mut bg, "claude", label), None);
+        assert!(bg.binding_restart_pending);
+        // Follow-up turn ends: warm = true, followup_active = false -> exactly one restart.
+        bg.background_followup_active = false;
+        bg.warm = true;
+        assert_eq!(
+            consume_idle_restart(&idle, &mut bg, "claude", label),
+            Some((label.into(), "claude", "assistant_permissions".into()))
+        );
+        assert!(!bg.binding_restart_pending);
+        assert_eq!(bg.teardown_reason.as_deref(), Some("assistant_permissions"));
+        // Calling again once idle does not fire a second restart.
+        assert_eq!(consume_idle_restart(&idle, &mut bg, "claude", label), None);
+    }
 }
 
 impl Preview {
@@ -1220,7 +1254,10 @@ impl Turn {
         struct LiveStream(Arc<Mutex<Preview>>);
         impl Drop for LiveStream {
             fn drop(&mut self) {
-                self.0.lock().unwrap().stream_start = None;
+                let mut p = self.0.lock().unwrap();
+                p.stream_start = None;
+                p.running_tasks.clear();
+                p.background_followup_active = false;
             }
         }
         let _stream = LiveStream(self.preview.clone());
@@ -1442,14 +1479,25 @@ impl Turn {
                             }
                         }
                     }
-                    Some("system") if matches!(f["subtype"].as_str(),Some("task_started"|"task_notification"))=>{
+                    Some("system") if matches!(f["subtype"].as_str(),Some("task_started"|"task_updated"|"task_notification"))=>{
                         if let Some(id)=f["task_id"].as_str() {
-                            if f["subtype"]=="task_started"{live_tasks.insert(id.to_owned());}
-                            else{
+                            let terminal = matches!(f["status"].as_str(), Some("completed"|"failed"|"stopped"|"killed"));
+                            if f["subtype"]=="task_started" && !terminal {
+                                live_tasks.insert(id.to_owned());
+                                self.preview.lock().unwrap().running_tasks.insert(id.to_owned());
+                            } else if f["subtype"]=="task_notification" || terminal {
                                 live_tasks.remove(id);
-                                if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
-                                if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":f["status"]}));}
-                                if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
+                                let mut p = self.preview.lock().unwrap();
+                                p.running_tasks.remove(id);
+                                if f["subtype"]=="task_notification" && ended {
+                                    p.background_followup_active = true;
+                                }
+                                drop(p);
+                                if f["subtype"]=="task_notification" {
+                                    if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
+                                    if !f["tool_use_id"].is_null(){self.emit(json!({"type":"subagent_status","toolUseId":f["tool_use_id"],"status":f["status"]}));}
+                                    if ended {turn=uuid::Uuid::new_v4().to_string(); ended=false;}
+                                }
                             }
                         }
                     }
@@ -1570,8 +1618,12 @@ impl Turn {
                             continue;
                         }
                         ended=true;
+                        {
+                            let mut p = self.preview.lock().unwrap();
+                            p.warm = true;
+                            p.background_followup_active = false;
+                        }
                         if !live_tasks.is_empty(){continue;}
-                        self.preview.lock().unwrap().warm = true;
                         self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
                         let _=conn.finish().await;return Ok(())},
                     _=>{}

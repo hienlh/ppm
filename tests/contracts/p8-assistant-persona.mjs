@@ -408,6 +408,77 @@ async function runSide(side) {
     busyAsst.ws.close();
   }
 
+  // 6. Background task outstanding after `done` (both on a first cold turn and after an earlier warm turn):
+  //    a permission save after `done` while the background task is running must NOT abort early or drop
+  //    the pending restart, and must fire exactly one `assistant_permissions` restart/coldReason once truly idle.
+  async function runBackgroundCase(label, warmFirst, valueName) {
+    assert.equal((await call(side, "/api/assistant/settings", "PUT", {
+      ...baseSettings, permission_mode: "ask", act_on_own: false, settings_tools: true,
+    })).status, 200);
+    const bgId = (await call(side, "/api/project/__assistant__/chat/sessions", "POST", {
+      assistant: true, providerId: "claude", title: `Background ${label}`,
+    })).body.data.id;
+    const bgChat = openChatSocket(side, "__assistant__", bgId, "claude");
+    try {
+      await bgChat.ready;
+      if (warmFirst) {
+        const w = await bgChat.runTurn("ASSISTANT: projects");
+        assert.deepEqual(doneCold(w.done), { coldStart: false, coldReason: null });
+      }
+      const cardP = bgChat.waitFor((f) => f.type === "approval_request" && f.tool === "Bash", `${label} Bash card`);
+      const firstDoneP = bgChat.waitFor((f) => f.type === "done", `${label} first done`);
+      bgChat.ws.send(JSON.stringify({
+        type: "message",
+        content: `TOOL: ${JSON.stringify({ name: "Bash", input: { command: "sleep 3 && echo bg-ok", run_in_background: true } })}`,
+        clientMessageId: crypto.randomUUID(),
+      }));
+      const bashCard = await cardP;
+      bgChat.ws.send(JSON.stringify({ type: "approval_response", requestId: bashCard.requestId, approved: true }));
+      const firstDone = await firstDoneP;
+
+      // Register waiters for background completion + follow-up done BEFORE triggering the save.
+      const notifP = bgChat.waitFor((f) => f.type === "subagent_status" && f.status === "completed", `${label} bg completed`);
+      const followupDoneP = bgChat.waitFor((f) => f.type === "done", `${label} followup done`);
+
+      // Flip permission mode right after `done` while `sleep 3` is still running in the background.
+      assert.equal((await call(side, "/api/assistant/settings", "PUT", {
+        ...baseSettings, permission_mode: "full", act_on_own: true, settings_tools: true,
+      })).status, 200);
+      await Bun.sleep(500);
+      const abortsWhileBgRunning = await traceAbortReasons(side, bgId);
+
+      // Wait for background task to finish and its follow-up turn to end cleanly.
+      await notifP;
+      const followupDone = await followupDoneP;
+
+      const abortsAfterBgIdle = await waitForAbortCount(side, bgId, 1);
+      await Bun.sleep(350);
+      const abortsSettled = await traceAbortReasons(side, bgId);
+
+      // Next turn on THAT SAME chat: exactly one restart -> coldReason === "assistant_permissions", 0 cards in Full.
+      const afterBg = await bgChat.runTurn(`ASSISTANT: set {"changes":[{"key":"device_name","value":"${valueName}"}]}`);
+      const afterBgRoute = await latestUsageCold(side, "__assistant__", bgId);
+      const deviceAfterBg = await latestSettingChange(side);
+
+      return {
+        firstDoneCold: doneCold(firstDone),
+        abortsWhileBgRunning,
+        followupDoneCold: doneCold(followupDone),
+        abortsAfterBgIdle,
+        abortsSettled,
+        afterBgColdWs: doneCold(afterBg.done),
+        afterBgColdRoute: afterBgRoute,
+        afterBgCards: afterBg.newCards.length,
+        deviceAfterBg,
+      };
+    } finally {
+      bgChat.ws.close();
+    }
+  }
+
+  const openBgColdResult = await runBackgroundCase("cold-first", false, "BgColdAfterFull");
+  const openBgWarmResult = await runBackgroundCase("warm-first", true, "BgWarmAfterFull");
+
   return {
     ordinaryUsesAssistantModel: ordinaryState.model === "claude-opus-4-6",
     ordinaryUsesAssistantEffort: ordinaryState.effort === "low",
@@ -416,6 +487,8 @@ async function runSide(side) {
     turns: { tAsk, tActOnOwn, tFull, tCleared },
     openIdleResult,
     openBusyResult,
+    openBgColdResult,
+    openBgWarmResult,
   };
 }
 
@@ -489,4 +562,17 @@ assert.deepEqual(rs.openBusyResult.t3ColdRoute, { coldStart: true, coldReason: "
 assert.equal(rs.openBusyResult.t3Cards, 0);
 assert.deepEqual(rs.openBusyResult.deviceAfterBusyFull, { key: "device_name", approval: "full", after: "BusyAfterFull" });
 
-console.log("PASS p8-assistant-persona (TS==Rust: persona/defaults, startup modes, open idle & deferred busy assistant_permissions restart, ordinary unaffected)");
+// Background task outstanding after `done` (both cold-first and warm-first): no early abort, exactly one restart on true idle
+for (const [res, valueName] of [[rs.openBgColdResult, "BgColdAfterFull"], [rs.openBgWarmResult, "BgWarmAfterFull"]]) {
+  assert.deepEqual(res.firstDoneCold, { coldStart: false, coldReason: null });
+  assert.deepEqual(res.abortsWhileBgRunning, []);
+  assert.deepEqual(res.followupDoneCold, { coldStart: false, coldReason: null });
+  assert.deepEqual(res.abortsAfterBgIdle, ["assistant_permissions"]);
+  assert.deepEqual(res.abortsSettled, ["assistant_permissions"]);
+  assert.deepEqual(res.afterBgColdWs, { coldStart: true, coldReason: "assistant_permissions" });
+  assert.deepEqual(res.afterBgColdRoute, { coldStart: true, coldReason: "assistant_permissions" });
+  assert.equal(res.afterBgCards, 0);
+  assert.deepEqual(res.deviceAfterBg, { key: "device_name", approval: "full", after: valueName });
+}
+
+console.log("PASS p8-assistant-persona (TS==Rust: persona/defaults, startup modes, open idle, busy card & background-task assistant_permissions restart, ordinary unaffected)");
