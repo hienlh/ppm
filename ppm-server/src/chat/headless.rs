@@ -11,14 +11,18 @@ use std::{
 #[derive(Clone, Default)]
 pub struct Reservations(Arc<Mutex<HashMap<String, HashMap<String, usize>>>>);
 impl Reservations {
-    fn reserve(&self, owner: &str, session: &str) -> storage::Result<()> {
+    pub(crate) fn reserve(&self, owner: &str, session: &str) -> storage::Result<()> {
+        self.reserve_up_to(owner, session, 2)
+    }
+    /// `per_session` is how many of one caller's messages may wait in one chat, running turn included.
+    pub(crate) fn reserve_up_to(&self, owner: &str, session: &str, per_session: usize) -> storage::Result<()> {
         let mut owners = self.0.lock().unwrap();
         let sessions = owners.entry(owner.to_owned()).or_default();
         if sessions.len() >= 4 && !sessions.contains_key(session) {
             return Err("TOO_MANY_HEADLESS_TURNS".into());
         }
         let count = sessions.entry(session.to_owned()).or_default();
-        if *count >= 2 {
+        if *count >= per_session {
             return Err("BUSY_QUEUED".into());
         }
         *count += 1;
@@ -39,6 +43,29 @@ impl Reservations {
         }
     }
 }
+/// The REST door's turn: the caller is the shared `rest` bucket, and a refusal carries the status the route answers with.
+pub(crate) async fn send_rest(s: Server, project: String, id: String, codex: bool, mut msg: Value) -> Result<bool, api::Failure> {
+    use axum::http::StatusCode;
+    const OWNER: &str = "rest";
+    let handle = socket::open(s.clone(), project, id.clone(), codex).await?;
+    msg["type"] = json!("message");
+    msg["_extension"] = json!(OWNER);
+    msg["clientMessageId"] = json!(uuid::Uuid::new_v4().to_string());
+    // The reference counts a REST turn only until it is delivered, so messages queued behind a running turn do not use up the place.
+    if let Err(e) = s.headless.reserve_up_to(OWNER, &id, 50) {
+        let text = e.to_string();
+        let status = if text == "TOO_MANY_HEADLESS_TURNS" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::CONFLICT };
+        return Err(api::Failure(status, text));
+    }
+    match handle.submit(msg) {
+        Ok(queued) => Ok(queued),
+        Err(e) => {
+            s.headless.release(OWNER, &id);
+            Err(api::Failure(StatusCode::CONFLICT, e.to_string()))
+        }
+    }
+}
+
 pub async fn send(s: Server, p: &Value) -> storage::Result<Value> {
     let owner = p["extensionId"]
         .as_str()
