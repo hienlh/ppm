@@ -180,5 +180,14 @@ for(const [port,home,file,sql] of [
         assert.equal(body.data.spec.phases.requirements.submitted,!quick);
         assert.equal(body.data.spec.phases.requirements.status,quick?"approved":"draft");
         assert.deepEqual(body.data.spec,(await get(testSlug))[1].data);
+        if (!quick) {
+            const approve=()=>post("project/demo/specs/"+testSlug+"/approve/requirements",{});
+            const [status,approved]=await approve();
+            assert.equal(status,200);
+            assert.equal(approved.data.message,"requirements approved.");
+            assert.equal(approved.data.spec.phases.requirements.status,"approved");
+            assert.equal(approved.data.spec.phases.design.text,readFileSync(project+"/specs/"+testSlug+"/design.md","utf8"));
+            assert.deepEqual(approved.data.spec,(await get(testSlug))[1].data);
+        }
     }
 }

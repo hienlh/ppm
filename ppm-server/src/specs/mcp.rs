@@ -158,7 +158,7 @@ async fn call(
                 if task.is_some() { return Ok(text_result("A task chat does not submit documents; the spec's own chat does.",true)); }
                 let phase=field(&args,"phase");
                 if !matches!(phase,"requirements"|"design"|"tasks") {return Ok(text_result(r#"phase must be "requirements", "design" or "tasks"."#,true));}
-                let result=super::submit::apply(db,&s,&project,&slug,phase)?;
+                let result=super::submit::apply(db,&s,&project,&slug,phase,false)?;
                 let message=result["message"].as_str().unwrap();
                 return Ok(if message==format!("{phase} approved.") {
                     text_result(&format!("{phase} approved (Quick spec). Continue with the next document."),false)
