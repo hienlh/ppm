@@ -19,6 +19,11 @@ use tokio::sync::{broadcast, mpsc};
 #[derive(Clone, Default)]
 pub struct Chats(Arc<Mutex<HashMap<String, Handle>>>);
 impl Chats {
+    pub(crate) fn stream_predates(&self, project: &str, id: &str, assigned_at: i64) -> bool {
+        self.0.lock().unwrap().get(&format!("{project}/{id}")).is_some_and(|handle| {
+            handle.preview.lock().unwrap().stream_start.is_some_and(|at| at < assigned_at)
+        })
+    }
     pub(crate) fn cancel(&self, project:&str, id:&str)->crate::storage::Result<()> {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
         if let Some(handle)=handle {
@@ -61,6 +66,7 @@ impl Chats {
 }
 #[derive(Default)]
 struct Preview {
+    stream_start: Option<i64>,
     model: Option<String>,
     ended: Option<String>,
     last: Option<String>,
@@ -515,6 +521,14 @@ impl Turn {
         if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
         if limit!="0"{args.extend(["--max-turns",&limit]);}
         let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &CliLogin::default(), &args)?;
+        struct LiveStream(Arc<Mutex<Preview>>);
+        impl Drop for LiveStream {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().stream_start = None;
+            }
+        }
+        let _stream = LiveStream(self.preview.clone());
+        self.preview.lock().unwrap().stream_start = Some(jiff::Timestamp::now().as_millisecond());
         if mode == "bypassPermissions" {
             conn.initialize().await?;
         } else {

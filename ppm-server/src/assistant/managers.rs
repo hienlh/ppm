@@ -4,7 +4,44 @@ use std::collections::HashMap;
 
 pub(super) fn routes() -> Router<Server> {
     Router::new().route("/api/assistant/managers/{project}/check", get(check))
+        .route("/api/assistant/managers", get(list))
         .route("/api/assistant/managers/{project}/spec-actions",get(actions))
+}
+async fn list(State(s): State<Server>) -> Reply {
+    api::db(s.clone(), move |db| Ok(api::ok(json!({"managers":summaries(db,&s)?})))).await
+}
+
+fn summaries(db: &Connection, server: &Server) -> Result<Vec<Value>, Failure> {
+    let config = crate::chat::prepare::config(db)?;
+    let mut stmt = db.prepare(
+        "SELECT p.name,m.project_path,m.session_id,m.provider_id,
+                coalesce(nullif(t.title,''),CASE WHEN started.id IS NOT NULL THEN nullif(c.title,'') END),pm.mode,m.digest,
+                m.telegram_detail,m.approves,m.rules_pending_hash IS NOT NULL,m.assigned_at
+           FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
+           LEFT JOIN session_titles t ON t.session_id=m.session_id
+           LEFT JOIN chat_sessions c ON c.id=m.session_id
+           LEFT JOIN claude_started_sessions started ON started.id=m.session_id
+           LEFT JOIN chat_permission_modes pm ON pm.id=m.session_id ORDER BY m.assigned_at"
+    )?;
+    let mut counts = db.prepare("SELECT count(*) FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key
+        WHERE c.status='open' AND c.kind IN ('needs_decision','urgent','approval','question','rules_change','budget')
+          AND coalesce(p.name,json_extract(CASE WHEN json_valid(c.payload_json) THEN c.payload_json END,'$.projectName'))=?")?;
+    let mut rows = stmt.query([])?;
+    let mut managers = Vec::new();
+    while let Some(r) = rows.next()? {
+        let path: String = r.get(1)?;
+        let name = r.get::<_,Option<String>>(0)?.unwrap_or_else(||path.rsplit('/').find(|p|!p.is_empty()).unwrap_or("").to_owned());
+        let id: String = r.get(2)?;
+        let provider: String = r.get(3)?;
+        let mode = r.get::<_,Option<String>>(5)?.unwrap_or_else(||config["providers"][&provider]["permission_mode"].as_str().unwrap_or("bypassPermissions").to_owned());
+        managers.push(json!({"projectName":name,"projectPath":path,"sessionId":id,"providerId":provider,
+            "title":r.get::<_,Option<String>>(4)?,"phase":server.chats.phase(&name,&id)["phase"],
+            "permissionMode":mode,"digest":r.get::<_,bool>(6)?,"telegramDetail":r.get::<_,String>(7)?,
+            "approves":r.get::<_,bool>(8)?,"rulesPending":r.get::<_,bool>(9)?,
+            "toolsPending":server.chats.stream_predates(&name,&id,r.get(10)?),
+            "waiting":counts.query_row([&name],|r|r.get::<_,i64>(0))?}));
+    }
+    Ok(managers)
 }
 fn missing(msg: String) -> Failure {
     Failure(StatusCode::NOT_FOUND, msg)

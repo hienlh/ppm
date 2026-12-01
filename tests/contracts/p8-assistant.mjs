@@ -46,6 +46,7 @@ for (const [port,home,file,query] of [
   seed.close();
   assert.deepEqual((await request("GET","waiting")).data,{total:4,byProject:{alpha:2,beta:1}});
   const base="http://127.0.0.1:"+port+"/api/";
+  assert.deepEqual((await request("GET","managers")).data.managers,[]);
   const post=async(path,body)=>(await (await fetch(base+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)})).json()).data;
   const folder="/scratch/manager-check-"+port;
   mkdirSync(folder);
@@ -140,6 +141,21 @@ for (const [port,home,file,query] of [
     assert.equal(view.permission_mode,"ask");
     for(const server of transcript.at(-1)[3].data.settings.mcp_servers)server.id="<generated>";
   }
+  const manager=(await post("project/managed/chat/sessions",{providerId:"claude",title:"List fixture"})).id;
+  if(port===8305){
+    const assigned=await fetch(base+"assistant/managers/managed",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({sessionId:manager})});
+    assert.equal(assigned.status,200);
+  }else{
+    const seedManager=new Database(home+"/"+file);
+    seedManager.query("INSERT INTO manager_chats(project_key,project_path,session_id,provider_id,assigned_by,assigned_at) VALUES(?,?,?,'claude','user',1)").run(folder,folder,manager);
+    seedManager.close();
+  }
+  const list=(await request("GET","managers")).data.managers;
+  assert.equal(list.length,1);
+  assert.equal(list[0].sessionId,manager);
+  assert.equal(list[0].projectPath,folder);
+  transcript.at(-1)[3].data.managers[0].sessionId="<manager>";
+  transcript.at(-1)[3].data.managers[0].projectPath="<folder>";
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant",port,transcript.length,"steps");
