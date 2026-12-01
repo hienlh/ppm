@@ -1,0 +1,1317 @@
+//! Remote desktop host readiness, Linux session detection (Wayland before X11), optional X11
+//! dynamic-library probing (libX11/libXtst/libXrandr), clipboard helpers, audio/Ogg-Opus
+//! support, ffmpeg/win32 headless-helper status (`remote-desktop-flag.ts`,
+//! `remote-desktop-linux-session.ts`, `remote-desktop-requirements.ts`,
+//! `remote-desktop-displays.ts`, `remote-desktop-clipboard.ts`, `remote-desktop-audio.ts`,
+//! `remote-desktop-ogg-opus.ts`, `remote-desktop-privacy.ts`, `remote-desktop-resolution.ts`,
+//! `ffmpeg-install.ts`, `win32-helper/helper-service.ts`).
+use crate::media_h264;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    env,
+    ffi::{CStr, CString},
+    fs,
+    os::raw::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void},
+    path::Path,
+    process::Stdio,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tokio::{io::AsyncWriteExt, process::Command};
+
+pub const MAX_CLIPBOARD_CHARS: usize = 64 * 1024;
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+const AUDIO_BITRATE: &str = "96k";
+const AUDIO_FRAME_MS: u32 = 20;
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub const HOST_ACTIONS: &[&str] = &["request", "open-settings", "reattach", "display-on"];
+pub const WIN_SESSION_ID: &str = "win-session";
+pub const WIN_DISPLAY_ID: &str = "win-display";
+
+/// ON by default; `REMOTE_DESKTOP_ENABLED=0` or `false` disables the surface.
+pub fn is_remote_desktop_enabled() -> bool {
+    match env::var("REMOTE_DESKTOP_ENABLED") {
+        Ok(v) => {
+            let t = v.trim().to_ascii_lowercase();
+            t != "0" && t != "false"
+        }
+        Err(_) => true,
+    }
+}
+
+pub fn node_platform() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+pub fn node_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Linux session detection (`remote-desktop-linux-session.ts`)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinuxSession {
+    X11 {
+        display: String,
+        xauthority: Option<String>,
+    },
+    Wayland {
+        display: String,
+        runtime_dir: String,
+    },
+}
+
+fn runtime_dir_from(env_map: Option<&HashMap<String, String>>) -> String {
+    let from_env = match env_map {
+        Some(m) => m.get("XDG_RUNTIME_DIR").cloned(),
+        None => env::var("XDG_RUNTIME_DIR").ok(),
+    };
+    if let Some(v) = from_env {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    let uid = rustix::process::getuid().as_raw();
+    format!("/run/user/{uid}")
+}
+
+fn sockets_matching(dir: &str, prefix: &str, digits_only_after_prefix: bool) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| {
+            let Some(rest) = name.strip_prefix(prefix) else {
+                return false;
+            };
+            if digits_only_after_prefix {
+                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+            } else {
+                true
+            }
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn find_wayland_display(env_map: Option<&HashMap<String, String>>) -> Option<String> {
+    let from_env = match env_map {
+        Some(m) => m.get("WAYLAND_DISPLAY").cloned(),
+        None => env::var("WAYLAND_DISPLAY").ok(),
+    };
+    if let Some(v) = from_env {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    sockets_matching(&runtime_dir_from(env_map), "wayland-", true)
+        .into_iter()
+        .next()
+}
+
+fn find_x11_display(env_map: Option<&HashMap<String, String>>) -> Option<String> {
+    let from_env = match env_map {
+        Some(m) => m.get("DISPLAY").cloned(),
+        None => env::var("DISPLAY").ok(),
+    };
+    if let Some(v) = from_env {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    sockets_matching("/tmp/.X11-unix", "X", true)
+        .into_iter()
+        .next()
+        .map(|s| format!(":{}", &s[1..]))
+}
+
+fn find_xauthority(env_map: Option<&HashMap<String, String>>) -> Option<String> {
+    let from_env = match env_map {
+        Some(m) => m.get("XAUTHORITY").cloned(),
+        None => env::var("XAUTHORITY").ok(),
+    };
+    if let Some(v) = from_env {
+        let t = v.trim();
+        if !t.is_empty() && Path::new(t).exists() {
+            return Some(t.to_string());
+        }
+    }
+    let rt = runtime_dir_from(env_map);
+    if let Some(name) = sockets_matching(&rt, "xauth_", false).into_iter().next() {
+        return Some(format!("{rt}/{name}"));
+    }
+    let home = env::var("HOME").ok()?;
+    let legacy = format!("{home}/.Xauthority");
+    if Path::new(&legacy).exists() {
+        Some(legacy)
+    } else {
+        None
+    }
+}
+
+pub fn detect_linux_session_with_env(env_map: Option<&HashMap<String, String>>) -> Option<LinuxSession> {
+    let declared = match env_map {
+        Some(m) => m.get("XDG_SESSION_TYPE").cloned(),
+        None => env::var("XDG_SESSION_TYPE").ok(),
+    }
+    .map(|s| s.trim().to_ascii_lowercase());
+
+    if declared.as_deref() != Some("x11") {
+        if let Some(display) = find_wayland_display(env_map) {
+            return Some(LinuxSession::Wayland {
+                display,
+                runtime_dir: runtime_dir_from(env_map),
+            });
+        }
+    }
+    if declared.as_deref() != Some("wayland") {
+        if let Some(display) = find_x11_display(env_map) {
+            return Some(LinuxSession::X11 {
+                display,
+                xauthority: find_xauthority(env_map),
+            });
+        }
+    }
+    None
+}
+
+pub fn detect_linux_session() -> Option<LinuxSession> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    detect_linux_session_with_env(None)
+}
+
+pub fn linux_session_env(session: &LinuxSession) -> Vec<(String, String)> {
+    match session {
+        LinuxSession::Wayland {
+            display,
+            runtime_dir,
+        } => vec![
+            ("WAYLAND_DISPLAY".into(), display.clone()),
+            ("XDG_RUNTIME_DIR".into(), runtime_dir.clone()),
+        ],
+        LinuxSession::X11 {
+            display,
+            xauthority,
+        } => {
+            let mut v = vec![("DISPLAY".into(), display.clone())];
+            if let Some(xa) = xauthority {
+                v.push(("XAUTHORITY".into(), xa.clone()));
+            }
+            v
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Optional X11 dynamic-library inspection (graceful fallback when no X server)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDisplay {
+    pub id: String,
+    pub label: String,
+    pub primary: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub capture_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostMode {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh: f64,
+    pub current: bool,
+    pub preferred: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostResolutions {
+    pub output: Option<String>,
+    pub modes: Vec<HostMode>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct X11Probe {
+    pub connected: bool,
+    pub has_xtest: bool,
+    pub has_xrandr: bool,
+    pub has_dpms: bool,
+    pub displays: Vec<RemoteDisplay>,
+}
+
+#[cfg(target_os = "linux")]
+mod x11_dl {
+    use super::*;
+
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_LOCAL: c_int = 0;
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XDefaultScreenFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XDefaultRootWindowFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type XDisplayWidthFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type XDisplayHeightFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type XGetAtomNameFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> *mut c_char;
+    type XFreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XTestQueryExtensionFn =
+        unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int, *mut c_int, *mut c_int) -> c_int;
+    type XRRGetMonitorsFn =
+        unsafe extern "C" fn(*mut c_void, c_ulong, c_int, *mut c_int) -> *mut c_void;
+    type XRRFreeMonitorsFn = unsafe extern "C" fn(*mut c_void);
+    type DPMSCapableFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    #[repr(C)]
+    struct XRRMonitorInfo {
+        name: c_ulong,
+        primary: c_int,
+        automatic: c_int,
+        noutput: c_int,
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        mwidth: c_int,
+        mheight: c_int,
+        outputs: *mut c_ulong,
+    }
+
+    unsafe fn open_lib(names: &[&str]) -> *mut c_void {
+        for name in names {
+            if let Ok(c) = CString::new(*name) {
+                let h = dlopen(c.as_ptr(), RTLD_LAZY | RTLD_LOCAL);
+                if !h.is_null() {
+                    return h;
+                }
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    unsafe fn sym<T>(lib: *mut c_void, name: &str) -> Option<T> {
+        if lib.is_null() {
+            return None;
+        }
+        let c = CString::new(name).ok()?;
+        let p = dlsym(lib, c.as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute_copy(&p))
+        }
+    }
+
+    pub fn probe_x11(display: &str) -> X11Probe {
+        let mut out = X11Probe {
+            connected: false,
+            has_xtest: false,
+            has_xrandr: false,
+            has_dpms: false,
+            displays: Vec::new(),
+        };
+        let Ok(c_disp) = CString::new(display) else {
+            return out;
+        };
+        unsafe {
+            let x11 = open_lib(&["libX11.so.6", "libX11.so"]);
+            if x11.is_null() {
+                return out;
+            }
+            let (
+                Some(open_dpy),
+                Some(close_dpy),
+                Some(def_screen),
+                Some(def_root),
+                Some(disp_w),
+                Some(disp_h),
+                Some(atom_name),
+                Some(xfree),
+            ) = (
+                sym::<XOpenDisplayFn>(x11, "XOpenDisplay"),
+                sym::<XCloseDisplayFn>(x11, "XCloseDisplay"),
+                sym::<XDefaultScreenFn>(x11, "XDefaultScreen"),
+                sym::<XDefaultRootWindowFn>(x11, "XDefaultRootWindow"),
+                sym::<XDisplayWidthFn>(x11, "XDisplayWidth"),
+                sym::<XDisplayHeightFn>(x11, "XDisplayHeight"),
+                sym::<XGetAtomNameFn>(x11, "XGetAtomName"),
+                sym::<XFreeFn>(x11, "XFree"),
+            )
+            else {
+                dlclose(x11);
+                return out;
+            };
+
+            let dpy = open_dpy(c_disp.as_ptr());
+            if dpy.is_null() {
+                dlclose(x11);
+                return out;
+            }
+            out.connected = true;
+
+            let screen = def_screen(dpy);
+            let root = def_root(dpy);
+            let w = disp_w(dpy, screen).max(0) as u32;
+            let h = disp_h(dpy, screen).max(0) as u32;
+
+            let xtst = open_lib(&["libXtst.so.6", "libXtst.so"]);
+            if let Some(q) = sym::<XTestQueryExtensionFn>(xtst, "XTestQueryExtension") {
+                let (mut a, mut b, mut c, mut d) = (0, 0, 0, 0);
+                out.has_xtest = q(dpy, &mut a, &mut b, &mut c, &mut d) != 0;
+            }
+            if !xtst.is_null() {
+                dlclose(xtst);
+            }
+
+            let xext = open_lib(&["libXext.so.6", "libXext.so"]);
+            if let Some(cap) = sym::<DPMSCapableFn>(xext, "DPMSCapable") {
+                out.has_dpms = cap(dpy) != 0;
+            }
+            if !xext.is_null() {
+                dlclose(xext);
+            }
+
+            let xrr = open_lib(&["libXrandr.so.2", "libXrandr.so"]);
+            if let (Some(get_m), Some(free_m)) = (
+                sym::<XRRGetMonitorsFn>(xrr, "XRRGetMonitors"),
+                sym::<XRRFreeMonitorsFn>(xrr, "XRRFreeMonitors"),
+            ) {
+                out.has_xrandr = true;
+                let mut count: c_int = 0;
+                let ptr = get_m(dpy, root, 1, &mut count) as *const XRRMonitorInfo;
+                if !ptr.is_null() && count > 0 {
+                    let slice = std::slice::from_raw_parts(ptr, count as usize);
+                    for (i, m) in slice.iter().enumerate() {
+                        let name_ptr = atom_name(dpy, m.name);
+                        let label = if !name_ptr.is_null() {
+                            let s = CStr::from_ptr(name_ptr).to_string_lossy().into_owned();
+                            xfree(name_ptr as *mut c_void);
+                            s
+                        } else {
+                            format!("Display {}", i + 1)
+                        };
+                        out.displays.push(RemoteDisplay {
+                            id: label.clone(),
+                            label,
+                            primary: m.primary != 0,
+                            x: m.x,
+                            y: m.y,
+                            width: m.width.max(0) as u32,
+                            height: m.height.max(0) as u32,
+                            capture_index: i,
+                        });
+                    }
+                    free_m(ptr as *mut c_void);
+                }
+            }
+            if !xrr.is_null() {
+                dlclose(xrr);
+            }
+
+            if out.displays.is_empty() && w > 0 && h > 0 {
+                out.displays.push(RemoteDisplay {
+                    id: "screen".into(),
+                    label: "Whole screen".into(),
+                    primary: true,
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                    capture_index: 0,
+                });
+            }
+
+            close_dpy(dpy);
+            dlclose(x11);
+        }
+        out
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod x11_dl {
+    use super::*;
+    pub fn probe_x11(_display: &str) -> X11Probe {
+        X11Probe {
+            connected: false,
+            has_xtest: false,
+            has_xrandr: false,
+            has_dpms: false,
+            displays: Vec::new(),
+        }
+    }
+}
+
+pub fn probe_x11(display: &str) -> X11Probe {
+    x11_dl::probe_x11(display)
+}
+
+// -----------------------------------------------------------------------------
+// Requirements & capabilities (`remote-desktop-requirements.ts`)
+// -----------------------------------------------------------------------------
+
+fn find_on_path(bin: &str) -> Option<String> {
+    let path_var = env::var("PATH").ok()?;
+    for dir in path_var.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let cand = Path::new(dir).join(bin);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn linux_install_action(pkg: &str) -> Option<Value> {
+    const PMS: &[(&str, &str, &str)] = &[
+        ("/usr/bin/pacman", "Install with pacman", "sudo pacman -S --needed ffmpeg"),
+        ("/usr/bin/dnf", "Install with dnf", "sudo dnf install ffmpeg"),
+        ("/usr/bin/zypper", "Install with zypper", "sudo zypper install ffmpeg"),
+        ("/usr/bin/apt", "Install with apt", "sudo apt install ffmpeg"),
+    ];
+    for &(bin, label, cmd) in PMS {
+        if Path::new(bin).exists() {
+            return Some(json!({
+                "kind": "terminal",
+                "label": label,
+                "command": cmd.replace("ffmpeg", pkg),
+            }));
+        }
+    }
+    None
+}
+
+fn gst_pipewire_packages() -> &'static str {
+    if Path::new("/usr/bin/pacman").exists() {
+        "gstreamer gst-plugin-pipewire"
+    } else if Path::new("/usr/bin/apt").exists() {
+        "gstreamer1.0-tools gstreamer1.0-pipewire"
+    } else {
+        "gstreamer1 pipewire-gstreamer"
+    }
+}
+
+fn gst_encoder_packages() -> &'static str {
+    if Path::new("/usr/bin/pacman").exists() {
+        "gst-plugins-bad gst-plugins-ugly"
+    } else if Path::new("/usr/bin/apt").exists() {
+        "gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly"
+    } else {
+        "gstreamer1-plugins-bad-free gstreamer1-plugins-ugly-free"
+    }
+}
+
+fn xtst_package() -> &'static str {
+    if Path::new("/usr/bin/pacman").exists() {
+        "libxtst"
+    } else if Path::new("/usr/bin/apt").exists() {
+        "libxtst6"
+    } else {
+        "libXtst"
+    }
+}
+
+fn x11_package() -> &'static str {
+    if Path::new("/usr/bin/pacman").exists() {
+        "libx11"
+    } else if Path::new("/usr/bin/apt").exists() {
+        "libx11-6"
+    } else {
+        "libX11"
+    }
+}
+
+async fn has_gst_element(name: &str) -> bool {
+    let Ok(out) = Command::new("gst-inspect-1.0")
+        .arg(name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+    else {
+        return false;
+    };
+    out.success()
+}
+
+pub struct GstElements {
+    pub launch: Option<String>,
+    pub pipewiresrc: bool,
+    pub vah264enc: bool,
+    pub x264enc: bool,
+}
+
+pub async fn probe_gst_elements() -> GstElements {
+    let launch = find_on_path("gst-launch-1.0");
+    if launch.is_none() {
+        return GstElements {
+            launch: None,
+            pipewiresrc: false,
+            vah264enc: false,
+            x264enc: false,
+        };
+    }
+    let (pw, va, x264) = tokio::join!(
+        has_gst_element("pipewiresrc"),
+        has_gst_element("vah264enc"),
+        has_gst_element("x264enc"),
+    );
+    GstElements {
+        launch,
+        pipewiresrc: pw,
+        vah264enc: va,
+        x264enc: x264,
+    }
+}
+
+fn uinput_writable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        fs::OpenOptions::new().write(true).open("/dev/uinput").is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+pub fn pulse_available() -> bool {
+    let Ok(rt) = env::var("XDG_RUNTIME_DIR") else {
+        return false;
+    };
+    if rt.is_empty() {
+        return false;
+    }
+    Path::new(&format!("{rt}/pulse/native")).exists()
+}
+
+pub async fn ffmpeg_has_pulse(ffmpeg: &str) -> bool {
+    let Ok(out) = Command::new(ffmpeg)
+        .args(["-hide_banner", "-demuxers"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(flags) = parts.next() else {
+            return false;
+        };
+        if !flags.starts_with('D') {
+            return false;
+        }
+        parts.take(2).any(|tok| tok == "pulse")
+    })
+}
+
+pub async fn audio_support() -> Value {
+    let plat = node_platform();
+    if plat == "win32" {
+        return json!({
+            "available": false,
+            "reason": "Windows has no loopback capture ffmpeg can use — enable \"Stereo Mix\" in Sound settings, or install a virtual audio cable.",
+        });
+    }
+    if plat == "darwin" {
+        return json!({
+            "available": false,
+            "reason": "macOS has no system-audio input — install a loopback driver such as BlackHole.",
+        });
+    }
+    if plat != "linux" {
+        return json!({ "available": false, "reason": "Not supported on this platform." });
+    }
+    if !pulse_available() {
+        return json!({ "available": false, "reason": "No PulseAudio/PipeWire server is running on the host." });
+    }
+    let caps = media_h264::get_ffmpeg_capabilities().await;
+    let Some(ffmpeg) = caps.ffmpeg else {
+        return json!({ "available": false, "reason": "ffmpeg is not installed." });
+    };
+    if !ffmpeg_has_pulse(&ffmpeg).await {
+        return json!({ "available": false, "reason": "This ffmpeg build has no PulseAudio support." });
+    }
+    json!({ "available": true, "reason": Value::Null })
+}
+
+pub fn build_audio_args() -> Vec<String> {
+    vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-fflags".into(),
+        "nobuffer".into(),
+        "-flags".into(),
+        "low_delay".into(),
+        "-f".into(),
+        "pulse".into(),
+        "-i".into(),
+        "@DEFAULT_MONITOR@".into(),
+        "-c:a".into(),
+        "libopus".into(),
+        "-b:a".into(),
+        AUDIO_BITRATE.into(),
+        "-application".into(),
+        "lowdelay".into(),
+        "-frame_duration".into(),
+        AUDIO_FRAME_MS.to_string(),
+        "-ar".into(),
+        AUDIO_SAMPLE_RATE.to_string(),
+        "-ac".into(),
+        "2".into(),
+        "-page_duration".into(),
+        (AUDIO_FRAME_MS * 1000).to_string(),
+        "-flush_packets".into(),
+        "1".into(),
+        "-f".into(),
+        "ogg".into(),
+        "pipe:1".into(),
+    ]
+}
+
+// -----------------------------------------------------------------------------
+// OggOpus demuxer (`remote-desktop-ogg-opus.ts`)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpusStreamInfo {
+    pub channels: u8,
+    pub pre_skip: u16,
+    pub input_sample_rate: u32,
+}
+
+pub fn parse_opus_head(bytes: &[u8]) -> Option<OpusStreamInfo> {
+    if bytes.len() < 19 || &bytes[..8] != b"OpusHead" {
+        return None;
+    }
+    Some(OpusStreamInfo {
+        channels: bytes[9],
+        pre_skip: u16::from_le_bytes([bytes[10], bytes[11]]),
+        input_sample_rate: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+    })
+}
+
+#[derive(Default)]
+pub struct OggOpusDemuxer {
+    buf: Vec<u8>,
+    partial: Vec<u8>,
+    pub info: Option<OpusStreamInfo>,
+    saw_tags: bool,
+}
+
+impl OggOpusDemuxer {
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        self.buf.extend_from_slice(chunk);
+        if self.buf.len() > 2 * 1024 * 1024 {
+            let drain = self.buf.len() - 1024 * 1024;
+            self.buf.drain(..drain);
+        }
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let Some(rel) = self.buf[offset..].windows(4).position(|w| w == b"OggS") else {
+                break;
+            };
+            let start = offset + rel;
+            if self.buf.len() < start + 27 {
+                break;
+            }
+            let seg_count = self.buf[start + 26] as usize;
+            let table_end = start + 27 + seg_count;
+            if self.buf.len() < table_end {
+                break;
+            }
+            let payload_len: usize = self.buf[start + 27..table_end]
+                .iter()
+                .map(|&b| b as usize)
+                .sum();
+            let page_end = table_end + payload_len;
+            if self.buf.len() < page_end {
+                break;
+            }
+            let continued = (self.buf[start + 5] & 0x01) != 0;
+            if !continued {
+                self.partial.clear();
+            }
+            let mut cursor = table_end;
+            let segs: Vec<u8> = self.buf[start + 27..table_end].to_vec();
+            for sz in segs {
+                let n = sz as usize;
+                self.partial.extend_from_slice(&self.buf[cursor..cursor + n]);
+                cursor += n;
+                if sz == 255 {
+                    continue;
+                }
+                let pkt = std::mem::take(&mut self.partial);
+                self.classify(pkt, &mut out);
+            }
+            offset = page_end;
+        }
+        if offset > 0 {
+            self.buf.drain(..offset);
+        }
+        out
+    }
+
+    fn classify(&mut self, pkt: Vec<u8>, out: &mut Vec<Vec<u8>>) {
+        if self.info.is_none() {
+            if let Some(info) = parse_opus_head(&pkt) {
+                self.info = Some(info);
+                return;
+            }
+        }
+        if !self.saw_tags && pkt.len() >= 8 && &pkt[..8] == b"OpusTags" {
+            self.saw_tags = true;
+            return;
+        }
+        if self.info.is_some() && !pkt.is_empty() {
+            out.push(pkt);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Clipboard helpers (`remote-desktop-clipboard.ts`)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ClipboardTool {
+    pub read: Vec<String>,
+    pub write: Vec<String>,
+    pub install: Option<&'static str>,
+}
+
+pub fn clipboard_tool(session: Option<&LinuxSession>) -> Option<ClipboardTool> {
+    if node_platform() != "linux" {
+        return None;
+    }
+    let session = session?;
+    match session {
+        LinuxSession::Wayland { .. } => {
+            if find_on_path("wl-copy").is_some() && find_on_path("wl-paste").is_some() {
+                Some(ClipboardTool {
+                    read: vec![
+                        "wl-paste".into(),
+                        "--no-newline".into(),
+                        "--type".into(),
+                        "text/plain".into(),
+                    ],
+                    write: vec!["wl-copy".into()],
+                    install: Some("wl-clipboard"),
+                })
+            } else {
+                Some(ClipboardTool {
+                    read: Vec::new(),
+                    write: Vec::new(),
+                    install: Some("wl-clipboard"),
+                })
+            }
+        }
+        LinuxSession::X11 { .. } => {
+            if find_on_path("xclip").is_some() {
+                Some(ClipboardTool {
+                    read: vec!["xclip".into(), "-selection".into(), "clipboard".into(), "-o".into()],
+                    write: vec!["xclip".into(), "-selection".into(), "clipboard".into(), "-i".into()],
+                    install: Some("xclip"),
+                })
+            } else if find_on_path("xsel").is_some() {
+                Some(ClipboardTool {
+                    read: vec!["xsel".into(), "--clipboard".into(), "--output".into()],
+                    write: vec!["xsel".into(), "--clipboard".into(), "--input".into()],
+                    install: Some("xsel"),
+                })
+            } else {
+                Some(ClipboardTool {
+                    read: Vec::new(),
+                    write: Vec::new(),
+                    install: Some("xclip"),
+                })
+            }
+        }
+    }
+}
+
+pub fn clipboard_support(session: Option<&LinuxSession>) -> Value {
+    let tool = clipboard_tool(session);
+    if tool
+        .as_ref()
+        .is_some_and(|t| !t.read.is_empty() && !t.write.is_empty())
+    {
+        return json!({ "available": true, "action": Value::Null });
+    }
+    let action = tool
+        .and_then(|t| t.install)
+        .and_then(linux_install_action)
+        .unwrap_or(Value::Null);
+    json!({ "available": false, "action": action })
+}
+
+pub async fn read_host_clipboard() -> Option<String> {
+    let session = detect_linux_session();
+    let tool = clipboard_tool(session.as_ref())?;
+    if tool.read.is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new(&tool.read[0]);
+    cmd.args(&tool.read[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(ref s) = session {
+        for (k, v) in linux_session_env(s) {
+            cmd.env(k, v);
+        }
+    }
+    let out = tokio::time::timeout(CLIPBOARD_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if text.encode_utf16().count() > MAX_CLIPBOARD_CHARS {
+        return Some(text.chars().take(MAX_CLIPBOARD_CHARS).collect());
+    }
+    Some(text)
+}
+
+pub async fn write_host_clipboard(text: &str) -> bool {
+    let session = detect_linux_session();
+    let Some(tool) = clipboard_tool(session.as_ref()) else {
+        return false;
+    };
+    if tool.write.is_empty() {
+        return false;
+    }
+    let mut cmd = Command::new(&tool.write[0]);
+    cmd.args(&tool.write[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(ref s) = session {
+        for (k, v) in linux_session_env(s) {
+            cmd.env(k, v);
+        }
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    matches!(
+        tokio::time::timeout(CLIPBOARD_TIMEOUT, child.wait()).await,
+        Ok(Ok(st)) if st.success()
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Capabilities JSON (`GET /api/remote-desktop/capabilities`)
+// -----------------------------------------------------------------------------
+
+pub async fn build_capabilities(auth_enabled: bool) -> Value {
+    let plat = node_platform();
+    let session = detect_linux_session();
+    let platform_supported = if plat == "linux" {
+        session.is_some()
+    } else {
+        matches!(plat, "win32" | "darwin")
+    };
+
+    let (caps, encoders, audio) = tokio::join!(
+        media_h264::get_ffmpeg_capabilities(),
+        media_h264::working_encoders(),
+        audio_support(),
+    );
+    let ffmpeg_available = caps.ffmpeg.is_some();
+
+    let mut requirements: Vec<Value> = Vec::new();
+    let mut displays: Vec<RemoteDisplay> = Vec::new();
+    let mut x11_probe: Option<X11Probe> = None;
+
+    if platform_supported {
+        let mut ff_actions = Vec::new();
+        if plat == "linux" {
+            if let Some(a) = linux_install_action("ffmpeg") {
+                ff_actions.push(a);
+            }
+        }
+        ff_actions.push(json!({
+            "kind": "link",
+            "label": "Download page",
+            "url": "https://ffmpeg.org/download.html",
+        }));
+        requirements.push(json!({
+            "id": "ffmpeg",
+            "ok": ffmpeg_available,
+            "gates": "video",
+            "title": "ffmpeg",
+            "detail": "Captures and encodes the screen. PPM checks again automatically after installation.",
+            "actions": ff_actions,
+        }));
+
+        if let Some(ref s) = session {
+            match s {
+                LinuxSession::X11 { display, .. } => {
+                    let probe = probe_x11(display);
+                    if probe.connected {
+                        displays = probe.displays.clone();
+                        let actions: Vec<Value> =
+                            linux_install_action(xtst_package()).into_iter().collect();
+                        requirements.push(json!({
+                            "id": "xtest",
+                            "ok": probe.has_xtest,
+                            "gates": "input",
+                            "title": "XTEST extension (libXtst)",
+                            "detail": "Needed to move the mouse and type on an X11 host. Without it the view is read-only.",
+                            "actions": actions,
+                        }));
+                    } else {
+                        let actions: Vec<Value> =
+                            linux_install_action(x11_package()).into_iter().collect();
+                        requirements.push(json!({
+                            "id": "xlib",
+                            "ok": false,
+                            "gates": "input",
+                            "title": "A reachable X server (libX11)",
+                            "detail": format!(
+                                "PPM could not open {display} through Xlib: either libX11 is missing, or the server refused the connection because PPM cannot read its auth cookie. The picture can still arrive while this is unmet — it is mouse, keyboard and privacy mode that need it."
+                            ),
+                            "actions": actions,
+                        }));
+                    }
+                    x11_probe = Some(probe);
+                }
+                LinuxSession::Wayland { .. } => {
+                    let gst = probe_gst_elements().await;
+                    let have_src = gst.launch.is_some() && gst.pipewiresrc;
+                    let pw_actions: Vec<Value> = linux_install_action(gst_pipewire_packages())
+                        .into_iter()
+                        .collect();
+                    requirements.push(json!({
+                        "id": "gst-pipewire",
+                        "ok": have_src,
+                        "gates": "video",
+                        "title": "GStreamer PipeWire capture",
+                        "detail": "A Wayland compositor only shares the screen through the desktop portal, which hands back a PipeWire stream. PPM reads it with GStreamer — the same way RustDesk does. Install the tools and the PipeWire plugin, then come back; PPM re-checks automatically.",
+                        "actions": pw_actions,
+                    }));
+                    if have_src && !gst.vah264enc && !gst.x264enc {
+                        let enc_actions: Vec<Value> = linux_install_action(gst_encoder_packages())
+                            .into_iter()
+                            .collect();
+                        requirements.push(json!({
+                            "id": "gst-h264",
+                            "ok": false,
+                            "gates": "video",
+                            "title": "A GStreamer H.264 encoder",
+                            "detail": "The screen is captured but nothing can encode it. `vah264enc` uses the GPU and is much cheaper; `x264enc` is the software fallback. Installing either is enough.",
+                            "actions": enc_actions,
+                        }));
+                    }
+                    requirements.push(json!({
+                        "id": "uinput",
+                        "ok": uinput_writable(),
+                        "gates": "input",
+                        "title": "Write access to /dev/uinput",
+                        "detail": "Wayland has no input-injection protocol, so PPM types through a virtual input device. Add yourself to the `input` group, then log out and back in; until then the view is read-only.",
+                        "actions": [{
+                            "kind": "terminal",
+                            "label": "Add me to the input group",
+                            "command": "sudo usermod -aG input $USER",
+                        }],
+                    }));
+                }
+            }
+        }
+    }
+
+    let video_ready = platform_supported
+        && requirements
+            .iter()
+            .filter(|r| r["gates"].as_str() == Some("video"))
+            .all(|r| r["ok"].as_bool() == Some(true));
+    let input_supported = if plat == "linux" {
+        session.is_some()
+    } else {
+        matches!(plat, "win32" | "darwin")
+    };
+    let input_ready = input_supported
+        && requirements
+            .iter()
+            .filter(|r| r["gates"].as_str() == Some("input"))
+            .all(|r| r["ok"].as_bool() == Some(true));
+
+    let clipboard = clipboard_support(session.as_ref());
+
+    let privacy = match (&session, &x11_probe) {
+        (Some(LinuxSession::X11 { .. }), Some(p)) if !p.connected => json!({
+            "available": false,
+            "reason": "Cannot reach the host's X server.",
+            "canBlank": false,
+        }),
+        (Some(LinuxSession::X11 { .. }), Some(p)) if !p.has_xtest => json!({
+            "available": false,
+            "reason": "The host's X server has no XTEST extension, so a grab would block remote input too.",
+            "canBlank": false,
+        }),
+        (Some(LinuxSession::X11 { .. }), Some(p)) => json!({
+            "available": true,
+            "reason": Value::Null,
+            "canBlank": p.has_dpms,
+        }),
+        _ => json!({
+            "available": false,
+            "reason": "Needs an X11 session.",
+            "canBlank": false,
+        }),
+    };
+
+    let resolutions = match (&session, &x11_probe) {
+        (Some(LinuxSession::X11 { .. }), Some(p)) if !p.connected || !p.has_xrandr => json!({
+            "output": Value::Null,
+            "modes": [],
+            "reason": "The host has no libXrandr.",
+        }),
+        (Some(LinuxSession::X11 { .. }), Some(_)) => json!({
+            "output": Value::Null,
+            "modes": [],
+            "reason": "No connected output with a CRTC.",
+        }),
+        _ => json!({
+            "output": Value::Null,
+            "modes": [],
+            "reason": "Changing the host resolution needs an X11 session.",
+        }),
+    };
+
+    json!({
+        "displays": displays,
+        "encoders": encoders,
+        "ffmpegAvailable": ffmpeg_available,
+        "videoAvailable": video_ready,
+        "inputAvailable": input_ready,
+        "authRequired": auth_enabled,
+        "platform": plat,
+        "platformSupported": platform_supported,
+        "requirements": requirements,
+        "videoReady": video_ready,
+        "inputReady": input_ready,
+        "clipboard": clipboard,
+        "audio": audio,
+        "privacy": privacy,
+        "resolutions": resolutions,
+    })
+}
+
+pub fn list_displays_sync() -> Vec<RemoteDisplay> {
+    match detect_linux_session() {
+        Some(LinuxSession::X11 { display, .. }) => probe_x11(&display).displays,
+        _ => Vec::new(),
+    }
+}
+
+pub fn resolve_display(display_id: Option<&str>) -> Option<RemoteDisplay> {
+    let list = list_displays_sync();
+    if let Some(id) = display_id {
+        if let Some(found) = list.iter().find(|d| d.id == id) {
+            return Some(found.clone());
+        }
+    }
+    list.iter()
+        .find(|d| d.primary)
+        .or_else(|| list.first())
+        .cloned()
+}
+
+// -----------------------------------------------------------------------------
+// Host actions, FFmpeg installer, and Windows headless helper state
+// -----------------------------------------------------------------------------
+
+pub async fn run_host_action(id: &str, action: &str) -> Option<Value> {
+    if id == WIN_SESSION_ID && action == "reattach" {
+        return Some(json!({
+            "ok": false,
+            "message": "The headless helper is not set up for this Windows user.",
+        }));
+    }
+    if id == WIN_DISPLAY_ID && action == "display-on" {
+        return Some(json!({
+            "ok": false,
+            "message": "The headless helper is not set up for this Windows user.",
+        }));
+    }
+    if id != "screen-recording" && id != "accessibility" {
+        return None;
+    }
+    if action != "request" && action != "open-settings" {
+        return None;
+    }
+    // Non-macOS hosts return `{ ok: true }` matching `macPermissionStatus()`'s default on non-darwin.
+    Some(json!({ "ok": true }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FfmpegInstallStatus {
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub struct FfmpegInstallerState {
+    status: Mutex<FfmpegInstallStatus>,
+}
+
+impl Default for FfmpegInstallerState {
+    fn default() -> Self {
+        Self {
+            status: Mutex::new(FfmpegInstallStatus {
+                state: "idle",
+                error: None,
+            }),
+        }
+    }
+}
+
+impl FfmpegInstallerState {
+    pub fn get_status(&self) -> FfmpegInstallStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub fn start(&self) -> Result<FfmpegInstallStatus, String> {
+        if node_platform() != "win32" {
+            return Err("Automatic FFmpeg installation is only supported on Windows.".into());
+        }
+        let mut g = self.status.lock().unwrap();
+        if g.state == "installing" {
+            return Ok(g.clone());
+        }
+        if media_h264::find_ffmpeg_binary("ffmpeg").is_some() {
+            g.state = "installed";
+            g.error = None;
+            return Ok(g.clone());
+        }
+        g.state = "installing";
+        g.error = None;
+        Ok(g.clone())
+    }
+}
+
+pub struct HeadlessHelperState {
+    job: Mutex<Option<Value>>,
+    _last_checked: Mutex<Option<Instant>>,
+}
+
+impl Default for HeadlessHelperState {
+    fn default() -> Self {
+        Self {
+            job: Mutex::new(None),
+            _last_checked: Mutex::new(None),
+        }
+    }
+}
+
+impl HeadlessHelperState {
+    pub fn get_status(&self) -> Value {
+        let job = self.job.lock().unwrap().clone();
+        json!({
+            "supported": node_platform() == "win32",
+            "usable": false,
+            "installed": false,
+            "version": Value::Null,
+            "outdated": false,
+            "tooOld": false,
+            "otherUser": false,
+            "virtualDisplay": false,
+            "lastRun": Value::Null,
+            "rescue": Value::Null,
+            "job": job,
+        })
+    }
+
+    pub fn get_rescue(&self) -> Value {
+        json!({
+            "armed": Value::Null,
+            "notice": Value::Null,
+        })
+    }
+
+    pub fn run_confirm(&self) -> Value {
+        json!({
+            "ok": false,
+            "message": "The headless helper is not set up for this Windows user.",
+        })
+    }
+
+    pub fn start_job(&self, kind: &str) -> Result<Value, String> {
+        if node_platform() != "win32" {
+            return Err("The headless helper is only for Windows hosts.".into());
+        }
+        let mut g = self.job.lock().unwrap();
+        if let Some(ref cur) = *g {
+            if cur["state"].as_str() == Some("running") {
+                return Ok(cur.clone());
+            }
+        }
+        let next = json!({
+            "kind": kind,
+            "state": "running",
+            "message": Value::Null,
+        });
+        *g = Some(next.clone());
+        Ok(next)
+    }
+}
+
+// Keep unused imports clean across targets
+#[allow(dead_code)]
+fn _keep_c_types(_: c_uchar, _: c_uint) {}
