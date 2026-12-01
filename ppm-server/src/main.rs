@@ -21,6 +21,7 @@ mod card_files;
 mod bootstrap;
 mod terminal;
 mod api;
+mod basic;
 mod files;
 mod metrics;
 mod git_repos;
@@ -171,6 +172,7 @@ async fn run() -> storage::Result<()> {
     let state=(*root).clone();
     let protected = Router::new()
         .merge(bootstrap::routes())
+        .merge(basic::routes())
         .merge(journal::routes())
         .merge(notifications::routes())
         .merge(schedules::routes())

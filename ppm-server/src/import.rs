@@ -237,7 +237,7 @@ pub fn newest(backup_dir: &Path, home: &Path) -> Result<usize> {
                 .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
         });
         tx.execute(
-            "INSERT INTO projects VALUES(?1,?2,?3,?4,?5)",
+            "INSERT INTO projects(name,path,sort_order,image,filters) VALUES(?1,?2,?3,?4,?5)",
             params![
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,

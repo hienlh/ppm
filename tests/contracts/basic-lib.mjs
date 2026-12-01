@@ -1,0 +1,98 @@
+// Shared by the basic-* suites: one request, sent in lockstep to the pinned TypeScript server and to ppm-rs.
+// Runs only inside the scratch namespace (run-p1.sh). Nothing here knows a real home, token or listener.
+import assert from "node:assert/strict";
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+
+export const PORTS = { ts: Number(process.env.PPM_REF_PORT), rs: Number(process.env.PPM_RS_PORT) };
+const listeners = {
+  ts: [process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') AS token FROM config WHERE key='auth'"],
+  rs: [process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+};
+export const HOMES = { ts: process.env.PPM_HOME, rs: process.env.PPM_RS_HOME };
+export const tokens = {};
+for (const [side, [home, file, query]] of Object.entries(listeners)) {
+  assert(home?.startsWith("/scratch/"), "run in the scratch namespace");
+  const db = new Database(join(home, file), { readonly: true });
+  tokens[side] = db.query(query).get().token;
+  db.close();
+}
+
+/** One call. `body` may be a value (sent as JSON), a FormData, or { raw, type } for exact bytes. */
+export async function call(side, path, method = "GET", body, { login = true, headers = {}, binary = false } = {}) {
+  const h = { ...headers };
+  let payload;
+  if (body instanceof FormData) payload = body;
+  else if (body && typeof body === "object" && "raw" in body) { payload = body.raw; if (body.type) h["Content-Type"] = body.type; }
+  else if (body !== undefined) { payload = JSON.stringify(body); h["Content-Type"] = "application/json"; }
+  if (login) h.Authorization = "Bearer " + tokens[side];
+  const r = await fetch("http://127.0.0.1:" + PORTS[side] + path, { method, headers: h, body: payload, redirect: "manual" });
+  const type = r.headers.get("content-type") ?? "";
+  const buf = Buffer.from(await r.arrayBuffer());
+  let parsed;
+  if (binary || !/json|text|xml/.test(type)) parsed = { sha256: createHash("sha256").update(buf).digest("hex"), bytes: buf.length };
+  else if (type.includes("json")) { try { parsed = JSON.parse(buf.toString()); } catch { parsed = buf.toString(); } }
+  else parsed = buf.toString();
+  return { status: r.status, type: type.split(";")[0], headers: Object.fromEntries(r.headers), body: parsed };
+}
+
+export const failures = [];
+export const record = [];
+const ok = (m) => { console.log("PASS", m); record.push(["PASS", m]); };
+const fail = (m, a, b) => { failures.push(m); record.push(["FAIL", m]); console.log("FAIL", m, "\n  ts:", JSON.stringify(a)?.slice(0, 600), "\n  rs:", JSON.stringify(b)?.slice(0, 600)); };
+
+const viewOf = (normalize, keep) => (r) => normalize({ status: r.status, type: r.type, body: r.body, ...Object.fromEntries(keep.map((k) => [k, r.headers[k]])) });
+
+/** Same request to both; the normalised {status, type, body} (plus chosen headers) must be equal. */
+export async function compare(label, path, method = "GET", body, opts = {}) {
+  const { normalize = (x) => x, headers: keep = [], expectStatus, ...rest } = opts;
+  const [a, b] = [await call("ts", path, method, body, rest), await call("rs", path, method, body, rest)];
+  const view = viewOf(normalize, keep);
+  const [va, vb] = [view(a), view(b)];
+  try {
+    assert.deepEqual(vb, va);
+    if (expectStatus !== undefined) assert.equal(a.status, expectStatus, "reference status");
+    ok(method + " " + path + " " + label + " -> " + a.status);
+  } catch (e) { fail(method + " " + path + " " + label, va, vb); }
+  return [a, b];
+}
+
+/** Per-side request (the bodies differ by side, e.g. a clone target). Compares the normalised result. */
+export async function compareSides(label, path, method, bodies, opts = {}) {
+  const { normalize = (x) => x, headers: keep = [], ...rest } = opts;
+  const [a, b] = [await call("ts", path, method, bodies.ts, rest), await call("rs", path, method, bodies.rs, rest)];
+  const view = viewOf(normalize, keep);
+  try { assert.deepEqual(view(b), view(a)); ok(method + " " + path + " " + label + " -> " + a.status); } catch { fail(method + " " + path + " " + label, view(a), view(b)); }
+  return [a, b];
+}
+
+export function check(label, cond, detail) {
+  if (cond) ok(label); else fail(label, detail, detail);
+}
+
+/** Open /ws/global on both and collect event types; `await events.seen(type)` waits for one on each side. */
+export async function globalEvents() {
+  const out = { ts: [], rs: [] };
+  const sockets = await Promise.all(["ts", "rs"].map((side) => new Promise((resolve, reject) => {
+    const ws = new WebSocket("ws://127.0.0.1:" + PORTS[side] + "/ws/global?token=" + tokens[side]);
+    ws.onmessage = (m) => { try { out[side].push(JSON.parse(m.data)); } catch {} };
+    ws.onopen = () => resolve(ws);
+    ws.onerror = reject;
+  })));
+  return {
+    out,
+    async seen(type, side) {
+      const sides = side ? [side] : ["ts", "rs"];
+      for (let i = 0; i < 60; i++) { if (sides.every((s) => out[s].some((e) => e.type === type))) return true; await Bun.sleep(50); }
+      return false;
+    },
+    clear() { out.ts.length = 0; out.rs.length = 0; },
+    close() { sockets.forEach((s) => s.close()); },
+  };
+}
+
+export function finish(name) {
+  console.log("SUMMARY " + name + ": " + record.filter(([s]) => s === "PASS").length + " pass, " + failures.length + " fail");
+  if (failures.length) { console.log("FAILED:\n" + failures.join("\n")); process.exit(1); }
+}

@@ -68,11 +68,14 @@ pub(crate) async fn db<T: Send + 'static>(
 }
 pub async fn list(State(s): State<Server>) -> Reply {
     db(s, |c| {
-        let mut st = c.prepare("SELECT name,path,image FROM projects ORDER BY sort_order,rowid")?;
+        let mut st = c.prepare("SELECT name,path,color,image FROM projects ORDER BY sort_order,rowid")?;
         let rows = st
             .query_map([], |r| {
                 let mut v = json!({"name":r.get::<_,String>(0)?,"path":r.get::<_,String>(1)?});
-                if let Some(i) = r.get::<_, Option<String>>(2)? {
+                if let Some(c) = r.get::<_, Option<String>>(2)?.filter(|c| !c.is_empty()) {
+                    v["color"] = json!(c);
+                }
+                if let Some(i) = r.get::<_, Option<String>>(3)? {
                     v["image"] = json!(i);
                 }
                 Ok(v)

@@ -88,6 +88,9 @@ pub fn open_known(home:&Path,known:Option<(u64,u64)>)->Result<Connection>{
         CREATE INDEX IF NOT EXISTS journal_history_page ON journal_history(project,day,id);
         CREATE TABLE IF NOT EXISTS auth(token TEXT NOT NULL);
         INSERT INTO auth SELECT lower(hex(randomblob(32))) WHERE NOT EXISTS(SELECT 1 FROM auth);")?;
+    if !db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='color'")?.exists([])? {
+        db.execute_batch("ALTER TABLE projects ADD COLUMN color TEXT;")?;
+    }
     db.execute_batch(include_str!("org/schema.sql"))?;
     db.execute_batch(include_str!("assistant/schema.sql"))?;
     if known.is_none() {
