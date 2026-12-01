@@ -23,6 +23,7 @@ mod bootstrap;
 mod terminal;
 mod api;
 mod basic;
+mod logs;
 mod session_trace;
 mod files;
 mod metrics;
@@ -219,6 +220,7 @@ async fn run() -> storage::Result<()> {
         .merge(bootstrap::routes())
         .merge(basic::routes())
         .merge(session_trace::routes())
+        .merge(logs::routes())
         .merge(database::routes())
         .merge(design_comments::owner::routes())
         .merge(design_crud::routes())
