@@ -98,7 +98,13 @@ if ($dataItem -and ($dataItem.Attributes -band [IO.FileAttributes]::ReparsePoint
 } elseif ($dataItem) {
   Remove-Item -LiteralPath $DataDir -Recurse -Force
 }
-if (Test-Path -LiteralPath $ProgramDir) { Remove-Item -LiteralPath $ProgramDir -Recurse -Force }
+$programItem = Get-Item -LiteralPath $ProgramDir -Force -ErrorAction SilentlyContinue
+if ($programItem -and ($programItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+  # A link: remove the link itself, never what it points to.
+  [IO.Directory]::Delete($ProgramDir, $false)
+} elseif ($programItem) {
+  Remove-Item -LiteralPath $ProgramDir -Recurse -Force
+}
 
 # Self-check.
 $results = [ordered]@{}

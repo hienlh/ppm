@@ -135,9 +135,9 @@ if (-not $Real) {
 }
 $config | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $DataDir 'config.json') -Encoding UTF8
 
-# 2. Program folder, exe and viewer page.
-New-Item -ItemType Directory -Path $ProgramDir | Out-Null
-Set-AdminOnlyAcl $ProgramDir
+# 2. Program folder (admin-only and owned by Administrators from its first moment, like the data
+# folder), exe and viewer page.
+New-AdminOnlyDirectory $ProgramDir
 Copy-Item -LiteralPath $exeSource -Destination $ExePath
 Grant-UsersRunExe
 $installed = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -157,7 +157,7 @@ if ($uiCheck) {
 $state.service = $ServiceName
 $state.startMode = $startMode
 Save-Record
-New-Service -Name $ServiceName -BinaryPathName "`"$ExePath`" service" -DisplayName 'PPM Console Host' `
+New-Service -Name $ServiceName -BinaryPathName $ServiceImagePath -DisplayName 'PPM Console Host' `
   -Description 'Lets your own devices see and use this PC through PPM, sign-in and UAC screens included. Stop it any time with "ppm-console-host.exe off".' `
   -StartupType $startMode | Out-Null
 if ($Real) {

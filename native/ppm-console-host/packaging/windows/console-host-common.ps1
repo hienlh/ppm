@@ -27,11 +27,6 @@ function Assert-Elevated {
   if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this from an elevated PowerShell.' }
 }
 
-# SYSTEM and Administrators full, nothing inherited, nobody else.
-function Set-AdminOnlyAcl([string]$Path) {
-  & icacls.exe $Path /inheritance:r /grant:r "*${SidSystem}:(OI)(CI)F" "*${SidAdministrators}:(OI)(CI)F" | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "icacls failed on $Path" }
-}
 
 # Creates a folder that is SYSTEM and Administrators only from its first moment, owned by
 # Administrators: users may create folders in C:\ProgramData, so there must be no moment in which
@@ -175,6 +170,16 @@ function Test-ServiceRecovery {
 function Suspend-ServiceRecovery {
   & sc.exe --% failure PPMConsoleHost reset= 0 actions= ""
   if ($LASTEXITCODE -ne 0 -or (Test-ServiceRecovery)) { throw 'Could not clear the recovery actions; nothing was replaced.' }
+}
+
+# The command line Windows runs for the service. Quoted: an unquoted path with spaces would let
+# Windows try C:\Program.exe first.
+$ServiceImagePath = "`"$ExePath`" service"
+
+# Whether the installed service still runs exactly this install's exe.
+function Test-ServiceImagePath {
+  $svc = Get-CimInstance Win32_Service -Filter "Name = '$ServiceName'" -ErrorAction SilentlyContinue
+  $svc -and ($svc.PathName -eq $ServiceImagePath)
 }
 
 function Get-TailscaleIPv4 {

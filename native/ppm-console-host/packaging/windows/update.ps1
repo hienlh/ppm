@@ -44,8 +44,12 @@ Assert-64Bit
 if (-not $CheckOnly) { Assert-Elevated }
 if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { throw "Service $ServiceName is not installed; use install.ps1." }
 $configFile = Join-Path $DataDir 'config.json'
-# Only an admin run writes anything here; a read-only check by a normal user cannot read the folder at all.
-if (-not $CheckOnly -and -not (Test-TrustedFolder $DataDir)) { throw "$DataDir was not made by the installer; nothing in it is used." }
+# Only an admin run writes anything here; a read-only check by a normal user cannot read the folders at all.
+if (-not $CheckOnly) {
+  if (-not (Test-TrustedFolder $DataDir)) { throw "$DataDir was not made by the installer; nothing in it is used." }
+  if (-not (Test-TrustedFolder $ProgramDir)) { throw "$ProgramDir is not the installer's (wrong owner, writable by others, or a link). Nothing was changed." }
+  if (-not (Test-ServiceImagePath)) { throw "Service $ServiceName does not run $ServiceImagePath; it was changed outside these scripts. Nothing was changed." }
+}
 
 function Read-Config { Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json }
 function Write-ConfigCodec([string]$Value) {
