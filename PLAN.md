@@ -74,3 +74,136 @@ Approval of this plan starts P1. The first implementation commit should import t
 At P8 and P10, enumerate every method and route mounted by the pinned TypeScript server in the phase families. Probe each on the isolated Rust listener and commit the route, method, observed status and fixture name in the phase coverage table. A 501 or a missing fixture keeps the gate open. Verify fallback responses and method mismatches before accepting coverage.
 
 As the last acceptance item before final review, repeat the sweep over every pinned TypeScript route across all phases, including WebSocket upgrades and MCP endpoints. Reconcile every row against the integrated Rust build.
+
+## P1–P7 gaps
+
+Measured by [`docs/p1-p7-route-coverage.md`](docs/p1-p7-route-coverage.md) against the pinned TypeScript routes on private ports 8383/8385: 135 method/route pairs return 501 on the Rust listener, plus 15 mounted methods that answer 405 where TypeScript routes them (flagged in the table). Each stays open until a fixture covers it. Credential writes in `accounts` and `codex-accounts` are 501 on purpose through P6 and are listed anyway.
+
+### P1: 9 pairs
+
+- `/api/projects/:name` PATCH, DELETE
+- `/api/projects/:name/color` PATCH
+- `/api/projects/:name/image` GET, POST, DELETE
+- `/api/projects/last-clone-dir` GET
+- `/api/projects/reorder` PATCH
+- `/api/projects/suggest-dirs` GET
+
+### P5: 85 pairs
+
+- `/api/accounts` POST
+- `/api/accounts/:id` PATCH, DELETE
+- `/api/accounts/:id/limit-reset` POST
+- `/api/accounts/:id/test-token` POST
+- `/api/accounts/:id/verify` POST
+- `/api/accounts/export` POST
+- `/api/accounts/import` POST
+- `/api/accounts/oauth/callback` GET
+- `/api/accounts/oauth/exchange` POST
+- `/api/accounts/oauth/refresh/:id` POST
+- `/api/accounts/oauth/start` GET
+- `/api/accounts/oauth/url` GET
+- `/api/accounts/settings` GET, PUT
+- `/api/accounts/test-export` POST
+- `/api/accounts/test-raw-token` POST
+- `/api/approval-rules` GET
+- `/api/approval-rules/enabled` PUT
+- `/api/chat/sessions/read` POST
+- `/api/chat/sessions/status` GET
+- `/api/mcp-auth/callback` GET
+- `/api/mcp-auth/flows/:id` GET, DELETE
+- `/api/mcp-auth/flows/:id/callback` POST
+- `/api/mcp-auth/flows/:id/confirm` POST
+- `/api/mcp-auth/start` POST
+- `/api/mcp-auth/status` GET
+- `/api/project/:projectName/chat/pre-compact-messages` GET
+- `/api/project/:projectName/chat/prewarm` POST
+- `/api/project/:projectName/chat/providers/:providerId/models` GET
+- `/api/project/:projectName/chat/search` GET
+- `/api/project/:projectName/chat/sessions/:id` PATCH, DELETE
+- `/api/project/:projectName/chat/sessions/:id/account` PUT
+- `/api/project/:projectName/chat/sessions/:id/archive` PUT
+- `/api/project/:projectName/chat/sessions/:id/cancel` POST
+- `/api/project/:projectName/chat/sessions/:id/context-usage` GET
+- `/api/project/:projectName/chat/sessions/:id/debug` GET
+- `/api/project/:projectName/chat/sessions/:id/export.md` GET
+- `/api/project/:projectName/chat/sessions/:id/file-changes` POST
+- `/api/project/:projectName/chat/sessions/:id/file-changes/answer` POST
+- `/api/project/:projectName/chat/sessions/:id/file-changes/diff` GET
+- `/api/project/:projectName/chat/sessions/:id/file-changes/revert-turn` POST
+- `/api/project/:projectName/chat/sessions/:id/file-changes/reviewed` POST
+- `/api/project/:projectName/chat/sessions/:id/file-changes/turns` GET
+- `/api/project/:projectName/chat/sessions/:id/file-changes/undo` POST
+- `/api/project/:projectName/chat/sessions/:id/fork` POST
+- `/api/project/:projectName/chat/sessions/:id/images` GET
+- `/api/project/:projectName/chat/sessions/:id/images/strip` POST
+- `/api/project/:projectName/chat/sessions/:id/pin` PUT, DELETE
+- `/api/project/:projectName/chat/sessions/:id/read` POST
+- `/api/project/:projectName/chat/sessions/:id/side-question` POST
+- `/api/project/:projectName/chat/sessions/:id/tag` PATCH, DELETE
+- `/api/project/:projectName/chat/sessions/:id/tasks` GET
+- `/api/project/:projectName/chat/sessions/:id/turn-window` GET
+- `/api/project/:projectName/chat/sessions/:id/turns` GET
+- `/api/project/:projectName/chat/sessions/:id/turns/:turnId` GET
+- `/api/project/:projectName/chat/sessions/:id/unread` POST
+- `/api/project/:projectName/chat/sessions/:id/usage` GET
+- `/api/project/:projectName/chat/sessions/bulk-tag` PATCH
+- `/api/project/:projectName/chat/sessions/running` GET
+- `/api/project/:projectName/chat/upload` POST
+- `/api/project/:projectName/chat/uploads/:filename` GET, DELETE
+- `/api/project/:projectName/tags/:id` PATCH, DELETE
+- `/api/project/:projectName/tags/default-tag` PATCH
+- `/api/project/:projectName/tags/reset` POST
+- `/api/settings/mcp/:name` GET, PUT, DELETE
+- `/api/settings/mcp/import` POST
+- `/api/settings/mcp/import/preview` GET
+- `/api/tab-tools-mcp` GET, HEAD, OPTIONS, PATCH, POST, PUT, DELETE
+- `/api/approval-rules/:id` DELETE
+- `/api/project/:projectName/chat/slash-items/cache` DELETE
+
+### P6: 14 pairs
+
+- `/api/codex-accounts/:id` PATCH, DELETE
+- `/api/codex-accounts/:id/reset-credit` POST
+- `/api/codex-accounts/api-key` POST
+- `/api/codex-accounts/browser-login` POST
+- `/api/codex-accounts/browser-login/:id/callback` POST
+- `/api/codex-accounts/browser-login/:id/status` GET
+- `/api/codex-accounts/device-login` POST
+- `/api/codex-accounts/device-login/:id/status` GET
+- `/api/codex-accounts/export` POST
+- `/api/codex-accounts/import` POST
+- `/api/codex-accounts/strategy` PUT
+- `/api/codex-accounts/browser-login/:id` DELETE
+- `/api/codex-accounts/device-login/:id` DELETE
+
+### Shared (settings, system, notifications; phase to be assigned): 27 pairs
+
+- `/api/settings/ai/providers/:id/effort-status` GET
+- `/api/settings/ai/providers/:id/models` GET
+- `/api/settings/ai/providers/:id/probe` POST
+- `/api/settings/ai/providers/antigravity/account` GET
+- `/api/settings/ai/providers/status` GET
+- `/api/settings/auth/password` PUT
+- `/api/settings/clawbot/paired` GET
+- `/api/settings/clawbot/telegram` GET, PUT
+- `/api/settings/clawbot/telegram/connect` POST, DELETE
+- `/api/settings/design/skill` POST
+- `/api/settings/themes/:id` PATCH, DELETE
+- `/api/system/app-icon/:id` GET
+- `/api/system/event-loop` GET
+- `/api/system/hardware` GET
+- `/api/system/host` GET
+- `/api/system/resources` GET
+- `/api/system/resources/kill` POST
+- `/api/system/resources/process/:pid` GET
+- `/api/system/resources/signal` POST
+- `/api/system/services` GET
+- `/api/system/services/:scope/:unit` GET
+- `/api/system/services/:scope/:unit/:action` POST
+- `/api/settings/clawbot/paired/:chatId` DELETE
+- `/api/settings/query-audit/logs` DELETE
+
+### Other P1–P7 gaps
+
+- Chat WebSocket `/ws/project/:project/chat/:id` is refused on Rust for session id `9371` with `providerId=claude`, `codex` and none, where TypeScript upgrades. The cause is not checked; the probe uses a made-up session id, so it may be that Rust opens only a known session.
+- 405 on a mounted method (the rows flagged `405-FALSE-GREEN` in the table).
