@@ -3,6 +3,7 @@ pub(crate) mod sessions;
 mod managers;
 pub(crate) mod telegram;
 pub mod wake;
+pub mod watch;
 use crate::{
     api::{self, Failure, Reply},
     Server,
