@@ -83,6 +83,10 @@ impl DeliveryChat {
     pub(crate) fn events(&self) -> broadcast::Receiver<Value> {
         self.0.events.subscribe()
     }
+    /// The chat's state as its socket greets a client: phase, pending approval.
+    pub(crate) fn state(&self) -> Value {
+        self.0.state.lock().unwrap().clone()
+    }
     /// True when the message waits behind a turn or another message, false when it starts at once.
     pub(crate) fn submit(&self, msg: Value) -> crate::storage::Result<bool> {
         self.0.submit(msg)

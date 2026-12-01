@@ -653,6 +653,38 @@ async function drive(port, home, file, query) {
   ].join("\n"));
   const [, asked] = await tickRun(asking.id, 0);
   note("ask run", shape(asked));
+  // ctx.ai.chat: one chat per key, named once, reused; a turn started without waiting is handed out by finished().
+  const chatting = await mkScript("Chatting tick", [
+    "export default async function (ctx) {",
+    "  const brief = r => JSON.stringify([r.ok, r.text, r.sessionId !== null, r.started, r.busy, r.timedOut, r.error]);",
+    "  const first = await ctx.ai.chat('review', 'first question', {title: 'Review chat'});",
+    "  console.log('first ' + brief(first));",
+    "  const again = await ctx.ai.chat('review', 'second question');",
+    "  console.log('again ' + brief(again) + ' same ' + (again.sessionId === first.sessionId));",
+    "  const retitled = await ctx.ai.chat('review', 'third question', {title: 'Renamed review'});",
+    "  console.log('retitled ' + brief(retitled) + ' same ' + (retitled.sessionId === first.sessionId));",
+    "  const background = await ctx.ai.chat('later', 'in the background', {wait: false, title: 'Background chat'});",
+    "  console.log('background ' + brief(background));",
+    "  let done = [];",
+    "  for (let i = 0; i < 40 && done.length === 0; i++) { await ctx.sleep(250); done = await ctx.ai.finished(); }",
+    "  console.log('finished ' + JSON.stringify(done.map(d => [d.key, d.ok, d.text, d.sessionId === background.sessionId, typeof d.startedAt, typeof d.finishedAt])));",
+    "  console.log('finished again ' + JSON.stringify(await ctx.ai.finished()));",
+    "  for (const [label, run] of [",
+    "    ['no project', () => ctx.ai.chat('k', 'p', {projectPath: '/nowhere/at/all'})],",
+    "    ['bad option', () => ctx.ai.chat('k', 'p', {nope: 1})],",
+    "    ['bad wait', () => ctx.ai.chat('k', 'p', {wait: 'x'})],",
+    "    ['bad session', () => ctx.ai.chat('k', 'p', {sessionId: 'x y'})],",
+    "    ['no prompt', () => ctx.ai.chat('k', '')],",
+    "  ]) console.log(label + ': ' + await run().then(() => 'accepted', e => e.message));",
+    "}",
+  ].join("\n"), {timeout_ms: 120000});
+  const [, chatted] = await tickRun(chatting.id, 0);
+  assert.equal(chatted.status, "done", chatted.error);
+  assert(/first \[true,"Reply to: first question"/.test(chatted.output_truncated), "output was: " + chatted.output_truncated);
+  note("chat run", shape(chatted));
+  const keyed = db.query("SELECT key, title FROM schedule_chats WHERE schedule_id=? ORDER BY key").all(chatting.id).map(r => [r.key, r.title]);
+  note("chat bound", keyed);
+  note("chats listed", ((await call("GET", "/project/sched/chat/sessions?limit=100"))[1].data.sessions ?? (await call("GET", "/project/sched/chat/sessions?limit=100"))[1].data).map(c => c.title).filter(t => /review|Background|^later$|^review$/i.test(t)).sort());
 
   // An always-on process: starts when turned on, one run row for its life, restarts on request.
   const live = await mkScript("Always on", [

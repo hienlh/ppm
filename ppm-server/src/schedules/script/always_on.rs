@@ -104,6 +104,7 @@ pub async fn prepare(s: &Server) {
             "UPDATE schedule_runs SET status='done', ended_at=? WHERE status='running' AND schedule_id IN (SELECT id FROM schedules WHERE kind='script')",
             [store::iso_now()],
         )?;
+        super::chat::cleanup_turns(db)?;
         Ok(())
     })
     .await;
