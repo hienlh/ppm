@@ -53,9 +53,16 @@ async fn create(
             "Provider unavailable in this build".into(),
         ));
     }
+    let assistant=name==crate::assistant::sessions::PROJECT;
+    if body.get("assistant").is_some_and(|v|v.as_bool()!=Some(assistant)) {
+        return Err(api::bad(if assistant {"Every session in the PPM Assistant project is an Assistant session"} else {"Assistant sessions can only be created in the PPM Assistant project"}));
+    }
+    if assistant {
+        if !body["designSlug"].is_null(){return Err(api::bad("An Assistant session cannot be a design session"));}
+        return crate::assistant::sessions::create(s,body["title"].as_str().unwrap_or("New Chat").into(),provider.into()).await;
+    }
     if body.get("designSlug").is_some_and(|v| !v.is_null())
         || body.get("spec").is_some_and(|v| !v.is_null())
-        || name == "__assistant__"
     {
         return Err(api::Failure(
             axum::http::StatusCode::NOT_IMPLEMENTED,

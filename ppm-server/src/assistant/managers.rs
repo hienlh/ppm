@@ -30,7 +30,7 @@ fn validate_chat(db: &Connection, project: &str, id: &str) -> Result<(), Failure
         None => Err(missing(format!("No Claude chat with that id in {project}"))),
     }
 }
-fn valid_id(raw: Option<&str>) -> Result<&str, Failure> {
+pub(super) fn valid_id(raw: Option<&str>) -> Result<&str, Failure> {
     raw.filter(|id| {
         !id.is_empty()
             && id.len() <= 256

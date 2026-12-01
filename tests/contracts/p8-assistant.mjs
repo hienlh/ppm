@@ -56,6 +56,30 @@ for (const [port,home,file,query] of [
     transcript.at(-1)[1]="managers/managed/check?candidate="+providerId;
     if(providerId==="codex")assert.equal(outcome.ok,false);
   }
+  assert.equal((await request("GET","main-session")).data.main,null);
+  await request("PUT","main-session",{sessionId:"?"});
+  await request("PUT","main-session",{sessionId:"absent"});
+  const makeAssistant=providerId=>post("project/__assistant__/chat/sessions",{providerId,title:"Desk",assistant:true});
+  const codex=await makeAssistant("codex");
+  assert.ok(codex.id);
+  await request("PUT","main-session",{sessionId:codex.id});
+  assert.equal((await request("GET","main-session")).data.main,null);
+  const first=await makeAssistant("claude"),second=await makeAssistant("claude");
+  assert.ok(first.id && second.id && first.id!==second.id);
+  for(const chat of [first,second,codex]){
+    assert.equal(chat.projectName,"__assistant__");
+    assert.ok(chat.projectPath.startsWith(home+"/assistant/"));
+  }
+  const checkMain=async(method,want,body)=>{
+    const result=await request(method,"main-session",body);
+    assert.deepEqual(result.data.main,{sessionId:want,providerId:"claude"});
+    transcript.at(-1)[3].data.main.sessionId=want===first.id?"first":"second";
+  };
+  await checkMain("GET",first.id);
+  await checkMain("PUT",second.id,{sessionId:second.id});
+  await checkMain("GET",second.id);
+  const chart=await (await fetch(base+"org",{headers:{Authorization:"Bearer "+token}})).json();
+  assert.equal(chart.data.assistant.sessionId,second.id);
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant notebook",port,transcript.length,"steps");

@@ -25,3 +25,11 @@ CREATE TABLE IF NOT EXISTS assistant_cards (
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_cards_open ON assistant_cards(status, kind);
 CREATE INDEX IF NOT EXISTS idx_assistant_cards_created ON assistant_cards(created_at);
+
+CREATE TABLE IF NOT EXISTS assistant_sessions(
+    id TEXT PRIMARY KEY, provider TEXT NOT NULL, title TEXT NOT NULL, created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS assistant_main(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    session_id TEXT NOT NULL REFERENCES assistant_sessions(id) ON DELETE CASCADE
+);

@@ -28,13 +28,6 @@
     "data": []
   },
   {
-    "route": "/api/assistant/main-session",
-    "phase": 8,
-    "data": {
-      "main": null
-    }
-  },
-  {
     "route": "/api/logs/issues/summary",
     "phase": 10,
     "data": {

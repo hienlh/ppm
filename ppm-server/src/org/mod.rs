@@ -193,6 +193,6 @@ async fn chart(State(s): State<Server>, Query(q): Query<HashMap<String, String>>
                 projects.push(json!({"name":name,"path":key,"departments":departments,"members":members,"manager":manager,"children":children,"childCounts":counts}));
             }
         }
-        Ok(api::ok(json!({"enabled":on,"assistant":{"sessionId":null},"projects":projects})))
+        Ok(api::ok(json!({"enabled":on,"assistant":{"sessionId":crate::assistant::sessions::main_id(db)?},"projects":projects})))
     }).await
 }

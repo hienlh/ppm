@@ -90,7 +90,7 @@ pub(super) fn people(
         } else if !manager.is_null() && manager["sessionId"] != m["sessionId"] {
             json!({"kind":"manager","sessionId":manager["sessionId"]})
         } else {
-            json!({"kind":"assistant","sessionId":null})
+            json!({"kind":"assistant","sessionId":crate::assistant::sessions::main_id(db)?})
         };
         out.push(m);
     }
