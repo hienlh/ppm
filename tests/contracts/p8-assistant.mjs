@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
 import { Database } from "bun:sqlite";
 
 let reference;
@@ -41,6 +42,20 @@ for (const [port,home,file,query] of [
   }
   seed.close();
   assert.deepEqual((await request("GET","waiting")).data,{total:4,byProject:{alpha:2,beta:1}});
+  const base="http://127.0.0.1:"+port+"/api/";
+  const post=async(path,body)=>(await (await fetch(base+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)})).json()).data;
+  const folder="/scratch/manager-check-"+port;
+  mkdirSync(folder);
+  await post("projects",{name:"managed",path:folder});
+  await request("GET","managers/managed/check");
+  await request("GET","managers/missing/check?sessionId=absent");
+  await request("GET","managers/managed/check?sessionId=absent");
+  for(const providerId of ["claude","codex"]){
+    const chat=await post("project/managed/chat/sessions",{providerId,title:"Candidate"});
+    const outcome=await request("GET","managers/managed/check?sessionId="+chat.id);
+    transcript.at(-1)[1]="managers/managed/check?candidate="+providerId;
+    if(providerId==="codex")assert.equal(outcome.ok,false);
+  }
   if(reference)assert.deepEqual(transcript,reference);
   else reference=transcript;
   console.log("PASS Assistant notebook",port,transcript.length,"steps");
