@@ -109,6 +109,14 @@ async fn read(
         let value = s.usage.codex.lock().unwrap().clone();
         return Ok(api::ok(if value.is_object() { value } else { json!({}) }));
     }
+    if q.get("providerId").is_some_and(|v| v == "antigravity") {
+        let refresh = q.get("refresh").is_some_and(|v| !v.is_empty());
+        let session = q.get("session").map(String::as_str).filter(|v| !v.is_empty());
+        let account = q.get("accountId").map(String::as_str).filter(|v| !v.is_empty());
+        return Ok(api::ok(
+            crate::antigravity::panel_usage(&s, session, account, refresh).await,
+        ));
+    }
     if q.get("providerId").is_some_and(|v| v != "claude") {
         return Ok(api::ok(json!({})));
     }

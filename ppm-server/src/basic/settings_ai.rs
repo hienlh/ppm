@@ -183,5 +183,5 @@ async fn effort(State(s): State<Server>, Path(id): Path<String>, RawQuery(query)
 }
 
 async fn antigravity() -> Reply {
-    Ok(ok(json!({"connected": false, "usage": {}, "error": "Antigravity Language Server is not running. Start Antigravity Desktop or sign in via agy."})))
+    Ok(ok(crate::antigravity::account_status_json(None).await))
 }

@@ -208,6 +208,7 @@ pub(crate) async fn pick_account(s: Server, provider: &str) -> Result<Value, api
     let reply = match provider {
         "claude" => claude_accounts::pick(State(s)).await?,
         "codex" => codex_accounts::pick(State(s)).await?,
+        "antigravity" => crate::antigravity::pick(State(s)).await?,
         _ => return Ok(Value::Null),
     };
     Ok(reply.0["data"].clone())

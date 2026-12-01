@@ -34,7 +34,8 @@ fi
 set --
 if [ "$suite" = basic-antigravity-accounts ]; then
     install -m 700 "$repo/tests/contracts/fixture-agy.py" "$scratch/fixture-agy"
-    set -- --setenv ANTIGRAVITY_AGY_EXE /scratch/fixture-agy
+    install -m 700 "$repo/tests/contracts/fixture-antigravity-ls.py" "$scratch/fixture-antigravity-ls"
+    set -- --setenv ANTIGRAVITY_AGY_EXE /scratch/fixture-agy --setenv ANTIGRAVITY_LS_BIN /scratch/fixture-antigravity-ls
 fi
 if [ "$suite" = basic-provider-file-capture ]; then
     install -m 700 "$repo/tests/contracts/file-capture-provider.py" "$scratch/fake-write-provider"
