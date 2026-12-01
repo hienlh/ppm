@@ -140,6 +140,10 @@ pub(crate) async fn send_project_turn(s:Server,project:String,session:String,tex
     handle.submit(json!({"type":"message","clientMessageId":uuid::Uuid::new_v4().to_string(),"content":text})).map_err(|e|api::bad(e.to_string()))
 }
 
+pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&str,body:String,expected_mode:&str)->Result<bool,api::Failure>{
+    let handle=open_session(s,project,id,false,true).await?;
+    handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"_collabExpectedMode":expected_mode})).map_err(|e|api::bad(e.to_string()))
+}
 async fn open_session(s:Server,project:String,session:String,requested_codex:bool,ordinary_existing:bool)->Result<Handle,api::Failure>{
     let project_name=project.clone();
     let info = api::db(s.clone(), move |db| {
@@ -324,7 +328,7 @@ impl Turn {
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let raw:Option<String>=db.query_row("SELECT binding FROM extension_sessions WHERE id=? AND bindable AND NOT closed",[&id],|r|r.get(0)).optional()?;
             let binding=raw.map(|v|serde_json::from_str::<Value>(&v)).transpose()?.unwrap_or(Value::Null);
-            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,crate::collab::enabled(&ai)))
+            Ok((ai["providers"]["claude"].clone(),ai["resume_recovery"]!=false,design,binding,(crate::collab::enabled(&ai,"session_status") || crate::collab::enabled(&ai,"send_to_session"))))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let stored=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned);
         let mode = match msg.get("permissionMode") {
@@ -335,6 +339,7 @@ impl Turn {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid permission mode"));
         }
         self.store_mode(&msg).await?;
+        if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         let selected_mode=mode;
         let restricted = self.project == "__assistant__";
         let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
@@ -629,6 +634,7 @@ async fn run(
         if msg["type"]=="queue_send_now" {turn.queue_paused=false;continue;}
 
         if msg["type"] == "message" {
+            let delivery=msg["clientMessageId"].as_str().unwrap_or("").to_owned();
             let owner=msg["_extension"].as_str().map(str::to_owned);
             let budget=msg["timeoutMs"].as_u64().unwrap_or(1_800_000);
             let execute=async{if codex {turn.execute_codex(msg,accepted,&mut rx).await} else {turn.execute(msg,accepted,&mut rx).await}};
@@ -637,6 +643,7 @@ async fn run(
                 turn.server.headless.release(&owner,&turn.id);
                 result.unwrap_or_else(|_|Err(io::Error::other(format!("Headless turn cancelled: exceeded the {}s wall-clock budget",budget/1000))))
             }else{execute.await};
+            turn.server.collab_waits.turn_ended(&turn.id,&delivery);
             if let Err(e) = result {
                 // The init event can precede the first transcript write. A killed first turn
                 // then has nothing for --resume to load on the next send.
@@ -668,10 +675,11 @@ impl Turn {
             let thread:Option<String>=db.query_row("SELECT thread_id FROM codex_sessions WHERE id=? AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project=?2)",rusqlite::params![id,project],|r|r.get(0)).optional()?.flatten();
             let design=db.query_row("SELECT EXISTS(SELECT 1 FROM session_designs WHERE session_id=?)",[&id],|r|r.get::<_,bool>(0))?;
             let extension=db.query_row("SELECT EXISTS(SELECT 1 FROM extension_sessions WHERE id=?)",[&id],|r|r.get::<_,bool>(0))?;
-            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,crate::collab::enabled(&ai)))
+            Ok((ai["providers"]["codex"]["permission_mode"].as_str().map(str::to_owned),thread,design,extension,(crate::collab::enabled(&ai,"session_status") || crate::collab::enabled(&ai,"send_to_session"))))
         }).await.map_err(|e|io::Error::other(e.1))?;
         let mode=self.state.lock().unwrap()["permissionMode"].as_str().map(str::to_owned).or(mode);
         let active_mode=msg["permissionMode"].as_str().or(mode.as_deref()).unwrap_or("bypassPermissions");
+        if msg["_collabExpectedMode"].as_str().is_some_and(|m|m!=active_mode){return Err(io::Error::other("The target permission mode changed before delivery"))}
         let mut params=match crate::codex::permission(msg.get("permissionMode"),mode.as_deref(),design,self.project=="__assistant__"){
             Ok(v)=>v, Err(e)=>{self.emit(json!({"type":"error","message":e.1}));return Ok(());}
         };

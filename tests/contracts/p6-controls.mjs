@@ -15,7 +15,7 @@ for(const [port,home,file,sql] of [
   await post("/api/projects",{name:"other-controls",path:other});
   const foreign=await post("/api/project/other-controls/chat/sessions",{providerId:"codex",title:"Private fixture"});
   writeFileSync(root+"/foreign-peer",foreign.id);
-  const settings=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({ppm_tools:{session_status:true}})});
+  const settings=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({ppm_tools:{session_status:true,send_to_session:true}})});
   assert.equal(settings.status,200);
   for(const scenario of ["decline","allow","routing","specs","steer","cancel","queue","death"]){
     const {id}=await post("/api/project/controls/chat/sessions",{providerId:"codex",title:scenario});
@@ -26,11 +26,23 @@ for(const [port,home,file,sql] of [
       const timer=setTimeout(()=>{reject(Error(port+" "+scenario+" timeout "+JSON.stringify(seen.map(s=>s.map(f=>f.type==="phase_changed" ? f.type+"/"+f.phase : f.type)))));},18000);
       let ready=0,acted=false, recovering=false; let thread;
       for(const [i,ws] of sockets.entries()){
-        ws.onmessage=e=>{
+        ws.onmessage=async e=>{
           const f=JSON.parse(e.data);seen[i].push(f);
           if(f.type==="session_migrated") thread=f.newSessionId;
           const send=(type,values)=>ws.send(JSON.stringify({type,...values}));
-          if(f.type==="session_state" && ++ready===2)sockets[0].send(JSON.stringify({type:"message",content:scenario==="allow"||scenario==="decline"?"approval fixture":scenario+" fixture",permissionMode:"default",model:"fixture",clientMessageId:crypto.randomUUID()}));
+          if(f.type==="session_state" && ++ready===2)sockets[0].send(JSON.stringify({type:"message",content:scenario==="allow"||scenario==="decline"?"approval fixture":scenario+" fixture",permissionMode:scenario==="specs"?"plan":"default",model:"fixture",clientMessageId:crypto.randomUUID()}));
+          if(f.type==="approval_request" && f.tool==="ppm:session_collab"){
+            if(i)return;
+            try {
+              assert.equal(f.input.kind,"escalation");
+              assert.equal(f.input.senderMode,"plan");
+              assert.equal(f.input.targetMode,"default");
+              const refuse=f.input.message==="do not deliver this fixture message";
+              const resolved=await post("/api/sessions-collab/approvals/"+f.requestId,{answer:refuse?"deny":"allow_once"});
+              assert.equal(resolved.answer,refuse?"deny":"allow_once");
+            }catch(error){clearTimeout(timer);reject(error)}
+            return;
+          }
           if(f.type==="approval_request"){
             approvals.push(f.requestId);
             if(approvals.length===2)send("approval_response",{requestId:f.requestId,approved:scenario==="allow"});

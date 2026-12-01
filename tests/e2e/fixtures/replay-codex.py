@@ -62,6 +62,14 @@ for line in sys.stdin:
         elif scenario.endswith("recovered fixture"):
             notice("item/agentMessage/delta",{"delta":"recovered","itemId":"b","turnId":turn})
             done()
+        elif "paired collab delivery" in scenario and "<ppm-from-session-v1>" in scenario:
+            metadata=scenario.split("<ppm-from-session-v1>")[-1].split("</ppm-from-session-v1>")[0].strip().splitlines()
+            ref=json.loads(metadata[-1])
+            assert ref["projectName"]=="controls" and ref["providerId"]=="codex"
+            assert "not the user" in metadata[0]
+            (Path.cwd()/"delivery-provenance").write_text(ref["sessionId"])
+            notice("item/agentMessage/delta",{"delta":"collab receipt","itemId":"r","turnId":turn})
+            done()
         elif scenario.endswith("approval fixture"):
             emit({"id":"approval-fixture","method":"item/commandExecution/requestApproval","params":{"threadId":thread,"turnId":turn,"itemId":"marker","command":"printf fixture","cwd":str(Path.cwd()),"reason":"fixture decision"}})
         elif scenario.endswith("specs fixture"):
@@ -98,6 +106,19 @@ for line in sys.stdin:
                     assert status["sessionId"]==peer and status["phase"]=="idle"
                     assert status["providerId"]=="codex" and status["lastAssistantText"]=="accept"
                     assert status["updatedAt"] and status["waitingFor"] is None
+                send={"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_to_session","arguments":{"session_id":peer,"message":"paired collab delivery","wait":True}}}
+                denied=dict(send,params={"name":"send_to_session","arguments":{"session_id":peer,"message":"do not deliver this fixture message"}})
+                req=urllib.request.Request(sessions["url"],data=json.dumps(denied).encode(),headers=session_headers)
+                with urllib.request.urlopen(req,timeout=8) as response:
+                    refusal=json.load(response)["result"]
+                    assert refusal["isError"] and "The user said no" in refusal["content"][0]["text"]
+                request=urllib.request.Request(sessions["url"],data=json.dumps(send).encode(),headers=session_headers)
+                with urllib.request.urlopen(request,timeout=12) as response:
+                    delivered=json.loads(json.load(response)["result"]["content"][0]["text"])
+                    assert delivered["delivered"]=="started"
+                    assert delivered["reply"]["reason"]=="turn_ended_without_reply"
+                    assert delivered["status"]["sessionId"]==peer
+                assert (Path.cwd()/"delivery-provenance").read_text()==thread
                 try:
                     urllib.request.urlopen(urllib.request.Request(sessions["url"],data=wire,headers=headers),timeout=5)
                     raise AssertionError("sessions endpoint accepted a specs token")

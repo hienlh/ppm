@@ -20,6 +20,9 @@ pub(crate) struct Access {
     sessions_token: String,
     sessions_url: String,
     sessions_store: Tokens,
+    session: String,
+    approvals:crate::collab::approvals::Approvals,
+    waits:crate::collab::waits::Waits,
     file: tempfile::NamedTempFile,
 }
 impl Access {
@@ -42,6 +45,7 @@ impl Access {
         store.insert(token.clone(), (project.into(), session.into()));
         if sessions_on {s.sessions_tokens.0.lock().unwrap().insert(sessions_token.clone(), (project.into(), session.into()));}
         Ok(Self {
+            session:session.into(),approvals:s.collab_approvals.clone(),waits:s.collab_waits.clone(),
             sessions_token, sessions_url, sessions_store:s.sessions_tokens.clone(),
             tokens: s.spec_tokens.clone(),
             token,
@@ -60,7 +64,7 @@ impl Access {
                "default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn sessions_config(&self) -> Value {
-        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
+        json!({"url":self.sessions_url,"bearer_token_env_var":"PPM_SESSIONS_MCP_TOKEN","enabled_tools":["session_status","send_to_session"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":1800})
     }
     pub(crate) fn path(&self) -> &str {
         self.file.path().to_str().unwrap()
@@ -69,6 +73,8 @@ impl Access {
 impl Drop for Access {
     fn drop(&mut self) {
         self.sessions_store.0.lock().unwrap().remove(&self.sessions_token);
+        self.approvals.cancel(&self.session);
+        self.waits.settle(&self.session,None,json!({"replied":false,"reason":"cancelled"}));
         self.tokens.0.lock().unwrap().remove(&self.token);
     }
 }
@@ -120,7 +126,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
             let Ok(ai) = settings else {
                 return Json(err(id, -32603, "Internal error")).into_response();
             };
-            let enabled=|name:&str| if sessions {crate::collab::enabled(&ai)} else {ai["ppm_tools"][name]!=false};
+            let enabled=|name:&str| if sessions {crate::collab::enabled(&ai,name)} else {ai["ppm_tools"][name]!=false};
             if method == "tools/list" {
                 json!({"tools":defs.iter().filter(|d|enabled(d["name"].as_str().unwrap())).collect::<Vec<_>>()})
             } else {
@@ -140,7 +146,7 @@ async fn endpoint(s:Server, req:Request, sessions:bool)->Response {
                     text_result(&format!("The user turned off {tool} in PPM's settings (Settings → Tools), so it did nothing."),true)
                 } else {
                     let args=params["arguments"].clone();
-                    let result=if sessions {crate::collab::status(s,project,session,args).await} else {call(s,project,session,tool,args).await};
+                    let result=if sessions {crate::collab::call(s,project,session,tool,args).await} else {call(s,project,session,tool,args).await};
                     match result {
                         Ok(v) => v,
                         Err(Failure(status, reason)) if status.is_client_error() => {

@@ -17,6 +17,11 @@ struct Pending {
 #[derive(Clone, Default)]
 pub(crate) struct Approvals(Arc<Mutex<HashMap<String, Pending>>>);
 
+impl Approvals {
+    pub(crate) fn cancel(&self,session:&str){
+        self.0.lock().unwrap().retain(|_,entry|entry.session!=session);
+    }
+}
 struct Card {
     server: Server,
     project: String,

@@ -1,3 +1,4 @@
+mod send;
 pub(crate) mod waits;
 pub(crate) mod approvals;
 use crate::{
@@ -103,12 +104,25 @@ impl Calls {
         true
     }
 }
-pub(crate) async fn status(
-    s: Server,
-    project: String,
-    caller: String,
-    args: serde_json::Value,
-) -> Result<serde_json::Value, Failure> {
+#[derive(Clone,Default)]
+pub(crate) struct Slots(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String,usize>>>);
+struct Slot(Slots,String);
+impl Slots {
+    fn acquire(&self,caller:&str)->Option<Slot>{
+        let mut counts=self.0.lock().unwrap();
+        let count=counts.entry(caller.to_string()).or_default();
+        if *count>=3{return None}
+        *count+=1;
+        Some(Slot(self.clone(),caller.into()))
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self){
+        let mut counts=self.0.0.lock().unwrap();
+        if let Some(count)=counts.get_mut(&self.1){*count-=1;if *count==0{counts.remove(&self.1);}}
+    }
+}
+pub(crate) async fn call(s:Server, project:String, caller:String, tool:&str, args:serde_json::Value)->Result<serde_json::Value,Failure>{
     use crate::mcp_http::text_result;
     if !s.collab_calls.take(&caller) {
         return Ok(text_result(
@@ -116,6 +130,15 @@ pub(crate) async fn status(
             true,
         ));
     }
+    if tool=="send_to_session" {let Some(_slot)=s.collab_slots.acquire(&caller) else{return Ok(text_result("At most 3 session tool calls may run at once; wait for one to finish.",true))};send::call(s,project,caller,args).await} else {status(s,project,caller,args).await}
+}
+pub(crate) async fn status(
+    s: Server,
+    project: String,
+    caller: String,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, Failure> {
+    use crate::mcp_http::text_result;
     api::db(s.clone(),move|db|{
         let mut ids=Vec::new();
         if args["session_ids"].is_null(){
@@ -149,10 +172,10 @@ pub(crate) async fn status(
     }).await
 }
 
-pub(crate) fn enabled(ai:&serde_json::Value)->bool{
+pub(crate) fn enabled(ai:&serde_json::Value, name:&str)->bool{
     let switches=&ai["ppm_tools"];
-    switches["session_status"].as_bool().unwrap_or_else(||{
+    switches[name].as_bool().unwrap_or_else(||{
         let intros:Vec<serde_json::Value>=serde_json::from_str(include_str!("../bootstrap/intros.json")).unwrap();
-        intros.iter().filter_map(|i|i["tools"].as_array()).find(|tools|tools.iter().any(|x|x=="session_status")).is_some_and(|tools|tools.iter().filter_map(|v|v.as_str()).any(|name|switches[name]==true))
+        intros.iter().filter_map(|i|i["tools"].as_array()).find(|tools|tools.iter().any(|x|x==name)).is_some_and(|tools|tools.iter().filter_map(|v|v.as_str()).any(|name|switches[name]==true))
     })
 }
