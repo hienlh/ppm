@@ -129,6 +129,19 @@ for(const client of clients) {
   const [,body]=await client(links(child),"GET",undefined,true);
   assert.deepEqual(body.data,[{sessionId:parent,relations:["parent","messaged"],lastInteractionAt:123456789}]);
 }
+const original="migrating-parent", thread="parent-canonical", worker="migrating-worker";
+for(const [port,home,file] of listeners) {
+  const db=new Database(join(home,file));
+  if(port===8303){
+    for(const id of [original,worker])db.query("INSERT INTO chat_sessions VALUES (?,?,?,?)").run(id,"fixture","fixture","now");
+    db.query("INSERT INTO chat_spawns VALUES (?,?)").run(worker,original);
+    db.query("INSERT INTO codex_sessions(id,thread_id) VALUES(?,?)").run(original,thread);
+  } else {
+    for(const id of [original,thread,worker])db.query("INSERT INTO session_metadata(session_id,project_name,project_path,spawned_by,migrated_to) VALUES(?,?,?,?,?)").run(id,"fixture",dir,id===worker?original:null,id===original?thread:null);
+  }
+  db.close();
+}
+for(const id of [thread,original,worker])await compare(links(id));
 const draft="/api/project/fixture/chat/drafts/session-one";
 await compare(draft);
 const normalizeDraft=([status,body])=>{

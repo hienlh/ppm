@@ -16,13 +16,14 @@ async fn links(State(s): State<Server>, Path((name, id)): Path<(String, String)>
         if !(8..=64).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) {
             return Err(api::bad("Invalid session id"));
         }
+        let Some(id) = crate::collab::original(db,&name,&id)? else {return Ok(api::ok(json!([])))};
         let mut stmt=db.prepare("WITH related(peer,relation,rank,seq,last_at) AS (
             SELECT parent,'parent',0,rowid,NULL FROM chat_spawns WHERE child=?1
             UNION ALL SELECT child,'child',1,rowid,NULL FROM chat_spawns WHERE parent=?1
             UNION ALL SELECT CASE WHEN first=?1 THEN second ELSE first END,'messaged',2,rowid,last_at
               FROM chat_pairs WHERE first=?1 OR second=?1)
-            SELECT peer,relation,last_at FROM related JOIN chat_sessions s ON s.id=peer
-            WHERE s.project=?2 AND peer!=?1 AND EXISTS(SELECT 1 FROM chat_sessions WHERE id=?1 AND project=?2)
+            SELECT coalesce(c.thread_id,peer),relation,last_at FROM related JOIN chat_sessions s ON s.id=peer LEFT JOIN codex_sessions c ON c.id=s.id
+            WHERE s.project=?2 AND peer!=?1
             ORDER BY rank,seq")?;
         let mut rows=stmt.query([id,name])?;
         let mut indexes=HashMap::new();
