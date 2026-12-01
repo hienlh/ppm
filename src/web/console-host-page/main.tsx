@@ -1,0 +1,50 @@
+/**
+ * The console host's own page, served by the service on `:8444` from a folder only an
+ * administrator can write. Two modes, one viewer:
+ *
+ * - **standalone** (`/`): opened directly, e.g. before PPM is up after a reboot;
+ * - **embedded** (`/embed`): inside PPM's Remote Desktop box. It tells the parent it is `ready`,
+ *   accepts nothing from it but `fit`, hands files to it, and turns on the click guard.
+ *
+ * The page connects to its own origin (`wss://<host>:8444/ws`): the direct path.
+ */
+import { createRoot } from "react-dom/client";
+import { useEffect } from "react";
+import "./console-host.css";
+import { ConsoleHostViewer } from "@/remote-viewer/console-host/console-host-viewer";
+import { useLocalViewerSettings } from "@/remote-viewer/console-host/use-local-viewer-settings";
+import {
+  CONSOLE_HOST_MESSAGE_TYPE, FILE_DROP_MESSAGE_TYPE, FILE_PULL_MESSAGE_TYPE, parseParentMessage, postToParent,
+} from "./embed-messages";
+
+const embedded = location.pathname.replace(/\/+$/, "").endsWith("/embed") && window.parent !== window;
+
+function ConsoleHostPage() {
+  const settings = useLocalViewerSettings();
+
+  useEffect(() => {
+    if (!embedded) return;
+    postToParent({ type: CONSOLE_HOST_MESSAGE_TYPE, event: "ready" });
+    // `fit` needs no handling beyond being recognised: the frame's own size already drives the
+    // layout. Everything else from the parent is ignored by design.
+    const onMessage = (ev: MessageEvent) => { parseParentMessage(ev, window.parent); };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  return (
+    <ConsoleHostViewer
+      url={`wss://${location.host}/ws`}
+      path="direct"
+      settings={settings}
+      embedded={embedded}
+      onClose={() => { if (!embedded) window.close(); }}
+      files={embedded ? {
+        onSendFiles: (files) => postToParent({ type: FILE_DROP_MESSAGE_TYPE, files }),
+        onPullCopiedFiles: () => postToParent({ type: FILE_PULL_MESSAGE_TYPE }),
+      } : undefined}
+    />
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<ConsoleHostPage />);

@@ -17,6 +17,7 @@ import { useConsoleHostConnection } from "./use-console-host-connection";
 import { ConsoleHostGate } from "./console-host-gate";
 import { ConsoleHostSessionBar } from "./console-host-session-bar";
 import { useClickGuard, useFullscreenKeyboardLock } from "./use-click-guard";
+import { ConsoleHostFileDrop, type ConsoleHostFileHandlers } from "./console-host-file-drop";
 
 export type ConsoleHostViewerSettings = RemoteViewerSettings & {
   /** Remember a chosen rung; absent when the caller keeps no such preference. */
@@ -35,7 +36,10 @@ export interface ConsoleHostViewerProps {
   /** Phone or desktop screen; `auto` follows the width (the `md` breakpoint). */
   layout?: "auto" | "desktop" | "mobile";
   pins?: ServicePinStore;
-  /** Extra controls over the picture (the file drop zone). */
+  /** Where sent files go and copied files come from: PPM, which moves them with the user's own
+   *  rights. Absent where there is no PPM to hand them to (the standalone page). */
+  files?: ConsoleHostFileHandlers;
+  /** Extra controls over the picture. */
   overlays?: ReactNode;
 }
 
@@ -54,7 +58,7 @@ function usePhoneWidth(): boolean {
 }
 
 export function ConsoleHostViewer({
-  url, path, settings, embedded, onClose, layout = "auto", pins, overlays,
+  url, path, settings, embedded, onClose, layout = "auto", pins, files, overlays,
 }: ConsoleHostViewerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -121,6 +125,14 @@ export function ConsoleHostViewer({
     />
   );
 
+  const extra = (
+    <>
+      {bar}
+      {files && <ConsoleHostFileDrop {...files} compact={mobile} />}
+      {overlays}
+    </>
+  );
+
   return (
     <div ref={rootRef} className="h-full w-full" data-testid="console-host-viewer" data-path={path}>
       {mobile ? (
@@ -132,7 +144,7 @@ export function ConsoleHostViewer({
           onClose={onClose ?? (() => {})}
           inputEnabled={inputEnabled}
           onSas={sas}
-          overlays={<>{bar}{overlays}</>}
+          overlays={extra}
         />
       ) : (
         <RemoteViewerDesktop
@@ -141,7 +153,7 @@ export function ConsoleHostViewer({
           settings={settings}
           host={host}
           inputEnabled={inputEnabled}
-          overlays={<>{bar}{overlays}</>}
+          overlays={extra}
         />
       )}
     </div>
