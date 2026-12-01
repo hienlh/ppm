@@ -86,6 +86,12 @@ change something ask the user inside the tool (see "Changing things"):
   or not: cards waiting for an answer (with what each would run), chats running, cards lost to a
   restart, chats stopped on an error, finished chats unread and read. \`since\` is "today" or
   hours like "6h"; it does not limit the open cards.
+- \`card_lookup\` — one of your cards in full by its id (or first 8 characters): what it asked,
+  how and when the user answered it, what that set off and what came after. With no id, the cards
+  the user answered most recently. When the user says they pressed the wrong card ("ask me
+  again"), find it here or in the answered-cards list PPM puts in your context, name it by its
+  title and what was pressed, and ask them again. The answer already reached its chat, which may
+  have acted on it: tell that chat once the user says what they meant.
 - \`ppm_cli_reference\` — how to run the \`ppm\` command line against this PPM, and every command,
   for what no tool covers.
 - Git, schedules and tunnels have tools of their own: see "Git, schedules and tunnels".

@@ -1,7 +1,7 @@
 import {
   CHAT_ANSWER_APPROVAL_TOOL, CHAT_LIST_SESSIONS_TOOL, CHAT_READ_MESSAGES_TOOL, CHAT_SEARCH_TOOL,
   CHATS_ATTENTION_TOOL, DB_LIST_CONNECTIONS_TOOL, DB_QUERY_TOOL, PPM_CLI_REFERENCE_TOOL, PROJECT_ADD_TOOL, PROJECTS_LIST_TOOL,
-  CHAT_WATCH_TOOL, CHAT_UNWATCH_TOOL, CHAT_LIST_WATCHES_TOOL, CARD_WITHDRAW_TOOL,
+  CHAT_WATCH_TOOL, CHAT_UNWATCH_TOOL, CHAT_LIST_WATCHES_TOOL, CARD_WITHDRAW_TOOL, CARD_LOOKUP_TOOL,
 } from "../../shared/assistant-tool-names.ts";
 import { UI_TOOL_DEFINITIONS } from "./assistant-ui-tools.ts";
 import { MAX_ACTIVE_WATCHES, NOTIFY_KINDS } from "../assistant-watch/watch-state.ts";
@@ -192,6 +192,21 @@ export const ASSISTANT_TOOL_DEFINITIONS = [
       supersededBy: { type: "string", description: "The id of an open card that replaces them, when one does." },
     }, ["cards", "reason"]),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: CARD_LOOKUP_TOOL,
+    title: "Look up a card",
+    description: "One of your cards in full, by its id or its first 8 characters (from chats_attention, the answered-cards "
+      + "list in your context, or a card the user quotes): kind, project, status, title, body, choices or draft, who answered "
+      + "it, how (OK, which choice, a reply, Allow or Deny, dismissed), when and where (PPM or Telegram), what that answer "
+      + "set off, and what came after (the manager's answer to a reply, cards that chat filed next, a withdrawal). Leave "
+      + "`card` out to list the cards the user answered most recently, latest first: use it when the user says they pressed "
+      + "the wrong card. In a turn from Telegram, a project that shows card titles only there keeps its details out. Never asks.",
+    inputSchema: object({
+      card: { type: "string", description: "The card's id, or at least its first 4 characters. Leave out to list the latest answers." },
+      limit: { type: "integer", minimum: 1, maximum: 20, description: "How many of the latest answers to list (default 10)." },
+    }),
+    annotations: READ_ONLY,
   },
   {
     name: PPM_CLI_REFERENCE_TOOL,

@@ -616,8 +616,8 @@ session. The names, in order, are `ASSISTANT_TOOLS` in `src/shared/assistant-too
 
 - **Read, never ask**: `projects_list`, `chat_list_sessions`, `chat_search`,
   `chat_read_messages`, `db_list_connections`, `db_query` for a proven read, `ui_get_state`,
-  `ui_read_tab` (see below), `ui_list_commands`, `chats_attention`, `ppm_cli_reference`,
-  `chat_list_watches`, and the read half of the git, schedule and tunnel families
+  `ui_read_tab` (see below), `ui_list_commands`, `chats_attention`, `card_lookup` (see
+  [Reports and cards](#reports-and-cards)), `ppm_cli_reference`, `chat_list_watches`, and the read half of the git, schedule and tunnel families
   (`git_status`, `git_log`, `git_diff`, `git_branches`, `schedules_list`, `schedule_get`,
   `tunnels_status`; see [Git, schedules and tunnels](#git-schedules-and-tunnels)).
 - **Read PPM and the machine, never ask** (the `system` family,
@@ -1473,6 +1473,21 @@ in `assistant_cards` (migration 65) and announced on `/ws/global` as `assistant:
   and the budget card. Status changes are compare-and-set, so a second answer gets
   `already_answered`; a request answered anywhere else resolves its card; a request that no longer
   waits resolves it with nothing run.
+- **What the Assistant knows about the user's answers.** Every OK, choice or reply the user gives on
+  a card (and every message about a task) is noted for the main Assistant session
+  (`card-answer-notes.ts`, in memory, at most 30) and rides its next turn, whoever starts it, as the
+  shared-context entry "Cards the user answered", newest first (`card-answer-notes-text.ts`): per
+  answer the time in the user's zone and exactly, the channel, the card's kind, id and project, its
+  title, what the answer set off (the choice's label and description, "send this draft to <to>", or
+  the user's words after the vault scrubber) and that it already went to the chat. The latest 10
+  are written in full, older ones in one line. Titles, choices and recipients are a manager's words:
+  cleaned, JSON-quoted, introduced as data, and the turn is marked untrusted with reason `cards`.
+  `card_lookup` shows one card whole by id or prefix (body, choices or draft, the answer, the
+  manager's answer to a reply, cards that chat filed next, a withdrawal, whether the words reached
+  it), or with no id the latest cards the user answered, from the store
+  (`assistant-card-lookup-tool.ts`). In a turn that answers on the phone (from Telegram, or one PPM
+  started), a project whose cards show only titles on Telegram keeps its body, choices, draft and
+  words out of both. There is no grace window or Undo: a manager acts on an answer at once.
 - **After a restart**, an approval or question card whose request no live chat shows is marked
   `gone`; news not yet told to the Assistant is still pending on its card.
 
@@ -2058,7 +2073,13 @@ lists them. They meet the OK's bar (labels and descriptions are read by `cardOkO
 that misses it lists the choices with no button. `POST /cards/:id/choose {optionId}` (the Telegram
 button's code keeps the id on the server) looks the choice up on the stored card, answers it the
 same compare-and-set way and forwards `I choose: <label>` with `choice: {id, label}` in the
-user-words block; a card with choices takes no OK and a card without takes no choice. A report
+user-words block; a card with choices takes no OK and a card without takes no choice. A press on
+Telegram answers with a toast naming what was pressed ("You chose "Ship tonight". Sent to the nxsys
+manager."), and the card's message is rewritten with `✅` beside the choice in its list and an end
+line saying it plainly: "✅ You chose: 2. Ship tonight" or "✅ You gave your OK: send this draft to
+#dev", then where and when (`cardEndLine`); a project that shows titles only names neither the
+choice nor the recipient there. PPM's card ticks the choice pressed and says "Chose "…" in PPM ·
+20:33" under it. A report
 whose title or body lists choices as text ("(1)… (2)…", "A) … B) …") without `options` gets a note
 back and a warning in the log (`card-choices-in-text.ts`); PPM never builds buttons from the text.
 

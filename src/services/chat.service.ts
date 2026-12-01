@@ -60,7 +60,6 @@ import { createLogger } from "./logger.ts";
 import { wakeContextEntry } from "./assistant-wake/wake-news-text.ts";
 import { deleteAssistantWatchesFor } from "./assistant-hub/assistant-hub-db.ts";
 import { assistantManagersContextEntry } from "./assistant/assistant-managers-context.ts";
-import { takeCardAnswerNotes } from "./assistant-cards/card-answer-notes.ts";
 // Loaded with the chat service, so they hear every message from the first one: how each PPM
 // Assistant turn started, and the user's messages that restart its limits on manager chats.
 import "./assistant/assistant-turn-provenance.ts";
@@ -680,7 +679,12 @@ class ChatService {
     // The Assistant's notebook, sent when it changes (and after a compaction or an error).
     const notebookEntry = design.assistantSession && !slash ? await this.assistantNotebookEntry(key) : undefined;
     // Cards the user answered themselves since the Assistant's last turn: news once, never compared.
-    const cardNotes = design.assistantSession && !slash ? takeCardAnswerNotes(sessionId) : undefined;
+    // A turn that answers on the phone (from Telegram, or one PPM started) leaves private projects' details out.
+    const cardNotes = design.assistantSession && !slash
+      ? (await import("./assistant-cards/card-answer-notes-entry.ts")).takeCardAnswersEntry(
+        sessionId, channel === "telegram" || !!(watchEvents?.length || wakeNews?.length),
+      )
+      : undefined;
     // Every entry is server-built: a caller's own `sharedContext` is dropped here.
     const sharedContext = joinSharedContextEntries(managerEntry, orgEntry, taskNews?.text, shared, ui, channelEntry, managersEntry, notebookEntry, cardNotes);
     return {

@@ -29,8 +29,9 @@ import { assistantWakeQueue } from "../assistant-wake/assistant-wake-queue.ts";
 /**
  * `restart` is not text from outside: it says the PPM-started turn carries PPM's own restart news,
  * which is what lets a manager chat resume the chats a restart cut off (`manager-context-entry.ts`).
+ * `cards`: the turn's context listed cards the user answered, with their titles and choices (a manager's words).
  */
-export type UntrustedReason = "news" | "forwarded" | "read" | "scheduled" | "digest" | "late_reply" | "restart" | "unknown";
+export type UntrustedReason = "news" | "forwarded" | "read" | "scheduled" | "digest" | "late_reply" | "restart" | "cards" | "unknown";
 
 interface TurnRecord {
   startedBy: ProvenanceStartedBy;

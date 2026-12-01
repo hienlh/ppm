@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { forwardUserWordsAboutTask, type ForwardEnv } from "../../../src/services/assistant-cards/forward-verbatim.ts";
 import type { DeliverUserWordsInput } from "../../../src/server/ws/chat-user-words.ts";
 import type { TaskReference } from "../../../src/shared/chat-task-ref.ts";
+import type { CardAnswerNote } from "../../../src/services/assistant-cards/card-answer-notes.ts";
 
 const taskRef: TaskReference = {
   version: 1, taskId: "0f1e2d3c-4b5a-4968-8776-655443322110", ref: "alpha/12", number: 12, projectName: "alpha",
@@ -11,7 +12,7 @@ const target = { sessionId: "mgr-alpha", providerId: "claude", projectName: "alp
 
 function envWith(result: { ok: true } | { ok: false; error: string }) {
   const sent: DeliverUserWordsInput[] = [];
-  const notes: string[] = [];
+  const notes: CardAnswerNote[] = [];
   const traced: Array<Record<string, unknown>> = [];
   const wrote: string[] = [];
   const env: ForwardEnv = {
@@ -46,8 +47,11 @@ describe("the user's words about a task", () => {
     expect(sent[0]!.clientMessageId).toMatch(/^card-[0-9a-f-]{36}$/);
     expect(wrote).toEqual(["mgr-alpha"]);
     expect(traced).toEqual([{ taskId: taskRef.taskId, channel: "telegram", telegramChatId: "42" }]);
-    expect(notes[0]).toContain("task alpha/12");
-    expect(notes[0]).not.toContain("fix it now");
+    expect(notes[0]).toEqual({
+      kind: "task", at: Date.UTC(2026, 10, 16, 8, 0, 0), channel: "telegram", taskRef: "alpha/12", taskId: taskRef.taskId,
+      projectName: "alpha", voice: false, to: "manager",
+    });
+    expect(JSON.stringify(notes[0])).not.toContain("fix it now");
   });
 
   it("go to a handed-off chat with no task block: that chat works on this task alone", async () => {
@@ -62,7 +66,7 @@ describe("the user's words about a task", () => {
     expect(sent[0]).toMatchObject({ targetSessionId: "child-1", text: "check the period-13 filter", userWords: { channel: "telegram" } });
     // The trace and the Assistant's note still say which task the words were about.
     expect(traced).toEqual([{ taskId: taskRef.taskId, channel: "telegram", telegramChatId: "42" }]);
-    expect(notes[0]).toContain("task alpha/12");
+    expect(notes[0]).toMatchObject({ kind: "task", taskRef: "alpha/12", to: "child" });
   });
 
   it("a refused delivery says why and tells nobody", async () => {
