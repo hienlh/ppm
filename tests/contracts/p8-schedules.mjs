@@ -346,6 +346,8 @@ async function drive(port, home, file, query) {
   for (const s of (await call("GET", "/schedules"))[1].data.filter(x => x.kind === "session")) await call("DELETE", "/schedules/" + s.id);
 
   // Delivery: a session schedule's fire goes into its chat as a turn, once the chat is idle.
+  // Notices go out at once, not after the default minute.
+  await call("PUT", "/notifications/settings", {delay_seconds: 0});
   const carrier = (await call("POST", "/schedules", {...valid, name: "Carrier", enabled: false, prompt: "carry"}))[1].data;
   const carried = await call("POST", "/schedules/" + carrier.id + "/run-now");
   const carrierRun = await waitRun(carrier.id, carried[1].data.runId);
@@ -377,6 +379,12 @@ async function drive(port, home, file, query) {
   note("deliver hollow paused", [hollowView.paused_reason, hollowView.pending_since, hollowView.enabled]);
   note("deliver hollow resume", await call("PATCH", "/schedules/" + hollow.id, {enabled: true}));
   note("deliver hollow runs", (await runsOf(hollow.id)).length);
+  // What the user hears: a finished run, and a schedule that had to pause (sent at once, not after the default minute).
+  const feedItems = async () => { const d = (await call("GET", "/notifications/feed?limit=200"))[1].data; return d.rows ?? []; };
+  const heardNotice = async title => until("a notice titled " + title, async () => (await feedItems()).find(n => n.title === title));
+  const seen = n => ({kind: n.kind, title: n.title, body: iso(n.body), project: n.project, schedule: n.scheduleId !== null && n.scheduleId !== undefined, chat: !!n.sessionId});
+  note("notice run finished", seen(await heardNotice("Schedule: Carrier — done")));
+  note("notice hollow paused", seen(await heardNotice("Schedule paused: Hollow")));
   for (const id of [carrier.id, recurring.id, paused.id, hollow.id]) await call("DELETE", "/schedules/" + id);
   // A chat's schedules go with it.
   const doomed = (await call("POST", "/project/sched/chat/sessions", {title: "Doomed"}))[1].data.id;

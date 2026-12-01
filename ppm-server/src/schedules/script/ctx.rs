@@ -4,7 +4,7 @@
 use super::{process::OnCall, state};
 use crate::{api, notifications, schedules::view, Server};
 use serde_json::{json, Map, Value};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 const ASK_MAX_TIMEOUT_MS: u64 = 600_000;
 const ASK_DEFAULT_TIMEOUT_MS: u64 = 120_000;
