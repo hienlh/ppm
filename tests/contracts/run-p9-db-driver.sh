@@ -1,7 +1,7 @@
 #!/bin/sh
 # Paired PostgreSQL / MySQL driver fixtures: TypeScript oracle on PPM_TS_PORT (8365) against Rust on PPM_RS_PORT (8363).
 #   PPM_RS_BINARY=<own target>/ppm-server PPM_REFERENCE=<ppm checkout> tests/contracts/run-p9-db-driver.sh <postgres|mysql> <suite|all> [oracle|paired|check]
-# Suites: connections introspection query-edit rollback exports audit.
+# Suites: connections introspection query-edit rollback exports audit mcp.
 # The only external thing it touches is ONE disposable container it starts itself (db-driver/containers.sh), which is
 # removed by its recorded id on every exit. The servers run in a private network namespace and reach that container through
 # a unix-socket relay, so neither can see the host's loopback (a live PPM included).
@@ -17,7 +17,7 @@ reference=${PPM_REFERENCE:-"$repo/../ppm"}
 binary=${PPM_RS_BINARY:?set PPM_RS_BINARY}
 rust_port=${PPM_RS_PORT:-8363}
 ts_port=${PPM_TS_PORT:-8365}
-all_suites="connections introspection query-edit rollback exports audit"
+all_suites="connections introspection query-edit rollback exports audit mcp"
 [ "$want" = all ] && want=$all_suites
 [ -x "$binary" ] || { echo "no binary" >&2; exit 1; }
 "$here/preflight.sh"

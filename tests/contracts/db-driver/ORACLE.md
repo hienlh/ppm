@@ -10,7 +10,7 @@ PPM_RS_BINARY=$HOME/.cache/ppm-rs-p9h2-target/debug/ppm-server PPM_REFERENCE=<pp
   tests/contracts/run-p9-db-driver.sh <postgres|mysql> <suite|all> <oracle|paired|check>
 ```
 
-- Suites (separate, one fresh pair of servers each): `connections introspection query-edit rollback exports audit`.
+- Suites (separate, one fresh pair of servers each): `connections introspection query-edit rollback exports audit mcp`.
 - `oracle` records the TS transcript to `oracle/<engine>-<suite>.json` and the Rust differences to
   `oracle/<engine>-<suite>.pending.json`; exits non-zero only if the TS side does not do what the suite expects.
 - `paired` is the gate for the Rust port: fails on any difference between the two servers.
