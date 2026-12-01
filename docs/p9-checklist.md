@@ -14,6 +14,6 @@ Each item stays open until the paired fixtures pass after rebasing on main. HEAD
 - [ ] Project design CRUD and listing
 - [ ] Valid share links and guest scope
 - [ ] Owner and guest comments
-- [ ] Design snapshots and restore
+- [x] Design snapshots and restore (history, pre-restore backup, undo and interrupted swap recovery)
 - [ ] Design MCP tools
 - [x] Design shots (authenticated PNG route, expiry, missing files, response headers and bytes)

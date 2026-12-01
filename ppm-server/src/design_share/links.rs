@@ -80,7 +80,7 @@ pub(super) struct Pin {
     pub system: String,
     pub created: String,
 }
-fn pin(s: &Server, project: &str, slug: &str, id: &str) -> Option<Pin> {
+pub(super) fn pin(s: &Server, project: &str, slug: &str, id: &str) -> Option<Pin> {
     if !slug_ok(slug)
         || !regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$")
             .ok()?
@@ -163,8 +163,9 @@ pub(crate) async fn create(
         let current;
         let version=if version=="current" {
             let root=super::snapshots::root(&state,&project,&slug)?;
+            super::restore::recover(&root)?;
             let tree=super::snapshots::Tree::read(&root)?;
-            current=super::snapshots::take(&root,&tree,"manual",None)?;
+            current=super::snapshots::take(&tx,&project,&slug,&root,&tree,"manual",None)?;
             &current
         }else{version};
         if !regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$").unwrap().is_match(version){return fail("version must be \"current\" or a snapshot id");}
@@ -308,9 +309,10 @@ pub(crate) async fn update(
         let mut changed=Value::Null;
         if repin {
             let root=super::snapshots::root(&state,&project,&slug)?;
+            super::restore::recover(&root)?;
             let tree=super::snapshots::Tree::read(&root)?;
             let previous=pin(&state,&project,&slug,&old_pin);
-            let snapshot=super::snapshots::take(&root,&tree,"manual",None)?;
+            let snapshot=super::snapshots::take(&tx,&project,&slug,&root,&tree,"manual",None)?;
             if let Some(old)=previous {
                 let before=Project::open(old.files,&state.home,&slug,state.protected.clone())?.confined();
                 changed=super::snapshots::Tree::read(&before)?.diff(&tree);

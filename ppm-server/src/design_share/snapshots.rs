@@ -196,6 +196,9 @@ pub(super) fn history(root: &Project) -> Result<Vec<Value>, Failure> {
     Ok(out)
 }
 pub(super) fn take(
+    db: &rusqlite::Connection,
+    project: &str,
+    slug: &str,
     root: &Project,
     tree: &Tree,
     reason: &str,
@@ -262,5 +265,28 @@ pub(super) fn take(
     )
     .map_err(io)?;
     fs::rename(staging.path(), hist.join(&id)).map_err(io)?;
+    super::links::schema(db)?;
+    let mut stmt=db.prepare("SELECT DISTINCT snapshot_id FROM design_share_links WHERE project_path=? AND slug=? AND revoked_at IS NULL")?;
+    let mut keep = stmt
+        .query_map(rusqlite::params![project, slug], |r| r.get::<_, String>(0))?
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    if let Some(id) = restore {
+        keep.insert(id.to_owned());
+    }
+    let mut normal = 1;
+    let mut edits = 0;
+    for meta in prev {
+        let over = if meta["reason"] == "before-edit" {
+            edits += 1;
+            edits > 30
+        } else {
+            normal += 1;
+            normal > 100
+        };
+        let old = meta["id"].as_str().unwrap();
+        if over && !keep.contains(old) {
+            root.remove(&format!(".design/history/{old}"))?;
+        }
+    }
     Ok(id)
 }
