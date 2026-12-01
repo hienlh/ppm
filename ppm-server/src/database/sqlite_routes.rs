@@ -96,7 +96,7 @@ pub(super) async fn changeset_apply(State(s): State<Server>, Param(id): Param<St
 }
 
 pub(super) async fn history(State(s): State<Server>, Param(id): Param<String>, Query(q): Query<Params>) -> Result<Response, Failure> {
-    match resolve(&s, &id, &q, false).await {
+    match resolve(&s, &id, &q, true).await {
         Err(r) => Ok(r),
         Ok(None) => super::audit::saved_history(State(s), Param(id), Query(q)).await.map(IntoResponse::into_response),
         Ok(Some(t)) => super::audit::history(s, t, q).await.map(IntoResponse::into_response),

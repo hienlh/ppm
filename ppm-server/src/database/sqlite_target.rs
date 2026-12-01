@@ -275,12 +275,13 @@ pub(super) async fn resolve(s: &Server, id: &str, q: &Params, cached: bool) -> R
             )
             .optional()?;
         let Some((id, name, path, readonly)) = row else { return Ok(None) };
+        // `cached` marks the routes whose middleware never reads `?database=` (cached tables, history); an empty value is none.
         if let Some(database) = q.get("database").filter(|_| !cached) {
-            return Err(match config::read_database_param(Some(database)) {
-                Err(m) => bad(m),
-                Ok(Some(_)) => bad("A SQLite connection is a single database."),
-                Ok(None) => bad("A SQLite connection is a single database."),
-            });
+            match config::read_database_param(Some(database)) {
+                Err(m) => return Err(bad(m)),
+                Ok(Some(_)) => return Err(bad("A SQLite connection is a single database.")),
+                Ok(None) => {}
+            }
         }
         Ok(Some(Target { saved: Some((id, name)), readonly: readonly != 0, project: false, written: path, held: None, guard: guard.clone(), home: home.clone() }))
     })
@@ -351,6 +352,14 @@ fn file_of(store: &Connection, s: &Server, q: &Params) -> Result<(String, File, 
     if refusal(&private, &guard, &full.to_string_lossy()).is_some() {
         return Err(Failure(StatusCode::FORBIDDEN, format!("Refusing to operate on a credential directory: {}", full.display())));
     }
+    // Node refuses a path holding a NUL before it asks the disk anything, and the door passes that on as a 500.
+    if full.to_string_lossy().contains('\0') {
+        let shown = full.to_string_lossy().replace('\0', "\\u0000");
+        return Err(Failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received \"{shown}\""),
+        ));
+    }
     match fs::metadata(&full) {
         Ok(m) if !m.is_file() => return Err(bad("Not a database file")),
         Ok(_) => (),
@@ -371,6 +380,7 @@ fn file_of(store: &Connection, s: &Server, q: &Params) -> Result<(String, File, 
 fn file_door_response(f: Failure) -> Response {
     let code = match f.0 {
         StatusCode::NOT_FOUND => "ENOENT",
+        StatusCode::INTERNAL_SERVER_ERROR => "ERR_INVALID_ARG_VALUE",
         StatusCode::FORBIDDEN if f.1.starts_with("Refusing to operate on a credential directory") => "EPROTECTED",
         StatusCode::FORBIDDEN => "EDENIED",
         _ => "EINVAL",
