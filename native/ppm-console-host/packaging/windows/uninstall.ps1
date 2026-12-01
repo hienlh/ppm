@@ -5,6 +5,8 @@
 .DESCRIPTION
   Works from install-record.json when it exists, and from the fixed names when it does not, so a
   half-finished install is removed too. Steps:
+    0. if the tunnel door's pieces are there (tunnel-install.ps1): stop and delete the tunnel service
+       and its firewall rules (its folders go with the two below)
     1. stop the service; end any process still running this install's exe (by exact path)
     2. delete the service (its recovery settings go with it)
     3. delete the firewall rule
@@ -17,7 +19,9 @@
 [CmdletBinding()]
 param([switch]$CheckOnly)
 $ErrorActionPreference = 'Continue'
-. (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'console-host-common.ps1')
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here 'console-host-common.ps1')
+. (Join-Path $here 'tunnel-common.ps1')
 
 Assert-64Bit
 if ($CheckOnly) {
@@ -28,6 +32,8 @@ if ($CheckOnly) {
   Write-Host ("  folder {0}: {1}" -f $ProgramDir, (Test-Path -LiteralPath $ProgramDir))
   Write-Host ("  folder {0}: {1}" -f $DataDir, (Test-Path -LiteralPath $DataDir))
   Write-Host ("  SoftwareSASGeneration: {0}" -f (Format-SasPolicy (Get-SasPolicy)))
+  $tsvc = Get-Service -Name $TunnelServiceName -ErrorAction SilentlyContinue
+  Write-Host ("  tunnel service {0}: {1}; tunnel firewall rules: {2}" -f $TunnelServiceName, $(if ($tsvc) { "$($tsvc.Status)" } else { 'absent' }), (Get-TunnelRulesPresent).Count)
   if (Get-Service -Name $LegacyServiceName -ErrorAction SilentlyContinue) {
     Write-Host ("  the earlier test build ({0}) is installed too; spike\uninstall.ps1 removes it" -f $LegacyServiceName)
   }
@@ -52,6 +58,16 @@ if (-not $dataTrusted) {
   try { $state = Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json } catch { $recordReadable = $false }
   if ($null -eq $state) { $recordReadable = $false }
 }
+
+# 0. The tunnel door's service and rules, if tunnel-install.ps1 put them there.
+if (Get-Service -Name $TunnelServiceName -ErrorAction SilentlyContinue) {
+  Stop-Service -Name $TunnelServiceName -Force -ErrorAction SilentlyContinue
+  Stop-TunnelProcesses
+  & sc.exe delete $TunnelServiceName | Out-Null
+  for ($i = 0; $i -lt 20 -and (Get-Service -Name $TunnelServiceName -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+}
+Stop-TunnelProcesses
+Remove-TunnelRules
 
 # 1. Stop.
 $stopped = Stop-ConsoleHost
@@ -110,6 +126,8 @@ if ($programItem -and ($programItem.Attributes -band [IO.FileAttributes]::Repars
 $results = [ordered]@{}
 $results['service gone'] = -not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)
 $results['firewall rule gone'] = -not (Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue)
+$results['tunnel service gone'] = -not (Get-Service -Name $TunnelServiceName -ErrorAction SilentlyContinue)
+$results['tunnel firewall rules gone'] = ((Get-TunnelRulesPresent).Count -eq 0)
 $results['program folder gone'] = -not (Test-Path -LiteralPath $ProgramDir)
 $results['data folder gone'] = -not (Test-Path -LiteralPath $DataDir)
 $results['no process of this install'] = $stopped -and -not (Get-CimInstance Win32_Process -Filter "Name = '$ExeName'" | Where-Object { $_.ExecutablePath -ieq $ExePath })
