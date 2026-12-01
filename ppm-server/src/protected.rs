@@ -55,6 +55,7 @@ impl Protected {
             files,
             trees: vec![
                 data.join("secrets"),
+                data.join("vault-files"),
                 data.join("backups"),
                 home.join(".ppm-rs-backups"),
             ],

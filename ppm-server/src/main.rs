@@ -43,6 +43,7 @@ mod design_mcp;
 mod design_shots;
 mod design_preview;
 mod database;
+mod vault;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -105,6 +106,7 @@ pub struct Server {
     indexes: files::index::Cache,
     watches: files::watch::Registry,
     leases: metrics::Leases,
+    vault: vault::VaultState,
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
@@ -148,6 +150,7 @@ async fn run() -> storage::Result<()> {
     }
     let instance: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     extensions::catalog::seed(&db)?;
+    let _ = vault::service::sweep_files(&db, &home);
     drop(db);
     let user_home=std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME required")?);
     let protected=std::sync::Arc::new(protected::Protected::new(&home,&user_home)?);
@@ -215,6 +218,7 @@ async fn run() -> storage::Result<()> {
         indexes: Default::default(),
         watches: Default::default(),
         leases: Default::default(),
+        vault: Default::default(),
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
@@ -273,6 +277,7 @@ async fn run() -> storage::Result<()> {
         .merge(git::routes())
         .merge(metrics::routes())
         .merge(voice_settings::routes())
+        .merge(vault::routes())
         .route("/api/project/{name}/shell/run",axum::routing::post(terminal::run::run))
         .route("/api/auth/check", get(|| async { api::ok(json!(true)) }))
         .route("/api/projects", get(api::list).post(api::add))
