@@ -6,6 +6,9 @@
  *   (`CONSOLE_HOST_UI_DIR`), `/ws` is the direct door (JPEG pictures), `/ws/console-host-relay`
  *   the relay door (H.264 pictures), `/relay/` the relay stand-in page, and `/mock/*` lets the
  *   test change the console's surface and read what the service received.
+ * - `http://localhost:<TUNNEL_PORT>`: the tunnel door, as the owner's Cloudflare hostname would
+ *   reach it: the same page with the service's `ppm-console-door` meta tag, and `/ws` there is the
+ *   tunnel door (user rights unless `TUNNEL_FULL=1`).
  * - `http://127.0.0.1:<PARENT_PORT>/parent.html`: a different origin playing PPM's page, which
  *   embeds `/embed` the way PPM's container does and records what the frame sends it.
  *
@@ -19,11 +22,13 @@ import type { Path, SurfaceKind } from "../../../../src/web/remote-viewer/transp
 
 const PORT = Number(process.env.PORT ?? 5480);
 const PARENT_PORT = Number(process.env.PARENT_PORT ?? 5481);
+const TUNNEL_PORT = Number(process.env.TUNNEL_PORT ?? 5482);
+const TUNNEL_ORIGIN = `http://localhost:${TUNNEL_PORT}`;
 const UI_DIR = process.env.CONSOLE_HOST_UI_DIR!;
 const RELAY_DIR = process.env.RELAY_PAGE_DIR!;
 const PICS = process.env.PICTURES_DIR!;
 const ORIGIN = `http://localhost:${PORT}`;
-const CODES = { direct: "7K3M-9QXR-2ABP", relay: "4D8R-1ZXW-9HTN" } as const;
+const CODES = { direct: "7K3M-9QXR-2ABP", relay: "4D8R-1ZXW-9HTN", tunnel: "6PW2-HV8C-3MKA" } as const;
 
 function jpegPictures(): MockPicture[] {
   return readdirSync(PICS).filter((n) => n.endsWith(".jpg")).sort()
@@ -45,10 +50,14 @@ function h264Pictures(): MockPicture[] {
   });
 }
 
-const common = { directRpId: "localhost", directOrigin: ORIGIN, enrollCodes: CODES, width: 960, height: 540, fps: 10 };
+const common = {
+  directRpId: "localhost", directOrigin: ORIGIN, tunnelRpId: "localhost", tunnelOrigin: TUNNEL_ORIGIN,
+  tunnelFull: process.env.TUNNEL_FULL === "1", enrollCodes: CODES, width: 960, height: 540, fps: 10,
+};
 const hosts: Record<Path, MockConsoleHost> = {
   direct: await new MockConsoleHost({ ...common, pictures: jpegPictures() }).init(),
   relay: await new MockConsoleHost({ ...common, pictures: h264Pictures() }).init(),
+  tunnel: await new MockConsoleHost({ ...common, pictures: jpegPictures() }).init(),
 };
 
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json" };
@@ -64,6 +73,36 @@ function file(dir: string, rel: string, csp?: string): Response {
 const SERVICE_CSP = "default-src 'self'; connect-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:* https:";
 
 type WsData = { path: Path; conn?: { receive: (d: Uint8Array<ArrayBuffer>) => void; dropped: () => void } };
+
+const websocket = {
+  open(ws: Bun.ServerWebSocket<WsData>) {
+    ws.data.conn = hosts[ws.data.path].accept({ send: (d) => ws.send(d), close: () => ws.close() }, ws.data.path);
+  },
+  message(ws: Bun.ServerWebSocket<WsData>, msg: string | Buffer) {
+    if (typeof msg === "string") { ws.close(); return; }
+    ws.data.conn?.receive(new Uint8Array(msg));
+  },
+  close(ws: Bun.ServerWebSocket<WsData>) { ws.data.conn?.dropped(); },
+};
+
+/** The page as the service serves it on its tunnel door: the door named in a meta tag. */
+function tunnelPage(): Response {
+  const html = readFileSync(join(UI_DIR, "index.html"), "utf-8")
+    .replace("<head>", '<head>\n    <meta name="ppm-console-door" content="tunnel" />');
+  return new Response(html, { headers: { "content-type": TYPES[".html"]!, "cache-control": "no-store", "content-security-policy": SERVICE_CSP } });
+}
+
+Bun.serve<WsData>({
+  port: TUNNEL_PORT,
+  hostname: "0.0.0.0",
+  fetch(req, server) {
+    const url = new URL(req.url);
+    if (url.pathname === "/ws") return server.upgrade(req, { data: { path: "tunnel" } }) ? undefined : new Response("upgrade failed", { status: 400 });
+    if (url.pathname === "/" || url.pathname === "/embed") return tunnelPage();
+    return file(UI_DIR, url.pathname.slice(1), SERVICE_CSP);
+  },
+  websocket,
+});
 
 Bun.serve<WsData>({
   port: PORT,
@@ -86,16 +125,7 @@ Bun.serve<WsData>({
     if (url.pathname.startsWith("/relay/")) return file(RELAY_DIR, url.pathname.slice("/relay/".length) || "index.html");
     return file(UI_DIR, url.pathname.slice(1), SERVICE_CSP);
   },
-  websocket: {
-    open(ws) {
-      ws.data.conn = hosts[ws.data.path].accept({ send: (d) => ws.send(d), close: () => ws.close() }, ws.data.path);
-    },
-    message(ws, msg) {
-      if (typeof msg === "string") { ws.close(); return; }
-      ws.data.conn?.receive(new Uint8Array(msg));
-    },
-    close(ws) { ws.data.conn?.dropped(); },
-  },
+  websocket,
 });
 
 const PARENT_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

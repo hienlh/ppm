@@ -10,6 +10,11 @@
 //   relay path   — the same viewer pointed at the relay door: H.264 decoded by WebCodecs, every
 //                  surface visible, but sign-in, lock, UAC and admin surfaces refused with a notice
 //                  pointing to Tailscale or the machine's own address (needs-direct);
+//   tunnel door  — the page served with the service's ppm-console-door meta tag says hello with
+//                  path tunnel, enrols with the tunnel's own code, and with user rights is refused
+//                  on an administrator prompt with a notice pointing to Tailscale;
+//   stats box    — the toolbar's quality monitor shows the machine's fps, send queue and the
+//                  measured round trip, and goes away when switched off;
 //   button sizes — 28px with text on desktop, 26px on a phone.
 // Screenshots go to $PPM_CONSOLE_HOST_SHOTS (default plans/reports/console-host-B-261201).
 //
@@ -28,9 +33,11 @@ const REPO = process.cwd();
 const SHOTS = resolve(process.env.PPM_CONSOLE_HOST_SHOTS || join(REPO, "plans/reports/console-host-B-261201"));
 const PORT = 5480;
 const PARENT_PORT = 5481;
+const TUNNEL_PORT = 5482;
+const TUNNEL = `http://localhost:${TUNNEL_PORT}/`;
 const ORIGIN = `http://localhost:${PORT}`;
 const PARENT = `http://127.0.0.1:${PARENT_PORT}/parent.html`;
-const CODES = { direct: "7K3M-9QXR-2ABP", relay: "4D8R-1ZXW-9HTN" };
+const CODES = { direct: "7K3M-9QXR-2ABP", relay: "4D8R-1ZXW-9HTN", tunnel: "6PW2-HV8C-3MKA" };
 const { chromium } = await import(pathToFileURL(process.env.PPM_PLAYWRIGHT_MODULE).href);
 
 mkdirSync(SHOTS, { recursive: true });
@@ -72,7 +79,7 @@ execFileSync("bun", ["x", "vite", "build", "--config", "tests/e2e/fixtures/conso
   { stdio: "inherit", env: { ...process.env, PPM_RELAY_PAGE_OUT: relayDir } });
 
 const server = spawn("bun", ["tests/e2e/fixtures/console-host-viewer-mock/mock-server.ts"], {
-  env: { ...process.env, PORT: String(PORT), PARENT_PORT: String(PARENT_PORT), CONSOLE_HOST_UI_DIR: uiDir, RELAY_PAGE_DIR: relayDir, PICTURES_DIR: pics },
+  env: { ...process.env, PORT: String(PORT), PARENT_PORT: String(PARENT_PORT), TUNNEL_PORT: String(TUNNEL_PORT), CONSOLE_HOST_UI_DIR: uiDir, RELAY_PAGE_DIR: relayDir, PICTURES_DIR: pics },
   stdio: ["ignore", "pipe", "inherit"],
 });
 await new Promise((ok, fail) => {
@@ -167,6 +174,18 @@ try {
     await page.locator('[data-testid="console-host-sas"]').click();
     check("direct: Ctrl+Alt+Del is sent as a real one", !!(await until(async () => (await count("direct", "sas")) >= 1)));
 
+    // ---- the stats box ----
+    const statsButton = page.getByRole("button", { name: "Toggle stats overlay" });
+    await statsButton.click();
+    const extra = page.locator('[data-testid="remote-desktop-stats-extra"]');
+    const statsLine = await until(async () => { const t = await extra.innerText(); return t.includes("machine") ? t : null; }, 5000);
+    check("stats: the box shows the machine's fps, encoder and send queue", !!statsLine && statsLine.includes("machine 10 fps") && statsLine.includes("queue 3 ms"), statsLine ?? "");
+    const rtt = await until(() => page.locator('[data-testid="remote-desktop-stats-overlay"]').getAttribute("data-rtt-ms"), 8000);
+    check("stats: the round trip is measured", rtt !== null && Number(rtt) >= 0, `${rtt} ms`);
+    await shot(page, "desktop-1440-direct-stats");
+    await statsButton.click();
+    check("stats: the box goes away when switched off", !!(await until(async () => (await page.locator('[data-testid="remote-desktop-stats-overlay"]').count()) === 0, 3000)));
+
     await surface("direct", "uac");
     check("direct: the surface badge follows the console", !!(await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac")));
     await shot(page, "desktop-1440-direct-uac-control");
@@ -254,6 +273,27 @@ try {
     await sleep(500);
     check("relay: Ctrl+Alt+Del on the administrator prompt is refused too", (await count("relay", "sas")) === 0);
     await surface("relay", "desktop");
+
+    // ---- tunnel door ----
+    await page.goto(TUNNEL);
+    check("tunnel: a new device is asked for the tunnel's code", !!(await gateState(page, "needs-enroll")));
+    check("tunnel: enrolment with the tunnel code opens the session", !!(await enrol(page, CODES.tunnel)));
+    check("tunnel: the service saw the enrolment on its tunnel door (hello path tunnel)", (await count("tunnel", "enrolled")) === 1 && (await count("direct", "enrolled")) === 1);
+    await picture(page, "tunnel JPEG");
+    const badge = await page.locator('[data-testid="console-host-surface"]').innerText();
+    check("tunnel: the badge names the machine's own address", badge.includes("Own address"), badge);
+    await page.locator('[data-testid="console-host-control-toggle"]').click();
+    await until(async () => (await page.locator('[data-testid="console-host-control-toggle"]').getAttribute("aria-pressed")) === "true");
+    await surface("tunnel", "uac");
+    await until(async () => (await page.locator('[data-testid="console-host-surface"]').getAttribute("data-surface")) === "uac");
+    const tunnelInputs = await presses("tunnel");
+    await page.locator('[data-testid="remote-desktop-canvas"]').click();
+    const tunnelRefused = await until(() => page.locator('[data-testid="console-host-blocked"][data-reason="needs-direct"]').count(), 5000);
+    check("tunnel: with user rights, an administrator prompt cannot be clicked", !!tunnelRefused && (await presses("tunnel")) === tunnelInputs);
+    check("tunnel: the notice points to Tailscale",
+      tunnelRefused ? (await page.locator('[data-testid="console-host-blocked"]').innerText()).includes("Through this address you can only watch this screen. To click it, open Remote Desktop over Tailscale.") : false);
+    await shot(page, "desktop-1440-tunnel-uac-needs-direct");
+    await surface("tunnel", "desktop");
     await context.close();
   }
 

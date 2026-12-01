@@ -128,6 +128,21 @@ try {
     check(`${label}: decoded pictures keep changing`, !!a && !!b, `${a} -> ${b}`);
     const encoder = await until(() => root("data-encoder"), 8_000);
     check(`${label}: the service's stats name its encoder`, !!encoder, encoder ?? "");
+    // The quality monitor: the machine's own fps and send queue, and the measured round trip.
+    const statsButton = page.getByRole("button", { name: "Toggle stats overlay" });
+    if (!(await page.locator('[data-testid="remote-desktop-stats-overlay"]').count())) await statsButton.click();
+    const box = page.locator('[data-testid="remote-desktop-stats-overlay"]');
+    const fps = await until(() => box.getAttribute("data-service-fps"), 5_000);
+    const queue = await box.getAttribute("data-queue-ms");
+    const rtt = await until(() => box.getAttribute("data-rtt-ms"), 8_000);
+    const line = await page.locator('[data-testid="remote-desktop-stats-extra"]').innerText().catch(() => "");
+    check(`${label}: the stats box shows the machine's fps, send queue and the round trip`,
+      fps !== null && queue !== null && rtt !== null && Number(fps) > 0, line);
+    // The box's own figures are sampled every 500 ms; let a couple of samples land first.
+    await sleep(1200);
+    log(`    stats box: ${(await box.innerText()).replace(/\s+/g, " ")}`);
+    await page.screenshot({ path: join(SHOTS, `binary-${label}-stats.png`) });
+    await statsButton.click();
     await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
     await page.locator('[data-testid="remote-desktop-quality-submenu"]').hover();
     // A click event on the item itself: where the submenu opens depends on the page around it, and
