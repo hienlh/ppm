@@ -1,0 +1,322 @@
+mod report;
+use crate::{
+    api::{self, bad, Failure, Reply},
+    design_preview::slug_ok,
+    mcp_http::{bearer, err, message, text_result},
+    Server,
+};
+use axum::{
+    extract::{Path, Request, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use rusqlite::OptionalExtension;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::oneshot;
+
+#[derive(Clone)]
+struct Binding {
+    project: String,
+    session: String,
+    slug: String,
+}
+struct Check {
+    binding: Binding,
+    reply: oneshot::Sender<Value>,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Checks {
+    tokens: Arc<Mutex<HashMap<String, Binding>>>,
+    pending: Arc<Mutex<HashMap<String, Check>>>,
+}
+pub(crate) struct Access {
+    checks: Checks,
+    token: String,
+    file: tempfile::NamedTempFile,
+    url: String,
+    pub(crate) instructions: String,
+}
+impl Access {
+    pub(crate) async fn new(s: &Server, project: &str, session: &str) -> io::Result<Self> {
+        let sid = session.to_owned();
+        let slug = api::db(s.clone(), move |db| {
+            db.query_row(
+                "SELECT design_slug FROM session_designs WHERE session_id=?",
+                [sid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|v| slug_ok(v))
+            .ok_or_else(|| bad("Invalid designSlug"))
+        })
+        .await
+        .map_err(|e| io::Error::other(e.1))?;
+        let instructions=format!("Work on designs/{slug}/. Read its design.json and the associated design system before editing. After changing the design, call design_check to inspect the rendered canvas and address its findings.");
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let port = std::env::var("PPM_RS_PORT").unwrap_or_else(|_| "8303".into());
+        let url = format!("http://127.0.0.1:{port}/api/design-mcp");
+        let mut file = tempfile::NamedTempFile::new_in(&*s.home)?;
+        serde_json::to_writer(
+            &mut file,
+            &json!({"mcpServers":{"ppm-design":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}}),
+        )?;
+        let checks = s.design_checks.clone();
+        {
+            let mut tokens = checks.tokens.lock().unwrap();
+            if tokens.len() >= 256 {
+                return Err(io::Error::other("Too many active design MCP sessions"));
+            }
+            tokens.insert(
+                token.clone(),
+                Binding {
+                    project: project.into(),
+                    session: session.into(),
+                    slug,
+                },
+            );
+        }
+        Ok(Self {
+            token,
+            checks,
+            file,
+            instructions,
+            url,
+        })
+    }
+    pub(crate) fn path(&self) -> &str {
+        self.file.path().to_str().unwrap()
+    }
+    pub(crate) fn configure_child(&self, c: &mut tokio::process::Command) {
+        c.env("PPM_DESIGN_MCP_TOKEN", &self.token);
+    }
+    pub(crate) fn thread_config(&self) -> Value {
+        json!({"url":self.url,"bearer_token_env_var":"PPM_DESIGN_MCP_TOKEN","enabled_tools":["design_check"],"default_tools_approval_mode":"approve","startup_timeout_sec":10,"tool_timeout_sec":45})
+    }
+}
+impl Drop for Access {
+    fn drop(&mut self) {
+        self.checks.tokens.lock().unwrap().remove(&self.token);
+    }
+}
+struct Waiting {
+    checks: Checks,
+    id: String,
+}
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.checks.pending.lock().unwrap().remove(&self.id);
+    }
+}
+async fn check(s: &Server, b: Binding, shot: bool) -> Value {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let (send, recv) = oneshot::channel();
+    let event = json!({"type":"design:check_request","projectName":b.project,"slug":b.slug,"requestId":id,"screenshot":shot});
+    {
+        let mut pending = s.design_checks.pending.lock().unwrap();
+        if pending
+            .values()
+            .filter(|v| v.binding.session == b.session)
+            .count()
+            >= 2
+        {
+            return text_result(
+                "A canvas check is already running for this design; wait for it.",
+                true,
+            );
+        }
+        if pending.len() >= 32 {
+            return text_result(
+                "Too many canvas checks are waiting; try again in a few seconds.",
+                true,
+            );
+        }
+
+        pending.insert(
+            id.clone(),
+            Check {
+                binding: b,
+                reply: send,
+            },
+        );
+    }
+    let _wait = Waiting {
+        checks: s.design_checks.clone(),
+        id,
+    };
+    let _ = s.events.send(event.to_string());
+    tokio::time::timeout(Duration::from_secs(20),recv).await.ok().and_then(Result::ok).unwrap_or_else(||text_result("No open design canvas answered. Open this design's tab in PPM to check the canvas, then call design_check again.",true))
+}
+pub(crate) async fn handle(State(s): State<Server>, req: Request) -> Response {
+    let token = match bearer(&req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let binding = token.and_then(|t| s.design_checks.tokens.lock().unwrap().get(t).cloned());
+    let Some(b) = binding else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"A design session token is required"})),
+        )
+            .into_response();
+    };
+    let msg = match message(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let id = &msg["id"];
+    let p = &msg["params"];
+    let result = match msg["method"].as_str() {
+        Some("initialize") => {
+            json!({"protocolVersion":match p["protocolVersion"].as_str(){Some(v@("2025-03-26"|"2024-11-05"))=>v,_=>"2025-06-18"},"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"ppm-design","version":"1.0.0"}})
+        }
+        Some("ping") => json!({}),
+        Some("tools/list") => {
+            json!({"tools":serde_json::from_str::<Value>(include_str!("tools.json")).unwrap()})
+        }
+        Some("tools/call") if p["name"] == "design_check" => {
+            check(&s, b, p["arguments"]["screenshot"] != false).await
+        }
+        Some("tools/call") => {
+            return Json(err(
+                id,
+                -32602,
+                &format!(
+                    "Unknown tool: {}",
+                    p["name"]
+                        .as_str()
+                        .unwrap_or("undefined")
+                        .chars()
+                        .take(60)
+                        .collect::<String>()
+                ),
+            ))
+            .into_response()
+        }
+        _ => return Json(err(id, -32601, "Method not found")).into_response(),
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+pub(crate) async fn answer(
+    State(s): State<Server>,
+    Path((project, slug, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Reply {
+    if !slug_ok(&slug)
+        || !(8..=64).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(bad("Invalid design or request"));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 768 * 1024)
+        .await
+        .map_err(|_| {
+            Failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Check report too large".into(),
+            )
+        })?;
+    let body = serde_json::from_slice(&bytes).map_err(|_| bad("Expected a JSON report"))?;
+    let result = report::format(&body, &slug).ok_or_else(|| bad("Malformed check report"))?;
+    let mut pending = s.design_checks.pending.lock().unwrap();
+    let gone = || {
+        Failure(
+            StatusCode::NOT_FOUND,
+            "No pending check with that id".into(),
+        )
+    };
+    if !pending
+        .get(&id)
+        .is_some_and(|c| c.binding.project == project && c.binding.slug == slug)
+    {
+        return Err(gone());
+    }
+    pending
+        .remove(&id)
+        .unwrap()
+        .reply
+        .send(result)
+        .map_err(|_| gone())?;
+    Ok(api::ok(json!({"accepted":true})))
+}
+
+pub(crate) fn allow_file_tool(root: &std::path::Path, tool: &str, args: &Value) -> bool {
+    use std::path::{Component, PathBuf};
+    if !args.is_object() {
+        return false;
+    }
+    if tool == "Glob" {
+        let Some(pattern) = args["pattern"].as_str().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if pattern.starts_with(['~', '/', '\\'])
+            || pattern.as_bytes().get(1) == Some(&b':')
+            || pattern.split(['/', '\\']).any(|p| p == "..")
+        {
+            return false;
+        }
+        let mut depth = 0u32;
+        for c in pattern.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                '.' | '/' | '\\' | '~' | ':' if depth > 0 => return false,
+                _ => {}
+            }
+        }
+        if depth > 0 {
+            return false;
+        }
+    }
+    let optional = matches!(tool, "Glob" | "Grep");
+    let field = match tool {
+        "Read" | "Write" | "Edit" => "file_path",
+        "Glob" | "Grep" => "path",
+        _ => return false,
+    };
+    if args[field].is_null() || args[field] == "" {
+        return optional;
+    }
+    let Some(raw) = args[field].as_str() else {
+        return false;
+    };
+    let Some(root) = root.canonicalize().ok() else {
+        return false;
+    };
+    let path = if raw == "~" || raw.starts_with("~/") {
+        let Some(home) = std::env::var_os("HOME") else {
+            return false;
+        };
+        PathBuf::from(home).join(raw.trim_start_matches('~').trim_start_matches('/'))
+    } else {
+        root.join(raw)
+    };
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => {
+                resolved.push(other.as_os_str());
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(_) => match resolved.canonicalize() {
+                        Ok(path) => resolved = path,
+                        Err(_) => return false,
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
+    resolved.starts_with(root)
+}

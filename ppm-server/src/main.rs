@@ -31,6 +31,7 @@ mod storage;
 mod protected;
 mod design_comments;
 mod design_share;
+mod design_mcp;
 mod design_shots;
 mod design_preview;
 mod database;
@@ -60,6 +61,7 @@ pub struct Server {
     collab_calls:collab::Calls,
     sessions_tokens:specs::mcp::Tokens,
     assistant_tokens:assistant::mcp::Tokens,
+    design_checks:design_mcp::Checks,
     db_approvals:database::mcp::Broker,
     db_tokens:database::mcp::Tokens,
     spec_tokens:specs::mcp::Tokens,
@@ -157,6 +159,7 @@ async fn run() -> storage::Result<()> {
         collab_calls:Default::default(),
         sessions_tokens:Default::default(),
         assistant_tokens:Default::default(),
+        design_checks:Default::default(),
         db_approvals:Default::default(),
         db_tokens:Default::default(),
         spec_tokens:Default::default(),
@@ -249,6 +252,7 @@ async fn run() -> storage::Result<()> {
             })
             .put(api::prefs),
         )
+        .route("/api/project/{name}/designs/{slug}/check/{id}",axum::routing::post(design_mcp::answer))
         .route("/api/{*path}",axum::routing::any(||async{(axum::http::StatusCode::NOT_IMPLEMENTED,Json(json!({"ok":false,"error":"Feature unavailable in this build"})))}))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -261,6 +265,7 @@ async fn run() -> storage::Result<()> {
     let app=protected
         .route("/api/assistant-mcp",axum::routing::any(assistant::mcp::handle))
         .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
+        .route("/api/design-mcp",axum::routing::any(design_mcp::handle))
         .route("/api/db-tools-mcp",axum::routing::any(database::mcp::handle))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .merge(design_share::routes())

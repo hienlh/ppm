@@ -579,6 +579,8 @@ impl Turn {
             Some(crate::specs::mcp::Access::new(&self.server,&self.project,&self.id,sessions_on)?)
         } else { None };
         let db_access = if spec_access.is_some() { crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await? } else {None};
+        let design_access=if design && !restricted && binding.is_null(){Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
+        if let Some(access)=&design_access{args.extend(["--mcp-config",access.path(),"--allowedTools","mcp__ppm-design__design_check","--append-system-prompt",&access.instructions]);}
         if let Some(access)=&db_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(access)=&spec_access{args.extend(["--mcp-config",access.path()]);}
         let assistant_access=if self.project=="__assistant__"{Some(crate::assistant::mcp::Access::new(&self.server,&self.id)?)}else{None};
@@ -738,7 +740,7 @@ impl Turn {
                             continue;
                         }
                         if f["request"]["subtype"]=="can_use_tool"{
-                            if (!restricted && f["request"]["tool_name"]!="AskUserQuestion") || (restricted && assistant_tool_allowed(&f["request"]["tool_name"])) {
+                            if (!restricted && (!design || f["request"]["tool_name"]=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,f["request"]["tool_name"].as_str().unwrap_or(""),&f["request"]["input"]))) && f["request"]["tool_name"]!="AskUserQuestion") || (restricted && assistant_tool_allowed(&f["request"]["tool_name"])) {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"behavior":"allow","updatedInput":f["request"]["input"]}}})).await?;
                                 continue;
                             }
@@ -746,7 +748,8 @@ impl Turn {
                             self.approval(json!({"type":"approval_request","requestId":id,"tool":f["request"]["tool_name"],"input":f["request"]["input"],"origin":"ppm"}),msg["_extension"].is_string());
                         }else if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="approve-write" && f["request"]["input"]["hook_event_name"]=="PreToolUse"{
                             let tool=&f["request"]["input"];
-                            if !restricted && matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) {
+                            if !restricted && design && (tool["tool_name"]=="mcp__ppm-design__design_check" || (mode=="acceptEdits" && crate::design_mcp::allow_file_tool(&self.cwd,tool["tool_name"].as_str().unwrap_or(""),&tool["tool_input"]))){conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}}})).await?;continue;}
+                            if !restricted && !design && matches!(tool["tool_name"].as_str(),Some("Read"|"Glob"|"Grep"|"WebSearch"|"WebFetch"|"ToolSearch"|"AskUserQuestion")) {
                                 conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
                                 continue;
                             }
@@ -905,7 +908,9 @@ impl Turn {
         if let Some(access)=&assistant_access{params["config"]["mcp_servers.ppm_assistant"]=access.config();}
         let db_access = if spec_access.is_some() {crate::database::mcp::Access::offered(&self.server,&self.project,&self.id).await?} else {None};
         if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
-        let mut rpc=crate::codex::Client::open_with_tools(&self.cwd,spec_access.as_ref(),db_access.as_ref(),assistant_access.as_ref()).await?;
+        let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
+        if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
+        let mut rpc=crate::codex::Client::open_with_tools(&self.cwd,spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
