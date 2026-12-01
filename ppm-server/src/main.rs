@@ -51,6 +51,8 @@ mod vault;
 mod proxy;
 mod web_browser;
 mod jira;
+mod media_h264;
+mod android;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -120,6 +122,7 @@ pub struct Server {
     proxy: proxy::ProxyState,
     pub(crate) web_browser: web_browser::WebBrowserState,
     jira: jira::JiraState,
+    pub(crate) android: android::AndroidState,
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
@@ -242,6 +245,7 @@ async fn run() -> storage::Result<()> {
         proxy: Default::default(),
         web_browser: Default::default(),
         jira: Default::default(),
+        android: Default::default(),
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
@@ -258,6 +262,7 @@ async fn run() -> storage::Result<()> {
         .merge(ops::debug_crash::routes())
         .merge(ops::upgrade::routes())
         .merge(web_browser::routes())
+        .merge(android::routes())
         .merge(session_trace::routes())
         .merge(logs::routes())
         .merge(database::routes())
@@ -362,6 +367,7 @@ async fn run() -> storage::Result<()> {
         .route("/ws/project/{name}/lsp",get(lsp::socket::upgrade))
         .route("/ws/extensions",get(extensions::upgrade))
         .route("/ws/web-browser",get(web_browser::ws_upgrade))
+        .route("/ws/android",get(android::ws_upgrade))
         .route("/ws/global",get(api::socket))
         .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).layer(axum::middleware::from_fn(design_share::protect_shell)).with_state(state);
     // Outside the router, so a preflight is answered even where a route exists but not for that method (axum adds `Allow` to those).

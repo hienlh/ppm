@@ -14,7 +14,7 @@ for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p8-vault-redaction|p10-jira|p10-web-browser|p10-cloud|p10-tailscale|p8-tab-tools|p10-proxy|p10-preview|p10-tunnels|p10-tunnel|p10-share-host|p10-cursor-chat|p10-cli|p10-debug|p10-upgrade|p10-system|p10-antigravity-chat|p10-vault|p10-account-switch|p10-logs-live|p10-logs-issues|p10-logs|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
+case "$suite" in p10-android|p8-vault-redaction|p10-jira|p10-web-browser|p10-cloud|p10-tailscale|p8-tab-tools|p10-proxy|p10-preview|p10-tunnels|p10-tunnel|p10-share-host|p10-cursor-chat|p10-cli|p10-debug|p10-upgrade|p10-system|p10-antigravity-chat|p10-vault|p10-account-switch|p10-logs-live|p10-logs-issues|p10-logs|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
 test -x "$binary"
@@ -69,6 +69,13 @@ if [ "$suite" = p10-web-browser ]; then
     for real_browser in /usr/bin/google-chrome /usr/bin/google-chrome-stable /usr/bin/chromium /usr/bin/chromium-browser /usr/bin/microsoft-edge; do
         if [ -e "$real_browser" ] || [ -L "$real_browser" ]; then
             set -- "$@" --ro-bind /usr/bin/false "$real_browser"
+        fi
+    done
+fi
+if [ "$suite" = p10-android ]; then
+    for real_tool in /usr/bin/adb /usr/bin/ffmpeg /usr/bin/ffprobe; do
+        if [ -e "$real_tool" ] || [ -L "$real_tool" ]; then
+            set -- "$@" --ro-bind /usr/bin/false "$real_tool"
         fi
     done
 fi
@@ -332,6 +339,57 @@ TUNNEL_ORIGIN_CERT=/scratch/rust/origin-cert.pem FAKE_TS_STATE=/scratch/fake-ts-
         exit 1
       fi
       echo "PASS both servers exited with status 1 after /api/debug/crash"
+    fi
+    if [ "$PPM_CONTRACT" = p10-android ]; then
+      kill "$old" "$new"
+      wait "$old" || true
+      wait "$new" || true
+      mkdir -p /scratch/bin /scratch/ts-avd /scratch/rs-avd /scratch/ts-rt /scratch/rs-rt \
+        /scratch/android-sdk/emulator \
+        /scratch/android-sdk/platform-tools \
+        /scratch/android-sdk/cmdline-tools/latest/bin \
+        /scratch/android-sdk/system-images/android-35/google_apis/x86_64
+      printf "#!/bin/sh\nexec /tools/bun /contracts/android-fake-ffmpeg.mjs \"\$@\"\n" > /scratch/bin/ffmpeg
+      printf "#!/bin/sh\nexit 0\n" > /scratch/bin/ffprobe
+      printf "#!/bin/sh\nexec /tools/bun /contracts/android-fake-sdk.mjs emulator \"\$@\"\n" > /scratch/android-sdk/emulator/emulator
+      printf "#!/bin/sh\nexec /tools/bun /contracts/android-fake-sdk.mjs adb \"\$@\"\n" > /scratch/android-sdk/platform-tools/adb
+      printf "#!/bin/sh\nexec /tools/bun /contracts/android-fake-sdk.mjs avdmanager \"\$@\"\n" > /scratch/android-sdk/cmdline-tools/latest/bin/avdmanager
+      printf "#!/bin/sh\nexec /tools/bun /contracts/android-fake-sdk.mjs sdkmanager \"\$@\"\n" > /scratch/android-sdk/cmdline-tools/latest/bin/sdkmanager
+      chmod +x /scratch/bin/ffmpeg /scratch/bin/ffprobe \
+        /scratch/android-sdk/emulator/emulator \
+        /scratch/android-sdk/platform-tools/adb \
+        /scratch/android-sdk/cmdline-tools/latest/bin/avdmanager \
+        /scratch/android-sdk/cmdline-tools/latest/bin/sdkmanager
+      printf "AndroidVersion.ApiLevel=35\nSystemImage.Abi=x86_64\nSystemImage.TagId=google_apis\nSystemImage.TagDisplay=Google APIs\nPkg.Desc=Android 15 Google APIs x86_64\n" > /scratch/android-sdk/system-images/android-35/google_apis/x86_64/source.properties
+      export PATH=/scratch/bin:$PATH
+      ANDROID_EMULATOR_ENABLED=1 ANDROID_HOME=/scratch/android-sdk ANDROID_AVD_HOME=/scratch/ts-avd XDG_RUNTIME_DIR=/scratch/ts-rt \
+        bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >>/scratch/reference.log 2>&1 &
+      old=$!
+      ANDROID_EMULATOR_ENABLED=1 ANDROID_HOME=/scratch/android-sdk ANDROID_AVD_HOME=/scratch/rs-avd XDG_RUNTIME_DIR=/scratch/rs-rt \
+        ppm-server >>/scratch/rust.log 2>&1 &
+      new=$!
+      trap "kill $old $new 2>/dev/null || true" EXIT
+      for i in $(seq 1 100); do
+        if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
+        sleep .1
+      done
+      ANDROID_ENABLED_PHASE=1 bun "/contracts/$PPM_CONTRACT.mjs"
+      kill "$old" "$new"
+      wait "$old" || true
+      wait "$new" || true
+      ANDROID_DISABLE_SCRATCH_AUTH=1 bun "/contracts/$PPM_CONTRACT.mjs"
+      ANDROID_EMULATOR_ENABLED=1 ANDROID_HOME=/scratch/android-sdk ANDROID_AVD_HOME=/scratch/ts-avd XDG_RUNTIME_DIR=/scratch/ts-rt \
+        bun src/server/index.ts __serve__ "$PPM_TS_PORT" 127.0.0.1 >>/scratch/reference.log 2>&1 &
+      old=$!
+      ANDROID_EMULATOR_ENABLED=1 ANDROID_HOME=/scratch/android-sdk ANDROID_AVD_HOME=/scratch/rs-avd XDG_RUNTIME_DIR=/scratch/rs-rt \
+        ppm-server >>/scratch/rust.log 2>&1 &
+      new=$!
+      trap "kill $old $new 2>/dev/null || true" EXIT
+      for i in $(seq 1 100); do
+        if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
+        sleep .1
+      done
+      ANDROID_NO_AUTH_PHASE=1 bun "/contracts/$PPM_CONTRACT.mjs"
     fi
     if [ "$PPM_CONTRACT" = p8-startup ]; then
       # Boots 2 and 3. Signals go only to the two servers this script started, by the pids it saved.

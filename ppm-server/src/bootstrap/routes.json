@@ -11,51 +11,6 @@
     "deferred": true
   },
   {
-    "route": "/api/android/capabilities",
-    "phase": 10,
-    "data": {
-      "enabled": false,
-      "sdk": {
-        "root": null,
-        "source": "not-found",
-        "emulator": {
-          "path": null,
-          "version": null
-        },
-        "adb": {
-          "path": null,
-          "version": null
-        },
-        "avdmanager": {
-          "path": null,
-          "version": null
-        },
-        "sdkmanager": {
-          "path": null,
-          "version": null
-        },
-        "avdHome": null,
-        "avdHomeFromEnv": false
-      },
-      "avdCount": 0,
-      "encoders": [],
-      "accelerationOk": false,
-      "accelerationDetail": "not checked while Android emulator support is off",
-      "requirements": [
-        {
-          "id": "enabled",
-          "label": "Android emulator support",
-          "met": false,
-          "detail": "off on this host: it runs emulators, so it has to be asked for",
-          "fix": "Start PPM with ANDROID_EMULATOR_ENABLED=1"
-        }
-      ],
-      "ready": false,
-      "authRequired": true,
-      "canCreateAvd": false
-    }
-  },
-  {
     "route": "/api/remote-desktop/capabilities",
     "phase": 10,
     "data": {
