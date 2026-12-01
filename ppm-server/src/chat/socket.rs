@@ -741,6 +741,15 @@ impl Turn {
         // emit(done) already updates the reconnect snapshot. Live clients also need the transition.
         let _=self.events.send(json!({"type":"phase_changed","phase":"idle"}));
     }
+    async fn record_provider_stop(&self,message:&str,subtype:Option<&str>)->io::Result<()> {
+        let mut stop=json!({"message":message,"at":jiff::Timestamp::now().as_millisecond()});
+        if let Some(subtype)=subtype {stop["subtype"]=json!(subtype);}
+        let id=self.id.clone();let raw=stop.to_string();
+        api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_turn_stops VALUES (?,?)",[id,raw])?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
+        self.state.lock().unwrap()["turnStop"]=stop.clone();
+        self.emit(json!({"type":"turn_stop","stop":stop}));
+        Ok(())
+    }
     async fn accept(&self, msg:&Value) -> io::Result<bool> {
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if client.is_empty(){self.publish_user_message(msg);return Ok(true);}
@@ -863,7 +872,10 @@ impl Turn {
         if let Some(access)=&extension_access{args.extend(["--mcp-config",access.path()]);}
         if let Some(instructions)=binding["instructions"].as_str(){args.extend(["--append-system-prompt",instructions]);}
         if limit!="0"{args.extend(["--max-turns",&limit]);}
-        let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &CliLogin::default(), &args)?;
+        let account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"claude").await.map_err(|e|io::Error::other(e.1))?;
+        let mut login=CliLogin{token:account.as_ref().map(|(_,token)|token.clone()),..Default::default()};
+        let retry_args:Vec<String>=args.iter().map(|arg|arg.to_string()).collect();
+        let mut conn = Connection::spawn(cli.as_ref(), &self.cwd, &login, &args)?;
         struct LiveStream(Arc<Mutex<Preview>>);
         impl Drop for LiveStream {
             fn drop(&mut self) {
@@ -886,7 +898,11 @@ impl Turn {
             blocks.extend(images.iter().map(|img|json!({"type":"image","source":{"type":"base64","media_type":img["mediaType"],"data":img["data"]}})));
             user_content=json!(blocks);
         }
-        conn.send(&json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}})).await?;
+        let initial_frame=json!({"type":"user","uuid":turn,"session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":user_content}});
+        conn.send(&initial_frame).await?;
+        let mut retries=0usize;
+        let mut refreshed=false;
+        let mut retry_at=None::<tokio::time::Instant>;
         self.emit(json!({"type":"turn_started","turnId":turn,"clientMessageId":client}));
         self.emit(json!({"type":"phase_changed","phase":"thinking"}));
         let mut answer=String::new();let mut tools=Vec::new();
@@ -898,8 +914,19 @@ impl Turn {
         let mut live_tasks = std::collections::HashSet::<String>::new();
         let mut ended = false;
 
-        loop {
+        'frames: loop {
             tokio::select! {
+                _=async {match retry_at{Some(at)=>tokio::time::sleep_until(at).await,None=>std::future::pending().await}}=>{
+                    retry_at=None;
+                    let mut args:Vec<&str>=retry_args.iter().map(String::as_str).collect();
+                    if self.started && super::history::transcript_path(&self.cwd.to_string_lossy(),&self.id).is_ok_and(|p|p.is_file()){
+                        if let Some(flag)=args.iter_mut().find(|arg|**arg=="--session-id"){*flag="--resume";}
+                    }
+                    drop(conn);
+                    conn=Connection::spawn(cli.as_ref(),&self.cwd,&login,&args)?;
+                    if mode=="bypassPermissions"{conn.initialize().await?;}else{conn.initialize_with(json!({"subtype":"initialize","hooks":{"PreToolUse":[{"hookCallbackIds":["approve-write"]}]}})).await?;}
+                    conn.send(&initial_frame).await?;
+                }
                 _=async {match grace {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>{
                     grace=None; background_request=None;
                     interrupted_for_queue=true;
@@ -931,7 +958,7 @@ impl Turn {
                                 continue;
                             }
                             self.enqueue(v);
-                            if !now && !ended {continue;}
+                        if retry_at.is_some() || (!now && !ended) {continue;}
                         }
                         let expedite = !self.queue.is_empty() && !ended;
                         while let Some(steer_id)=self.queue.get(steered.len()).and_then(|(_,entry)|entry["id"].as_str()).map(str::to_owned){
@@ -960,7 +987,50 @@ impl Turn {
                         }
                     },_=>{}
                 }},
-                frame=conn.receive()=>{let f=frame?;match f["type"].as_str(){
+                frame=conn.receive(),if retry_at.is_none()=>{let f=frame?;
+                    if let Some((id,_))=&account{
+                        if answer.is_empty() && tools.is_empty() && pending.is_empty() && live_tasks.is_empty() && steered.is_empty() && turn==initial_frame["uuid"]{
+                            use crate::accounts::retry::{self,Failure};
+                            if let Some(failure)=retry::classify(&f){ 'rejection: {
+                                let message=match failure{
+                                    Failure::Auth=>{
+                                        if !refreshed{
+                                            refreshed=true;
+                                            if let Ok((token,event))=retry::renew(self.server.clone(),id.clone(),login.token.as_deref().unwrap_or("")).await{
+                                                login.token=Some(token);self.emit(event);retry_at=Some(tokio::time::Instant::now());continue 'frames;
+                                            }
+                                        }
+                                        retry::auth_failed(self.server.clone(),id.clone()).await.map_err(|e|io::Error::other(e.1))?;
+                                        if f["type"]=="result" {break 'rejection;}
+                                        "API authentication failed. Check your account credentials in Settings → Accounts.".to_owned()
+                                    }
+                                    Failure::Limit(ref text,at)=>{
+                                        retry::park(self.server.clone(),id.clone(),at).await.map_err(|e|io::Error::other(e.1))?;
+                                        format!("All accounts have hit their usage limit. Resets {text}. Add another account in Settings → Accounts or wait for the reset.")
+                                    }
+                                    Failure::Transient|Failure::Overloaded=>{
+                                        if matches!(failure,Failure::Transient) {
+                                            retry::rate_limited(self.server.clone(),id.clone(),retries).await.map_err(|e|io::Error::other(e.1))?;
+                                        }
+                                        if let Some(delay)=[15,30,60].get(retries){
+                                            retries+=1;self.emit(json!({"type":"status_update","phase":"retrying","message":format!("Đang thử lại ({retries}/3)...")}));
+                                            retry_at=Some(tokio::time::Instant::now()+std::time::Duration::from_secs(*delay));continue 'frames;
+                                        }
+                                        if matches!(failure,Failure::Overloaded){"Anthropic API server error. Retried 3 times without success."}
+                                        else if f["type"]=="result"{"All accounts are rate limited right now. Add another account in Settings → Accounts, or wait for the limit to reset."}
+                                        else{"Rate limited by the API. Retried 3 times without success."}.to_owned()
+                                    }
+                                };
+                                self.last_error=Some(message.clone());self.emit(json!({"type":"error","message":message}));
+                                if matches!(failure, Failure::Overloaded) && f["type"]=="assistant" { continue 'frames; }
+                                let mut done=json!({"type":"done","sessionId":self.id});
+                                if !(matches!(failure,Failure::Transient) && f["type"]=="result") {done["resultSubtype"]=json!("error_during_execution");}
+                                self.record_provider_stop(&message,done["resultSubtype"].as_str()).await?;
+                                self.claude_done(done);return Ok(()) }
+                            }
+                        }
+                    }
+                    match f["type"].as_str(){
                     Some("control_response") if background_request.is_some() && f["response"]["request_id"].as_str()==background_request.as_deref()=>{
                         if f["response"]["subtype"]!="success" || f["response"]["response"]["backgrounded"]==false {grace=Some(tokio::time::Instant::now());}
                     }
@@ -1069,13 +1139,11 @@ impl Turn {
                                 other=>format!("Agent stopped: {other}")
                             };
                             for error in f["errors"].as_array().into_iter().flatten().filter_map(Value::as_str){message.push('\n');message.push_str(error);}
-                            let at=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                            let stop=json!({"message":message,"subtype":subtype,"at":at});
-                            let id=self.id.clone();let raw=stop.to_string();
-                            api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_turn_stops VALUES (?,?)",[id,raw])?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
-                            self.state.lock().unwrap()["turnStop"]=stop.clone();
+                            if matches!(crate::accounts::retry::classify(&f),Some(crate::accounts::retry::Failure::Auth)){
+                                message.push_str("\n\nHint: Authentication failed. Try re-adding your account in Settings → Accounts.");
+                            }
                             self.emit(json!({"type":"error","message":message}));
-                            self.emit(json!({"type":"turn_stop","stop":stop}));
+                            self.record_provider_stop(&message,Some(subtype)).await?;
                         }
                         if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                         self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));
@@ -1209,7 +1277,13 @@ impl Turn {
         if let Some(access)=&db_access { params["config"]["mcp_servers.ppm_db"]=access.thread_config(); }
         let design_access=if design && !extension && self.project!="__assistant__"{Some(crate::design_mcp::Access::new(&self.server,&self.project,&self.id).await?)}else{None};
         if let Some(access)=&design_access{params["config"]["mcp_servers.ppm_design"]=access.thread_config();params["developerInstructions"]=json!(access.instructions);}
-        let mut rpc=crate::codex::Client::open_with_tools(&self.cwd,spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
+        let account=crate::accounts::session_login(self.server.clone(),self.id.clone(),"codex").await.map_err(|e|io::Error::other(e.1))?;
+        let home=account.as_ref().map(|(_,home)|home.clone());
+        if let (Some(dir),Some(id))=(&home,&thread){
+            let (server,dir,cwd,id)=(self.server.clone(),std::path::PathBuf::from(dir),self.cwd.clone(),id.clone());
+            tokio::task::spawn_blocking(move||super::rollout::localize(&server,&dir,&cwd,&id)).await.map_err(io::Error::other)??;
+        }
+        let mut rpc=crate::codex::Client::open_scoped(&self.cwd,home.as_deref().map(std::path::Path::new),spec_access.as_ref(),db_access.as_ref(),design_access.as_ref(),assistant_access.as_ref()).await?;
         params["cwd"]=json!(self.cwd);
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
@@ -1292,12 +1366,23 @@ impl Turn {
                         "thread/tokenUsage/updated"=>{usage=super::codex_usage::turn(p,msg["model"].as_str().or(response["model"].as_str()).unwrap_or(""));}
                         "item/started"|"item/completed"=>if let Some(ev)=super::codex_events::item_event(method,&p["item"]){self.emit(ev);},
                         "item/agentMessage/delta"=>{self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":p["delta"]}));}
-                        "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.last_error=Some(err.into());self.emit(json!({"type":"error","message":err}));}
+                        "turn/completed"=>{if let Some(err)=p["turn"]["error"]["message"].as_str(){self.last_error=Some(err.into());self.emit(json!({"type":"error","message":err}));self.record_provider_stop(err,Some("success")).await?;}
                             let mut done=json!({"type":"done","sessionId":canonical,"resultSubtype":"success"});
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             self.emit(done);break;}
-                        "error" if p["willRetry"]==true=>self.emit(json!({"type":"status_update","phase":"retrying","message":p["error"]["message"]})),
+                        "error"=>{
+                            if let Some((id,_))=&account {
+                                if let Some(message)=crate::accounts::retry::codex_rejection(&self.server,id,p).await.map_err(|e|io::Error::other(e.1))? {
+                                    self.last_error=Some(message.clone());
+                                    self.emit(json!({"type":"error","message":message}));
+                                    self.record_provider_stop(&message,Some("error_during_execution")).await?;
+                                    self.emit(json!({"type":"done","sessionId":canonical,"resultSubtype":"error_during_execution"}));
+                                    break;
+                                }
+                            }
+                            if p["willRetry"]==true {self.emit(json!({"type":"status_update","phase":"retrying","message":p["error"]["message"]}));}
+                        }
                         "" if f.get("error").is_some()=>self.emit(json!({"type":"error","message":f["error"]["message"]})),_=>{}
                     }
                 }

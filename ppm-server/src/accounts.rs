@@ -1,46 +1,181 @@
 // With CLI-owned logins, the default account has no managed account ID.
+use crate::basic::settings_store;
 use crate::{api, Server};
+use axum::extract::State;
 use axum::{
     routing::{get, post},
     Json, Router,
 };
 use serde_json::{json, Value};
+mod backup;
+mod claude_accounts;
+mod claude_usage;
+pub(crate) mod codex_accounts;
+pub(crate) mod oauth;
+mod store;
+pub(crate) mod retry;
 
-async fn list() -> Json<Value> {
-    api::ok(json!([]))
+fn valid_strategy(value: &Value) -> bool {
+    matches!(
+        value.as_str(),
+        Some("round-robin" | "fill-first" | "lowest-usage")
+    )
 }
-async fn no_binding() -> Json<Value> {
-    api::ok(Value::Null)
+
+fn rotation_settings(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
+    let cooldown = settings_store::get(db, "account_cooldown_enabled")?.unwrap_or(json!(false));
+    let now = chrono::Utc::now().timestamp();
+    let active = store::all(db, "claude")?
+        .iter()
+        .filter(|a| {
+            a["status"] == "active"
+                || (a["status"] == "cooldown"
+                    && (cooldown != true || a["cooldownUntil"].as_i64().unwrap_or(0) <= now))
+        })
+        .count();
+    Ok(json!({
+        "strategy": settings_store::get(db, "account_strategy")?.unwrap_or(json!("round-robin")),
+        "maxRetry": settings_store::get(db, "account_max_retry")?.unwrap_or(json!(0)),
+        "cooldownEnabled": cooldown,
+        "activeCount": active
+    }))
 }
-async fn no_snapshot() -> Json<Value> {
-    api::ok(json!({}))
+
+async fn settings(State(s): State<Server>) -> api::Reply {
+    api::db(s, |db| Ok(api::ok(rotation_settings(db)?))).await
 }
-async fn unavailable() -> api::Reply {
-    Err(api::Failure(
-        axum::http::StatusCode::NOT_IMPLEMENTED,
-        "Feature unavailable in this build".into(),
-    ))
+
+async fn update_settings(State(s): State<Server>, Json(body): Json<Value>) -> api::Reply {
+    api::db(s, move |db| {
+        if let Some(v) = body.get("strategy") {
+            if !valid_strategy(v) {
+                return Err(api::bad(
+                    "strategy must be round-robin, fill-first, or lowest-usage",
+                ));
+            }
+            settings_store::put(db, "account_strategy", v)?;
+        }
+        if let Some(v) = body.get("maxRetry") {
+            if !v.as_f64().is_some_and(|n| n >= 0.0 && n.fract() == 0.0) {
+                return Err(api::bad("maxRetry must be a non-negative integer"));
+            }
+            settings_store::put(db, "account_max_retry", v)?;
+        }
+        if let Some(v) = body.get("cooldownEnabled") {
+            if !v.is_boolean() {
+                return Err(api::bad("cooldownEnabled must be a boolean"));
+            }
+            settings_store::put(db, "account_cooldown_enabled", v)?;
+        }
+        Ok(api::ok(rotation_settings(db)?))
+    })
+    .await
+}
+
+async fn codex_list(State(s): State<Server>) -> api::Reply {
+    let accounts_state=s.account_codex.clone();
+    api::db(s, move |db| {
+        let strategy = stored_codex_strategy(db)?;
+        let mut accounts = store::all(db, "codex")?;
+        for a in &mut accounts {
+            a["signedOut"] = json!(accounts_state.refusal(a["id"].as_str().unwrap_or(""))==Some(None));
+        }
+        Ok(api::ok(json!({"accounts":accounts,"strategy":strategy})))
+    })
+    .await
+}
+
+async fn codex_strategy(State(s): State<Server>, raw: axum::body::Bytes) -> api::Reply {
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let strategy = body["strategy"].clone();
+    if !valid_strategy(&strategy) {
+        return Err(api::bad(
+            "strategy must be one of: round-robin, fill-first, lowest-usage",
+        ));
+    }
+    api::db(s, move |db| {
+        let mut ai=settings_store::get(db,"ai")?.unwrap_or(json!({}));
+        if ai.pointer("/providers/codex").is_none(){ai["providers"]["codex"]=json!({"type":"cli","cli_command":"codex"});}
+        ai["providers"]["codex"]["account_strategy"]=strategy.clone();
+        settings_store::put(db,"ai",&ai)?;
+        Ok(api::ok(json!({"strategy":strategy})))
+    })
+    .await
+}
+fn stored_codex_strategy(db:&rusqlite::Connection)->Result<Value,api::Failure>{
+    Ok(settings_store::get(db,"ai")?.and_then(|ai|ai.pointer("/providers/codex/account_strategy").filter(|v|valid_strategy(v)).cloned()).unwrap_or(json!("round-robin")))
+}
+
+async fn unmatched(
+    method: axum::http::Method,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if method == axum::http::Method::GET {
+        return crate::app_shell(uri, headers).await;
+    }
+    (axum::http::StatusCode::NOT_FOUND, "404 Not Found").into_response()
 }
 
 pub fn routes() -> Router<Server> {
     let claude = Router::new()
-        .route("/", get(list))
-        .route("/active", get(no_binding))
-        .route("/pick", post(no_binding))
-        .route("/usage", get(list))
-        .route("/{id}/usage", get(no_snapshot))
-        .route("/{id}/usage-history", get(list))
-        .fallback(unavailable)
-        .method_not_allowed_fallback(unavailable);
-    let codex = Router::new()
+        .route("/", get(claude_accounts::list).post(claude_accounts::add))
+        .route("/active", get(claude_accounts::active))
+        .route("/settings", get(settings).put(update_settings))
+        .route("/pick", post(claude_accounts::pick))
         .route(
-            "/",
-            get(|| async { api::ok(json!({"accounts":[],"strategy":"round-robin"})) }),
+            "/{id}",
+            axum::routing::patch(claude_accounts::patch).delete(claude_accounts::delete),
         )
-        .route("/usage", get(no_snapshot))
-        .route("/pick", post(no_binding))
-        .fallback(unavailable)
-        .method_not_allowed_fallback(unavailable);
+        .route("/{id}/verify", post(claude_accounts::verify_saved))
+        .route("/test-raw-token", post(claude_usage::test_raw))
+        .route("/{id}/test-token", post(claude_usage::test_saved))
+        .route("/{id}/limit-reset", post(claude_usage::reset))
+        .route("/oauth/start", get(oauth::start))
+        .route("/oauth/url", get(oauth::url))
+        .route("/oauth/exchange", post(oauth::exchange))
+        .route("/oauth/callback", get(oauth::callback))
+        .route("/oauth/refresh/{id}", post(oauth::refresh_route))
+        .route("/export", post(backup::export))
+        .route("/import", post(backup::import))
+        .route("/test-export", post(backup::test_export))
+        .route("/usage", get(claude_usage::all))
+        .route("/{id}/usage", get(claude_usage::usage))
+        .route("/{id}/usage-history", get(claude_usage::history))
+        .fallback(unmatched)
+        .method_not_allowed_fallback(unmatched);
+    let codex = Router::new()
+        .route("/", get(codex_list))
+        .route("/export", post(backup::export))
+        .route("/import", post(backup::import))
+        .route("/strategy", axum::routing::put(codex_strategy))
+        .route("/usage", get(codex_accounts::usage))
+        .route("/pick", post(codex_accounts::pick))
+        .route("/api-key", post(codex_accounts::add_key))
+        .route(
+            "/{id}",
+            axum::routing::patch(codex_accounts::patch).delete(codex_accounts::delete),
+        )
+        .route("/browser-login", post(codex_accounts::start))
+        .route("/device-login", post(codex_accounts::start))
+        .route("/browser-login/{id}/status", get(codex_accounts::status))
+        .route("/device-login/{id}/status", get(codex_accounts::status))
+        .route(
+            "/browser-login/{id}",
+            axum::routing::delete(codex_accounts::cancel),
+        )
+        .route(
+            "/device-login/{id}",
+            axum::routing::delete(codex_accounts::cancel),
+        )
+        .route(
+            "/browser-login/{id}/callback",
+            post(codex_accounts::callback),
+        )
+        .route("/{id}/reset-credit", post(codex_accounts::reset))
+        .fallback(unmatched)
+        .method_not_allowed_fallback(unmatched);
     Router::new()
         .nest("/api/accounts", claude)
         .nest("/api/codex-accounts", codex)
@@ -51,4 +186,103 @@ pub fn routes() -> Router<Server> {
 #[derive(Default)]
 pub struct CliLogin {
     pub config_dir: Option<std::path::PathBuf>,
+    pub token: Option<String>,
+}
+
+pub(crate) fn bind(
+    db: &rusqlite::Connection,
+    session: &str,
+    provider: &str,
+    id: &str,
+) -> Result<(), api::Failure> {
+    let account = store::account(db, provider, id)?
+        .ok_or_else(|| api::bad("That account no longer exists."))?;
+    if account["status"] == "disabled" {
+        return Err(api::bad("That account is switched off."));
+    }
+    db.execute("INSERT OR REPLACE INTO managed_session_accounts(session,provider,account) VALUES (COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?1),?1),?2,?3)",rusqlite::params![session,provider,id])?;
+    Ok(())
+}
+
+pub(crate) async fn pick_account(s: Server, provider: &str) -> Result<Value, api::Failure> {
+    let reply = match provider {
+        "claude" => claude_accounts::pick(State(s)).await?,
+        "codex" => codex_accounts::pick(State(s)).await?,
+        _ => return Ok(Value::Null),
+    };
+    Ok(reply.0["data"].clone())
+}
+
+pub(crate) async fn poll_managed_usage(s:Server){
+    use tokio::time::{sleep,Duration};
+    loop{
+        if let Ok(rows)=api::db(s.clone(),|db|store::all(db,"claude")).await{
+            for row in rows{
+                let Some(id)=row["id"].as_str()else{continue};
+                if row["reauthRequired"]==true{continue}
+                if row["expiresAt"].as_i64().is_some_and(|t|t<=chrono::Utc::now().timestamp()+60) && oauth::refresh(s.clone(),id.into(),false).await.is_err(){continue}
+                let _=claude_usage::sample(s.clone(),id.to_owned()).await;
+                sleep(Duration::from_secs(1)).await;
+            }
+        }
+        sleep(Duration::from_secs(300)).await;
+    }
+}
+
+pub(crate) async fn session_login(
+    s: Server,
+    session: String,
+    provider: &'static str,
+) -> Result<Option<(String,String)>, api::Failure> {
+    use rusqlite::OptionalExtension;
+    let key = session.clone();
+    let (mut bound,managed)=api::db(s.clone(),move|db|{
+        let id:Option<String>=db.query_row("SELECT account FROM managed_session_accounts WHERE provider=? AND session=COALESCE((SELECT id FROM codex_sessions WHERE thread_id=?2),?2)",rusqlite::params![provider,key],|r|r.get(0)).optional()?;
+        let rows=store::all(db,provider)?;
+        let mut bound=id.filter(|id|rows.iter().any(|a|a["id"]==id.as_str() && a["status"]=="active" && a["reauthRequired"]!=true));
+        if provider=="claude"{
+            if let Some(id)=&bound{
+                let usage=claude_usage::latest(db,id)?;
+                let parked=settings_store::get(db,&format!("claude_limit_until/{id}"))?.and_then(|v|v.as_i64()).unwrap_or(0)>chrono::Utc::now().timestamp();
+                if parked || usage["session"]["utilization"].as_f64().unwrap_or(0.)>=0.95 || usage["weekly"]["utilization"].as_f64().unwrap_or(0.)>=1.{bound=None;}
+            }
+        }
+        Ok((bound,!rows.is_empty()))
+    }).await?;
+    if !managed {
+        return Ok(None);
+    }
+    if provider=="codex"{
+        if bound.as_ref().is_some_and(|id|s.account_codex.refusal(id).is_some()){bound=None;}
+        if let Some(key)=bound.clone(){
+            let record=api::db(s.clone(),move|db|store::account(db,"codex",&key)).await?;
+            if let Some(record)=record{
+                let q=codex_accounts::quota(&record).await.unwrap_or_default();
+                if ["fiveHour","sevenDay"].iter().any(|k|q[*k].as_f64().unwrap_or(0.)>=1.){bound=None;}
+            }
+        }
+    }
+    let id = match bound {
+        Some(id) => id,
+        None => pick_account(s.clone(), provider).await?["id"]
+            .as_str()
+            .ok_or_else(|| api::bad("No account is available."))?
+            .to_owned(),
+    };
+    let home = s.home.clone();
+    api::db(s, move |db| {
+        bind(db, &session, provider, &id)?;
+        let value = if provider == "claude" {
+            store::tokens(db, &home, provider, &id)?.unwrap_or_default()["accessToken"].clone()
+        } else {
+            store::account(db, provider, &id)?.unwrap_or_default()["home"].clone()
+        };
+        Ok(Some((id,
+            value
+                .as_str()
+                .ok_or_else(|| api::bad("Account login is unavailable."))?
+                .to_owned(),
+        )))
+    })
+    .await
 }

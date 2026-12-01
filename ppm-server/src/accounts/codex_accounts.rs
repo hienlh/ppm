@@ -1,0 +1,668 @@
+use super::store;
+use crate::{api, chat::codex_usage, codex::Client, Server};
+use axum::{
+    body::Bytes,
+    extract::{OriginalUri, Path, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    os::unix::fs::DirBuilderExt,
+    path::{Path as FsPath, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use url::Url;
+#[derive(Clone, Default)]
+pub(crate) struct StateStore {
+    flows: Arc<Mutex<HashMap<String, Flow>>>,
+    cursor: Arc<AtomicUsize>,
+    refusals: Arc<Mutex<HashMap<String, Option<i64>>>>,
+}
+impl StateStore {
+    pub(super) fn refusal(&self, id: &str) -> Option<Option<i64>> {
+        let mut entries=self.refusals.lock().unwrap();
+        let value=*entries.get(id)?;
+        if value.is_some_and(|at| at<=chrono::Utc::now().timestamp()) {
+            entries.remove(id);
+            return None;
+        }
+        Some(value)
+    }
+
+    pub(crate) fn refuse(&self,id:&str,until:Option<i64>) {
+        self.refusals.lock().unwrap().insert(id.to_owned(),until);
+    }
+
+    pub(crate) fn clear_refusal(&self,id:&str) {
+        self.refusals.lock().unwrap().remove(id);
+    }
+}
+struct Flow {
+    finalizing: bool,
+    browser: bool,
+    status: Value,
+    callback: Option<(Url, String)>,
+    submitted: bool,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+fn error(code: StatusCode, message: impl Into<String>) -> api::Failure {
+    api::Failure(code, message.into())
+}
+fn bad(e: impl ToString) -> api::Failure {
+    api::bad(e.to_string())
+}
+fn body(raw: &Bytes) -> Value {
+    serde_json::from_slice(raw).unwrap_or(Value::Null)
+}
+fn browser(uri: &OriginalUri) -> bool {
+    uri.0.path().contains("/browser-login")
+}
+fn response(v: Value, browser: bool) -> Response {
+    let mut r = api::ok(v).into_response();
+    if browser {
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
+    r
+}
+fn create_home(s: &Server, id: &str) -> Result<PathBuf, api::Failure> {
+    if FsPath::new(id).file_name().and_then(|x| x.to_str()) != Some(id) {
+        return Err(bad("Invalid account id"));
+    }
+    let path = s.home.join("codex-accounts").join(id);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)
+        .map_err(bad)?;
+    Ok(path)
+}
+pub(crate) async fn rpc(home: &FsPath) -> Result<Client, api::Failure> {
+    Client::open_scoped(home, Some(home), None, None, None, None)
+        .await
+        .map_err(bad)
+}
+fn record(id: &str, home: &FsPath, label: &str, kind: &str, plan: &Value) -> Value {
+    json!({"id":id,"label":label,"type":kind,"home":home,"planType":plan,"status":"active","dailyGuardEnabled":true,"addedAt":chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()})
+}
+pub(super) async fn add_key(
+    State(s): State<Server>,
+    raw: Bytes,
+) -> Result<(StatusCode, Json<Value>), api::Failure> {
+    let input = body(&raw);
+    let key = input["apiKey"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| bad("apiKey is required"))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = create_home(&s, &id)?;
+    let result = async {
+        let mut c = rpc(&dir).await?;
+        c.request("account/login/start", json!({"type":"apiKey","apiKey":key}))
+            .await
+            .map_err(bad)?;
+        let read = c.request("account/read", json!({})).await.map_err(bad)?;
+        c.close().await;
+        if read["account"].is_null() {
+            return Err(bad("apiKey login did not authenticate"));
+        }
+        let a = record(
+            &id,
+            &dir,
+            input["label"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or("API key"),
+            "apiKey",
+            &read["account"]["planType"],
+        );
+        let home = s.home.clone();
+        let creds = json!({"type":"apiKey","apiKey":key});
+        api::db(s, move |db| {
+            store::save(db, &home, "codex", &a, &creds)?;
+            Ok((StatusCode::CREATED, api::ok(a)))
+        })
+        .await
+    }
+    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    result
+}
+pub(super) async fn patch(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    raw: Bytes,
+) -> api::Reply {
+    let b = body(&raw);
+    let (k, v) = if let Some(status) = b.get("status") {
+        if !matches!(status.as_str(), Some("active" | "disabled")) {
+            return Err(bad("status must be active or disabled"));
+        }
+        ("status", status.clone())
+    } else if b["dailyGuardEnabled"].is_boolean() {
+        ("dailyGuardEnabled", b["dailyGuardEnabled"].clone())
+    } else {
+        return Err(bad("status or dailyGuardEnabled is required"));
+    };
+    api::db(s, move |db| {
+        let mut a = store::account(db, "codex", &id)?
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "Account not found"))?;
+        a[k] = v;
+        store::update(db, "codex", &a)?;
+        Ok(api::ok(a))
+    })
+    .await
+}
+pub(super) async fn delete(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
+    let home = s.home.clone();
+    api::db(s, move |db| {
+        if let Some(a) = store::account(db, "codex", &id)? {
+            let dir = home.join("codex-accounts").join(&id);
+            if FsPath::new(&id).file_name().and_then(|v| v.to_str()) == Some(id.as_str())
+                && a["home"].as_str() == dir.to_str()
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            db.execute(
+                "DELETE FROM managed_accounts WHERE provider='codex' AND id=?",
+                [id],
+            )?;
+        }
+        Ok(api::ok(json!({"removed":true})))
+    })
+    .await
+}
+fn param(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.into_owned())
+}
+fn browser_info(text: &str) -> Result<(Url, String), api::Failure> {
+    let url = Url::parse(text).map_err(|_| bad("Codex returned an unsupported login URL."))?;
+    if url.scheme() != "https"
+        || !matches!(url.host_str(), Some("auth.openai.com" | "chatgpt.com"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(bad("Codex returned an unsupported login URL."));
+    }
+    let reject = || bad("Codex returned an unsupported callback URL.");
+    let u = Url::parse(&param(&url, "redirect_uri").ok_or_else(reject)?).map_err(|_| reject())?;
+    if u.scheme() != "http"
+        || u.host_str() != Some("localhost")
+        || !matches!(u.port(), Some(1455 | 1457))
+        || u.path() != "/auth/callback"
+        || u.fragment().is_some()
+        || u.query().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+    {
+        return Err(reject());
+    }
+    Ok((
+        u,
+        param(&url, "state")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| bad("Codex returned a login URL without state."))?,
+    ))
+}
+pub(super) async fn start(
+    State(s): State<Server>,
+    uri: OriginalUri,
+    raw: Bytes,
+) -> Result<Response, api::Failure> {
+    let web = browser(&uri);
+    let b = body(&raw);
+    if web && b.get("label").is_some_and(|v| !v.is_string()) {
+        return Err(bad("label must be a string"));
+    }
+    if b.get("accountId").is_some_and(|v| !v.is_string()) {
+        return Err(bad("accountId must be a string"));
+    }
+    let target = if let Some(id) = b["accountId"].as_str().filter(|v| !v.is_empty()) {
+        let id = id.to_owned();
+        let a = api::db(s.clone(), move |db| store::account(db, "codex", &id))
+            .await?
+            .ok_or_else(|| bad("Account not found"))?;
+        if a["type"] != "chatgpt" {
+            return Err(bad(
+                "Only a ChatGPT sign-in can be renewed; replace an API key by adding it again.",
+            ));
+        }
+        Some(a)
+    } else {
+        None
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let (cancel, mut rx) = tokio::sync::watch::channel(false);
+    {
+        let mut flows = s.account_codex.flows.lock().unwrap();
+        if web
+            && flows
+                .values()
+                .any(|f| f.browser && f.status["state"] == "pending")
+        {
+            return Err(bad(
+                "A browser login is already in progress. Finish or cancel it first.",
+            ));
+        }
+        flows.insert(
+            id.clone(),
+            Flow {
+                finalizing: false,
+                browser: web,
+                status: json!({"state":"pending"}),
+                callback: None,
+                submitted: false,
+                cancel,
+            },
+        );
+    }
+    let account_id = target
+        .as_ref()
+        .and_then(|a| a["id"].as_str())
+        .unwrap_or(&id)
+        .to_owned();
+    let setup=async{
+        if web {drop(tokio::net::TcpListener::bind(("127.0.0.1",1455)).await.map_err(|_|bad("Codex login port 1455 is busy. Finish the other browser login or use device code."))?);}
+        let dir=create_home(&s,&account_id)?;
+        let mut client=rpc(&dir).await?;
+        let answer=client.request("account/login/start",json!({"type":if web{"chatgpt"}else{"chatgptDeviceCode"}})).await.map_err(bad)?;
+        if web{let info=browser_info(answer["authUrl"].as_str().unwrap_or_default())?;
+            let mut flows=s.account_codex.flows.lock().unwrap();
+            flows.get_mut(&id).ok_or_else(||bad("Login cancelled"))?.callback=Some(info);}
+        Ok::<_,api::Failure>((dir,client,answer))
+    }.await;
+    let (dir, mut client, answer) = match setup {
+        Ok(v) => v,
+        Err(e) => {
+            s.account_codex.flows.lock().unwrap().remove(&id);
+            if target.is_none() {
+                let _ = std::fs::remove_dir_all(s.home.join("codex-accounts").join(&account_id));
+            }
+            return Err(e);
+        }
+    };
+    let result = if web {
+        json!({"id":id,"authUrl":answer["authUrl"]})
+    } else {
+        json!({"id":id,"verificationUrl":answer["verificationUrl"],"userCode":answer["userCode"]})
+    };
+    tokio::spawn(async move {
+        let exchange = async {
+            loop {
+                let frame = client
+                    .read()
+                    .await
+                    .map_err(|_| bad("login process exited"))?;
+                if frame["method"] != "account/login/completed" {
+                    continue;
+                }
+                if frame["params"]["success"] != true {
+                    return Err(bad(if web {
+                        "ChatGPT sign-in failed. Start a new browser login and try again."
+                    } else {
+                        frame["params"]["error"]
+                            .as_str()
+                            .unwrap_or("login not completed")
+                    }));
+                }
+                {
+                    let mut flows=s.account_codex.flows.lock().unwrap();
+                    let flow=flows.get_mut(&id).ok_or_else(||bad("Login cancelled"))?;
+                    flow.finalizing=true;
+                }
+                let mut read = client
+                    .request("account/read", json!({}))
+                    .await
+                    .map_err(bad)?;
+                if read["account"].is_null() {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), client.read()).await;
+                    read = client
+                        .request("account/read", json!({}))
+                        .await
+                        .map_err(bad)?;
+                }
+                let info = &read["account"];
+                if info.is_null() {
+                    return Err(bad("login completed but account is empty"));
+                }
+                let label = b["label"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| target.as_ref().and_then(|a| a["label"].as_str()))
+                    .or_else(|| info["email"].as_str())
+                    .unwrap_or("ChatGPT")
+                    .to_owned();
+                let mut a = target.clone().unwrap_or_else(|| {
+                    record(&account_id, &dir, &label, "chatgpt", &info["planType"])
+                });
+                a["label"] = json!(label);
+                if !info["planType"].is_null() {
+                    a["planType"] = info["planType"].clone()
+                }
+                let existing = target.is_some();
+                let home = s.home.clone();
+                return api::db(s.clone(), move |db| {
+                    if existing {
+                        if store::account(db, "codex", &account_id)?.is_none() {
+                            return Err(bad(
+                                "That account was removed while signing in. Add it again.",
+                            ));
+                        }
+                        store::update(db, "codex", &a)?
+                    } else {
+                        store::save(db, &home, "codex", &a, &Value::Null)?
+                    }
+                    Ok(a)
+                })
+                .await;
+            }
+        };
+        let done = tokio::select! {_ = rx.changed()=>Err(bad("Login cancelled")),r=tokio::time::timeout(Duration::from_secs(if web{600}else{200}),exchange)=>r.unwrap_or_else(|_|Err(bad("timed out")))};
+        if let Ok(a)=&done {if let Some(id)=a["id"].as_str(){s.account_codex.clear_refusal(id);}}
+        if done.is_err() && target.is_none() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        if let Some(f) = s.account_codex.flows.lock().unwrap().get_mut(&id) {
+            f.status = match done {
+                Ok(a) => json!({"state":"done","account":a}),
+                Err(e) => json!({"state":"error","error":e.1}),
+            };
+        }
+        client.close().await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        s.account_codex.flows.lock().unwrap().remove(&id);
+    });
+    Ok(response(result, web))
+}
+pub(super) async fn status(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    uri: OriginalUri,
+) -> Response {
+    let web = browser(&uri);
+    let flows = s.account_codex.flows.lock().unwrap();
+    let v=flows.get(&id).filter(|f|!web||f.browser).map(|f|f.status.clone()).unwrap_or_else(||json!({"state":"error","error":format!("no pending {} login for that id",if web{"browser"}else{"device"})}));
+    response(v, web)
+}
+pub(super) async fn cancel(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    uri: OriginalUri,
+) -> Response {
+    let web = browser(&uri);
+    let mut flows = s.account_codex.flows.lock().unwrap();
+    if flows
+        .get(&id)
+        .is_some_and(|f| (!web || f.browser) && !f.finalizing && f.status["state"] != "done")
+    {
+        if let Some(f) = flows.remove(&id) {
+            let _ = f.cancel.send(true);
+        }
+    }
+    response(json!({"cancelled":true}), web)
+}
+async fn local_get(url: &Url) -> Result<(u16, Option<String>), std::io::Error> {
+    let port = url.port().unwrap();
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let request = format!(
+        "GET {}?{} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n",
+        url.path(),
+        url.query().unwrap_or("")
+    );
+    sock.write_all(request.as_bytes()).await?;
+    use tokio::io::AsyncReadExt;
+    let mut lines = BufReader::new(sock.take(32 * 1024)).lines();
+    let code = lines
+        .next_line()
+        .await?
+        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u16>().ok())
+        .unwrap_or(500);
+    let mut location = None;
+    while let Some(l) = lines.next_line().await? {
+        if l.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            if k.eq_ignore_ascii_case("location") {
+                location = Some(v.trim().to_owned())
+            }
+        }
+    }
+    Ok((code, location))
+}
+pub(super) async fn callback(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    raw: Bytes,
+) -> Result<Response, api::Failure> {
+    let b = body(&raw);
+    let input = b["callbackUrl"]
+        .as_str()
+        .ok_or_else(|| bad("callbackUrl is required"))?;
+    let mut flows = s.account_codex.flows.lock().unwrap();
+    let f = flows
+        .get_mut(&id)
+        .filter(|f| f.browser && f.callback.is_some())
+        .ok_or_else(|| bad("No browser login found. Start a new login."))?;
+    if f.status["state"] == "error" {
+        return Err(bad(f.status["error"].as_str().unwrap_or("Login failed")));
+    }
+    if f.status["state"] == "done" {
+        return Ok(response(json!({"submitted":true}), true));
+    }
+    let (ref expected, ref state) = *f.callback.as_ref().unwrap();
+    let mut url = Url::parse(input.trim())
+        .ok()
+        .filter(|_| input.len() <= 16384)
+        .ok_or_else(|| bad("Paste the full localhost callback URL."))?;
+    if url.origin() != expected.origin()
+        || url.path() != expected.path()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(bad("Use the localhost callback URL from this Codex login."));
+    }
+    let states: Vec<_> = url
+        .query_pairs()
+        .filter(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .collect();
+    if states.len() != 1
+        || (states[0] != *state
+            && states[0] != format!("{state}.onboarding_entrypoint=life_sciences"))
+    {
+        return Err(bad(
+            "This URL belongs to a different login. Use the latest sign-in link.",
+        ));
+    }
+    let codes: Vec<_> = url
+        .query_pairs()
+        .filter(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .collect();
+    if codes.len() != 1 || codes[0].is_empty() || param(&url, "error").is_some() {
+        return Err(bad(
+            "This URL has no authorization code. Complete ChatGPT sign-in first.",
+        ));
+    }
+    url.set_query(None);
+    url.query_pairs_mut()
+        .append_pair("code", &codes[0])
+        .append_pair("state", &states[0]);
+    if !f.submitted {
+        f.submitted = true;
+        let flows = s.account_codex.flows.clone();
+        tokio::spawn(async move {
+            let sent = tokio::time::timeout(Duration::from_secs(30), async {
+                let (code, location) = local_get(&url).await?;
+                if (300..400).contains(&code) {
+                    let next = location.and_then(|l| Url::parse(&l).ok()).filter(|u| {
+                        u.origin() == url.origin()
+                            && u.path() == "/success"
+                            && u.username().is_empty()
+                            && u.password().is_none()
+                            && u.fragment().is_none()
+                            && u.query_pairs().filter(|(k, _)| k == "id_token").count() == 1
+                    });
+                    return if let Some(u) = next {
+                        local_get(&u).await.map(|v| v.0)
+                    } else {
+                        Ok(400)
+                    };
+                }
+                Ok::<_, std::io::Error>(code)
+            })
+            .await;
+            if let Some(f) = flows.lock().unwrap().get_mut(&id) {
+                if f.status["state"] == "pending" {
+                    match sent {
+                        Ok(Err(_)) => f.submitted = false,
+                        Ok(Ok(c)) if c >= 400 => {
+                            f.status = json!({"state":"error","error":"Codex rejected the callback. Start a new browser login."})
+                        }
+                        Err(_) => {
+                            f.status = json!({"state":"error","error":"Codex did not finish the callback within 30 seconds. Start a new browser login and try again."})
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
+    Ok(response(json!({"submitted":true}), true))
+}
+pub(super) async fn quota(a: &Value) -> Result<Value, api::Failure> {
+    let mut client = rpc(FsPath::new(
+        a["home"]
+            .as_str()
+            .ok_or_else(|| bad("Account home missing"))?,
+    ))
+    .await?;
+    let r = client
+        .request("account/rateLimits/read", json!({}))
+        .await
+        .map_err(bad)?;
+    client.close().await;
+    let mut q = codex_usage::quota(&r);
+    q["activeAccountId"] = a["id"].clone();
+    q["activeAccountLabel"] = a["label"].clone();
+    Ok(q)
+}
+pub(super) async fn usage(State(s): State<Server>) -> api::Reply {
+    let rows = api::db(s, |db| store::all(db, "codex")).await?;
+    let mut out = json!({});
+    for a in rows {
+        if let Ok(q) = quota(&a).await {
+            out[a["id"].as_str().unwrap_or_default()] = q;
+        }
+    }
+    Ok(api::ok(out))
+}
+pub(super) async fn pick(State(s): State<Server>) -> api::Reply {
+    let (accounts, strategy) = api::db(s.clone(), |db| {
+        Ok((
+            store::all(db, "codex")?,
+            Some(super::stored_codex_strategy(db)?),
+        ))
+    })
+    .await?;
+    let mut candidates = Vec::new();
+    let has_fresh=accounts.iter().any(|a|a["status"]=="active" && s.account_codex.refusal(a["id"].as_str().unwrap_or("")).is_none());
+    for a in accounts.into_iter().filter(|a| a["status"] == "active") {
+        match s.account_codex.refusal(a["id"].as_str().unwrap_or("")) {
+            Some(None)=>continue,
+            Some(Some(_)) if has_fresh=>continue,
+            _=>{}
+        }
+        let q = quota(&a).await.unwrap_or_default();
+        candidates.push((
+            a,
+            [q["fiveHour"].as_f64(),q["sevenDay"].as_f64()].into_iter().flatten().reduce(f64::max).unwrap_or(f64::INFINITY),
+        ));
+    }
+    if candidates.iter().any(|(_, q)| !q.is_finite() || *q < 0.95) {
+        candidates.retain(|(_, q)| !q.is_finite() || *q < 0.95);
+    }
+    if candidates.is_empty() {
+        return Ok(api::ok(Value::Null));
+    }
+    let i = match strategy.as_ref().and_then(Value::as_str) {
+        Some("lowest-usage") => {
+            candidates
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
+                .unwrap()
+                .0
+        }
+        Some("fill-first") => 0,
+        _ if candidates.len() > 1 => {
+            s.account_codex.cursor.fetch_add(1, Ordering::Relaxed) % candidates.len()
+        }
+        _ => 0,
+    };
+    let a = &candidates[i].0;
+    Ok(api::ok(json!({"id":a["id"],"label":a["label"]})))
+}
+pub(super) async fn reset(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    raw: Bytes,
+) -> api::Reply {
+    let _claim=s.account_oauth.operation("codex-reset",&id).try_lock_owned().map_err(|_|error(StatusCode::CONFLICT,"A reset for this account is already in progress."))?;
+    let a = api::db(s, move |db| store::account(db, "codex", &id))
+        .await?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "Account not found"))?;
+    let label = a["label"].as_str().unwrap_or_default();
+    let q = quota(&a).await?;
+    if !["fiveHour", "sevenDay"]
+        .iter()
+        .any(|k| q[*k].as_f64().unwrap_or(0.) >= 1.)
+    {
+        return Err(error(StatusCode::CONFLICT,format!("{label} has not reached a limit yet, so a reset would waste the usage left and move the weekly reset date. It is kept for when you hit the limit.")));
+    }
+    if q["resetCredits"]["available"].as_i64().unwrap_or(0) == 0 {
+        return Err(error(
+            StatusCode::CONFLICT,
+            format!("{label} has no free reset left."),
+        ));
+    }
+    let input = body(&raw);
+    let selected = input["creditId"].as_str().filter(|v| !v.is_empty());
+    if selected.is_some_and(|id| {
+        !q["resetCredits"]["credits"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c["id"] == id))
+    }) {
+        return Err(error(
+            StatusCode::CONFLICT,
+            format!("{label} no longer has that reset. The list has been refreshed."),
+        ));
+    }
+    let mut params = json!({"idempotencyKey":uuid::Uuid::new_v4().to_string()});
+    if let Some(id) = selected.or_else(|| q["resetCredits"]["nextCreditId"].as_str()) {
+        params["creditId"] = json!(id)
+    }
+    let mut c = rpc(FsPath::new(a["home"].as_str().unwrap_or_default())).await?;
+    let result = c
+        .request("account/rateLimitResetCredit/consume", params)
+        .await
+        .map_err(bad)?;
+    c.close().await;
+    Ok(api::ok(
+        json!({"outcome":result["outcome"],"usage":quota(&a).await?}),
+    ))
+}

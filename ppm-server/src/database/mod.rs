@@ -7,7 +7,7 @@ pub(crate) use impexp::jobs::Jobs;
 mod structure;
 mod servers;
 mod server_routes;
-mod ppm_password;
+pub(crate) mod ppm_password;
 mod secret_box;
 mod url;
 mod config;

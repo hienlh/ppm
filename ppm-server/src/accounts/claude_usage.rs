@@ -1,0 +1,369 @@
+use super::{oauth, store};
+use crate::{api, notifications::http, Server};
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    Json,
+};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+async fn access(s: Server, id: String) -> Result<(Value, Value), api::Failure> {
+    let home = s.home.clone();
+    api::db(s, move |db| {
+        Ok((
+            store::account(db, "claude", &id)?
+                .ok_or_else(|| api::Failure(StatusCode::NOT_FOUND, "Account not found".into()))?,
+            store::tokens(db, &home, "claude", &id)?.unwrap_or_default(),
+        ))
+    })
+    .await
+}
+pub(super) async fn inference(token: &str) -> bool {
+    let bearer = format!("Bearer {token}");
+    let body =
+        json!({"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}).to_string();
+    http::send(
+        "POST",
+        "https://api.anthropic.com/v1/messages/count_tokens",
+        &[
+            ("Authorization", &bearer),
+            ("Content-Type", "application/json"),
+            ("anthropic-version", "2023-06-01"),
+            ("anthropic-beta", "oauth-2025-04-20"),
+        ],
+        Some(http::Body::Text(&body)),
+        10,
+        false,
+    )
+    .await
+    .is_ok_and(|r| matches!(r.status, 200 | 429))
+}
+async fn test(token: &str) -> Value {
+    match oauth::profile(token).await {
+        Ok(r) => {
+            let msg = String::from_utf8_lossy(&r.body);
+            let status = match r.status {
+                200 => "valid",
+                429 => "valid_rate_limited",
+                403 if msg.to_lowercase().contains("scope requirement")
+                    && inference(token).await =>
+                {
+                    "valid_inference_only"
+                }
+                _ => {
+                    return json!({"status":"invalid","code":r.status,"error":msg.chars().take(300).collect::<String>()})
+                }
+            };
+            json!({"status":status,"code":r.status})
+        }
+        Err(e) => json!({"status":"error","error":e}),
+    }
+}
+pub(super) async fn test_raw(Json(body): Json<Value>) -> api::Reply {
+    let token = body["token"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| api::bad("token required"))?;
+    Ok(api::ok(test(token).await))
+}
+pub(super) async fn test_saved(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    raw: Bytes,
+) -> api::Reply {
+    let input: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let (_, tokens) = access(s.clone(), id.clone()).await?;
+    let mut result =
+        json!({"accessToken":test(tokens["accessToken"].as_str().unwrap_or_default()).await});
+    if input["testRefresh"] == true {
+        result["refreshToken"] = if tokens["refreshToken"].as_str().is_none_or(str::is_empty) {
+            json!({"status":"no_token","error":"No refresh token (temporary account)"})
+        } else {
+            match oauth::refresh(s.clone(), id.clone(), false).await {
+                Err(e) => json!({"status":"invalid","error":e.1}),
+                Ok(()) => {
+                    let (a, _) = access(s, id).await?;
+                    let mut r = json!({"status":"valid","code":200,"newRefreshToken":true});
+                    if let Some(t) = a["expiresAt"].as_i64() {
+                        r["expiresIn"] = json!(t - chrono::Utc::now().timestamp())
+                    }
+                    r
+                }
+            }
+        };
+    }
+    Ok(api::ok(result))
+}
+pub(super) fn latest(db: &Connection, id: &str) -> Result<Value, api::Failure> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT usage FROM managed_usage WHERE account_id=? ORDER BY id DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .map(|v| serde_json::from_str(&v))
+        .transpose()?
+        .unwrap_or(json!({})))
+}
+fn epoch(text: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|t| t.timestamp_millis())
+}
+fn grants(raw: &Value) -> Option<Value> {
+    let block = &raw["cedar_ember"];
+    if block["eligible"] != true {
+        return None;
+    }
+    let mut grants = Vec::new();
+    for g in block["grants"].as_array()? {
+        let Some(id) = g["id"].as_str().filter(|v| valid_id(v)) else {
+            continue;
+        };
+        if g["paused"] == true
+            || (g["usable_now"] != true && g["resets_left"].as_i64().unwrap_or(0) <= 0)
+            || g["ends_at"]
+                .as_str()
+                .and_then(epoch)
+                .is_some_and(|t| t <= chrono::Utc::now().timestamp_millis())
+        {
+            continue;
+        }
+        let clears = g["clears"].as_array().cloned().unwrap_or_default();
+        let short = clears.iter().any(|v| v == "five_hour");
+        let long = clears.iter().any(|v| v != "five_hour");
+        let kind = if g["gives_back_weekly"] == true {
+            "fable"
+        } else {
+            g["type"]
+                .as_str()
+                .filter(|v| matches!(*v, "session" | "weekly" | "full"))
+                .unwrap_or(match (short, long) {
+                    (true, false) => "session",
+                    (false, true) => "weekly",
+                    _ => "full",
+                })
+        };
+        let mut grant = json!({"id":id,"label":g["label"].as_str().unwrap_or("Limit reset"),"kind":kind,"resetsLeft":g["resets_left"].as_u64().unwrap_or(0),"resetsTotal":g["resets_total"].as_u64().unwrap_or(0),"clears":clears,"givesBackWeekly":g["gives_back_weekly"]==true,"paused":false,"usableNow":g["usable_now"]==true,"useRequiresLimit":g["use_requires_limit"]!=false,"blocking":g["blocking"].as_array().cloned().unwrap_or_default(),"percentUsed":g.get("percent_used").filter(|v|v.is_object()).cloned().unwrap_or(json!({}))});
+        for (src, dst) in [
+            ("ends_at", "endsAt"),
+            ("unavailable_reason", "unavailableReason"),
+        ] {
+            if let Some(v) = g[src].as_str() {
+                grant[dst] = json!(v)
+            }
+        }
+        grants.push(grant);
+    }
+    if grants.is_empty() {
+        return None;
+    }
+    grants.sort_by_key(|v| v["endsAt"].as_str().and_then(epoch).unwrap_or(i64::MAX));
+    let mut out = json!({"grants":grants,"atLimit":block["at_limit"]==true,"exhausted":block["exhausted"].as_array().cloned().unwrap_or_default()});
+    for (k, target) in [
+        ("cooldown_until", "cooldownUntil"),
+        ("weekly_resets_at", "weeklyResetsAt"),
+    ] {
+        if let Some(v) = block[k].as_str() {
+            out[target] = json!(v)
+        }
+    }
+    Some(out)
+}
+fn valid_id(id: &str) -> bool {
+    (1..=40).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+pub(super) async fn sample(s: Server, id: String) -> Result<Value, api::Failure> {
+    let (_, t) = access(s.clone(), id.clone()).await?;
+    let token = t["accessToken"].as_str().unwrap_or_default();
+    if !token.starts_with("sk-ant-oat") {
+        return Ok(json!({}));
+    }
+    let bearer = format!("Bearer {token}");
+    let r = http::send(
+        "GET",
+        "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1",
+        &[
+            ("Authorization", &bearer),
+            ("Accept", "application/json"),
+            ("anthropic-beta", "oauth-2025-04-20"),
+        ],
+        None,
+        10,
+        false,
+    )
+    .await
+    .map_err(api::bad)?;
+    if r.status != 200 {
+        return Err(api::bad(format!("Usage API returned {}", r.status)));
+    }
+    let raw: Value = serde_json::from_slice(&r.body)?;
+    let now = chrono::Utc::now();
+    let mut usage =
+        json!({"lastFetchedAt":now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)});
+    for (k, target, hours) in [
+        ("five_hour", "session", 5),
+        ("seven_day", "weekly", 168),
+        ("seven_day_opus", "weeklyOpus", 168),
+        ("seven_day_sonnet", "weeklySonnet", 168),
+    ] {
+        let b = &raw[k];
+        if !b.is_object() {
+            continue;
+        }
+        let resets = b["resets_at"].as_str().unwrap_or("");
+        let mins = ((epoch(resets).unwrap_or(0) - now.timestamp_millis()).max(0) + 59999) / 60000;
+        usage[target] = json!({"utilization":b["utilization"].as_f64().unwrap_or(0.)/100.,"resetsAt":resets,"resetsInMinutes":(hours==5).then_some(mins),"resetsInHours":(hours>5).then_some((mins as f64/60.*100.).round()/100.),"windowHours":hours});
+    }
+    if let Some(v) = grants(&raw) {
+        usage["limitResets"] = v
+    }
+    let result = usage.clone();
+    api::db(s,move|db|{
+        let mut stored=usage;
+        stored["lastFetchedAt"]=json!(now.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        db.execute("INSERT INTO managed_usage(account_id,usage) SELECT ?,? WHERE EXISTS (SELECT 1 FROM managed_accounts WHERE provider='claude' AND id=?)",rusqlite::params![id,stored.to_string(),id])?;Ok(())
+    }).await?;
+    Ok(result)
+}
+pub(super) async fn usage(State(s): State<Server>, Path(id): Path<String>) -> api::Reply {
+    api::db(s, move |db| Ok(api::ok(latest(db, &id)?))).await
+}
+pub(super) async fn all(State(s): State<Server>) -> api::Reply {
+    let home = s.home.clone();
+    api::db(s,move|db|{let mut rows=Vec::new();for a in store::all(db,"claude")?{let id=a["id"].as_str().unwrap_or("");let t=store::tokens(db,&home,"claude",id)?.unwrap_or_default();
+    rows.push(json!({"accountId":id,"accountLabel":a["label"],"accountStatus":a["status"],"isOAuth":t["accessToken"].as_str().is_some_and(|v|v.starts_with("sk-ant-oat")),"usage":latest(db,id)?}));}Ok(api::ok(json!(rows)))}).await
+}
+pub(super) async fn history(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> api::Reply {
+    let hours = q
+        .get("hours")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v != 0)
+        .unwrap_or(168)
+        .min(168);
+    api::db(s,move|db|{let mut stmt=db.prepare("SELECT id,recorded_at,usage FROM managed_usage WHERE account_id=? AND recorded_at>datetime('now',?) ORDER BY id")?;
+        let mut rows=stmt.query(rusqlite::params![id,format!("-{hours} hours")])?;let mut arr=Vec::new();
+        while let Some(row)=rows.next()?{let u:Value=serde_json::from_str(&row.get::<_,String>(2)?)?;
+            let mut r=json!({"id":row.get::<_,i64>(0)?,"account_id":id,"recorded_at":row.get::<_,String>(1)?,"provider":"claude","extra_json":u.get("limitResets").map(|v|json!({"limitResets":v}).to_string())});
+            for(k,p)in[("session","five_hour"),("weekly","weekly"),("weeklyOpus","weekly_opus"),("weeklySonnet","weekly_sonnet")]{r[format!("{p}_util")]=u[k]["utilization"].clone();r[format!("{p}_resets_at")]=u[k]["resetsAt"].clone();}
+            arr.push(r);
+        }Ok(api::ok(json!(arr)))
+    }).await
+}
+pub(super) async fn reset(
+    State(s): State<Server>,
+    Path(id): Path<String>,
+    raw: Bytes,
+) -> api::Reply {
+    let input: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let grant = input["grantId"]
+        .as_str()
+        .filter(|v| valid_id(v))
+        .ok_or_else(|| api::bad("Which reset to use is missing."))?;
+    let (a, t) = access(s.clone(), id.clone()).await?;
+    let _claim=s.account_oauth.operation("claude-reset",&id).try_lock_owned().map_err(|_|api::Failure(StatusCode::CONFLICT,"A reset for this account is already in progress.".into()))?;
+    let label = a["label"].as_str().or(a["email"].as_str()).unwrap_or(&id);
+    let token = t["accessToken"].as_str().unwrap_or_default();
+    let conflict = |reason: String| api::Failure(StatusCode::CONFLICT, reason);
+    if !token.starts_with("sk-ant-oat") {
+        return Err(conflict(format!(
+            "{label} is not signed in to a Claude subscription, so it has no limit resets."
+        )));
+    }
+    let live = sample(s.clone(), id.clone()).await.map_err(|e| {
+        api::Failure(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "Could not read {label}'s limit resets, so none was used: {}",
+                e.1
+            ),
+        )
+    })?;
+    let resets = &live["limitResets"];
+    let g = resets["grants"]
+        .as_array()
+        .and_then(|items| items.iter().find(|g| g["id"] == grant))
+        .ok_or_else(|| {
+            conflict(format!(
+                "{label} no longer has that reset. The list has been refreshed."
+            ))
+        })?;
+    if g["usableNow"] != true
+        || g["resetsLeft"] == 0
+        || resets["cooldownUntil"]
+            .as_str()
+            .and_then(epoch)
+            .is_some_and(|t| t > chrono::Utc::now().timestamp_millis())
+    {
+        let name = match g["kind"].as_str() {
+            Some("session") => "5-hour reset",
+            Some("weekly") => "weekly reset",
+            Some("fable") => "Fable reset",
+            _ => "full reset",
+        };
+        let reason = if g["resetsLeft"] == 0 {
+            "none left"
+        } else if resets["cooldownUntil"]
+            .as_str()
+            .and_then(epoch)
+            .is_some_and(|t| t > chrono::Utc::now().timestamp_millis())
+        {
+            "a reset was just used, try again in a minute"
+        } else if g["useRequiresLimit"] == true {
+            "usable once you reach a limit it refills"
+        } else {
+            "can't be used right now"
+        };
+        return Err(conflict(format!(
+            "{label}'s {name} {reason}. Nothing was used."
+        )));
+    }
+    let org=a.pointer("/profileData/organization/uuid").and_then(Value::as_str).ok_or_else(||conflict(format!("Could not tell which organization {label} belongs to, so no reset was used. Sign in to it again.")))?;
+    let mut dest = url::Url::parse("https://api.anthropic.com/api/organizations/").unwrap();
+    dest.path_segments_mut()
+        .unwrap()
+        .pop_if_empty()
+        .push(org)
+        .push("reset_rate_limits");
+    let body=json!({"program":"cedar_ember","grant_id":grant,"request_id":uuid::Uuid::new_v4().to_string()}).to_string();
+    let result = http::send(
+        "POST",
+        dest.as_str(),
+        &[
+            ("Authorization", &format!("Bearer {token}")),
+            ("anthropic-beta", "oauth-2025-04-20"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(http::Body::Text(&body)),
+        25,
+        false,
+    )
+    .await;
+    let mut answer = match result {
+        Ok(r) if r.status == 429 => json!({"result":"rate_limited"}),
+        Ok(r) if matches!(r.status, 401 | 403) => json!({"result":"auth_error"}),
+        Ok(r) if (200..300).contains(&r.status) => {
+            let b: Value = serde_json::from_slice(&r.body).unwrap_or_default();
+            json!({"result":b["result"].as_str().filter(|s|matches!(*s,"reset"|"already_used"|"not_limited"|"cooldown"|"ineligible"|"unavailable")).unwrap_or("unavailable"),"reason":b["reason"],"resetsLeft":b["resets_left"],"weeklyResetsAt":b["weekly_resets_at"]})
+        }
+        _ => json!({"result":"error"}),
+    };
+    if answer["weeklyResetsAt"].is_null() {
+        answer["weeklyResetsAt"] = resets["weeklyResetsAt"].clone()
+    }
+    answer["kind"] = g["kind"].clone();
+    answer["usage"] = sample(s, id).await.unwrap_or(live);
+    Ok(api::ok(answer))
+}

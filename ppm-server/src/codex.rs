@@ -50,6 +50,9 @@ impl Client {
     }
 
     pub async fn open_with_tools(cwd: &Path, access: Option<&crate::specs::mcp::Access>, db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>) -> io::Result<Self> {
+        Self::open_scoped(cwd,None,access,db,design,assistant).await
+    }
+    pub(crate) async fn open_scoped(cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>) -> io::Result<Self> {
         let mut cmd =
             Command::new(std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into()));
         cmd.env_remove("PPM_DESIGN_MCP_TOKEN");
@@ -68,6 +71,7 @@ impl Client {
         {
             cmd.env_remove("CODEX_HOME");
         }
+        if let Some(home)=home {cmd.env("CODEX_HOME",home);}
         let mut child = cmd
             .arg("app-server")
             .current_dir(cwd)

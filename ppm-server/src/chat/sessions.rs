@@ -74,8 +74,9 @@ async fn create(
         let tx=db.transaction()?;
         let (id, created)=insert_session(&tx,&name,&title,codex)?;
         if let Some(slug)=design{tx.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?,?)",rusqlite::params![id,slug])?;}
-        tx.commit()?;
         let provider=if codex{"codex"}else{"claude"};
+        if let Some(account)=body["accountId"].as_str(){let _=crate::accounts::bind(&tx,&id,provider,account);}
+        tx.commit()?;
         let mut created_session=json!({"id":id,"providerId":provider,"title":title,"projectName":name,"projectPath":path,"createdAt":created});
         if start_spec {
             let mut options=spec_options;

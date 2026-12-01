@@ -68,6 +68,8 @@ pub struct Server {
     assistant_saves:assistant::save_listeners::SaveBus,
     design_checks:design_mcp::Checks,
     db_approvals:database::mcp::Broker,
+    account_oauth:accounts::oauth::Pending,
+    account_codex:accounts::codex_accounts::StateStore,
     db_tokens:database::mcp::Tokens,
     spec_tokens:specs::mcp::Tokens,
     spec_runs:specs::testing::Runs,
@@ -173,6 +175,8 @@ async fn run() -> storage::Result<()> {
         assistant_saves:Default::default(),
         design_checks:Default::default(),
         db_approvals:Default::default(),
+        account_oauth:Default::default(),
+        account_codex:Default::default(),
         db_tokens:Default::default(),
         spec_tokens:Default::default(),
         spec_runs:Default::default(),
@@ -318,6 +322,7 @@ async fn run() -> storage::Result<()> {
     assistant::startup::start((*root).clone());
     assistant::telegram::bridge::sync(&root, false).await;
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
+    tokio::spawn(accounts::poll_managed_usage((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));
     axum::serve(listener, app).await?;

@@ -188,9 +188,9 @@ async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String
         if !truthy(&body["accountId"]) {
             return Err(bad("accountId is required"));
         }
-        // No account is signed in here (credentials are not managed yet), so no account can take a chat.
-        let _ = known(c, &id)?;
-        Err(bad("That account no longer exists."))
+        let provider=if known(c,&id)?.is_some_and(|k|k.codex){"codex"}else{"claude"};
+        crate::accounts::bind(c,&id,provider,body["accountId"].as_str().unwrap_or_default())?;
+        Ok(crate::api::ok(json!({"accountId":body["accountId"]})))
     })
     .await
 }

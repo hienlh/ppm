@@ -30,7 +30,7 @@ struct Output {
 struct Session {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
-    killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    shell: std::os::fd::OwnedFd,
     state: Mutex<Output>,
     events: broadcast::Sender<String>,
 }
@@ -73,11 +73,13 @@ fn create(home: &std::path::Path, cwd: PathBuf) -> Result<Arc<Session>, String> 
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
     let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    let pid=child.process_id().and_then(|id|rustix::process::Pid::from_raw(id as i32)).ok_or("Shell PID unavailable")?;
+    let shell=rustix::process::pidfd_open(pid,rustix::process::PidfdFlags::empty()).map_err(|e|e.to_string())?;
     drop(pair.slave);
     let session = Arc::new(Session {
         master: Mutex::new(pair.master),
         writer: Mutex::new(writer),
-        killer: Mutex::new(child.clone_killer()),
+        shell,
         state: Mutex::new(Output {
             replay: String::new(),
             generation: 0,
@@ -246,16 +248,20 @@ fn detach(
             let Some(registry) = registry.upgrade() else {
                 return;
             };
-            let mut map = registry.lock().unwrap();
-            let Some(session) = map.get(&id).cloned() else {
-                return;
-            };
-            let state = session.state.lock().unwrap();
-            if state.generation == generation && !state.connected {
-                map.remove(&id);
-                if !state.exited {
-                    let _ = session.killer.lock().unwrap().kill();
+            let session = {
+                let mut map = registry.lock().unwrap();
+                let Some(session) = map.get(&id).cloned() else { return };
+                {
+                    let state = session.state.lock().unwrap();
+                    if state.generation != generation || state.connected { return }
                 }
+                map.remove(&id);
+                session
+            };
+            if rustix::process::pidfd_send_signal(&session.shell,rustix::process::Signal::HUP).is_ok() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                // An interactive shell can ignore HUP. Its pidfd still identifies the same child.
+                let _=rustix::process::pidfd_send_signal(&session.shell,rustix::process::Signal::KILL);
             }
         })
         .abort_handle(),
