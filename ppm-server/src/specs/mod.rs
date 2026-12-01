@@ -1,4 +1,5 @@
 mod read;
+mod tasks;
 use crate::{
     api::{self, Failure},
     files::project::Project,
@@ -23,6 +24,7 @@ use std::{
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/specs/{slug}/tasks/{id}/reset", post(tasks::reset))
         .route("/api/project/{name}/specs/{slug}/session", post(attach))
         .route("/api/project/{name}/specs", post(create).get(read::list))
         .route(

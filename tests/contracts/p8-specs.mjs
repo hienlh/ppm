@@ -65,6 +65,19 @@ for(const [port,home,file,sql] of [
     assert.deepEqual(await get("fixture"),attached);
     assert.deepEqual(await get("by-session/attached-driver"),[200,{ok:true,data:{slug:"fixture",taskId:null,providerId:null}}]);
     console.log("PASS attach driver and resolve persisted binding",port);
+    const reset = id => post("project/demo/specs/fixture-2/tasks/"+id+"/reset",{});
+    assert.deepEqual(await reset("bad"),[400,{ok:false,error:"Unknown task"}]);
+    assert.deepEqual(await reset("1"),await get("fixture-2"));
+    const saved=home+"/specs/"+new Bun.CryptoHasher("sha256").update(project).digest("hex").slice(0,16)+"/fixture-2.json";
+    const state=JSON.parse(readFileSync(saved));
+    state.tasks["1"]={status:"running"};
+    writeFileSync(saved,JSON.stringify(state));
+    assert.equal((await get("fixture-2"))[1].data.tasks[0].status,"running");
+    const cleared=await reset("1");
+    assert.deepEqual(cleared,await get("fixture-2"));
+    assert.equal(cleared[1].data.tasks[0].status,"todo");
+    assert.deepEqual(JSON.parse(readFileSync(saved)).tasks,{});
+    console.log("PASS reset persisted task and accept repeated reset",port);
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
     if(port===8303){
