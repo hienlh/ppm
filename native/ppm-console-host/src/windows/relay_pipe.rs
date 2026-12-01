@@ -19,9 +19,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, PeekNamedPipe};
+use windows::Win32::Security::RevertToSelf;
+use windows::Win32::System::Pipes::{ImpersonateNamedPipeClient, PeekNamedPipe};
 use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 
 pub const RELAY_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-relay";
 /// SYSTEM and Administrators full. Signed-in users get read and write (`0x12019B` = SYNCHRONIZE |
@@ -51,6 +52,9 @@ const PIPE_BUFFER: u32 = 2 * 1024 * 1024;
 /// there, so a half-sent record never blocks the writer thread on the same handle.
 pub struct PipeLink {
     pipe: File,
+    /// A record already read (the first one, read so the client could be impersonated) and not yet
+    /// handed to the handshake.
+    held: Option<Vec<u8>>,
 }
 
 impl PipeLink {
@@ -73,6 +77,9 @@ impl FrameLink for PipeLink {
     }
 
     fn recv(&mut self, wait: Duration) -> std::io::Result<Option<Vec<u8>>> {
+        if let Some(record) = self.held.take() {
+            return Ok(Some(record));
+        }
         let until = Instant::now() + wait;
         loop {
             let mut header = [0u8; 4];
@@ -106,16 +113,18 @@ unsafe fn token_user(token: HANDLE) -> Option<Vec<u8>> {
     Some(std::slice::from_raw_parts(sid.0 as *const u8, len).to_vec())
 }
 
-/// Whether the process at the other end of `pipe` runs as the expected user. A PPM token of one
-/// Windows user must never open another user's console.
+/// Whether the client of `pipe` runs as the expected user. A PPM token of one Windows user must
+/// never open another user's console.
+///
+/// Taken from the client's own token by impersonation, not by looking its process ID up: a process
+/// ID can be reused between the lookup and the check. Windows allows impersonation only after the
+/// server has read from the pipe, so the caller reads the first record first.
 fn client_is_expected_user(pipe: &File, check: ClientCheck) -> Result<bool, String> {
     unsafe {
-        let mut pid = 0u32;
-        GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid).map_err(|e| format!("client pid: {e}"))?;
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|e| format!("open client: {e}"))?;
+        ImpersonateNamedPipeClient(HANDLE(pipe.as_raw_handle())).map_err(|e| format!("impersonate the client: {e}"))?;
         let mut token = HANDLE::default();
-        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
-        let _ = CloseHandle(process);
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+        let _ = RevertToSelf();
         opened.map_err(|e| format!("client token: {e}"))?;
         let client = token_user(token);
         let _ = CloseHandle(token);
@@ -171,7 +180,13 @@ pub fn serve(cfg: RelayPipeConfig, gate: Arc<Gatekeeper>, screen: Arc<dyn Screen
         }
         let (gate, screen, clock, stopping, log, check) = (gate.clone(), screen.clone(), clock.clone(), stopping.clone(), log.clone(), cfg.check);
         std::thread::spawn(move || {
-            let mut link = PipeLink { pipe };
+            let mut link = PipeLink { pipe, held: None };
+            // The first record (the viewer's hello) has to be read before Windows lets the service
+            // impersonate the client; it is kept and handed to the handshake untouched.
+            match link.recv(Duration::from_secs(5)) {
+                Ok(Some(first)) => link.held = Some(first),
+                _ => return,
+            }
             match client_is_expected_user(&link.pipe, check) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -254,13 +269,17 @@ mod tests {
         let server = create_server_sized(&name, SDDL_DEV_RELAY, Direction::Duplex, true, MAX_INSTANCES, PIPE_BUFFER).unwrap();
         let mut client = open_client(&name).unwrap();
         wait_for_client(&server).unwrap();
-        assert_eq!(client_is_expected_user(&server, ClientCheck::SameUserAsService), Ok(true));
-        // Without SYSTEM, Windows will not say who is at the console: the installed check fails closed.
-        assert!(client_is_expected_user(&server, ClientCheck::ConsoleUser).is_err());
-        let mut link = PipeLink { pipe: server };
+        let mut link = PipeLink { pipe: server, held: None };
+        assert!(client_is_expected_user(&link.pipe, ClientCheck::SameUserAsService).is_err(), "no impersonation before the first read");
         assert_eq!(link.recv(Duration::from_millis(50)).unwrap(), None, "nothing sent yet");
         write_record(&mut client, b"\x01{\"t\":\"hello\"}").unwrap();
-        assert_eq!(link.recv(Duration::from_secs(2)).unwrap().as_deref(), Some(&b"\x01{\"t\":\"hello\"}"[..]));
+        let first = link.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(first.as_deref(), Some(&b"\x01{\"t\":\"hello\"}"[..]));
+        assert_eq!(client_is_expected_user(&link.pipe, ClientCheck::SameUserAsService), Ok(true), "the client's own token, by impersonation");
+        // Without SYSTEM, Windows will not say who is at the console: the installed check fails closed.
+        assert!(client_is_expected_user(&link.pipe, ClientCheck::ConsoleUser).is_err());
+        link.held = first;
+        assert_eq!(link.recv(Duration::from_millis(10)).unwrap().as_deref(), Some(&b"\x01{\"t\":\"hello\"}"[..]), "the held hello reaches the handshake");
         link.send(b"\x10reply").unwrap();
         assert_eq!(read_record(&mut client, 1024).unwrap(), b"\x10reply");
         write_record(&mut client, &vec![0x10; 1024 * 1024]).unwrap();
