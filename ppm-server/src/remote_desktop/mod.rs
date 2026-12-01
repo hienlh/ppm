@@ -1,6 +1,7 @@
 //! P10 Remote Desktop family: all 12 `/api/remote-desktop/*` HTTP routes and
 //! `/ws/remote-desktop` WebSocket endpoint (`src/server/routes/remote-desktop.ts`,
 //! `src/server/ws/remote-desktop.ts`, `src/services/remote-desktop/*`).
+pub(crate) mod backend;
 pub(crate) mod host;
 pub(crate) mod quality;
 pub(crate) mod relay;
@@ -29,7 +30,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct RemoteDesktopState {
     pub nonces: Arc<session::RemoteDesktopNonceStore>,
     pub hub: Arc<session::RemoteDesktopSessionHub>,
@@ -37,6 +38,21 @@ pub struct RemoteDesktopState {
     pub relay_installer: Arc<relay::RelayInstallerState>,
     pub ffmpeg_installer: Arc<host::FfmpegInstallerState>,
     pub headless_helper: Arc<host::HeadlessHelperState>,
+    pub backend: Arc<dyn backend::HostBackend>,
+}
+
+impl Default for RemoteDesktopState {
+    fn default() -> Self {
+        Self {
+            nonces: Arc::default(),
+            hub: Arc::default(),
+            whep: Arc::default(),
+            relay_installer: Arc::default(),
+            ffmpeg_installer: Arc::default(),
+            headless_helper: Arc::default(),
+            backend: Arc::new(backend::SystemHostBackend),
+        }
+    }
 }
 
 /// Match Hono's route-fallthrough behavior: GET falls through to app shell, other methods answer 404.
@@ -131,7 +147,8 @@ async fn capabilities(State(s): State<Server>) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     };
-    api::ok(host::build_capabilities(auth_enabled).await).into_response()
+    api::ok(host::build_capabilities(auth_enabled, s.remote_desktop.backend.as_ref()).await)
+        .into_response()
 }
 
 async fn get_ffmpeg_install(State(s): State<Server>, headers: HeaderMap) -> Response {
@@ -510,6 +527,7 @@ pub async fn ws_upgrade(
                                 handle,
                                 s.remote_desktop.whep.clone(),
                                 s.remote_desktop.relay_installer.active_relays.clone(),
+                                s.remote_desktop.backend.clone(),
                                 opts,
                             )
                             .await
@@ -718,5 +736,603 @@ mod tests {
         );
         whep.release(&t);
         assert_eq!(whep.resolve(&t), None);
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum BackendEvent {
+        PortalStart { draw_mouse: bool, node_id: u32 },
+        PortalStop { node_id: u32 },
+        Pointer { x: f64, y: f64, button: Option<String>, down: Option<bool> },
+        Wheel(f64),
+        Key { code: String, down: bool },
+        Text(String),
+        ReleaseAllModifiers,
+        ReleaseInput,
+        PrivacyEngage { blanked: bool },
+        PrivacyRelease,
+        SetResolution(String),
+    }
+
+    struct DisposableBackendState {
+        session: Option<host::LinuxSession>,
+        x11_probe: host::X11Probe,
+        gst: backend::GstElements,
+        uinput_writable: bool,
+        input_available: bool,
+        next_node_id: u32,
+        privacy_conflict: Option<String>,
+        privacy_blanked: bool,
+        output: Option<String>,
+        modes: Vec<host::HostMode>,
+        events: Vec<BackendEvent>,
+    }
+
+    struct TrackedDisposableBackend {
+        inner: Arc<std::sync::Mutex<DisposableBackendState>>,
+    }
+
+    impl TrackedDisposableBackend {
+        fn new(inner: Arc<std::sync::Mutex<DisposableBackendState>>) -> Arc<Self> {
+            Arc::new(Self { inner })
+        }
+
+        fn events(&self) -> Vec<BackendEvent> {
+            self.inner.lock().unwrap().events.clone()
+        }
+    }
+
+    impl backend::HostBackend for TrackedDisposableBackend {
+        fn detect_session(&self) -> Option<host::LinuxSession> {
+            self.inner.lock().unwrap().session.clone()
+        }
+        fn probe_x11(&self, _display: &str) -> host::X11Probe {
+            self.inner.lock().unwrap().x11_probe.clone()
+        }
+        fn list_displays(&self) -> Vec<host::RemoteDisplay> {
+            let g = self.inner.lock().unwrap();
+            if !g.x11_probe.displays.is_empty() {
+                return g.x11_probe.displays.clone();
+            }
+            if let Some(cur) = g.modes.iter().find(|m| m.current) {
+                return vec![host::RemoteDisplay {
+                    id: g.output.clone().unwrap_or_else(|| "DP-1".into()),
+                    label: g.output.clone().unwrap_or_else(|| "DP-1".into()),
+                    primary: true,
+                    x: 0,
+                    y: 0,
+                    width: cur.width,
+                    height: cur.height,
+                    capture_index: 0,
+                }];
+            }
+            Vec::new()
+        }
+        fn uinput_writable(&self) -> bool {
+            self.inner.lock().unwrap().uinput_writable
+        }
+        fn probe_gst_elements(&self) -> backend::BoxFuture<'_, backend::GstElements> {
+            let gst = self.inner.lock().unwrap().gst.clone();
+            Box::pin(async move { gst })
+        }
+        fn start_wayland_portal(
+            &self,
+            _home: &std::path::Path,
+            draw_mouse: bool,
+        ) -> backend::BoxFuture<'_, Result<backend::PortalHandle, String>> {
+            let inner = self.inner.clone();
+            let nid = {
+                let mut g = inner.lock().unwrap();
+                let n = g.next_node_id;
+                g.next_node_id += 1;
+                g.events.push(BackendEvent::PortalStart {
+                    draw_mouse,
+                    node_id: n,
+                });
+                n
+            };
+            Box::pin(async move {
+                Ok(backend::PortalHandle::new(nid, move || {
+                    inner.lock().unwrap().events.push(BackendEvent::PortalStop { node_id: nid });
+                }))
+            })
+        }
+        fn input_available(&self) -> bool {
+            self.inner.lock().unwrap().input_available
+        }
+        fn inject_pointer(
+            &self,
+            x_frac: f64,
+            y_frac: f64,
+            button: Option<&str>,
+            down: Option<bool>,
+            _display: Option<&host::RemoteDisplay>,
+        ) -> Result<(), String> {
+            self.inner.lock().unwrap().events.push(BackendEvent::Pointer {
+                x: x_frac,
+                y: y_frac,
+                button: button.map(str::to_string),
+                down,
+            });
+            Ok(())
+        }
+        fn inject_wheel(&self, dy: f64) -> Result<(), String> {
+            self.inner.lock().unwrap().events.push(BackendEvent::Wheel(dy));
+            Ok(())
+        }
+        fn inject_key(&self, code: &str, down: bool) -> Result<bool, String> {
+            self.inner.lock().unwrap().events.push(BackendEvent::Key {
+                code: code.to_string(),
+                down,
+            });
+            Ok(backend::code_to_evdev(code).is_some())
+        }
+        fn inject_text(&self, text: &str) -> Result<bool, String> {
+            self.inner
+                .lock()
+                .unwrap()
+                .events
+                .push(BackendEvent::Text(text.to_string()));
+            Ok(true)
+        }
+        fn release_all_modifiers(&self) -> Result<(), String> {
+            self.inner
+                .lock()
+                .unwrap()
+                .events
+                .push(BackendEvent::ReleaseAllModifiers);
+            Ok(())
+        }
+        fn release_input(&self) {
+            self.inner
+                .lock()
+                .unwrap()
+                .events
+                .push(BackendEvent::ReleaseInput);
+        }
+        fn engage_privacy(&self) -> Result<backend::PrivacyGuard, String> {
+            let inner = self.inner.clone();
+            let blanked = {
+                let mut g = inner.lock().unwrap();
+                if let Some(ref reason) = g.privacy_conflict {
+                    return Err(reason.clone());
+                }
+                let b = g.privacy_blanked;
+                g.events.push(BackendEvent::PrivacyEngage { blanked: b });
+                b
+            };
+            Ok(backend::PrivacyGuard::new(blanked, move || {
+                inner.lock().unwrap().events.push(BackendEvent::PrivacyRelease);
+            }))
+        }
+        fn list_resolutions(&self) -> host::HostResolutions {
+            let g = self.inner.lock().unwrap();
+            host::HostResolutions {
+                output: g.output.clone(),
+                modes: g.modes.clone(),
+                reason: if g.modes.is_empty() {
+                    Some("No connected output with a CRTC.".into())
+                } else {
+                    None
+                },
+            }
+        }
+        fn set_resolution(&self, mode_id: &str) -> backend::SetResolutionResult {
+            let mut g = self.inner.lock().unwrap();
+            g.events
+                .push(BackendEvent::SetResolution(mode_id.to_string()));
+            let Some(pos) = g.modes.iter().position(|m| m.id == mode_id) else {
+                return backend::SetResolutionResult {
+                    ok: false,
+                    width: 0,
+                    height: 0,
+                    error: Some("That mode is not one this host advertises.".into()),
+                };
+            };
+            let (w, h) = (g.modes[pos].width, g.modes[pos].height);
+            for (i, m) in g.modes.iter_mut().enumerate() {
+                m.current = i == pos;
+            }
+            backend::SetResolutionResult {
+                ok: true,
+                width: w,
+                height: h,
+                error: None,
+            }
+        }
+    }
+
+    fn write_fake_gst(dir: &std::path::Path, argv_log: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-gst-launch.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\ntrap 'exit 0' INT TERM\nprintf '\\000\\000\\000\\001\\147\\102\\300\\037\\215\\150\\000\\000\\000\\001\\150\\316\\070\\200\\000\\000\\000\\001\\145\\210\\204\\000\\021\\042\\000\\000\\000\\001\\147\\102\\300\\037\\215\\150\\000\\000\\000\\001\\150\\316\\070\\200\\000\\000\\000\\001\\145\\210\\204\\000\\021\\042\\000\\000\\000\\001'\nwhile true; do sleep 0.05; done\n",
+            argv_log.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn make_tracked_wayland(fake_gst: String) -> (Arc<std::sync::Mutex<DisposableBackendState>>, Arc<TrackedDisposableBackend>) {
+        let state = Arc::new(std::sync::Mutex::new(DisposableBackendState {
+            session: Some(host::LinuxSession::Wayland {
+                display: "wayland-fake".into(),
+                runtime_dir: "/tmp".into(),
+            }),
+            x11_probe: host::X11Probe {
+                connected: false,
+                has_xtest: false,
+                has_xrandr: false,
+                has_dpms: false,
+                displays: Vec::new(),
+            },
+            gst: backend::GstElements {
+                launch: Some(fake_gst),
+                pipewiresrc: true,
+                vapostproc: false,
+                vah264enc: false,
+                x264enc: true,
+            },
+            uinput_writable: true,
+            input_available: true,
+            next_node_id: 77,
+            privacy_conflict: None,
+            privacy_blanked: true,
+            output: Some("DP-1".into()),
+            modes: vec![
+                host::HostMode {
+                    id: "101".into(),
+                    width: 1920,
+                    height: 1080,
+                    refresh: 60.0,
+                    current: true,
+                    preferred: true,
+                },
+                host::HostMode {
+                    id: "102".into(),
+                    width: 1280,
+                    height: 720,
+                    refresh: 60.0,
+                    current: false,
+                    preferred: false,
+                },
+            ],
+            events: Vec::new(),
+        }));
+        let backend = TrackedDisposableBackend::new(state.clone());
+        (state, backend)
+    }
+
+    #[test]
+    fn backend_pure_helpers_cover_evdev_wayland_argv_and_resolution_planner() {
+        assert_eq!(backend::code_to_evdev("ControlLeft"), Some(29));
+        assert_eq!(backend::code_to_evdev("KeyA"), Some(30));
+        assert_eq!(backend::code_to_evdev("NonExistentKey"), None);
+
+        assert_eq!(backend::bitrate_kbps("4M"), 4000);
+        assert_eq!(backend::bitrate_kbps("1500k"), 1500);
+        assert_eq!(backend::bitrate_kbps("800000"), 800);
+        assert_eq!(backend::bitrate_kbps("0"), 1);
+
+        let gpu_els = backend::GstElements {
+            launch: Some("/usr/bin/gst-launch-1.0".into()),
+            pipewiresrc: true,
+            vapostproc: true,
+            vah264enc: true,
+            x264enc: true,
+        };
+        let (bin, gpu_args) = backend::build_wayland_capture_args(
+            42,
+            &gpu_els,
+            &quality::QualityPreset {
+                fps: 30,
+                bitrate: "2M".into(),
+            },
+        );
+        assert_eq!(bin, "/usr/bin/gst-launch-1.0");
+        assert!(gpu_args.contains(&"path=42".to_string()));
+        assert!(gpu_args.contains(&"vapostproc".to_string()));
+        assert!(gpu_args.contains(&"vah264enc".to_string()));
+        assert!(gpu_args.contains(&"bitrate=2000".to_string()));
+
+        let sw_els = backend::GstElements {
+            vapostproc: false,
+            vah264enc: false,
+            ..gpu_els
+        };
+        let (_, sw_args) = backend::build_wayland_capture_args(
+            42,
+            &sw_els,
+            &quality::QualityPreset {
+                fps: 24,
+                bitrate: "1500k".into(),
+            },
+        );
+        assert!(sw_args.contains(&"x264enc".to_string()));
+        assert!(sw_args.contains(&"tune=zerolatency".to_string()));
+        assert!(sw_args.contains(&"video/x-raw,framerate=24/1".to_string()));
+
+        let pub_args = backend::build_wayland_publish_args("rtsp://127.0.0.1:19001/s1");
+        assert!(pub_args.contains(&"-c:v".to_string()));
+        assert!(pub_args.contains(&"rtsp://127.0.0.1:19001/s1".to_string()));
+
+        assert_eq!(
+            backend::plan_resolution_switch(1920, 1080, 1920, 1080),
+            backend::ResolutionSwitchPlan {
+                noop: true,
+                grow: None,
+                final_size: (1920, 1080)
+            }
+        );
+        assert_eq!(
+            backend::plan_resolution_switch(1280, 720, 1920, 1080),
+            backend::ResolutionSwitchPlan {
+                noop: false,
+                grow: Some((1920, 1080)),
+                final_size: (1920, 1080)
+            }
+        );
+        assert_eq!(
+            backend::plan_resolution_switch(1920, 1080, 1280, 720),
+            backend::ResolutionSwitchPlan {
+                noop: false,
+                grow: None,
+                final_size: (1280, 720)
+            }
+        );
+        assert_eq!(
+            backend::plan_resolution_switch(1920, 1200, 2560, 1080),
+            backend::ResolutionSwitchPlan {
+                noop: false,
+                grow: Some((2560, 1200)),
+                final_size: (2560, 1080)
+            }
+        );
+        assert!((backend::mode_refresh(148_500_000, 2200, 1125, 0) - 60.0).abs() < 0.1);
+    }
+
+    #[tokio::test]
+    async fn disposable_backend_exercises_wayland_capture_input_privacy_and_resolution_transitions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv_log = tmp.path().join("gst-argv.log");
+        let fake_gst = write_fake_gst(tmp.path(), &argv_log);
+        let (state, backend) = make_tracked_wayland(fake_gst);
+
+        let hub = session::RemoteDesktopSessionHub::default();
+        let whep = Arc::new(relay::WhepTicketRegistry::default());
+        let active_relays = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (frame_tx, mut frame_rx) = mpsc::channel(session::MAX_QUEUED_VIDEO_FRAMES);
+        let ws = session::RemoteDesktopSocketHandle {
+            ctrl_tx,
+            frame_tx,
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+
+        // 1. Wayland capture starts portal + fake gst-launch-1.0, emits config + framed keyframe.
+        let sess = hub
+            .start_session(
+                tmp.path().to_path_buf(),
+                ws,
+                whep,
+                active_relays,
+                backend.clone(),
+                session::CreateSessionOpts {
+                    display_id: None,
+                    show_cursor: true,
+                    encoder: None,
+                    webrtc: false,
+                },
+            )
+            .await
+            .expect("wayland session should start via disposable backend");
+
+        let cfg_msg = tokio::time::timeout(std::time::Duration::from_secs(3), ctrl_rx.recv())
+            .await
+            .expect("config msg timeout")
+            .expect("config msg");
+        match cfg_msg {
+            session::OutboundControl::Text(txt) => {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                assert_eq!(v["type"], "config");
+                assert_eq!(v["codec"], "avc1.42c01f");
+                assert_eq!(v["preset"], "balanced");
+            }
+            other => panic!("expected config text, got {other:?}"),
+        }
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(3), frame_rx.recv())
+            .await
+            .expect("video frame timeout")
+            .expect("video frame");
+        assert_eq!(frame[0], session::FRAME_VIDEO_KEY);
+        assert!(frame.len() > 10);
+
+        let recorded_argv = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(recorded_argv.contains("pipewiresrc path=77"));
+        assert!(recorded_argv.contains("videorate"));
+        assert!(recorded_argv.contains("x264enc"));
+        assert!(recorded_argv.contains("fdsink fd=1"));
+
+        // 2. Input dispatch: pointer, wheel, key down/up, text, releaseAll.
+        sess.handle_message(r#"{"type":"pointer","xFrac":0.25,"yFrac":0.75,"button":"left","down":true}"#).await;
+        sess.handle_message(r#"{"type":"wheel","dy":120}"#).await;
+        sess.handle_message(r#"{"type":"key","code":"ControlLeft","down":true}"#).await;
+        sess.handle_message(r#"{"type":"key","code":"KeyA","down":true}"#).await;
+        sess.handle_message(r#"{"type":"text","text":"hello"}"#).await;
+        sess.handle_message(r#"{"type":"releaseAll"}"#).await;
+
+        let evs = backend.events();
+        assert!(evs.contains(&BackendEvent::Pointer {
+            x: 0.25,
+            y: 0.75,
+            button: Some("left".into()),
+            down: Some(true),
+        }));
+        assert!(evs.contains(&BackendEvent::Wheel(120.0)));
+        assert!(evs.contains(&BackendEvent::Key { code: "ControlLeft".into(), down: true }));
+        assert!(evs.contains(&BackendEvent::Key { code: "KeyA".into(), down: true }));
+        assert!(evs.contains(&BackendEvent::Text("hello".into())));
+        assert!(evs.contains(&BackendEvent::Key { code: "ControlLeft".into(), down: false }));
+        assert!(evs.contains(&BackendEvent::Key { code: "KeyA".into(), down: false }));
+        assert!(evs.contains(&BackendEvent::ReleaseAllModifiers));
+
+        // 3. Privacy mode transitions: engage -> release -> conflict -> re-engage for teardown test.
+        sess.handle_message(r#"{"type":"privacy","enabled":true}"#).await;
+        let priv_on = match ctrl_rx.recv().await.unwrap() {
+            session::OutboundControl::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("expected privacy on, got {other:?}"),
+        };
+        assert_eq!(priv_on, json!({ "type": "privacy", "enabled": true, "blanked": true }));
+
+        sess.handle_message(r#"{"type":"privacy","enabled":false}"#).await;
+        let priv_off = match ctrl_rx.recv().await.unwrap() {
+            session::OutboundControl::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("expected privacy off, got {other:?}"),
+        };
+        assert_eq!(priv_off, json!({ "type": "privacy", "enabled": false, "blanked": false }));
+        assert!(backend.events().contains(&BackendEvent::PrivacyRelease));
+
+        // Conflict path reports reason cleanly without engaging.
+        state.lock().unwrap().privacy_conflict =
+            Some("Another program already holds the keyboard (a screen lock, or an open menu).".into());
+        sess.handle_message(r#"{"type":"privacy","enabled":true}"#).await;
+        let priv_conflict = match ctrl_rx.recv().await.unwrap() {
+            session::OutboundControl::Text(t) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("expected privacy conflict, got {other:?}"),
+        };
+        assert_eq!(priv_conflict["enabled"], false);
+        assert!(priv_conflict["reason"].as_str().unwrap().contains("keyboard"));
+
+        // Re-engage privacy so teardown verifies auto-release.
+        state.lock().unwrap().privacy_conflict = None;
+        sess.handle_message(r#"{"type":"privacy","enabled":true}"#).await;
+        let _ = ctrl_rx.recv().await.unwrap();
+
+        // 4. Resolution transitions: switch 101 -> 102 (respawns capture, remembers original 101),
+        //    reject bogus 999 with resolutionError.
+        sess.handle_message(r#"{"type":"resolution","modeId":"102"}"#).await;
+        let mut res_msg = None;
+        for _ in 0..4 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ctrl_rx.recv())
+                .await
+                .expect("resolution reply timeout")
+                .unwrap();
+            if let session::OutboundControl::Text(t) = msg {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "resolution" {
+                    res_msg = Some(v);
+                    break;
+                }
+            }
+        }
+        let res_msg = res_msg.expect("must emit resolution message");
+        assert_eq!(
+            res_msg,
+            json!({
+                "type": "resolution",
+                "output": "DP-1",
+                "modeId": "102",
+                "width": 1280,
+                "height": 720,
+                "original": "101",
+            })
+        );
+        // Old portal 77 was stopped during respawn and new portal 78 started.
+        assert!(backend.events().contains(&BackendEvent::PortalStop { node_id: 77 }));
+        assert!(backend.events().contains(&BackendEvent::PortalStart { draw_mouse: true, node_id: 78 }));
+
+        // Unknown mode returns resolutionError.
+        sess.handle_message(r#"{"type":"resolution","modeId":"999"}"#).await;
+        let err_msg = loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ctrl_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let session::OutboundControl::Text(t) = msg {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "resolutionError" {
+                    break v;
+                }
+            }
+        };
+        assert_eq!(err_msg["message"], "That mode is not one this host advertises.");
+
+        // 5. Hold a key before closing -> close() releases privacy, restores original mode 101,
+        //    releases held keys + modifiers, releases input, stops gst, and stops portal 78.
+        sess.handle_message(r#"{"type":"key","code":"ShiftLeft","down":true}"#).await;
+        let cap = sess.close("test-done");
+        sess.wait_exited(cap, std::time::Duration::from_secs(3)).await;
+
+        let final_evs = backend.events();
+        let release_count = final_evs.iter().filter(|e| **e == BackendEvent::PrivacyRelease).count();
+        assert_eq!(release_count, 2, "privacy must auto-release on session close");
+        assert_eq!(
+            final_evs.iter().filter(|e| matches!(e, BackendEvent::SetResolution(id) if id == "101")).count(),
+            1,
+            "close() must restore original resolution mode 101"
+        );
+        assert!(final_evs.contains(&BackendEvent::Key { code: "ShiftLeft".into(), down: false }));
+        assert!(final_evs.contains(&BackendEvent::ReleaseInput));
+        assert!(final_evs.contains(&BackendEvent::PortalStop { node_id: 78 }));
+    }
+
+    #[tokio::test]
+    async fn capabilities_reflect_backend_wayland_and_x11_implementations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let argv_log = tmp.path().join("gst.log");
+        let fake_gst = write_fake_gst(tmp.path(), &argv_log);
+
+        // Wayland with gst + encoder + uinput -> videoReady=true (if ffmpeg present or gst ok),
+        // inputReady=true, gst-pipewire ok, uinput ok.
+        let (state, backend) = make_tracked_wayland(fake_gst);
+        let caps = host::build_capabilities(true, backend.as_ref()).await;
+        assert_eq!(caps["platformSupported"], true);
+        assert_eq!(caps["inputReady"], true);
+        let reqs = caps["requirements"].as_array().unwrap();
+        assert!(reqs.iter().any(|r| r["id"] == "gst-pipewire" && r["ok"] == true));
+        assert!(reqs.iter().any(|r| r["id"] == "uinput" && r["ok"] == true));
+        assert!(!reqs.iter().any(|r| r["id"] == "gst-h264"));
+
+        // Wayland missing H.264 encoder -> videoReady=false and gst-h264 row emitted.
+        state.lock().unwrap().gst.x264enc = false;
+        let caps_no_enc = host::build_capabilities(true, backend.as_ref()).await;
+        assert_eq!(caps_no_enc["videoReady"], false);
+        assert!(caps_no_enc["requirements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "gst-h264" && r["ok"] == false));
+
+        // Connected X11 with XTEST + DPMS + XRandR -> privacy available+canBlank, modes advertised.
+        {
+            let mut g = state.lock().unwrap();
+            g.session = Some(host::LinuxSession::X11 {
+                display: ":99".into(),
+                xauthority: None,
+            });
+            g.x11_probe = host::X11Probe {
+                connected: true,
+                has_xtest: true,
+                has_xrandr: true,
+                has_dpms: true,
+                displays: vec![host::RemoteDisplay {
+                    id: "DP-1".into(),
+                    label: "DP-1".into(),
+                    primary: true,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    capture_index: 0,
+                }],
+            };
+        }
+        let caps_x11 = host::build_capabilities(true, backend.as_ref()).await;
+        assert_eq!(caps_x11["inputReady"], true);
+        assert_eq!(caps_x11["privacy"]["available"], true);
+        assert_eq!(caps_x11["privacy"]["canBlank"], true);
+        assert_eq!(caps_x11["resolutions"]["output"], "DP-1");
+        assert_eq!(caps_x11["resolutions"]["modes"].as_array().unwrap().len(), 2);
+        assert_eq!(caps_x11["displays"].as_array().unwrap().len(), 1);
     }
 }

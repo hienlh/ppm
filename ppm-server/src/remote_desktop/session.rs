@@ -4,10 +4,11 @@
 //! teardown (`remote-desktop-nonce.ts`, `remote-desktop-session.ts`,
 //! `remote-desktop-capture.ts`).
 use super::{
+    backend::{self, HostBackend, PortalHandle, PrivacyGuard},
     host::{
-        self, audio_support, build_audio_args, detect_linux_session, linux_session_env,
-        read_host_clipboard, resolve_display, write_host_clipboard, LinuxSession, OggOpusDemuxer,
-        RemoteDisplay, AUDIO_SAMPLE_RATE, MAX_CLIPBOARD_CHARS,
+        self, audio_support, build_audio_args, linux_session_env, read_host_clipboard,
+        resolve_display_with, write_host_clipboard, LinuxSession, OggOpusDemuxer, RemoteDisplay,
+        AUDIO_SAMPLE_RATE, MAX_CLIPBOARD_CHARS,
     },
     quality::{
         build_capture_args, clamp_custom_fps, clamp_custom_quality_percent, custom_bitrate_arg,
@@ -29,7 +30,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::{mpsc, Notify},
 };
@@ -133,7 +134,7 @@ pub(crate) struct RunningCapture {
 impl RunningCapture {
     fn stop(&self) {
         if !self.stopped.swap(true, Ordering::SeqCst) {
-            self.kill_notify.notify_waiters();
+            self.kill_notify.notify_one();
         }
     }
 
@@ -159,7 +160,7 @@ struct RunningAudio {
 impl RunningAudio {
     fn stop(&self) {
         if !self.stopped.swap(true, Ordering::SeqCst) {
-            self.kill_notify.notify_waiters();
+            self.kill_notify.notify_one();
         }
     }
 }
@@ -181,10 +182,13 @@ struct SessionState {
     dropping_until_key: bool,
     capture_generation: u64,
     switching_capture: bool,
+    switching_resolution: bool,
     capture: Option<Arc<RunningCapture>>,
     audio: Option<Arc<RunningAudio>>,
     relay: Option<Arc<RelayHandle>>,
     whep_ticket: Option<String>,
+    privacy: Option<PrivacyGuard>,
+    original_mode_id: Option<String>,
     held_keys: HashSet<String>,
     last_clipboard_text: Option<String>,
     closed: bool,
@@ -193,9 +197,11 @@ struct SessionState {
 pub struct RemoteDesktopSession {
     pub id: String,
     home: PathBuf,
+    requested_display_id: Option<String>,
     ws: RemoteDesktopSocketHandle,
     whep: Arc<WhepTicketRegistry>,
     active_relays: Arc<AtomicUsize>,
+    backend: Arc<dyn HostBackend>,
     last_ping_ms: AtomicU64,
     state: Mutex<SessionState>,
     exited: Arc<Notify>,
@@ -228,7 +234,10 @@ impl RemoteDesktopSession {
         }
     }
 
-    fn capture_input_for_host(display: Option<&RemoteDisplay>) -> Result<(CaptureInput, Vec<(String, String)>), String> {
+    fn capture_input_for_host(
+        &self,
+        display: Option<&RemoteDisplay>,
+    ) -> Result<(CaptureInput, Vec<(String, String)>), String> {
         let rect = display.map(|d| CaptureRect {
             x: d.x,
             y: d.y,
@@ -237,15 +246,8 @@ impl RemoteDesktopSession {
         });
         let plat = host::node_platform();
         match plat {
-            "win32" => Ok((CaptureInput::GdiGrab { rect }, Vec::new())),
-            "darwin" => Ok((
-                CaptureInput::AvFoundation {
-                    screen: format!("Capture screen {}", display.map(|d| d.capture_index).unwrap_or(0)),
-                },
-                Vec::new(),
-            )),
             "linux" => {
-                let Some(session) = detect_linux_session() else {
+                let Some(session) = self.backend.detect_session() else {
                     return Err("screen capture is not supported on this platform".into());
                 };
                 match session {
@@ -260,7 +262,7 @@ impl RemoteDesktopSession {
                         ))
                     }
                     LinuxSession::Wayland { .. } => {
-                        Err("Wayland capture requires desktop portal and GStreamer PipeWire".into())
+                        Err("Wayland capture is handled by begin_wayland_capture".into())
                     }
                 }
             }
@@ -332,7 +334,352 @@ impl RemoteDesktopSession {
         self.ws.send_json(&msg);
     }
 
+    fn send_sigint(child: &tokio::process::Child) {
+        #[cfg(unix)]
+        if let Some(pid) = child.id().and_then(|n| rustix::process::Pid::from_raw(n as i32)) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::INT);
+        }
+    }
+
+    async fn begin_wayland_capture(
+        self: &Arc<Self>,
+        session: LinuxSession,
+    ) -> Result<(), String> {
+        let els = self.backend.probe_gst_elements().await;
+        if els.launch.is_none() {
+            return Err("gst-launch-1.0 is not installed (Wayland capture needs GStreamer)".into());
+        }
+        if !els.pipewiresrc {
+            return Err("the GStreamer PipeWire plugin is missing (gst-plugin-pipewire)".into());
+        }
+        if !els.vah264enc && !els.x264enc {
+            return Err(
+                "no GStreamer H.264 encoder (install gst-plugins-ugly for x264enc)".into(),
+            );
+        }
+
+        let publish_url = self.ensure_relay().await;
+        let remux_ffmpeg = if publish_url.is_some() {
+            Some(
+                media_h264::get_ffmpeg_capabilities()
+                    .await
+                    .ffmpeg
+                    .ok_or_else(|| {
+                        "ffmpeg is needed to publish the Wayland stream to the relay".to_string()
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        let (gen, preset, draw_mouse) = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed {
+                return Err("session closed".into());
+            }
+            st.capture_generation += 1;
+            st.sent_config = false;
+            st.dropping_until_key = false;
+            (st.capture_generation, Self::effective_preset(&st), st.draw_mouse)
+        };
+
+        let portal: Arc<PortalHandle> = Arc::new(
+            self.backend
+                .start_wayland_portal(&self.home, draw_mouse)
+                .await?,
+        );
+        {
+            let st = self.state.lock().unwrap();
+            if st.closed || st.capture_generation != gen {
+                portal.stop();
+                return Ok(());
+            }
+        }
+
+        let extra_env = linux_session_env(&session);
+        let (gst_bin, gst_args) = backend::build_wayland_capture_args(portal.node_id, &els, &preset);
+        let mut gst_cmd = Command::new(&gst_bin);
+        gst_cmd
+            .args(&gst_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in &extra_env {
+            gst_cmd.env(k, v);
+        }
+        let mut gst = match gst_cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                portal.stop();
+                return Err(format!("failed to spawn gst-launch-1.0: {e}"));
+            }
+        };
+
+        let mut remux = if let (Some(url), Some(ff)) = (&publish_url, &remux_ffmpeg) {
+            let mut rcmd = Command::new(ff);
+            rcmd.args(backend::build_wayland_publish_args(url))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            for (k, v) in &extra_env {
+                rcmd.env(k, v);
+            }
+            match rcmd.spawn() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    let _ = gst.kill().await;
+                    let _ = gst.wait().await;
+                    portal.stop();
+                    return Err(format!("failed to spawn Wayland relay remux: {e}"));
+                }
+            }
+        } else {
+            None
+        };
+
+        let gst_stdout = gst.stdout.take();
+        let gst_stderr = gst.stderr.take();
+        let remux_stdin = remux.as_mut().and_then(|c| c.stdin.take());
+        let remux_stderr = remux.as_mut().and_then(|c| c.stderr.take());
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let kill_notify = Arc::new(Notify::new());
+        let exited = Arc::new(Notify::new());
+        let has_exited = Arc::new(AtomicBool::new(false));
+        let gst_err_tail = Arc::new(Mutex::new(String::new()));
+        let remux_err_tail = Arc::new(Mutex::new(String::new()));
+
+        let cap = Arc::new(RunningCapture {
+            stopped: stopped.clone(),
+            kill_notify: kill_notify.clone(),
+            exited: exited.clone(),
+            has_exited: has_exited.clone(),
+        });
+
+        let stale = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed || st.capture_generation != gen {
+                true
+            } else {
+                st.capture = Some(cap.clone());
+                false
+            }
+        };
+        if stale {
+            drop(remux_stdin);
+            if let Some(ref mut r) = remux {
+                let _ = r.kill().await;
+                let _ = r.wait().await;
+            }
+            let _ = gst.kill().await;
+            let _ = gst.wait().await;
+            portal.stop();
+            return Ok(());
+        }
+
+        fn spawn_stderr_collector(
+            stderr: Option<tokio::process::ChildStderr>,
+            tail: Arc<Mutex<String>>,
+        ) -> tokio::task::JoinHandle<()> {
+            tokio::spawn(async move {
+                let Some(mut err) = stderr else { return };
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = err.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let s = String::from_utf8_lossy(&buf[..n]);
+                    let mut g = tail.lock().unwrap();
+                    g.push_str(&s);
+                    if g.len() > 4096 {
+                        let mut cut = g.len() - 4096;
+                        while cut < g.len() && !g.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        g.drain(..cut);
+                    }
+                }
+            })
+        }
+
+        let gst_err_task = spawn_stderr_collector(gst_stderr, gst_err_tail.clone());
+        let remux_err_task = spawn_stderr_collector(remux_stderr, remux_err_tail.clone());
+
+        if let Some(mut r_in) = remux_stdin {
+            let stopped_p = stopped.clone();
+            let kill_p = kill_notify.clone();
+            tokio::spawn(async move {
+                let Some(mut out) = gst_stdout else { return };
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    match out.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stopped_p.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if r_in.write_all(&buf[..n]).await.is_err()
+                                || r_in.flush().await.is_err()
+                            {
+                                kill_p.notify_waiters();
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = r_in.shutdown().await;
+            });
+        } else {
+            let sess_out = self.clone();
+            let stopped_out = stopped.clone();
+            tokio::spawn(async move {
+                let Some(mut out) = gst_stdout else { return };
+                let mut assembler = AccessUnitAssembler::default();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    match out.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stopped_out.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            for au in assembler.push(&buf[..n]) {
+                                let codec = if au.is_key {
+                                    assembler.cached_sps().and_then(avc1_codec_string)
+                                } else {
+                                    None
+                                };
+                                sess_out.handle_access_unit(au.bytes, au.is_key, codec, gen);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let sess_w = self.clone();
+        let stopped_w = stopped.clone();
+        let kill_w = kill_notify.clone();
+        let exited_w = exited.clone();
+        let has_exited_w = has_exited.clone();
+        let portal_w = portal.clone();
+        let stream_path_secret = publish_url
+            .as_deref()
+            .and_then(|u| u.rsplit('/').next())
+            .filter(|s| s.len() >= 16)
+            .map(str::to_string);
+        tokio::spawn(async move {
+            let mut remux_failed_code: Option<i32> = None;
+            let mut gst_code: Option<i32> = None;
+
+            let stop_wait = async {
+                if stopped_w.load(Ordering::SeqCst) {
+                    return;
+                }
+                kill_w.notified().await;
+            };
+
+            if let Some(mut r) = remux {
+                tokio::select! {
+                    _ = stop_wait => {
+                        let _ = r.kill().await;
+                        let _ = r.wait().await;
+                        Self::send_sigint(&gst);
+                        if tokio::time::timeout(Duration::from_millis(500), gst.wait()).await.is_err() {
+                            let _ = gst.kill().await;
+                            let _ = gst.wait().await;
+                        }
+                    }
+                    st = gst.wait() => {
+                        gst_code = st.ok().and_then(|s| s.code());
+                        let _ = r.kill().await;
+                        let _ = r.wait().await;
+                    }
+                    st = r.wait() => {
+                        remux_failed_code = Some(st.ok().and_then(|s| s.code()).unwrap_or(1));
+                        Self::send_sigint(&gst);
+                        if tokio::time::timeout(Duration::from_millis(500), gst.wait()).await.is_err() {
+                            let _ = gst.kill().await;
+                            let _ = gst.wait().await;
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = stop_wait => {
+                        Self::send_sigint(&gst);
+                        if tokio::time::timeout(Duration::from_millis(500), gst.wait()).await.is_err() {
+                            let _ = gst.kill().await;
+                            let _ = gst.wait().await;
+                        }
+                    }
+                    st = gst.wait() => {
+                        gst_code = st.ok().and_then(|s| s.code());
+                    }
+                }
+            }
+
+            // Portal closes LAST, strictly after both gst and remux have exited.
+            portal_w.stop();
+            let _ = tokio::time::timeout(Duration::from_millis(200), gst_err_task).await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), remux_err_task).await;
+            has_exited_w.store(true, Ordering::SeqCst);
+            exited_w.notify_waiters();
+
+            if stopped_w.load(Ordering::SeqCst) {
+                return;
+            }
+            let is_current = {
+                let st = sess_w.state.lock().unwrap();
+                !st.closed && st.capture_generation == gen
+            };
+            if is_current {
+                let reason = if let Some(rc) = remux_failed_code {
+                    let raw = remux_err_tail.lock().unwrap().trim().to_string();
+                    let cleaned = match stream_path_secret.as_deref() {
+                        Some(sec) => raw.replace(sec, "[path]"),
+                        None => raw,
+                    };
+                    if !cleaned.is_empty() {
+                        cleaned
+                    } else {
+                        format!("the relay publisher exited with code {rc}")
+                    }
+                } else {
+                    let tail = gst_err_tail.lock().unwrap().trim().to_string();
+                    if !tail.is_empty() {
+                        tail
+                    } else {
+                        format!("gst-launch-1.0 exited with code {}", gst_code.unwrap_or(1))
+                    }
+                };
+                sess_w.ws.send_json(&json!({
+                    "type": "error",
+                    "message": explain_capture_failure(&reason),
+                }));
+                sess_w.close("capture-exit");
+            }
+        });
+
+        if publish_url.is_some() {
+            self.announce_webrtc();
+        }
+        Ok(())
+    }
+
     async fn begin_capture(self: &Arc<Self>) -> Result<(), String> {
+        let refreshed_display =
+            resolve_display_with(self.backend.as_ref(), self.requested_display_id.as_deref());
+        {
+            let mut st = self.state.lock().unwrap();
+            st.display = refreshed_display;
+        }
+        if let Some(session @ LinuxSession::Wayland { .. }) = self.backend.detect_session() {
+            return self.begin_wayland_capture(session).await;
+        }
+
         let ffmpeg = media_h264::get_ffmpeg_capabilities()
             .await
             .ffmpeg
@@ -358,7 +705,7 @@ impl RemoteDesktopSession {
                 st.display.clone(),
             )
         };
-        let (input, extra_env) = Self::capture_input_for_host(display.as_ref())?;
+        let (input, extra_env) = self.capture_input_for_host(display.as_ref())?;
         let args = build_capture_args(
             &encoder,
             &input,
@@ -465,8 +812,14 @@ impl RemoteDesktopSession {
         let has_exited_w = has_exited.clone();
         let err_tail_w = stderr_tail.clone();
         tokio::spawn(async move {
+            let stop_wait = async {
+                if stopped_w.load(Ordering::SeqCst) {
+                    return;
+                }
+                kill_w.notified().await;
+            };
             let status = tokio::select! {
-                _ = kill_w.notified() => {
+                _ = stop_wait => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     None
@@ -743,17 +1096,7 @@ impl RemoteDesktopSession {
                 let Some(enabled) = msg.get("enabled").and_then(Value::as_bool) else {
                     return;
                 };
-                if !enabled {
-                    self.ws
-                        .send_json(&json!({ "type": "privacy", "enabled": false, "blanked": false }));
-                } else {
-                    self.ws.send_json(&json!({
-                        "type": "privacy",
-                        "enabled": false,
-                        "blanked": false,
-                        "reason": "Another program already holds the keyboard (a screen lock, or an open menu).",
-                    }));
-                }
+                self.set_privacy(enabled);
             }
             "resolution" => {
                 let Some(mode_id) = msg.get("modeId").and_then(Value::as_str) else {
@@ -762,10 +1105,7 @@ impl RemoteDesktopSession {
                 if mode_id.is_empty() {
                     return;
                 }
-                self.ws.send_json(&json!({
-                    "type": "resolutionError",
-                    "message": "The host refused the mode.",
-                }));
+                self.apply_resolution(mode_id).await;
             }
             "clipboard" => {
                 let Some(text) = msg.get("text").and_then(Value::as_str) else {
@@ -774,8 +1114,30 @@ impl RemoteDesktopSession {
                 if text.is_empty() || text.encode_utf16().count() > MAX_CLIPBOARD_CHARS {
                     return;
                 }
-                if write_host_clipboard(text).await {
+                let wrote = write_host_clipboard(text).await;
+                if wrote {
                     self.state.lock().unwrap().last_clipboard_text = Some(text.to_string());
+                }
+                let paste = msg.get("paste").and_then(Value::as_bool) == Some(true);
+                if !paste || !self.backend.input_available() {
+                    return;
+                }
+                if wrote {
+                    let shift = msg.get("shift").and_then(Value::as_bool) == Some(true);
+                    self.release_held_keys();
+                    let combo: &[&str] = if shift {
+                        &["ControlLeft", "ShiftLeft", "KeyV"]
+                    } else {
+                        &["ControlLeft", "KeyV"]
+                    };
+                    for &code in combo {
+                        let _ = self.backend.inject_key(code, true);
+                    }
+                    for &code in combo.iter().rev() {
+                        let _ = self.backend.inject_key(code, false);
+                    }
+                } else if text.encode_utf16().count() <= MAX_TEXT_CHARS {
+                    let _ = self.backend.inject_text(text);
                 }
             }
             "clipboardRead" => {
@@ -797,34 +1159,194 @@ impl RemoteDesktopSession {
                     }
                 }
             }
+            "pointer" => {
+                if !self.backend.input_available() {
+                    return;
+                }
+                let (Some(x_frac), Some(y_frac)) = (
+                    msg.get("xFrac").and_then(Value::as_f64),
+                    msg.get("yFrac").and_then(Value::as_f64),
+                ) else {
+                    return;
+                };
+                let btn = match msg.get("button").and_then(Value::as_str) {
+                    Some("left") => Some("left"),
+                    Some("right") => Some("right"),
+                    _ => None,
+                };
+                let down = msg.get("down").and_then(Value::as_bool);
+                let display = self.state.lock().unwrap().display.clone();
+                let _ = self
+                    .backend
+                    .inject_pointer(x_frac, y_frac, btn, down, display.as_ref());
+            }
+            "wheel" => {
+                if !self.backend.input_available() {
+                    return;
+                }
+                let Some(dy) = msg.get("dy").and_then(Value::as_f64) else {
+                    return;
+                };
+                if dy.is_finite() && dy.round() != 0.0 {
+                    let _ = self.backend.inject_wheel(dy);
+                }
+            }
             "key" => {
+                if !self.backend.input_available() {
+                    return;
+                }
                 let (Some(code), Some(down)) = (
                     msg.get("code").and_then(Value::as_str),
                     msg.get("down").and_then(Value::as_bool),
                 ) else {
                     return;
                 };
-                let mut st = self.state.lock().unwrap();
-                if down {
-                    st.held_keys.insert(code.to_string());
-                } else {
-                    st.held_keys.remove(code);
+                {
+                    let mut st = self.state.lock().unwrap();
+                    if down {
+                        st.held_keys.insert(code.to_string());
+                    } else {
+                        st.held_keys.remove(code);
+                    }
                 }
+                let _ = self.backend.inject_key(code, down);
             }
             "text" => {
+                if !self.backend.input_available() {
+                    return;
+                }
                 let Some(text) = msg.get("text").and_then(Value::as_str) else {
                     return;
                 };
                 if text.is_empty() || text.encode_utf16().count() > MAX_TEXT_CHARS {
                     return;
                 }
+                let _ = self.backend.inject_text(text);
             }
-            "pointer" | "wheel" => {}
             "releaseAll" => {
-                self.state.lock().unwrap().held_keys.clear();
+                if !self.backend.input_available() {
+                    return;
+                }
+                self.release_held_keys();
             }
             _ => {}
         }
+    }
+
+    fn set_privacy(&self, enabled: bool) {
+        if !enabled {
+            let prev = {
+                let mut st = self.state.lock().unwrap();
+                if st.closed {
+                    return;
+                }
+                st.privacy.take()
+            };
+            if let Some(p) = prev {
+                p.release();
+            }
+            self.ws
+                .send_json(&json!({ "type": "privacy", "enabled": false, "blanked": false }));
+            return;
+        }
+        {
+            let st = self.state.lock().unwrap();
+            if st.closed || st.privacy.is_some() {
+                return;
+            }
+        }
+        match self.backend.engage_privacy() {
+            Ok(guard) => {
+                let blanked = guard.blanked;
+                let was_closed = {
+                    let mut st = self.state.lock().unwrap();
+                    if st.closed {
+                        true
+                    } else {
+                        st.privacy = Some(guard);
+                        false
+                    }
+                };
+                if was_closed {
+                    return;
+                }
+                self.ws.send_json(&json!({
+                    "type": "privacy",
+                    "enabled": true,
+                    "blanked": blanked,
+                }));
+            }
+            Err(reason) => {
+                if self.state.lock().unwrap().closed {
+                    return;
+                }
+                self.ws.send_json(&json!({
+                    "type": "privacy",
+                    "enabled": false,
+                    "blanked": false,
+                    "reason": reason,
+                }));
+            }
+        }
+    }
+
+    async fn apply_resolution(self: &Arc<Self>, mode_id: &str) {
+        let need_orig = {
+            let mut st = self.state.lock().unwrap();
+            if st.closed || st.switching_resolution {
+                return;
+            }
+            st.switching_resolution = true;
+            st.original_mode_id.is_none()
+        };
+        if need_orig {
+            let list = self.backend.list_resolutions();
+            if let Some(cur) = list.modes.into_iter().find(|m| m.current) {
+                let mut st = self.state.lock().unwrap();
+                if st.original_mode_id.is_none() {
+                    st.original_mode_id = Some(cur.id);
+                }
+            }
+        }
+        let res = self.backend.set_resolution(mode_id);
+        if !res.ok {
+            self.state.lock().unwrap().switching_resolution = false;
+            self.ws.send_json(&json!({
+                "type": "resolutionError",
+                "message": res.error.unwrap_or_else(|| "The host refused the mode.".to_string()),
+            }));
+            return;
+        }
+        let _ = self.restart_capture(|_| {}).await;
+        let list = self.backend.list_resolutions();
+        let current = list.modes.iter().find(|m| m.current);
+        let (closed, orig) = {
+            let mut st = self.state.lock().unwrap();
+            st.switching_resolution = false;
+            (st.closed, st.original_mode_id.clone())
+        };
+        if !closed {
+            self.ws.send_json(&json!({
+                "type": "resolution",
+                "output": list.output,
+                "modeId": current.map(|m| m.id.as_str()),
+                "width": current.map(|m| m.width).unwrap_or(0),
+                "height": current.map(|m| m.height).unwrap_or(0),
+                "original": orig,
+            }));
+        }
+    }
+
+    fn release_held_keys(&self) {
+        let mut codes: Vec<String> = {
+            let mut st = self.state.lock().unwrap();
+            st.held_keys.drain().collect()
+        };
+        codes.sort();
+        for code in codes {
+            let _ = self.backend.inject_key(&code, false);
+        }
+        let _ = self.backend.release_all_modifiers();
     }
 
     async fn set_audio(self: &Arc<Self>, enabled: bool) {
@@ -911,8 +1433,14 @@ impl RemoteDesktopSession {
         let kn_a = kill_notify.clone();
         let st_w = stopped.clone();
         tokio::spawn(async move {
+            let stop_wait = async {
+                if st_w.load(Ordering::SeqCst) {
+                    return;
+                }
+                kn_a.notified().await;
+            };
             tokio::select! {
-                _ = kn_a.notified() => {
+                _ = stop_wait => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                 }
@@ -930,20 +1458,38 @@ impl RemoteDesktopSession {
     }
 
     pub fn close(&self, reason: &str) -> Option<Arc<RunningCapture>> {
-        let (cap, aud, rel, ticket) = {
+        let (cap, aud, rel, ticket, privacy, orig_mode, mut held_keys) = {
             let mut st = self.state.lock().unwrap();
             if st.closed {
                 return None;
             }
             st.closed = true;
-            st.held_keys.clear();
+            let held: Vec<String> = st.held_keys.drain().collect();
             (
                 st.capture.take(),
                 st.audio.take(),
                 st.relay.take(),
                 st.whep_ticket.take(),
+                st.privacy.take(),
+                st.original_mode_id.take(),
+                held,
             )
         };
+        // Release privacy grab first so the host is never left locked out.
+        if let Some(p) = privacy {
+            p.release();
+        }
+        if let Some(orig) = orig_mode {
+            let _ = self.backend.set_resolution(&orig);
+        }
+        if !held_keys.is_empty() {
+            held_keys.sort();
+            for code in held_keys {
+                let _ = self.backend.inject_key(&code, false);
+            }
+            let _ = self.backend.release_all_modifiers();
+        }
+        self.backend.release_input();
         if let Some(t) = ticket {
             self.whep.release(&t);
         }
@@ -1009,6 +1555,7 @@ impl RemoteDesktopSessionHub {
         ws: RemoteDesktopSocketHandle,
         whep: Arc<WhepTicketRegistry>,
         active_relays: Arc<AtomicUsize>,
+        backend: Arc<dyn HostBackend>,
         opts: CreateSessionOpts,
     ) -> Result<Arc<RemoteDesktopSession>, String> {
         let prev = self.active.lock().unwrap().take();
@@ -1023,14 +1570,16 @@ impl RemoteDesktopSessionHub {
             .as_deref()
             .filter(|e| encoders.iter().any(|w| w == e))
             .map(str::to_string);
-        let display = resolve_display(opts.display_id.as_deref());
+        let display = resolve_display_with(backend.as_ref(), opts.display_id.as_deref());
 
         let sess = Arc::new(RemoteDesktopSession {
             id: uuid::Uuid::new_v4().to_string(),
             home,
+            requested_display_id: opts.display_id,
             ws,
             whep,
             active_relays,
+            backend,
             last_ping_ms: AtomicU64::new(now_ms()),
             state: Mutex::new(SessionState {
                 display,
@@ -1045,10 +1594,13 @@ impl RemoteDesktopSessionHub {
                 dropping_until_key: false,
                 capture_generation: 0,
                 switching_capture: false,
+                switching_resolution: false,
                 capture: None,
                 audio: None,
                 relay: None,
                 whep_ticket: None,
+                privacy: None,
+                original_mode_id: None,
                 held_keys: HashSet::new(),
                 last_clipboard_text: None,
                 closed: false,

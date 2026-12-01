@@ -5,6 +5,7 @@
 //! `remote-desktop-displays.ts`, `remote-desktop-clipboard.ts`, `remote-desktop-audio.ts`,
 //! `remote-desktop-ogg-opus.ts`, `remote-desktop-privacy.ts`, `remote-desktop-resolution.ts`,
 //! `ffmpeg-install.ts`, `win32-helper/helper-service.ts`).
+use super::backend::HostBackend;
 use crate::media_h264;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -559,61 +560,6 @@ fn x11_package() -> &'static str {
     }
 }
 
-async fn has_gst_element(name: &str) -> bool {
-    let Ok(out) = Command::new("gst-inspect-1.0")
-        .arg(name)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-    else {
-        return false;
-    };
-    out.success()
-}
-
-pub struct GstElements {
-    pub launch: Option<String>,
-    pub pipewiresrc: bool,
-    pub vah264enc: bool,
-    pub x264enc: bool,
-}
-
-pub async fn probe_gst_elements() -> GstElements {
-    let launch = find_on_path("gst-launch-1.0");
-    if launch.is_none() {
-        return GstElements {
-            launch: None,
-            pipewiresrc: false,
-            vah264enc: false,
-            x264enc: false,
-        };
-    }
-    let (pw, va, x264) = tokio::join!(
-        has_gst_element("pipewiresrc"),
-        has_gst_element("vah264enc"),
-        has_gst_element("x264enc"),
-    );
-    GstElements {
-        launch,
-        pipewiresrc: pw,
-        vah264enc: va,
-        x264enc: x264,
-    }
-}
-
-fn uinput_writable() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        fs::OpenOptions::new().write(true).open("/dev/uinput").is_ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-}
-
 pub fn pulse_available() -> bool {
     let Ok(rt) = env::var("XDG_RUNTIME_DIR") else {
         return false;
@@ -958,14 +904,10 @@ pub async fn write_host_clipboard(text: &str) -> bool {
 // Capabilities JSON (`GET /api/remote-desktop/capabilities`)
 // -----------------------------------------------------------------------------
 
-pub async fn build_capabilities(auth_enabled: bool) -> Value {
+pub async fn build_capabilities(auth_enabled: bool, backend: &dyn HostBackend) -> Value {
     let plat = node_platform();
-    let session = detect_linux_session();
-    let platform_supported = if plat == "linux" {
-        session.is_some()
-    } else {
-        matches!(plat, "win32" | "darwin")
-    };
+    let session = backend.detect_session();
+    let platform_supported = plat == "linux" && session.is_some();
 
     let (caps, encoders, audio) = tokio::join!(
         media_h264::get_ffmpeg_capabilities(),
@@ -1002,7 +944,7 @@ pub async fn build_capabilities(auth_enabled: bool) -> Value {
         if let Some(ref s) = session {
             match s {
                 LinuxSession::X11 { display, .. } => {
-                    let probe = probe_x11(display);
+                    let probe = backend.probe_x11(display);
                     if probe.connected {
                         displays = probe.displays.clone();
                         let actions: Vec<Value> =
@@ -1032,7 +974,7 @@ pub async fn build_capabilities(auth_enabled: bool) -> Value {
                     x11_probe = Some(probe);
                 }
                 LinuxSession::Wayland { .. } => {
-                    let gst = probe_gst_elements().await;
+                    let gst = backend.probe_gst_elements().await;
                     let have_src = gst.launch.is_some() && gst.pipewiresrc;
                     let pw_actions: Vec<Value> = linux_install_action(gst_pipewire_packages())
                         .into_iter()
@@ -1060,7 +1002,7 @@ pub async fn build_capabilities(auth_enabled: bool) -> Value {
                     }
                     requirements.push(json!({
                         "id": "uinput",
-                        "ok": uinput_writable(),
+                        "ok": backend.uinput_writable(),
                         "gates": "input",
                         "title": "Write access to /dev/uinput",
                         "detail": "Wayland has no input-injection protocol, so PPM types through a virtual input device. Add yourself to the `input` group, then log out and back in; until then the view is read-only.",
@@ -1080,11 +1022,7 @@ pub async fn build_capabilities(auth_enabled: bool) -> Value {
             .iter()
             .filter(|r| r["gates"].as_str() == Some("video"))
             .all(|r| r["ok"].as_bool() == Some(true));
-    let input_supported = if plat == "linux" {
-        session.is_some()
-    } else {
-        matches!(plat, "win32" | "darwin")
-    };
+    let input_supported = backend.input_available();
     let input_ready = input_supported
         && requirements
             .iter()
@@ -1116,23 +1054,7 @@ pub async fn build_capabilities(auth_enabled: bool) -> Value {
         }),
     };
 
-    let resolutions = match (&session, &x11_probe) {
-        (Some(LinuxSession::X11 { .. }), Some(p)) if !p.connected || !p.has_xrandr => json!({
-            "output": Value::Null,
-            "modes": [],
-            "reason": "The host has no libXrandr.",
-        }),
-        (Some(LinuxSession::X11 { .. }), Some(_)) => json!({
-            "output": Value::Null,
-            "modes": [],
-            "reason": "No connected output with a CRTC.",
-        }),
-        _ => json!({
-            "output": Value::Null,
-            "modes": [],
-            "reason": "Changing the host resolution needs an X11 session.",
-        }),
-    };
+    let resolutions = json!(backend.list_resolutions());
 
     json!({
         "displays": displays,
@@ -1153,15 +1075,8 @@ pub async fn build_capabilities(auth_enabled: bool) -> Value {
     })
 }
 
-pub fn list_displays_sync() -> Vec<RemoteDisplay> {
-    match detect_linux_session() {
-        Some(LinuxSession::X11 { display, .. }) => probe_x11(&display).displays,
-        _ => Vec::new(),
-    }
-}
-
-pub fn resolve_display(display_id: Option<&str>) -> Option<RemoteDisplay> {
-    let list = list_displays_sync();
+pub fn resolve_display_with(backend: &dyn HostBackend, display_id: Option<&str>) -> Option<RemoteDisplay> {
+    let list = backend.list_displays();
     if let Some(id) = display_id {
         if let Some(found) = list.iter().find(|d| d.id == id) {
             return Some(found.clone());
