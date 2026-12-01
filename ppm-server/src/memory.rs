@@ -1,6 +1,8 @@
 mod embedding;
 pub(crate) mod status;
 mod index;
+pub(crate) mod store;
+pub(crate) mod search;
 mod sync;
 mod redact;
 pub mod install;

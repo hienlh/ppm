@@ -11,6 +11,12 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// `đ`/`Đ` to `d`/`D`: FTS's `remove_diacritics` leaves `đ` alone (it is a letter, not a `d` with a mark), so "đồng bộ" would never
+/// meet "dong bo" without it. Applied to indexed text and to queries (`fold` in `memory-index.ts`).
+pub(super) fn fold(text: &str) -> String {
+    text.replace('đ', "d").replace('Đ', "D")
+}
+
 pub(super) fn parse<'a>(text: &'a str, id: &str) -> (Value, &'a str) {
     let text = text.trim_start_matches('\u{feff}');
     let mut fields = serde_json::json!({});
@@ -123,9 +129,9 @@ fn scan(tx: &Transaction<'_>, dir: &Path, key: &str) -> Result<()> {
             "INSERT INTO memories_fts(rowid,name,description,body) VALUES(?,?,?,?)",
             params![
                 rid,
-                record["name"].as_str(),
-                record["description"].as_str(),
-                body
+                fold(record["name"].as_str().unwrap_or("")),
+                fold(record["description"].as_str().unwrap_or("")),
+                fold(body)
             ],
         )?;
     }
