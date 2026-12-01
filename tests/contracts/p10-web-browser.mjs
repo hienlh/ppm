@@ -302,13 +302,98 @@ for (const side of ["ts", "rs"]) {
   }
 }
 
-// Clipboard copyRequest + input messages
+// Clipboard copyRequest
 for (const side of ["ts", "rs"]) {
-  v1[side].send({ type: "pointer", xFrac: 0.5, yFrac: 0.5, button: "left", down: true, clickCount: 1 });
-  v1[side].send({ type: "key", down: true, key: "a", code: "KeyA", location: 0, modifiers: { ctrl: true }, repeat: false });
   v1[side].send({ type: "clipboard.copyRequest" });
   const gotCopy = await v1[side].waitFor(() => v1[side].msgs.some((m) => m.type === "clipboard.copy" && m.text === "copied-selection-text"));
   check(`clipboard.copy returned selection on ${side}`, gotCopy, v1[side].msgs.filter((m) => m.type === "clipboard.copy"));
+}
+
+// Helper to probe fake Chrome state via clipboard.copyRequest on special probe URLs
+async function probePage(side) {
+  const before = v1[side].msgs.filter((m) => m.type === "clipboard.copy").length;
+  v1[side].send({ type: "clipboard.copyRequest" });
+  const ok = await v1[side].waitFor(() => v1[side].msgs.filter((m) => m.type === "clipboard.copy").length > before);
+  if (!ok) return null;
+  const copies = v1[side].msgs.filter((m) => m.type === "clipboard.copy");
+  try { return JSON.parse(copies[copies.length - 1].text); } catch { return null; }
+}
+
+// Hold #1 parity: keyDown + pointerDown + releaseAll must clear all held modifiers/buttons
+{
+  const beforeRel = {};
+  const afterRel = {};
+  for (const side of ["ts", "rs"]) {
+    v1[side].send({ type: "navigate", url: "http://example.test/input-probe" });
+    await v1[side].waitFor(() => v1[side].msgs.some((m) => m.type === "tabs" && m.list.some((t) => t.url === "http://example.test/input-probe")));
+    v1[side].send({ type: "key", down: true, key: "Shift", code: "ShiftLeft", location: 1, modifiers: { shift: true }, repeat: false });
+    v1[side].send({ type: "key", down: true, key: "a", code: "KeyA", location: 0, modifiers: { shift: true }, repeat: false });
+    v1[side].send({ type: "pointer", xFrac: 0.5, yFrac: 0.5, button: "left", down: true, clickCount: 1 });
+    await Bun.sleep(40);
+    beforeRel[side] = await probePage(side);
+    v1[side].send({ type: "releaseAll" });
+    await Bun.sleep(40);
+    afterRel[side] = await probePage(side);
+  }
+  check("keyDown+pointerDown tracked held ShiftLeft, KeyA, and left button on both",
+    JSON.stringify(beforeRel.ts?.heldKeys) === JSON.stringify(["KeyA", "ShiftLeft"])
+      && beforeRel.ts?.heldButtons === 1
+      && JSON.stringify(beforeRel.ts) === JSON.stringify(beforeRel.rs),
+    beforeRel);
+  check("releaseAll emitted keyUp for held keys and mouseReleased with no stuck modifiers/buttons on both",
+    afterRel.ts?.heldKeys?.length === 0
+      && afterRel.ts?.heldButtons === 0
+      && afterRel.ts?.mouseReleases === 1
+      && afterRel.ts?.keyUps?.some((k) => k.code === "ShiftLeft" && k.vk === 0xa0)
+      && afterRel.ts?.keyUps?.some((k) => k.code === "KeyA" && k.vk === 0x41)
+      && JSON.stringify(afterRel.ts) === JSON.stringify(afterRel.rs),
+    afterRel);
+}
+
+// Hold #2 parity: screencast pacer holds Chrome acks at MAX_IN_FLIGHT=2 until viewer sends frame.ack
+{
+  const readSeq = (frame) => new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(1, true);
+  const heldStats = {};
+  const resumedStats = {};
+  for (const side of ["ts", "rs"]) {
+    v1[side].send({ type: "navigate", url: "http://example.test/burst" });
+    await v1[side].waitFor(() => v1[side].msgs.some((m) => m.type === "tabs" && m.list.some((t) => t.url === "http://example.test/burst")));
+    const binsBefore = v1[side].bins.length;
+    // Viewport triggers restream() -> Page.startScreencast with inFlight=0 on both TS and Rust.
+    v1[side].send({ type: "viewport", cssWidth: 1280, cssHeight: 800, dpr: 1, mobile: false });
+    await v1[side].waitFor(() => v1[side].bins.length - binsBefore >= 2);
+    // Withhold frame.ack well past multiple 30fps intervals (33ms each).
+    await Bun.sleep(250);
+    const heldCount = v1[side].bins.length - binsBefore;
+    const heldProbe = await probePage(side);
+    heldStats[side] = { heldCount, ...heldProbe };
+
+    // Now ACK frames one by one to resume all 5 frames cleanly.
+    let acked = 0;
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline) {
+      const received = v1[side].bins.length - binsBefore;
+      while (acked < received) {
+        const seq = readSeq(v1[side].bins[binsBefore + acked]);
+        v1[side].send({ type: "frame.ack", seq });
+        acked++;
+      }
+      if (received >= 5 && acked >= 5) break;
+      await Bun.sleep(20);
+    }
+    await Bun.sleep(80);
+    const resumedCount = v1[side].bins.length - binsBefore;
+    const resumedProbe = await probePage(side);
+    resumedStats[side] = { resumedCount, ...resumedProbe };
+  }
+  check("screencast pacer holds at 2 in-flight frames while viewer withholds frame.ack (TS==Rust)",
+    heldStats.ts?.heldCount === 2 && heldStats.ts?.sent === 2 && heldStats.ts?.acks === 1
+      && JSON.stringify(heldStats.ts) === JSON.stringify(heldStats.rs),
+    heldStats);
+  check("screencast pacer resumes and finishes 5-frame sequence after frame.ack (TS==Rust)",
+    resumedStats.ts?.resumedCount === 5 && resumedStats.ts?.sent === 5 && resumedStats.ts?.acks === 5
+      && JSON.stringify(resumedStats.ts) === JSON.stringify(resumedStats.rs),
+    resumedStats);
 }
 
 // ---- 7. Uploads + File Chooser flow

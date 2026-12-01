@@ -26,7 +26,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::mpsc,
@@ -35,6 +35,9 @@ use tokio::{
 
 const CANARY_TIMEOUT: Duration = Duration::from_secs(6);
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_IN_FLIGHT_FRAMES: usize = 2;
+pub const MAX_QUEUED_FRAMES: usize = 4;
+const SETTLE_MS: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Viewport {
@@ -74,9 +77,8 @@ pub struct TabRecord {
 }
 
 #[derive(Debug, Clone)]
-pub enum OutboundFrame {
+pub enum OutboundControl {
     Text(String),
-    Binary(Vec<u8>),
     Close(u16, String),
 }
 
@@ -84,18 +86,22 @@ pub enum OutboundFrame {
 pub struct ViewerHandle {
     pub id: String,
     pub is_public: bool,
-    pub tx: mpsc::UnboundedSender<OutboundFrame>,
+    pub ctrl_tx: mpsc::UnboundedSender<OutboundControl>,
+    pub frame_tx: mpsc::Sender<Vec<u8>>,
 }
 
 impl ViewerHandle {
     pub fn send_json(&self, v: &Value) {
-        let _ = self.tx.send(OutboundFrame::Text(v.to_string()));
+        let _ = self.ctrl_tx.send(OutboundControl::Text(v.to_string()));
     }
-    pub fn send_binary(&self, bytes: Vec<u8>) {
-        let _ = self.tx.send(OutboundFrame::Binary(bytes));
+    /// Bounded non-blocking enqueue: a stalled viewer drops excess JPEGs instead of growing RAM.
+    pub fn send_binary(&self, bytes: Vec<u8>) -> bool {
+        self.frame_tx.try_send(bytes).is_ok()
     }
     pub fn close(&self, code: u16, reason: &str) {
-        let _ = self.tx.send(OutboundFrame::Close(code, reason.to_string()));
+        let _ = self
+            .ctrl_tx
+            .send(OutboundControl::Close(code, reason.to_string()));
     }
 }
 
@@ -107,6 +113,95 @@ struct PendingDialog {
 struct PendingChooser {
     session_id: String,
     backend_node_id: i64,
+}
+
+#[derive(Default)]
+struct HeldInput {
+    buttons: u32,
+    /// Ordered `(code, key, vk)` matching JS `Map` iteration order.
+    keys: Vec<(String, String, u32)>,
+}
+
+impl HeldInput {
+    fn key_down(&mut self, code: String, key: String, vk: u32) {
+        if let Some(slot) = self.keys.iter_mut().find(|(c, _, _)| c == &code) {
+            slot.1 = key;
+            slot.2 = vk;
+        } else {
+            self.keys.push((code, key, vk));
+        }
+    }
+
+    fn key_up(&mut self, code: &str) {
+        self.keys.retain(|(c, _, _)| c != code);
+    }
+
+    fn drain_release_calls(&mut self) -> Vec<(&'static str, Value)> {
+        let mut calls = Vec::new();
+        for (code, key, vk) in self.keys.drain(..) {
+            calls.push((
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                }),
+            ));
+        }
+        if self.buttons != 0 {
+            self.buttons = 0;
+            calls.push((
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseReleased",
+                    "x": 0,
+                    "y": 0,
+                    "button": "left",
+                    "buttons": 0,
+                    "clickCount": 1,
+                }),
+            ));
+        }
+        calls
+    }
+}
+
+#[derive(Default)]
+struct PacerState {
+    session_id: Option<String>,
+    in_flight: usize,
+    chrome_unacked: usize,
+    chrome_session: i64,
+    last_ack_at: Option<Instant>,
+    ack_timer: Option<JoinHandle<()>>,
+    settle_timer: Option<JoinHandle<()>>,
+    input_pending: bool,
+    held_since_input: bool,
+}
+
+impl PacerState {
+    fn clear_timers(&mut self) {
+        if let Some(t) = self.ack_timer.take() {
+            t.abort();
+        }
+        if let Some(t) = self.settle_timer.take() {
+            t.abort();
+        }
+    }
+
+    fn reset(&mut self, reset_in_flight: bool) {
+        self.clear_timers();
+        self.session_id = None;
+        if reset_in_flight {
+            self.in_flight = 0;
+        }
+        self.chrome_unacked = 0;
+        self.chrome_session = 0;
+        self.last_ack_at = None;
+        self.input_pending = false;
+        self.held_since_input = false;
+    }
 }
 
 struct Inner {
@@ -126,6 +221,8 @@ struct Inner {
     last_input_at: i64,
     last_ai_at: i64,
     idle_stop_minutes: i64,
+    auto_fps: bool,
+    fps_cap: i64,
     jpeg_quality: i64,
     max_tabs: i64,
     ai_held_by_user: bool,
@@ -133,6 +230,8 @@ struct Inner {
     choosers: HashMap<String, PendingChooser>,
     bg_tasks: Vec<JoinHandle<()>>,
     own_ports: HashSet<u16>,
+    held_input: HeldInput,
+    pacer: PacerState,
 }
 
 impl Default for Inner {
@@ -154,6 +253,8 @@ impl Default for Inner {
             last_input_at: 0,
             last_ai_at: 0,
             idle_stop_minutes: 10,
+            auto_fps: true,
+            fps_cap: 12,
             jpeg_quality: 55,
             max_tabs: 4,
             ai_held_by_user: false,
@@ -161,6 +262,8 @@ impl Default for Inner {
             choosers: HashMap::new(),
             bg_tasks: Vec::new(),
             own_ports: HashSet::new(),
+            held_input: HeldInput::default(),
+            pacer: PacerState::default(),
         }
     }
 }
@@ -266,6 +369,8 @@ impl WebBrowserState {
         let (hello, status, ai, controllers) = {
             let mut g = self.inner.lock().unwrap();
             g.idle_stop_minutes = settings.idle_stop_minutes;
+            g.auto_fps = settings.auto_fps;
+            g.fps_cap = settings.fps_cap;
             g.jpeg_quality = settings.jpeg_quality;
             g.max_tabs = settings.max_tabs;
             let tabs: Vec<TabInfo> = g.tabs.iter().map(|t| t.info.clone()).collect();
@@ -310,32 +415,54 @@ impl WebBrowserState {
     }
 
     pub fn remove_viewer(&self, viewer_id: &str) {
-        let cdp_to_stop = {
+        let cleanup = {
             let mut g = self.inner.lock().unwrap();
             g.viewers.remove(viewer_id);
             g.visible_viewers.remove(viewer_id);
             g.last_visible_at = now_ms();
             if g.controller_id.as_deref() == Some(viewer_id) {
                 g.controller_id = None;
-                let sid = g
-                    .streamed_tab_id
-                    .take()
-                    .and_then(|id| g.tabs.iter().find(|t| t.info.id == id))
+                let prev_sid = g
+                    .pacer
+                    .session_id
+                    .clone()
+                    .or_else(|| {
+                        g.streamed_tab_id
+                            .as_ref()
+                            .and_then(|id| g.tabs.iter().find(|t| &t.info.id == id))
+                            .map(|t| t.session_id.clone())
+                    });
+                g.streamed_tab_id = None;
+                g.pacer.reset(true);
+                let active_sid = g
+                    .active_tab_id
+                    .as_ref()
+                    .and_then(|id| g.tabs.iter().find(|t| &t.info.id == id))
                     .map(|t| t.session_id.clone());
-                sid.and_then(|s| g.chrome.as_ref().map(|c| (c.cdp.clone(), s)))
+                let release = g.held_input.drain_release_calls();
+                g.chrome
+                    .as_ref()
+                    .map(|c| (c.cdp.clone(), prev_sid, active_sid, release))
             } else {
                 None
             }
         };
-        if let Some((cdp, sid)) = cdp_to_stop {
+        if let Some((cdp, prev_sid, active_sid, release)) = cleanup {
             tokio::spawn(async move {
-                let _ = cdp.send("Page.stopScreencast", json!({}), Some(&sid)).await;
+                if let Some(sid) = active_sid {
+                    for (method, params) in release {
+                        let _ = cdp.send(method, params, Some(&sid)).await;
+                    }
+                }
+                if let Some(sid) = prev_sid {
+                    let _ = cdp.send("Page.stopScreencast", json!({}), Some(&sid)).await;
+                }
             });
         }
     }
 
     pub fn drop_public_viewers(&self) {
-        let dropped: Vec<ViewerHandle> = {
+        let (dropped, cleanup) = {
             let mut g = self.inner.lock().unwrap();
             let ids: Vec<String> = g
                 .viewers
@@ -344,18 +471,47 @@ impl WebBrowserState {
                 .map(|v| v.id.clone())
                 .collect();
             let mut out = Vec::new();
+            let mut dropped_ctrl = false;
             for id in ids {
                 if let Some(v) = g.viewers.remove(&id) {
                     g.visible_viewers.remove(&id);
                     if g.controller_id.as_deref() == Some(id.as_str()) {
                         g.controller_id = None;
-                        g.streamed_tab_id = None;
+                        dropped_ctrl = true;
                     }
                     out.push(v);
                 }
             }
-            out
+            let cleanup = if dropped_ctrl {
+                let prev_sid = g.pacer.session_id.clone();
+                g.streamed_tab_id = None;
+                g.pacer.reset(true);
+                let active_sid = g
+                    .active_tab_id
+                    .as_ref()
+                    .and_then(|id| g.tabs.iter().find(|t| &t.info.id == id))
+                    .map(|t| t.session_id.clone());
+                let release = g.held_input.drain_release_calls();
+                g.chrome
+                    .as_ref()
+                    .map(|c| (c.cdp.clone(), prev_sid, active_sid, release))
+            } else {
+                None
+            };
+            (out, cleanup)
         };
+        if let Some((cdp, prev_sid, active_sid, release)) = cleanup {
+            tokio::spawn(async move {
+                if let Some(sid) = active_sid {
+                    for (method, params) in release {
+                        let _ = cdp.send(method, params, Some(&sid)).await;
+                    }
+                }
+                if let Some(sid) = prev_sid {
+                    let _ = cdp.send("Page.stopScreencast", json!({}), Some(&sid)).await;
+                }
+            });
+        }
         for v in dropped {
             v.close(1008, "the web browser is turned off for public links");
         }
@@ -364,6 +520,8 @@ impl WebBrowserState {
     pub fn apply_settings(&self, s: &Server, settings: &WebBrowserSettings, share_host: &Value) {
         let mut g = self.inner.lock().unwrap();
         g.idle_stop_minutes = settings.idle_stop_minutes;
+        g.auto_fps = settings.auto_fps;
+        g.fps_cap = settings.fps_cap;
         g.jpeg_quality = settings.jpeg_quality;
         g.max_tabs = settings.max_tabs;
         if let Some(egress) = &g.egress {
@@ -453,6 +611,8 @@ impl WebBrowserState {
         {
             let mut g = self.inner.lock().unwrap();
             g.idle_stop_minutes = settings.idle_stop_minutes;
+            g.auto_fps = settings.auto_fps;
+            g.fps_cap = settings.fps_cap;
             g.jpeg_quality = settings.jpeg_quality;
             g.max_tabs = settings.max_tabs;
         }
@@ -699,6 +859,8 @@ impl WebBrowserState {
             g.tabs.clear();
             g.active_tab_id = None;
             g.streamed_tab_id = None;
+            g.pacer.reset(true);
+            g.held_input = HeldInput::default();
             g.choosers.clear();
             let dialogs: Vec<PendingDialog> = g.dialogs.drain().map(|(_, d)| d).collect();
             let tasks: Vec<JoinHandle<()>> = g.bg_tasks.drain(..).collect();
@@ -871,46 +1033,43 @@ impl WebBrowserState {
                 let Some(sid) = ev.session_id.as_deref() else {
                     return;
                 };
-                let (controller, active_match) = {
+                let (controller, session_match) = {
                     let g = self.inner.lock().unwrap();
-                    let active = g
-                        .active_tab_id
-                        .as_ref()
-                        .and_then(|id| g.tabs.iter().find(|t| &t.info.id == id))
-                        .is_some_and(|t| t.session_id == sid);
+                    let matched = g.pacer.session_id.as_deref() == Some(sid);
                     let ctrl = g
                         .controller_id
                         .as_ref()
                         .and_then(|id| g.viewers.get(id))
                         .cloned();
-                    (ctrl, active)
+                    (ctrl, matched)
                 };
-                if active_match {
-                    if let (Some(ctrl), Some(b64)) = (controller, p["data"].as_str()) {
-                        if let Ok(jpeg) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                            let seq = self.frame_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-                            let w = p["metadata"]["deviceWidth"]
-                                .as_f64()
-                                .unwrap_or(1280.0)
-                                .round()
-                                .clamp(0.0, 65535.0) as u16;
-                            let h = p["metadata"]["deviceHeight"]
-                                .as_f64()
-                                .unwrap_or(800.0)
-                                .round()
-                                .clamp(0.0, 65535.0) as u16;
-                            ctrl.send_binary(encode_picture_frame(seq, w, h, &jpeg));
-                        }
-                    }
+                if !session_match {
+                    return;
                 }
-                if let Some(frame_sid) = p["sessionId"].as_i64() {
-                    let _ = cdp
-                        .send(
-                            "Page.screencastFrameAck",
-                            json!({"sessionId": frame_sid}),
-                            Some(sid),
-                        )
-                        .await;
+                if let (Some(ctrl), Some(b64)) = (controller, p["data"].as_str()) {
+                    if let Ok(jpeg) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                        let seq = self.frame_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+                        let w = p["metadata"]["deviceWidth"]
+                            .as_f64()
+                            .unwrap_or(1280.0)
+                            .round()
+                            .clamp(0.0, 65535.0) as u16;
+                        let h = p["metadata"]["deviceHeight"]
+                            .as_f64()
+                            .unwrap_or(800.0)
+                            .round()
+                            .clamp(0.0, 65535.0) as u16;
+                        let _ = ctrl.send_binary(encode_picture_frame(seq, w, h, &jpeg));
+                        {
+                            let mut g = self.inner.lock().unwrap();
+                            if g.pacer.session_id.as_deref() == Some(sid) {
+                                g.pacer.in_flight += 1;
+                                g.pacer.chrome_unacked += 1;
+                                g.pacer.chrome_session = p["sessionId"].as_i64().unwrap_or(0);
+                            }
+                        }
+                        self.pacer_maybe_ack();
+                    }
                 }
             }
             "Page.javascriptDialogOpening" => {
@@ -1153,7 +1312,11 @@ impl WebBrowserState {
     }
 
     async fn restream(&self) {
-        let work = {
+        self.restream_inner(true).await;
+    }
+
+    async fn restream_inner(&self, new_viewer: bool) {
+        let (prev_stop, work) = {
             let mut g = self.inner.lock().unwrap();
             let has_ctrl = g
                 .controller_id
@@ -1165,29 +1328,156 @@ impl WebBrowserState {
                 .as_ref()
                 .and_then(|id| g.tabs.iter().find(|t| &t.info.id == id))
                 .cloned();
+            let prev_sid = g.pacer.session_id.clone();
+            g.pacer.clear_timers();
+            g.pacer.session_id = None;
             if !has_ctrl || cdp.is_none() || tab.is_none() {
                 g.streamed_tab_id = None;
-                return;
+                g.pacer.reset(true);
+                (prev_sid.and_then(|s| cdp.map(|c| (c, s))), None)
+            } else {
+                let cdp = cdp.unwrap();
+                let tab = tab.unwrap();
+                g.streamed_tab_id = Some(tab.info.id.clone());
+                if new_viewer {
+                    g.pacer.in_flight = 0;
+                }
+                g.pacer.chrome_unacked = 0;
+                g.pacer.chrome_session = 0;
+                g.pacer.last_ack_at = None;
+                g.pacer.session_id = Some(tab.session_id.clone());
+                let prev = prev_sid.map(|s| (cdp.clone(), s));
+                (prev, Some((cdp, tab.session_id, g.viewport, g.jpeg_quality)))
             }
-            let tab = tab.unwrap();
-            g.streamed_tab_id = Some(tab.info.id.clone());
-            (cdp.unwrap(), tab.session_id, g.viewport, g.jpeg_quality)
         };
-        let (cdp, sid, vp, quality) = work;
-        apply_viewport(&cdp, &sid, vp).await;
+        if let Some((cdp, sid)) = prev_stop {
+            let _ = cdp.send("Page.stopScreencast", json!({}), Some(&sid)).await;
+        }
+        let Some((cdp, sid, vp, quality)) = work else {
+            return;
+        };
+        if new_viewer {
+            apply_viewport(&cdp, &sid, vp).await;
+        }
+        let scale = vp.dpr.min(2.0);
         let _ = cdp
             .send(
                 "Page.startScreencast",
                 json!({
                     "format": "jpeg",
                     "quality": quality,
-                    "maxWidth": (vp.css_width as f64 * vp.dpr).round() as i64,
-                    "maxHeight": (vp.css_height as f64 * vp.dpr).round() as i64,
+                    "maxWidth": (vp.css_width as f64 * scale).round() as i64,
+                    "maxHeight": (vp.css_height as f64 * scale).round() as i64,
                     "everyNthFrame": 1,
                 }),
                 Some(&sid),
             )
             .await;
+    }
+
+    fn pacer_maybe_ack(&self) {
+        let to_send = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(sid) = g.pacer.session_id.clone() else {
+                return;
+            };
+            if g.pacer.chrome_unacked == 0 {
+                return;
+            }
+            if g.pacer.in_flight >= MAX_IN_FLIGHT_FRAMES {
+                if g.pacer.input_pending {
+                    g.pacer.held_since_input = true;
+                }
+                return;
+            }
+            let fps = if g.auto_fps {
+                super::settings::AUTO_FPS_CAP
+            } else {
+                g.fps_cap.clamp(5, 30)
+            };
+            let interval = Duration::from_secs_f64(1.0 / fps as f64);
+            let now = Instant::now();
+            if let Some(last) = g.pacer.last_ack_at {
+                let due = last + interval;
+                if now < due {
+                    if g.pacer.input_pending {
+                        g.pacer.held_since_input = true;
+                    }
+                    if g.pacer.ack_timer.is_none() {
+                        let wait = due.saturating_duration_since(now);
+                        let me = self.clone();
+                        g.pacer.ack_timer = Some(tokio::spawn(async move {
+                            tokio::time::sleep(wait).await;
+                            me.inner.lock().unwrap().pacer.ack_timer = None;
+                            me.pacer_maybe_ack();
+                        }));
+                    }
+                    return;
+                }
+            }
+            g.pacer.chrome_unacked -= 1;
+            g.pacer.last_ack_at = Some(now);
+            let chrome_sid = g.pacer.chrome_session;
+            if g.pacer.chrome_unacked > 0 && g.pacer.ack_timer.is_none() {
+                let me = self.clone();
+                g.pacer.ack_timer = Some(tokio::spawn(async move {
+                    tokio::time::sleep(interval).await;
+                    me.inner.lock().unwrap().pacer.ack_timer = None;
+                    me.pacer_maybe_ack();
+                }));
+            }
+            g.chrome.as_ref().map(|c| (c.cdp.clone(), sid, chrome_sid))
+        };
+        if let Some((cdp, sid, chrome_sid)) = to_send {
+            tokio::spawn(async move {
+                let _ = cdp
+                    .send(
+                        "Page.screencastFrameAck",
+                        json!({"sessionId": chrome_sid}),
+                        Some(&sid),
+                    )
+                    .await;
+            });
+        }
+    }
+
+    fn pacer_ack(&self) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.pacer.in_flight > 0 {
+                g.pacer.in_flight -= 1;
+            }
+        }
+        self.pacer_maybe_ack();
+    }
+
+    fn pacer_note_input(&self) {
+        let mut g = self.inner.lock().unwrap();
+        if g.pacer.session_id.is_none() {
+            return;
+        }
+        g.pacer.input_pending = true;
+        if g.pacer.chrome_unacked > 0 {
+            g.pacer.held_since_input = true;
+        }
+        if let Some(t) = g.pacer.settle_timer.take() {
+            t.abort();
+        }
+        let me = self.clone();
+        g.pacer.settle_timer = Some(tokio::spawn(async move {
+            tokio::time::sleep(SETTLE_MS).await;
+            let stale = {
+                let mut g = me.inner.lock().unwrap();
+                g.pacer.settle_timer = None;
+                let was_held = g.pacer.held_since_input;
+                g.pacer.input_pending = false;
+                g.pacer.held_since_input = false;
+                was_held
+            };
+            if stale {
+                me.restream_inner(false).await;
+            }
+        }));
     }
 
     pub async fn on_client_message(&self, home: &std::path::Path, viewer: &ViewerHandle, msg: ClientMessage) {
@@ -1203,14 +1493,40 @@ impl WebBrowserState {
                 return;
             }
             ClientMessage::Takeover => {
-                let controllers: Vec<(ViewerHandle, bool)> = {
+                let (controllers, release_work) = {
                     let mut g = self.inner.lock().unwrap();
+                    let changed = g.controller_id.as_deref() != Some(viewer.id.as_str());
                     g.controller_id = Some(viewer.id.clone());
-                    g.viewers
+                    let rel = if changed {
+                        let calls = g.held_input.drain_release_calls();
+                        let active_sid = g
+                            .active_tab_id
+                            .as_ref()
+                            .and_then(|id| g.tabs.iter().find(|t| &t.info.id == id))
+                            .map(|t| t.session_id.clone());
+                        if !calls.is_empty() {
+                            g.chrome
+                                .as_ref()
+                                .zip(active_sid)
+                                .map(|(c, sid)| (c.cdp.clone(), sid, calls))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let list: Vec<(ViewerHandle, bool)> = g
+                        .viewers
                         .values()
                         .map(|v| (v.clone(), v.id == viewer.id))
-                        .collect()
+                        .collect();
+                    (list, rel)
                 };
+                if let Some((cdp, sid, calls)) = release_work {
+                    for (method, params) in calls {
+                        let _ = cdp.send(method, params, Some(&sid)).await;
+                    }
+                }
                 for (v, is_you) in controllers {
                     v.send_json(&json!({ "type": "controller", "isYou": is_you }));
                 }
@@ -1394,24 +1710,36 @@ impl WebBrowserState {
                 down,
                 click_count,
             } => {
-                self.inner.lock().unwrap().last_input_at = now_ms();
+                let buttons_val = {
+                    let mut g = self.inner.lock().unwrap();
+                    g.last_input_at = now_ms();
+                    let bit = button_bit(&button);
+                    if down == Some(true) {
+                        g.held_input.buttons |= bit;
+                    }
+                    let current = g.held_input.buttons;
+                    if down == Some(false) {
+                        g.held_input.buttons &= !bit;
+                    }
+                    current
+                };
+                self.pacer_note_input();
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
-                    let x = (x_frac * vp.css_width as f64).round();
-                    let y = (y_frac * vp.css_height as f64).round();
+                    let x = (x_frac.clamp(0.0, 1.0) * vp.css_width as f64).round();
+                    let y = (y_frac.clamp(0.0, 1.0) * vp.css_height as f64).round();
                     let kind = match down {
                         Some(true) => "mousePressed",
                         Some(false) => "mouseReleased",
                         None => "mouseMoved",
                     };
-                    let mut params = json!({
+                    let params = json!({
                         "type": kind,
                         "x": x,
                         "y": y,
-                        "button": button,
+                        "button": if down.is_none() { "none" } else { button.as_str() },
+                        "buttons": buttons_val,
+                        "clickCount": if down.is_none() { 0 } else { click_count.unwrap_or(1) },
                     });
-                    if let Some(cc) = click_count {
-                        params["clickCount"] = json!(cc);
-                    }
                     let _ = cdp
                         .send("Input.dispatchMouseEvent", params, Some(&tab.session_id))
                         .await;
@@ -1424,9 +1752,10 @@ impl WebBrowserState {
                 dy,
             } => {
                 self.inner.lock().unwrap().last_input_at = now_ms();
+                self.pacer_note_input();
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
-                    let x = (x_frac * vp.css_width as f64).round();
-                    let y = (y_frac * vp.css_height as f64).round();
+                    let x = (x_frac.clamp(0.0, 1.0) * vp.css_width as f64).round();
+                    let y = (y_frac.clamp(0.0, 1.0) * vp.css_height as f64).round();
                     let _ = cdp
                         .send(
                             "Input.dispatchMouseEvent",
@@ -1450,30 +1779,62 @@ impl WebBrowserState {
                 modifiers,
                 repeat,
             } => {
-                self.inner.lock().unwrap().last_input_at = now_ms();
+                let vk = code_to_vk(&code).unwrap_or(0);
+                {
+                    let mut g = self.inner.lock().unwrap();
+                    g.last_input_at = now_ms();
+                    if down {
+                        g.held_input.key_down(code.clone(), key.clone(), vk);
+                    } else {
+                        g.held_input.key_up(&code);
+                    }
+                }
+                self.pacer_note_input();
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
                     let mods = (if modifiers.alt { 1 } else { 0 })
                         | (if modifiers.ctrl { 2 } else { 0 })
                         | (if modifiers.meta { 4 } else { 0 })
                         | (if modifiers.shift { 8 } else { 0 });
+                    let params = if !down {
+                        json!({
+                            "type": "keyUp",
+                            "key": key,
+                            "code": code,
+                            "windowsVirtualKeyCode": vk,
+                            "modifiers": mods,
+                            "location": location,
+                        })
+                    } else if let Some(text) = key_text(&key, &modifiers) {
+                        json!({
+                            "type": "keyDown",
+                            "key": key,
+                            "code": code,
+                            "windowsVirtualKeyCode": vk,
+                            "modifiers": mods,
+                            "location": location,
+                            "autoRepeat": repeat,
+                            "text": text,
+                            "unmodifiedText": text,
+                        })
+                    } else {
+                        json!({
+                            "type": "rawKeyDown",
+                            "key": key,
+                            "code": code,
+                            "windowsVirtualKeyCode": vk,
+                            "modifiers": mods,
+                            "location": location,
+                            "autoRepeat": repeat,
+                        })
+                    };
                     let _ = cdp
-                        .send(
-                            "Input.dispatchKeyEvent",
-                            json!({
-                                "type": if down { "keyDown" } else { "keyUp" },
-                                "key": key,
-                                "code": code,
-                                "location": location,
-                                "modifiers": mods,
-                                "autoRepeat": repeat,
-                            }),
-                            Some(&tab.session_id),
-                        )
+                        .send("Input.dispatchKeyEvent", params, Some(&tab.session_id))
                         .await;
                 }
             }
             ClientMessage::Text { text } => {
                 self.inner.lock().unwrap().last_input_at = now_ms();
+                self.pacer_note_input();
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
                     let _ = cdp
                         .send(
@@ -1490,6 +1851,7 @@ impl WebBrowserState {
                 sel_end,
             } => {
                 self.inner.lock().unwrap().last_input_at = now_ms();
+                self.pacer_note_input();
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
                     let _ = cdp
                         .send(
@@ -1502,33 +1864,50 @@ impl WebBrowserState {
             }
             ClientMessage::Touch { phase, points } => {
                 self.inner.lock().unwrap().last_input_at = now_ms();
+                self.pacer_note_input();
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
-                    let kind = match phase.as_str() {
-                        "start" => "touchStart",
-                        "move" => "touchMove",
-                        "end" => "touchEnd",
-                        _ => "touchCancel",
-                    };
                     let pts: Vec<Value> = points
                         .iter()
                         .map(|p| {
                             json!({
                                 "id": p.id,
-                                "x": (p.x_frac * vp.css_width as f64).round(),
-                                "y": (p.y_frac * vp.css_height as f64).round(),
+                                "x": (p.x_frac.clamp(0.0, 1.0) * vp.css_width as f64).round(),
+                                "y": (p.y_frac.clamp(0.0, 1.0) * vp.css_height as f64).round(),
                             })
                         })
                         .collect();
+                    let params = match phase.as_str() {
+                        "cancel" => json!({"type": "touchCancel", "touchPoints": []}),
+                        "end" => {
+                            if pts.is_empty() {
+                                json!({"type": "touchEnd", "touchPoints": []})
+                            } else {
+                                json!({"type": "touchMove", "touchPoints": pts})
+                            }
+                        }
+                        "start" => json!({"type": "touchStart", "touchPoints": pts}),
+                        _ => json!({"type": "touchMove", "touchPoints": pts}),
+                    };
                     let _ = cdp
-                        .send(
-                            "Input.dispatchTouchEvent",
-                            json!({"type": kind, "touchPoints": pts}),
-                            Some(&tab.session_id),
-                        )
+                        .send("Input.dispatchTouchEvent", params, Some(&tab.session_id))
                         .await;
                 }
             }
-            ClientMessage::ReleaseAll | ClientMessage::FrameAck { .. } => {}
+            ClientMessage::ReleaseAll => {
+                let calls = {
+                    let mut g = self.inner.lock().unwrap();
+                    g.last_input_at = now_ms();
+                    g.held_input.drain_release_calls()
+                };
+                if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
+                    for (method, params) in calls {
+                        let _ = cdp.send(method, params, Some(&tab.session_id)).await;
+                    }
+                }
+            }
+            ClientMessage::FrameAck { .. } => {
+                self.pacer_ack();
+            }
             ClientMessage::ClipboardPaste { text } => {
                 self.inner.lock().unwrap().last_input_at = now_ms();
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
@@ -1682,4 +2061,132 @@ pub fn clear_data_dirs(home: &std::path::Path) {
         let _ = std::fs::remove_dir_all(dir);
     }
     let _ = std::fs::remove_file(cdp::tabs_file(home));
+}
+
+fn button_bit(button: &str) -> u32 {
+    match button {
+        "left" => 1,
+        "right" => 2,
+        "middle" => 4,
+        _ => 0,
+    }
+}
+
+fn key_text<'a>(key: &'a str, m: &super::protocol::KeyModifiers) -> Option<&'a str> {
+    if key == "Enter" {
+        return Some("\r");
+    }
+    if key.chars().count() == 1 && !m.ctrl && !m.meta && !m.alt {
+        return Some(key);
+    }
+    None
+}
+
+pub(crate) fn code_to_vk(code: &str) -> Option<u32> {
+    Some(match code {
+        "Backspace" => 0x08,
+        "Tab" => 0x09,
+        "Enter" => 0x0d,
+        "ShiftLeft" => 0xa0,
+        "ShiftRight" => 0xa1,
+        "ControlLeft" => 0xa2,
+        "ControlRight" => 0xa3,
+        "AltLeft" => 0xa4,
+        "AltRight" => 0xa5,
+        "Pause" => 0x13,
+        "CapsLock" => 0x14,
+        "Escape" => 0x1b,
+        "Space" => 0x20,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "End" => 0x23,
+        "Home" => 0x24,
+        "ArrowLeft" => 0x25,
+        "ArrowUp" => 0x26,
+        "ArrowRight" => 0x27,
+        "ArrowDown" => 0x28,
+        "PrintScreen" => 0x2c,
+        "Insert" => 0x2d,
+        "Delete" => 0x2e,
+        "Digit0" => 0x30,
+        "Digit1" => 0x31,
+        "Digit2" => 0x32,
+        "Digit3" => 0x33,
+        "Digit4" => 0x34,
+        "Digit5" => 0x35,
+        "Digit6" => 0x36,
+        "Digit7" => 0x37,
+        "Digit8" => 0x38,
+        "Digit9" => 0x39,
+        "KeyA" => 0x41,
+        "KeyB" => 0x42,
+        "KeyC" => 0x43,
+        "KeyD" => 0x44,
+        "KeyE" => 0x45,
+        "KeyF" => 0x46,
+        "KeyG" => 0x47,
+        "KeyH" => 0x48,
+        "KeyI" => 0x49,
+        "KeyJ" => 0x4a,
+        "KeyK" => 0x4b,
+        "KeyL" => 0x4c,
+        "KeyM" => 0x4d,
+        "KeyN" => 0x4e,
+        "KeyO" => 0x4f,
+        "KeyP" => 0x50,
+        "KeyQ" => 0x51,
+        "KeyR" => 0x52,
+        "KeyS" => 0x53,
+        "KeyT" => 0x54,
+        "KeyU" => 0x55,
+        "KeyV" => 0x56,
+        "KeyW" => 0x57,
+        "KeyX" => 0x58,
+        "KeyY" => 0x59,
+        "KeyZ" => 0x5a,
+        "MetaLeft" => 0x5b,
+        "MetaRight" => 0x5c,
+        "ContextMenu" => 0x5d,
+        "Numpad0" => 0x60,
+        "Numpad1" => 0x61,
+        "Numpad2" => 0x62,
+        "Numpad3" => 0x63,
+        "Numpad4" => 0x64,
+        "Numpad5" => 0x65,
+        "Numpad6" => 0x66,
+        "Numpad7" => 0x67,
+        "Numpad8" => 0x68,
+        "Numpad9" => 0x69,
+        "NumpadMultiply" => 0x6a,
+        "NumpadAdd" => 0x6b,
+        "NumpadSubtract" => 0x6d,
+        "NumpadDecimal" => 0x6e,
+        "NumpadDivide" => 0x6f,
+        "F1" => 0x70,
+        "F2" => 0x71,
+        "F3" => 0x72,
+        "F4" => 0x73,
+        "F5" => 0x74,
+        "F6" => 0x75,
+        "F7" => 0x76,
+        "F8" => 0x77,
+        "F9" => 0x78,
+        "F10" => 0x79,
+        "F11" => 0x7a,
+        "F12" => 0x7b,
+        "NumLock" => 0x90,
+        "ScrollLock" => 0x91,
+        "Semicolon" => 0xba,
+        "Equal" => 0xbb,
+        "Comma" => 0xbc,
+        "Minus" => 0xbd,
+        "Period" => 0xbe,
+        "Slash" => 0xbf,
+        "Backquote" => 0xc0,
+        "BracketLeft" => 0xdb,
+        "Backslash" => 0xdc,
+        "BracketRight" => 0xdd,
+        "Quote" => 0xde,
+        _ => return None,
+    })
 }

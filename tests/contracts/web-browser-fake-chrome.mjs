@@ -32,6 +32,11 @@ function send(obj) {
 let downloadPath = "";
 let nextTab = 1;
 const tabs = new Map(); // targetId -> { targetId, sessionId, url, title, history: [{id, url}], idx }
+const heldKeys = new Set();
+let heldButtons = 0;
+let keyUps = [];
+let mouseReleases = 0;
+let burstSession = null; // { sessionId, sent, acks, max }
 
 function createTabRecord(url = "about:blank", title = "New Tab") {
   const n = nextTab++;
@@ -204,6 +209,11 @@ async function handleCommand(msg) {
             method: "Page.fileChooserOpened",
             params: { mode: "selectSingle", backendNodeId: 42 },
           });
+        } else if (url === "http://example.test/input-probe") {
+          heldKeys.clear();
+          heldButtons = 0;
+          keyUps = [];
+          mouseReleases = 0;
         }
         return;
       }
@@ -225,27 +235,120 @@ async function handleCommand(msg) {
       }
       return reply({});
     }
+    case "Input.dispatchKeyEvent": {
+      const code = String(params.code || "");
+      if (params.type === "keyDown" || params.type === "rawKeyDown") {
+        if (code) heldKeys.add(code);
+      } else if (params.type === "keyUp") {
+        if (code) {
+          heldKeys.delete(code);
+          keyUps.push({ code, vk: Number(params.windowsVirtualKeyCode ?? 0) });
+        }
+      }
+      return reply({});
+    }
+    case "Input.dispatchMouseEvent": {
+      if (params.type === "mousePressed") {
+        heldButtons = Number(params.buttons ?? 1);
+      } else if (params.type === "mouseReleased") {
+        heldButtons = Number(params.buttons ?? 0);
+        mouseReleases++;
+      }
+      return reply({});
+    }
     case "Page.startScreencast": {
       reply({});
+      const tab = tabBySession(sessionId);
       if (sessionId) {
-        setTimeout(() => {
-          send({
-            sessionId,
-            method: "Page.screencastFrame",
-            params: {
-              data: TINY_JPEG_B64,
-              sessionId: 1,
-              metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
-            },
-          });
-        }, 15);
+        if (tab?.url === "http://example.test/burst") {
+          burstSession = { sessionId, sent: 1, acks: 0, max: 5 };
+          setTimeout(() => {
+            if (!burstSession || burstSession.sessionId !== sessionId) return;
+            send({
+              sessionId,
+              method: "Page.screencastFrame",
+              params: {
+                data: TINY_JPEG_B64,
+                sessionId: 101,
+                metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
+              },
+            });
+          }, 10);
+        } else {
+          burstSession = null;
+          setTimeout(() => {
+            send({
+              sessionId,
+              method: "Page.screencastFrame",
+              params: {
+                data: TINY_JPEG_B64,
+                sessionId: 1,
+                metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
+              },
+            });
+          }, 15);
+        }
+      }
+      return;
+    }
+    case "Page.stopScreencast": {
+      if (burstSession && burstSession.sessionId === sessionId) burstSession = null;
+      return reply({});
+    }
+    case "Page.screencastFrameAck": {
+      reply({});
+      if (burstSession && burstSession.sessionId === sessionId) {
+        burstSession.acks++;
+        if (burstSession.sent < burstSession.max) {
+          burstSession.sent++;
+          const nextFrameSid = 100 + burstSession.sent;
+          const sid = sessionId;
+          setTimeout(() => {
+            if (!burstSession || burstSession.sessionId !== sid) return;
+            send({
+              sessionId: sid,
+              method: "Page.screencastFrame",
+              params: {
+                data: TINY_JPEG_B64,
+                sessionId: nextFrameSid,
+                metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
+              },
+            });
+          }, 10);
+        }
       }
       return;
     }
     case "Page.createIsolatedWorld":
       return reply({ executionContextId: 7 });
-    case "Runtime.evaluate":
+    case "Runtime.evaluate": {
+      const tab = tabBySession(sessionId);
+      if (tab?.url === "http://example.test/input-probe") {
+        return reply({
+          result: {
+            type: "string",
+            value: JSON.stringify({
+              heldKeys: [...heldKeys].sort(),
+              heldButtons,
+              keyUps,
+              mouseReleases,
+            }),
+          },
+        });
+      }
+      if (tab?.url === "http://example.test/burst") {
+        return reply({
+          result: {
+            type: "string",
+            value: JSON.stringify({
+              sent: burstSession?.sent ?? 0,
+              acks: burstSession?.acks ?? 0,
+            }),
+          },
+        });
+      }
       return reply({ result: { type: "string", value: "copied-selection-text" } });
+    }
     case "Page.handleJavaScriptDialog": {
       reply({});
       if (sessionId) {

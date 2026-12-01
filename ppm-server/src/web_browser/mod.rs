@@ -514,7 +514,8 @@ pub async fn ws_upgrade(
     let is_public = settings::is_public_tunnel_request(&headers, host, &ctx.public_hosts);
     let initial_settings = ctx.settings;
     ws.on_upgrade(move |mut socket| async move {
-        let (tx, mut rx) = mpsc::unbounded_channel::<host::OutboundFrame>();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<host::OutboundControl>();
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(host::MAX_QUEUED_FRAMES);
         let mut authed = false;
         let mut viewer: Option<host::ViewerHandle> = None;
         let auth_deadline = tokio::time::sleep(WS_AUTH_DEADLINE);
@@ -522,6 +523,7 @@ pub async fn ws_upgrade(
 
         loop {
             tokio::select! {
+                biased;
                 _ = &mut auth_deadline, if !authed => {
                     let _ = socket.send(Message::Close(Some(CloseFrame {
                         code: 1008,
@@ -529,25 +531,25 @@ pub async fn ws_upgrade(
                     }))).await;
                     break;
                 }
-                Some(out) = rx.recv() => {
-                    match out {
-                        host::OutboundFrame::Text(t) => {
+                Some(ctrl) = ctrl_rx.recv() => {
+                    match ctrl {
+                        host::OutboundControl::Text(t) => {
                             if socket.send(Message::Text(t.into())).await.is_err() {
                                 break;
                             }
                         }
-                        host::OutboundFrame::Binary(b) => {
-                            if socket.send(Message::Binary(b.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        host::OutboundFrame::Close(code, reason) => {
+                        host::OutboundControl::Close(code, reason) => {
                             let _ = socket.send(Message::Close(Some(CloseFrame {
                                 code,
                                 reason: reason.into(),
                             }))).await;
                             break;
                         }
+                    }
+                }
+                Some(b) = frame_rx.recv() => {
+                    if socket.send(Message::Binary(b.into())).await.is_err() {
+                        break;
                     }
                 }
                 incoming = socket.recv() => {
@@ -563,7 +565,8 @@ pub async fn ws_upgrade(
                                         let handle = host::ViewerHandle {
                                             id: uuid::Uuid::new_v4().to_string(),
                                             is_public,
-                                            tx: tx.clone(),
+                                            ctrl_tx: ctrl_tx.clone(),
+                                            frame_tx: frame_tx.clone(),
                                         };
                                         s.web_browser.add_viewer(handle.clone(), &initial_settings);
                                         viewer = Some(handle.clone());
@@ -745,5 +748,31 @@ mod tests {
         assert!(!settings::is_allowed_by_env_value(Some("false")));
         assert!(settings::is_allowed_by_env_value(Some("1")));
         assert!(settings::is_allowed_by_env_value(None));
+    }
+
+    #[test]
+    fn stalled_viewer_binary_queue_is_bounded_while_control_still_delivers() {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (frame_tx, mut frame_rx) = mpsc::channel(host::MAX_QUEUED_FRAMES);
+        let viewer = host::ViewerHandle {
+            id: "v-stalled".into(),
+            is_public: false,
+            ctrl_tx,
+            frame_tx,
+        };
+        let mut accepted = 0usize;
+        for i in 0..20u8 {
+            if viewer.send_binary(vec![1, i]) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, host::MAX_QUEUED_FRAMES);
+        viewer.send_json(&json!({"type": "status", "state": "running"}));
+        assert!(matches!(ctrl_rx.try_recv(), Ok(host::OutboundControl::Text(_))));
+        let mut drained = 0usize;
+        while frame_rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, host::MAX_QUEUED_FRAMES);
     }
 }
