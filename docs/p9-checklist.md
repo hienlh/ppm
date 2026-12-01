@@ -1,18 +1,18 @@
 # P9 acceptance checklist
 
-Each item stays open until the paired fixtures pass after rebasing on main. HEAD c5588a7 covers SQLite file browsing, paging, CSV/JSON export, typed query results, atomic changeset rollback, standalone design preview and invalid share pages.
+Acceptance ran on `main` baseline `80079d6` against TypeScript `b22b8718`. All 108 mounted route/method pairs matched, and each inventory entry names its behavioral fixture. The database suites matched on SQLite (832 steps), PostgreSQL (614) and MySQL (606). Direct TLS matched in 125 PostgreSQL and 135 MySQL cases. `cargo test -p ppm-server` passed all 333 tests.
 
 - [x] Database cascade discovery and application
 - [x] Changeset preview
 - [x] SQLite file query and edit auditing (saved-connection auditing travels with each driver)
 - [x] Database MCP tools and approval flow (SQLite plus fixture PostgreSQL/MySQL reads, query tabs, single-use approvals, refusal, audit and transactional rollback; MySQL implicit DDL commits checked against stored rows)
-- [ ] Structure edit previews and application on SQLite, PostgreSQL and MySQL
-- [ ] Database import/export uploads, jobs and downloads on each engine
-- [ ] Design style, tweaks, undo, HTML and ZIP downloads, and the share address
-- [ ] All mounted P9 routes pass the paired inventory in `docs/p9-route-coverage.md`
-- [ ] Saved SQLite connections: route discovery, query, edit, grid and downloads by saved connection ID
-- [ ] External database drivers (PostgreSQL, MySQL)
-- [x] SSH tunnel driver: 424 before install, install, password, key file (ed25519, RSA, passphrase), agent and bastion logins, host-key trust and change refusal, failures, teardown on disconnect, delete and driver removal, `GET /api/db/ssh/agent`; PostgreSQL and MySQL against a disposable sshd (`tests/contracts/run-p9-db-ssh.sh`: 68 steps per engine, paired with the TypeScript oracle, 0 differences)
+- [x] Structure edit previews and application on SQLite, PostgreSQL and MySQL
+- [x] Database import/export uploads, jobs and downloads on each engine
+- [x] Design style, tweaks, undo, HTML and ZIP downloads, and the share address
+- [x] All mounted P9 routes pass the paired inventory in `docs/p9-route-coverage.md`
+- [x] Saved SQLite connections: route discovery, query, edit, grid and downloads by saved connection ID
+- [x] External database drivers (PostgreSQL, MySQL)
+- [x] SSH tunnel driver: 424 before install, install, password, key file (ed25519, RSA, passphrase), agent and bastion logins, host-key trust and change refusal, failures, teardown on disconnect, delete and driver removal, `GET /api/db/ssh/agent`; PostgreSQL and MySQL against a disposable sshd (`tests/contracts/run-p9-db-ssh.sh`: 83 steps per engine including TLS through the tunnel, paired with the TypeScript oracle, 0 differences)
 - [x] Canvas preview and refresh
 - [x] Canvas token hard-cap rotation tested
 - [x] Print preview (page and slide HTML, CSP, refresh refusal)
