@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {Database} from "bun:sqlite";
-import {mkdtempSync,readFileSync,existsSync} from "node:fs";
+import {mkdtempSync,readFileSync,existsSync,writeFileSync} from "node:fs";
 let footer,turnUsage;
 for(const [port,home,file,sql] of [
   [8303,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
@@ -87,6 +87,7 @@ for(const [port,home,file,sql] of [
       assert.equal(existsSync(root+"/fixture-marker"),scenario==="allow");
       if(scenario==="allow")assert.equal(readFileSync(root+"/fixture-marker","utf8"),"x");
     }
+    if(scenario==="allow")writeFileSync(root+"/status-peer",seen[0].find(f=>f.type==="session_migrated").newSessionId);
     if(scenario==="specs")assert(seen.flat().some(f=>f.type==="text" && f.content==="spec tools verified"),JSON.stringify(seen.flat().filter(f=>f.type==="text").map(f=>f.content)));
     if(scenario==="routing"){
       const response=await fetch("http://127.0.0.1:"+port+"/api/project/controls/chat/usage?providerId=codex&refresh=1",{headers:{Authorization:"Bearer "+token}});

@@ -133,8 +133,8 @@ pub(crate) async fn status(
                 Some((_,_,ref owner,_,_)) if owner!=&project=>"That session belongs to another project; the session tools reach your own project only.",
                 Some((orig,id,_,codex,title))=>{
                     let (parent,depth)=db.query_row("WITH RECURSIVE ancestry(id,n) AS (SELECT ?1,0 UNION ALL SELECT p.parent,n+1 FROM ancestry a JOIN chat_spawns p ON p.child=a.id WHERE n<64) SELECT (SELECT coalesce(c.thread_id,a.id) FROM ancestry a LEFT JOIN codex_sessions c ON c.id=a.id WHERE n=1),max(n) FROM ancestry",[&orig],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,i64>(1)?)))?;
-                    let phase=s.chats.phase(&project,&orig);
-                    sessions.push(json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":if codex{"codex"}else{"claude"},"model":null,"phase":phase["phase"],"waitingFor":null,"spawnedBy":parent,"depth":depth,"lastAssistantText":null,"unreadReplies":0,"updatedAt":null}));
+                    let phase=s.chats.collab_status(&project,&orig);
+                    sessions.push(json!({"sessionId":id,"title":title.unwrap_or_else(||format!("Session {}",id.chars().take(8).collect::<String>())),"providerId":if codex{"codex"}else{"claude"},"model":phase["model"],"phase":phase["phase"],"waitingFor":phase["waitingFor"],"spawnedBy":parent,"depth":depth,"lastAssistantText":phase["lastAssistantText"],"unreadReplies":0,"updatedAt":phase["updatedAt"]}));
                     continue
                 }
             };

@@ -82,6 +82,14 @@ for line in sys.stdin:
                         result=json.load(response)["result"]
                         assert bool(result.get("isError")) == expected_error
                         assert json.loads(result["content"][0]["text"])["sessions"] == []
+                peer=(Path.cwd()/"status-peer").read_text()
+                message["params"]["arguments"]={"session_ids":[peer]}
+                req=urllib.request.Request(sessions["url"],data=json.dumps(message).encode(),headers=session_headers)
+                with urllib.request.urlopen(req,timeout=5) as response:
+                    status=json.loads(json.load(response)["result"]["content"][0]["text"])["sessions"][0]
+                    assert status["sessionId"]==peer and status["phase"]=="idle"
+                    assert status["providerId"]=="codex" and status["lastAssistantText"]=="accept"
+                    assert status["updatedAt"] and status["waitingFor"] is None
                 try:
                     urllib.request.urlopen(urllib.request.Request(sessions["url"],data=wire,headers=headers),timeout=5)
                     raise AssertionError("sessions endpoint accepted a specs token")

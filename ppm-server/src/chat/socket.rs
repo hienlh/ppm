@@ -26,6 +26,15 @@ impl Chats {
         }
         Ok(())
     }
+    pub(crate) fn collab_status(&self, project:&str,id:&str)->Value {
+        let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
+        let Some(handle)=handle else{return json!({"phase":"idle"})};
+        let state=handle.state.lock().unwrap();
+        let preview=handle.preview.lock().unwrap();
+        let pending=&state["pendingApproval"];
+        json!({"phase":state["phase"],"model":preview.model,"updatedAt":if state["phase"]=="idle"{preview.ended.clone()}else{Some(jiff::Timestamp::now().to_string())},
+               "lastAssistantText":preview.last,"waitingFor":if pending.is_null(){None}else if pending["tool"]=="AskUserQuestion"{Some("question")}else{Some("approval")}})
+    }
     pub(crate) fn phase(&self, project:&str, id:&str)->Value{
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
         let state=handle.map(|h|h.state.lock().unwrap().clone()).unwrap_or(Value::Null);
@@ -35,8 +44,51 @@ impl Chats {
         result
     }
 }
+#[derive(Default)]
+struct Preview {
+    model: Option<String>,
+    ended: Option<String>,
+    last: Option<String>,
+    current: String,
+    space: bool,
+}
+impl Preview {
+    fn append(&mut self,chunk:&str) {
+        for c in chunk.chars() {
+            if self.current.len()>=1204 {break}
+            if c.is_whitespace() {self.space=!self.current.is_empty();continue}
+            if self.space {self.current.push(' ');self.space=false}
+            self.current.push(c);
+        }
+    }
+    fn finish(&mut self) {
+        self.ended=Some(jiff::Timestamp::now().to_string());
+        if !self.current.is_empty() {
+            let mut text=String::new();
+            let mut units=0;
+            for c in self.current.chars() {
+                if units+c.len_utf16()>300 {while units>=300{units-=text.pop().unwrap().len_utf16()}text.push('…');break}
+                text.push(c);units+=c.len_utf16();
+            }
+            let mut quoted=String::new();
+            let mut chars=text.chars().peekable();
+            while let Some(c)=chars.next(){
+                quoted.push(c);
+                if matches!(c,'`'|'~'){
+                    let mut run=1;
+                    while chars.next_if_eq(&c).is_some(){run+=1}
+                    for _ in 1..run{if run>=3{quoted.push('​')}quoted.push(c)}
+                }
+            }
+            self.last=Some(quoted);
+        }
+        self.current.clear();
+        self.space=false;
+    }
+}
 #[derive(Clone)]
 pub(super) struct Handle {
+    preview:Arc<Mutex<Preview>>,
     commands: mpsc::Sender<Value>,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
@@ -107,8 +159,8 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
     let (path,title,started,stop,id,codex,stored) = info;
     let handle=s.chats.0.lock().unwrap().entry(format!("{project_name}/{id}")).or_insert_with(||{
         let (commands,rx)=mpsc::channel(64);let(events,_)=broadcast::channel(512);
-        let h=Handle{commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
-        tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone())); h
+        let h=Handle{preview:Default::default(),commands,events,state:Arc::new(Mutex::new(json!({"type":"session_state","sessionId":id,"phase":"idle","streamSeq":0,"pendingApproval":null,"sessionTitle":title,"compactStatus":null,"turnStop":stop,"permissionMode":stored,"boundPermissionMode":null})))};
+        tokio::spawn(run(s.clone(),project_name,started,codex,id,PathBuf::from(path),rx,h.events.clone(),h.state.clone(),h.preview.clone())); h
     }).clone();
     Ok(handle)
 }
@@ -133,6 +185,7 @@ async fn attach(mut ws: WebSocket, h: Handle) {
     }
 }
 struct Turn {
+    preview:Arc<Mutex<Preview>>,
     project:String,
     server: Server,
     id: String,
@@ -186,7 +239,9 @@ impl Turn {
             }
             Some("queue_state") => s["queue"] = event["queue"].clone(),
             Some("approval_request") => s["pendingApproval"] = event.clone(),
+            Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("done") => {
+                self.preview.lock().unwrap().finish();
                 s["phase"] = json!("idle");
                 s["pendingApproval"] = Value::Null;
             }
@@ -270,6 +325,7 @@ impl Turn {
         let policy=binding.get("toolPolicy").filter(|v|!v.is_null());
         let mode = if restricted { "plan" } else if policy.is_some() && mode!="default" {"acceptEdits"} else if design && mode=="bypassPermissions" {"acceptEdits"} else { mode };
         self.state.lock().unwrap()["turnStop"]=Value::Null;
+        self.preview.lock().unwrap().model=Some(msg["model"].as_str().or(provider["model"].as_str()).unwrap_or("claude-opus-5-5").to_owned());
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
         let mut user_content=msg["content"].clone();
         if self.started && super::history::transcript_path(&self.cwd.to_string_lossy(),&self.id)
@@ -537,8 +593,10 @@ async fn run(
     mut rx: mpsc::Receiver<Value>,
     events: broadcast::Sender<Value>,
     state: Arc<Mutex<Value>>,
+    preview:Arc<Mutex<Preview>>,
 ) {
     let mut turn = Turn {
+        preview,
         id,
         cwd,
         events,
@@ -617,6 +675,7 @@ impl Turn {
         if msg["model"].is_string(){params["model"]=msg["model"].clone();}
         let method=if let Some(t)=&thread {params["threadId"]=json!(t);"thread/resume"}else{"thread/start"};
         let response=rpc.request(method,params).await?;
+        self.preview.lock().unwrap().model=msg["model"].as_str().or(response["model"].as_str()).map(str::to_owned);
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         if thread.is_none(){
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
