@@ -409,3 +409,48 @@ fn video_starts_on_a_reset_key_frame_and_quality_keyframe_and_stats_work() {
     let stats = next(&mut link, &mut v, "stats");
     assert_eq!((stats["encoder"].as_str(), stats["width"].as_u64()), (Some("fake"), Some(1920)));
 }
+fn display(id: &str, primary: bool, x: i32) -> DisplayInfo {
+    DisplayInfo { id: id.into(), label: id.replace(r"\\.\DISPLAY", "Display "), primary, x, y: 0, width: 1920, height: 1080 }
+}
+
+/// The video header's display index (bytes 2-3, big-endian).
+fn video_display(link: &mut MemoryLink, v: &mut Viewer) -> (u8, u16) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        if let Some(f) = link.recv(Duration::from_millis(50)).unwrap() {
+            let (kind, pt) = v.open_any(&f);
+            if kind == KIND_VIDEO {
+                return (pt[1], u16::from_be_bytes([pt[2], pt[3]]));
+            }
+        }
+    }
+    panic!("no video within 5 s");
+}
+
+#[test]
+fn the_viewer_switches_displays_by_id_and_the_new_one_starts_on_a_reset_key_frame() {
+    let w = World::new(SurfaceKind::None);
+    *w.screen.displays.lock().unwrap() = vec![display(r"\\.\DISPLAY1", true, 0), display(r"\\.\DISPLAY2", false, 1920)];
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Direct, Some("nPHONE"), 3, &Authenticator::new(3));
+    let ids: Vec<&str> = session["displays"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![r"\\.\DISPLAY1", r"\\.\DISPLAY2"]);
+    assert_eq!((session["display"].as_u64(), session["displays"][1]["x"].as_i64()), (Some(0), Some(1920)));
+    assert_eq!(video_display(&mut link, &mut v).1, 0, "the primary first");
+
+    link.send(&v.seal(&json!({"t":"display","id":r"\\.\DISPLAY2"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "displays")["display"], 1);
+    let (flags, index) = video_display(&mut link, &mut v);
+    assert_eq!((flags & 0x03, index), (0x03, 1), "key frame, decoder reset, display 1");
+
+    link.send(&v.seal(&json!({"t":"display","id":r"\\.\DISPLAY9"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "unsupported", "an id not in the list");
+}
+
+#[test]
+fn with_no_monitor_known_the_whole_picture_is_one_entry() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Direct, Some("nPHONE"), 4, &Authenticator::new(4));
+    assert_eq!((session["displays"][0]["id"].as_str(), session["displays"].as_array().unwrap().len()), (Some("all"), 1));
+    link.send(&v.seal(&json!({"t":"display","id":"all"}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "displays")["display"], 0);
+}

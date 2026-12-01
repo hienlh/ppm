@@ -155,7 +155,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         capped: false,
         control: gate.control(g),
         displays: displays(&view),
-        display: shown(&view),
+        display: shown(&view) as u16,
         caps: Caps { codecs: screen.codecs(), audio: false, clipboard: false, privacy: false, sas: true, enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
         quality,
         expires_at: gate.expires_at_ms(g),
@@ -230,7 +230,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                 pacer.surface_changed();
             }
             seen_displays = now_displays.clone();
-            if !out.msg(&ServiceMsg::Displays { displays: now_displays.0, display: now_displays.1 }) {
+            if !out.msg(&ServiceMsg::Displays { displays: now_displays.0, display: now_displays.1 as u16 }) {
                 return ByeReason::Closed;
             }
         }

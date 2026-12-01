@@ -83,3 +83,27 @@ fn a_normal_user_sees_the_default_desktop_and_never_a_served_surface_without_ele
         assert!(matches!(kind, SurfaceKind::None | SurfaceKind::Elevated));
     }
 }
+
+/// This PC's real monitors, listed as PPM's viewer lists them, and the primary captured alone by
+/// its rectangle (GDI) and by its device name (DXGI). Read-only.
+#[test]
+#[ignore]
+fn this_pcs_displays_are_listed_and_each_is_captured_on_its_own() {
+    let displays = ppm_console_host::windows::capture::list_displays();
+    for d in &displays {
+        println!("{} ({}) primary={} at {},{} {}x{}", d.id, d.label, d.primary, d.x, d.y, d.width, d.height);
+    }
+    assert!(!displays.is_empty(), "a desktop session has at least one monitor");
+    assert!(displays[0].primary, "the primary first");
+    assert!(displays.iter().all(|d| d.id.starts_with(r"\\.\DISPLAY")));
+    for d in &displays {
+        let f = capture_gdi(Some((d.x, d.y, d.width, d.height))).expect("GDI capture of one display");
+        assert_eq!((f.left, f.top, f.width, f.height), (d.x, d.y, d.width, d.height));
+    }
+    let mut dup = Duplication::open(Some(&displays[0].id)).expect("DuplicateOutput of the primary by name");
+    let frame = (0..20).find_map(|_| dup.next(100).ok().flatten());
+    if let Some(f) = frame {
+        assert_eq!((f.width, f.height), (displays[0].width, displays[0].height), "DXGI gives the primary's own size");
+    }
+    assert!(Duplication::open(Some(r"\\.\DISPLAY99")).is_err(), "an output that does not exist");
+}
