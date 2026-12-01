@@ -30,6 +30,9 @@ pub struct ServiceIdentity {
     pub machine_name: String,
     pub core_version: String,
     pub relay_enabled: bool,
+    /// Developer mode only: let a relay passkey be enrolled on `http://localhost:<port>`, which a
+    /// browser treats as a secure context. Never set by the installed service.
+    pub allow_localhost_relay: bool,
 }
 
 /// Everything the handshake reads or changes besides its own state.
@@ -129,6 +132,9 @@ impl Handshake {
                             Path::Direct if rp_id.as_deref().is_some_and(|r| r != id.direct_rp_id) => Err("rpId is not this machine".to_string()),
                             Path::Direct if origin.as_deref().is_some_and(|o| o != id.direct_origin) => Err("origin is not this machine's port".to_string()),
                             Path::Direct => Ok((id.direct_rp_id.clone(), id.direct_origin.clone())),
+                            Path::Relay if id.allow_localhost_relay && rp_id.as_deref() == Some("localhost") && origin.as_deref().is_some_and(|o| o.starts_with("http://localhost:")) => {
+                                Ok(("localhost".to_string(), origin.clone().unwrap_or_default()))
+                            }
                             Path::Relay => relay_enrollment_origin(rp_id.as_deref(), origin.as_deref()),
                         };
                         let (rp_id, origin) = match place {

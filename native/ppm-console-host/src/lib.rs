@@ -13,6 +13,7 @@
 
 pub mod config;
 pub mod credential_store;
+pub mod dev_screen;
 pub mod enroll_codes;
 pub mod expiry;
 pub mod frame_link;

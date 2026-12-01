@@ -38,6 +38,7 @@ impl Service {
             machine_name: "HIEN-PC".into(),
             core_version: "1.0.0".into(),
             relay_enabled: true,
+            allow_localhost_relay: false,
         };
         let mut codes = EnrollCodes::default();
         codes.issue(DIRECT_CODE.into(), Path::Direct, 0);

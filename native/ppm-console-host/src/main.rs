@@ -4,12 +4,13 @@
 //! - `worker <up-pipe> <down-pipe>`: started by the service inside the console session.
 //! - `off`: ask a running spike to stop (any signed-in user may).
 //! - `check`: read-only report for an admin shell: Tailscale state, certificate, config, expiry.
+//! - `dev --state <dir> ...`: the protocol on a developer PC for end-to-end tests (no service, no SYSTEM).
 
 #[cfg(windows)]
 fn main() {
     use ppm_console_host::config::{InstallPaths, SpikeConfig, CONTROL_PIPE};
     use ppm_console_host::expiry::{run_deadline, unix_now};
-    use ppm_console_host::windows::{pipes, service, tailscale_pipe, worker};
+    use ppm_console_host::windows::{dev_mode, pipes, service, tailscale_pipe, worker};
 
     let args: Vec<String> = std::env::args().collect();
     let code = match args.get(1).map(String::as_str) {
@@ -21,6 +22,8 @@ fn main() {
             }
         },
         Some("worker") if args.len() == 4 => worker::run(&args[2], &args[3]),
+        // Developer mode: as a normal user, loopback only, input printed, never injected.
+        Some("dev") => dev_mode::run(&args[2..]),
         Some("off") => match pipes::send_off(CONTROL_PIPE) {
             Ok(()) => {
                 println!("off sent");
@@ -53,7 +56,7 @@ fn main() {
             0
         }
         _ => {
-            eprintln!("usage: ppm-console-host-spike <service|off|check>");
+            eprintln!("usage: ppm-console-host-spike <service|off|check|dev>");
             2
         }
     };

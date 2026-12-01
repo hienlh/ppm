@@ -4,6 +4,7 @@
 
 pub mod capture;
 pub mod desktop;
+pub mod dev_mode;
 pub mod hub;
 pub mod hub_screen;
 pub mod input;

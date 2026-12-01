@@ -238,6 +238,46 @@ Any signed-in user may connect; only these five commands exist.
 Errors: `{"ok":false,"error":"…"}`. `hello`, `status` and `off` are stable now; `stage-*` will be added
 without changing them.
 
+## 7. Developer mode (for the viewer's and PPM's end-to-end tests)
+
+The same binary runs the whole protocol on a developer PC, **as a normal user**: no service, no SYSTEM,
+no Tailscale, nothing installed. Input is **printed, never injected** into the desktop.
+
+```
+cargo build --release          (in native/ppm-console-host)
+target\release\ppm-console-host-spike.exe dev --state <empty temp folder> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--state <dir>` | required | Test passkeys, static key, codes, lockouts. Use a fresh temp folder per run |
+| `--port <n>` | 9444 | Direct port, on `127.0.0.1` only. Never 8081 |
+| `--ui <dir>` | none | Serve the viewer package: `/` = `index.html`, `/embed` = `embed.html` (else `index.html`), other paths as files |
+| `--pipe <name>` | `\\.\pipe\ppm-console-host-relay-dev` | Relay pipe. Not ProtectedPrefix (a normal user cannot create those); the client must be the same Windows user |
+| `--cert <pem> --key <pem>` | none | TLS instead of plain HTTP |
+| `--screen synthetic\|desktop` | synthetic | 640x360 test pattern (a coloured band per surface, a moving block), or your own desktop by GDI |
+| `--surface <kind>` | desktop | Starting surface: desktop, login, lock, uac, elevated, secure |
+
+- **Origin and passkeys.** Without TLS the page is `http://localhost:<port>`. `localhost` is a secure
+  context, so WebAuthn (with Chromium's virtual authenticator) and WebCrypto work, with **rpId
+  `localhost`**. Use `localhost`, not `127.0.0.1`: an IP address cannot be an rpId. The WebSocket is
+  `ws://localhost:<port>/ws`, and its `Origin` must be exactly the page's origin. With `--cert/--key` it
+  is `https://localhost:<port>` and `wss://`.
+- **Relay passkeys** may be enrolled on `http://localhost:<port>` (rpId `localhost`) in developer mode
+  only; the installed service accepts HTTPS stable names only (section 2.2).
+- **stdout**: one JSON object per line.
+  - `{"event":"ready","origin","rpId","port","pipe","directCode","relayCode","codeExpiresAt"}` first. Two
+    fresh enrollment codes, valid 10 minutes.
+  - `{"event":"code","path","code","expiresAt"}`, after a `code` command.
+  - `{"event":"input","kind":"button|move|wheel|key|text|release-all","surface":"<protocol name>"}`: what
+    would have reached the console.
+  - `{"event":"sas"}`, `{"event":"log","line"}`, `{"event":"error","line"}`.
+- **stdin**: `surface <kind>` (switch, e.g. to `uac` to test `needs-confirm`), `code direct|relay`,
+  `quit`. Closing stdin also stops it.
+- Proven by `cargo test --test dev_mode_smoke -- --ignored`. That test runs the binary and drives both
+  doors from outside:
+  - the direct path over a WebSocket (enroll, control, click);
+  - the relay over the pipe (enroll on localhost, `needs-confirm` on UAC, confirm, click).
 ## 6. Changing this protocol
 
 Change `PROTOCOL.md`, the Rust code and `console-host-protocol.ts` together, regenerate the vectors with
