@@ -27,6 +27,12 @@ const MANUAL=`{
   "bigint":12345678901234567890,"neg":-0.0,"exp":1.5E+30,"small":0.000001,"tiny":1.5e-7
 }`;
 
+const DATES=["2026-12-01T10:00:00.000Z","2026-12-01","2026-12-01T10:00","2026-12-01T10:00:00","2026-12-01 10:00:00","2026-12-01t10:00","2026-12-01T10:00:00+0700","2026-12-01T10:00:00+07:00",
+  "2026-12-01 10:00:00 +07:00","2026-12-01T10:00:00z","2026-12-01Z","2026-12-01T24:00","2026-12-01T10:00:00.5","2026-12-01T10:00:00.123456Z","2026-1-1","2026-1","2026","2026-02-30",
+  "2026-03-08T02:30:00","2026-03-08T03:30:00","2026-11-01T01:30:00","2026-11-01T02:30:00","2026-07-01T12:00:00","Dec 1, 2026","December 1, 2026 10:00 PM","1 Dec 2026 12:00 AM","Dec 1 2026 12:00 PM",
+  "Tue, 01 Dec 2026 10:00:00 GMT","Tue Dec 01 2026 10:00:00 GMT+0700 (ICT)","Dec 1 2026 10:00:00 UTC+7","Dec 1 2026 10:00 EST","12/1/2026","12/1/26","12/1/99","12/1/49","12/1/50","2026/12/01 10:00",
+  "12","Dec 1","2026 Dec 1","Mar 8 2026 02:30","Nov 1 2026 01:30","1/1/1900","12/31/9999","Jan 1 100","12/31/1883 11:00",
+  "2026-13-01","2026-12-01T10Z","2026-12-01T10:00:00 +0700","2026-12-01T10:00:00+07","2026-12-01T25:00","20261201","Dec 32 2026","Dec 1 2026 13:00 PM","Dec 1 2026 Tue","not a date","-000000-01-01","+002026-12-01T00:00:00Z"];
 const sides=[];
 for(const [name,port,home,file,lookup] of [
   ["ts",process.env.PPM_TS_PORT,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
@@ -159,6 +165,9 @@ function seedDesigns(side){
     writeFileSync(history+"/meta.json",JSON.stringify({id:VERSION,createdAt:"2026-12-01T00:00:00.000Z",reason:"manual",fileCount:1,bytes:2,treeHash:"a".repeat(64)}));
     writeFileSync(history+"/files/index.html",INDEX);
   }
+  // The same instant written every way the engine reads it; no offset means local time, so the zone matters.
+  DATES.forEach((str,i)=>{put("dt-"+i+"/index.html",INDEX,old);writeFileSync(d+"/dt-"+i+"/design.json",JSON.stringify({title:"Date "+i,createdAt:str,updatedAt:str}));});
+  ["Dec 1 2026","2026-12-01T10:00:00 +0700","12","2026-12-01T10:00:00","2026-12-01T10:00:00Z"].forEach((at,i)=>put("systems/dtsys-"+i+"/system.json",JSON.stringify({label:"Built "+i,builtFrom:{commit:"abcdef1",at}})));
   // 205 more, newest first by mtime, to see the cap of 200.
   for(let i=0;i<205;i++)put("many-"+String(i).padStart(3,"0")+"/index.html",INDEX,1800000000-i);
 }
@@ -272,6 +281,8 @@ async function run(side){
   for(const id of ["app-a","default","zeta","beta","ghost","App","systems","big","ghost%2Fx","abs"])
     step("app: "+id,await call("GET",D+"/systems/"+id));
   step("apps: list",await call("GET",D+"/systems"));
+  for(let i=0;i<DATES.length;i++)step("date: "+JSON.stringify(DATES[i]),await call("GET",D+"/dt-"+i));
+  for(let i=0;i<5;i++)step("builtFrom date "+i,await call("GET",D+"/systems/dtsys-"+i));
 
   // ---- rename ----
   step("rename refused: array body",await call("PATCH",D+"/manual",{raw:"[]"}));

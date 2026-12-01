@@ -13,6 +13,7 @@ Each item stays open until the paired fixtures pass after rebasing on main. HEAD
 - [x] Owner and guest preview design system aliases
 - [x] Project design CRUD and listing (list, read, create, rename, delete, apps list/read; p9-design-crud)
 - [x] Design system (app) writes: create, update, delete (+deleteFiles), stale (real git repo), showcase; 270 paired checks, no `design:list_changed` for apps
+- [x] `Date.parse` parity for manifest dates: legacy forms and local time (jsdate.rs; 21,800 Bun answers in `date_corpus.json` over 8 zones, 333 paired checks in New York, Kolkata, Lord Howe and UTC). Known gap: tzdata history differs from Bun's copy (America/Sao_Paulo, Dec 1950)
 - [x] Valid share links and guest scope
 - [x] Owner and guest comments
 - [x] Design snapshots and restore (history, pre-restore backup, undo and interrupted swap recovery)

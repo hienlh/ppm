@@ -36,6 +36,9 @@ if [ "$suite" = p8-spec-mcp ]; then
     # Record only the isolated SDK session's two permission settings in the scratch fixture.
     sed -i 's/^      permissionMode: p.permissionMode,$/      get permissionMode() { if (p.isolated) require("node:fs").writeFileSync("\/scratch\/assistant-sdk-mode", JSON.stringify([p.permissionMode, this.settingSources])); return p.permissionMode; },/' "$scratch/source/src/providers/claude-agent-sdk.ts"
 fi
+# A date-time with no offset is local time, so the design suite runs in a zone with daylight saving (override with PPM_CONTRACT_TZ).
+if [ "$suite" = p9-design-crud ]; then : "${PPM_CONTRACT_TZ:=America/New_York}"; fi
+if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- --setenv TZ "$PPM_CONTRACT_TZ"; fi
 if [ "$suite" = p7-lsp ] || [ "$suite" = p7-extensions ]; then set -- --ro-bind "$(command -v node)" /tools/node; fi
 if [ "$suite" = p5-recovery ] || [ "$suite" = p8-spec-mcp ]; then
     tracked="$repo/tests/e2e/fixtures/tracked-claude.sh"

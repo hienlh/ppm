@@ -43,10 +43,17 @@ fn dates() {
     assert_eq!(jsdate::parse_ms("2026-12-01T10:00:00.1234567Z"), Some(1796119200123));
     assert_eq!(jsdate::parse_ms("2026-12-01T24:00:00Z"), Some(1796169600000));
     assert_eq!(jsdate::parse_ms("2026-02-30"), jsdate::parse_ms("2026-03-02"));
-    for bad in ["", "garbage", "2026-13-01", "2026-12-01T25:00Z", "2026-12-01T10:00:00,5Z", "2026-12-01T24:00:01Z", "-000000-01-01"] {
+    for bad in ["", "garbage", "2026-13-01", "2026-12-01T25:00Z", "2026-12-01T10:00:00,5Z", "2026-12-01T24:00:01Z", "-000000"] {
         assert_eq!(jsdate::parse_ms(bad), None, "{bad:?}");
     }
+    // Bun reads "-000000-01-01" as the legacy "-0 0 1 1"-style date (Jan 1 2001 here, local time): same as the corpus.
+    let bangkok = jiff::tz::TimeZone::get("Asia/Bangkok").unwrap();
+    assert_eq!(jsdate::parse_ms_in("-000000-01-01", &bangkok), Some(978282000000));
     assert_eq!(jsdate::iso(1700000000123), "2023-11-14T22:13:20.123Z");
+    for (ms, want) in [(0, "1970-01-01T00:00:00.000Z"), (-1, "1969-12-31T23:59:59.999Z"), (253402300799999, "9999-12-31T23:59:59.999Z"), (253402300800000, "+010000-01-01T00:00:00.000Z"),
+        (-62167219200000, "0000-01-01T00:00:00.000Z"), (-62167219200001, "-000001-12-31T23:59:59.999Z"), (8640000000000000, "+275760-09-13T00:00:00.000Z"), (-8640000000000000, "-271821-04-20T00:00:00.000Z")] {
+        assert_eq!(jsdate::iso(ms), want);
+    }
 }
 #[test]
 fn slugs() {
@@ -115,4 +122,26 @@ fn staleness_classification() {
     assert_eq!(stale_from_changed_paths(&many(20))["stale"], true);
     assert_eq!(v(&["README.md"]), serde_json::json!({"stale": false, "changedFiles": 1, "unknown": false}));
     assert_eq!(v(&[]), serde_json::json!({"stale": false, "changedFiles": 0, "unknown": false}));
+}
+
+/// `date_corpus.json` is Bun's own answer for every input in every zone (`tests/contracts/gen-date-corpus.mjs`).
+#[test]
+fn date_corpus() {
+    let corpus: serde_json::Value = serde_json::from_str(include_str!("date_corpus.json")).unwrap();
+    let inputs: Vec<&str> = corpus["inputs"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let mut wrong = Vec::new();
+    let mut total = 0;
+    for (zone, answers) in corpus["zones"].as_object().unwrap() {
+        let tz = jiff::tz::TimeZone::get(zone).unwrap();
+        for (input, want) in inputs.iter().zip(answers.as_array().unwrap()) {
+            total += 1;
+            let got = jsdate::parse_ms_in(input, &tz);
+            // tzdata history: Bun's copy has America/Sao_Paulo on standard time in Dec 1950, jiff's on summer time.
+            if got != want.as_i64() && !(zone == "America/Sao_Paulo" && *input == "12/1/50") {
+                wrong.push(format!("{zone} {input:?}: want {want}, got {got:?}"));
+            }
+        }
+    }
+    let shown: Vec<_> = wrong.iter().take(60).cloned().collect();
+    assert!(wrong.is_empty(), "{} of {total} differ:\n{}", wrong.len(), shown.join("\n"));
 }
