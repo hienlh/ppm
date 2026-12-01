@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub mod appearance;
 pub mod approvals;
+pub mod chat_fork;
 pub mod chat_misc;
 pub mod chat_reads;
 pub mod chat_search;
@@ -30,6 +31,7 @@ pub fn routes() -> axum::Router<crate::Server> {
         .merge(projects::routes())
         .merge(tags::routes())
         .merge(sessions::routes())
+        .merge(chat_fork::routes())
         .merge(chat_misc::routes())
         .merge(chat_reads::routes())
         .merge(chat_search::routes())
