@@ -1,4 +1,4 @@
-mod canvas;
+pub(crate) mod canvas;
 use crate::{
     api::{self, bad, Failure, Reply},
     files::{
@@ -262,7 +262,7 @@ async fn serve(
                 nonce,
                 &gen[..16],
                 rel,
-                &root,
+                Some(&root),
             );
             (
                 [("x-ppm-instrumented", if instrumented { "1" } else { "0" })],

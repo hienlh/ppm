@@ -98,9 +98,13 @@ async fn serve(
         })
         .unwrap_or("localhost");
     let policy = crate::design_preview::policy(&format!("{host}/s/{token}/f/"), false);
-    let mut result = if relative
+    let html = relative
         .extension()
-        .is_some_and(|v| v.eq_ignore_ascii_case("css"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("htm") || v.eq_ignore_ascii_case("html"));
+    let mut result = if html
+        || relative
+            .extension()
+            .is_some_and(|v| v.eq_ignore_ascii_case("css"))
     {
         let bytes = tokio::task::spawn_blocking(move || {
             let mut b = Vec::new();
@@ -117,7 +121,41 @@ async fn serve(
                 "File too large to preview".into(),
             ));
         }
-        ([("content-type", "text/css; charset=utf-8")], bytes).into_response()
+        if html {
+            use sha2::{Digest, Sha256};
+            let text =
+                String::from_utf8_lossy(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes));
+            let gen = format!("{:x}", Sha256::digest(text.as_bytes()));
+            let query =
+                axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(
+                    req.uri(),
+                )
+                .ok();
+            let nonce = query
+                .as_ref()
+                .and_then(|q| q.get("n"))
+                .filter(|n| {
+                    (16..=64).contains(&n.len())
+                        && n.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                })
+                .map_or("", String::as_str);
+            let file = asset
+                .strip_prefix(&format!("{}/", pin.slug))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("../{asset}"));
+            let (body, _) = crate::design_preview::canvas::render(
+                &text,
+                std::str::from_utf8(&bytes).is_ok(),
+                nonce,
+                &gen[..16],
+                &file,
+                None,
+            );
+            ([("content-type", "text/html; charset=utf-8")], body).into_response()
+        } else {
+            ([("content-type", "text/css; charset=utf-8")], bytes).into_response()
+        }
     } else {
         files::raw_response(file, real.to_str().ok_or_else(denied)?, false, req).await?
     };

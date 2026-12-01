@@ -46,6 +46,11 @@ for(const [port,home,file,lookup] of [
   assert.equal(share.status,201,JSON.stringify(shareBody));
   const link=shareBody.data.link.path;
   shells.push(async () => {
+    const frame=await fetch(base+link+"/f/sample/second.html?n=abcdefghijklmnop");
+    assert.equal(frame.status,200);
+    const guestHtml=await frame.text();
+    assert.match(guestHtml,/data-instrumented="1"/);
+    assert.match(guestHtml,/data-css-gens="\{\}"/);
     const info=await fetch(base+link+"/info");
     assert.equal(info.status,200);
     const details=(await info.json()).data;
@@ -59,7 +64,7 @@ for(const [port,home,file,lookup] of [
     const head=await fetch(base+link,{method:"HEAD"});
     assert.equal(head.status,200);
     assert.equal(await head.text(),"");
-    return [html,...["content-security-policy","cache-control","x-robots-tag","referrer-policy","x-content-type-options"].map(k=>r.headers.get(k))];
+    return [guestHtml,html,...["content-security-policy","cache-control","x-robots-tag","referrer-policy","x-content-type-options"].map(k=>r.headers.get(k))];
   });
   snapshotChecks.push(async () => {
     const url="/api/project/studio/designs/sample/shares";

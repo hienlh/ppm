@@ -8,23 +8,23 @@ fn attr(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
-fn tag(nonce: &str, gen: &str, file: &str, css: &str, instrumented: bool) -> String {
+fn tag(nonce: &str, gen: &str, file: &str, css: &str, instrumented: bool, bridge: &str) -> String {
     format!(
         r#"<script data-ppm-bridge="1" data-nonce="{}" data-gen="{gen}" data-css-gens="{}" data-file="{}" data-instrumented="{}">{}</script><style data-ppm-scroll="1">body{{overscroll-behavior:auto!important}}</style>"#,
         attr(nonce),
         attr(css),
         attr(file),
         u8::from(instrumented),
-        include_str!("../../assets/design-canvas-bridge.js")
+        bridge
     )
 }
-pub(super) fn render(
+pub(crate) fn render(
     html: &str,
     valid: bool,
     nonce: &str,
     gen: &str,
     file: &str,
-    root: &Project,
+    root: Option<&Project>,
 ) -> (String, bool) {
     let offsets = RefCell::new(Vec::new());
     let styles = RefCell::new(Vec::new());
@@ -53,6 +53,7 @@ pub(super) fn render(
     };
     let mut css = Vec::new();
     for href in styles.into_inner().into_iter().take(32) {
+        let Some(root) = root else { break };
         let raw = href.trim().split(['?', '#']).next().unwrap_or("");
         let Ok(path) = percent_encoding::percent_decode_str(raw).decode_utf8() else {
             continue;
@@ -128,7 +129,21 @@ pub(super) fn render(
             .find(html)
             .map_or(0, |m| m.end())
     });
-    edits.push((at, tag(nonce, gen, file, &json, parsed)));
+    edits.push((
+        at,
+        tag(
+            nonce,
+            gen,
+            file,
+            &json,
+            parsed,
+            if root.is_some() {
+                include_str!("../../assets/design-canvas-bridge.js")
+            } else {
+                include_str!("../../assets/design-guest-bridge.js")
+            },
+        ),
+    ));
     edits.sort_by_key(|e| e.0);
     let mut body = String::new();
     let mut cursor = 0;
