@@ -11,6 +11,7 @@
   - [ ] Assistant settings, persona, provider defaults, masked MCP headers and environment, permission modes and per-call tool policy. Exercise read-only shell decisions, private paths, vault redaction and refusal after a permission change with synthetic secrets.
   - [ ] Assistant MCP discovery, session-scoped credentials, revocation and provider wiring. Cover project and chat operations, git reads and approved writes, schedules, tunnels, system status and logs, settings tools with history and undo, Org overview, and hub tools.
   - [ ] Device-backed screen, tab, file, terminal and database tools. Verify the requesting device, timeouts, proof of read-only database operations, approval expiry and one-time consumption.
+    - [ ] Assistant open_tab DB table → next grid load audits it once (TS takeAssistantTableOpen); pair the full path after the p9 merge
   - [ ] Manager assignment, replacement, modes, delegation, task and spec approvals. Verify the rules guard on disk, rule proposals, diffs, approval, revert and recovery. Candidate checks are paired at `add1356`.
   - [ ] Cards and `report_to_assistant`. Cover source attribution, file attachments, list and paging, answering, forwarding, dismissal, restore, withdrawals, concurrent answers and global events. Waiting counts are paired at `5f81f05`.
   - [ ] Wake queue, busy-session delivery, coalescing, quiet hours, clock changes and recovery. Check which events can start unattended turns.
