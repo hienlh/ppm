@@ -12,6 +12,7 @@ mod chat;
 mod claude;
 mod accounts;
 mod specs;
+mod org;
 mod ai_resources;
 mod card_files;
 mod bootstrap;
@@ -163,6 +164,7 @@ async fn run() -> storage::Result<()> {
         .route("/api/extensions/contributions", get(extensions::http_contributions))
         .merge(accounts::routes())
         .merge(specs::routes())
+        .merge(org::routes())
         .merge(ai_resources::routes())
         .merge(card_files::routes())
         .merge(chat::prepare::routes())

@@ -48,17 +48,6 @@
     "data": []
   },
   {
-    "route": "/api/org",
-    "phase": 8,
-    "data": {
-      "enabled": false,
-      "assistant": {
-        "sessionId": null
-      },
-      "projects": []
-    }
-  },
-  {
     "route": "/api/logs/issues/summary",
     "phase": 10,
     "data": {
