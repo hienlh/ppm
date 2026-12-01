@@ -18,14 +18,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api-client";
 import { useSettingsStore } from "@/stores/settings-store";
 import { resolveRemoteDesktopWsUrl } from "./remote-desktop-ws-url";
-import { useH264CanvasDecoder, type DecoderStatus } from "./use-h264-canvas-decoder";
+import { useH264CanvasDecoder, type DecoderStatus } from "@/remote-viewer/use-h264-canvas-decoder";
 import { useWebrtcCanvasVideo } from "./use-webrtc-canvas-video";
 import {
   DEFAULT_PRESET_ID, parsePresetId, type QualityChoice, type QualityPresetId,
 } from "../../../shared/remote-desktop-quality";
-import { CLIPBOARD_READ_DELAY_MS, writeClientClipboard } from "./remote-desktop-clipboard-client";
-import { useOpusAudioPlayer } from "./use-opus-audio-player";
-import { parseInputBlocked, type InputBlocked } from "./remote-desktop-input-blocked-bar";
+import { CLIPBOARD_READ_DELAY_MS, writeClientClipboard } from "@/remote-viewer/remote-desktop-clipboard-client";
+import { useOpusAudioPlayer } from "@/remote-viewer/use-opus-audio-player";
+import { parseInputBlocked, type InputBlocked } from "@/remote-viewer/remote-desktop-input-blocked-bar";
 
 export type RemoteDesktopConnState = "connecting" | "streaming" | "error" | "closed";
 

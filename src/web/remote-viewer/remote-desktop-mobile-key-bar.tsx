@@ -24,6 +24,10 @@ function isCopyChord(codes: readonly string[]): boolean {
   return mod && (codes.includes("KeyC") || codes.includes("KeyX"));
 }
 
+function isSasChord(codes: readonly string[]): boolean {
+  return codes.includes("ControlLeft") && codes.includes("AltLeft") && codes.includes("Delete");
+}
+
 export interface RemoteDesktopMobileKeyBarProps {
   sendMessage: (msg: Record<string, unknown>) => void;
   /** Fired after a copy/cut combo — the touch equivalent of the desktop's Ctrl+C cue, since
@@ -31,6 +35,9 @@ export interface RemoteDesktopMobileKeyBarProps {
   onCopyCombo?: () => void;
   /** The sticky modifiers now held, so letters typed on the soft keyboard can become a chord. */
   onHeldChange?: (held: ReadonlySet<string>) => void;
+  /** A real Secure Attention Sequence. When given, the Ctrl+Alt+Del button calls it instead of
+   *  pressing the three keys — only a service in the console session can raise one. */
+  onSas?: () => void;
 }
 
 export const MODIFIERS = [
@@ -101,7 +108,7 @@ function KeyBarButton({
   );
 }
 
-export function RemoteDesktopMobileKeyBar({ sendMessage, onCopyCombo, onHeldChange }: RemoteDesktopMobileKeyBarProps) {
+export function RemoteDesktopMobileKeyBar({ sendMessage, onCopyCombo, onHeldChange, onSas }: RemoteDesktopMobileKeyBarProps) {
   const [held, setHeld] = useState<ReadonlySet<string>>(new Set());
   const [fnOn, setFnOn] = useState(false);
   const heldRef = useRef(held);
@@ -135,12 +142,13 @@ export function RemoteDesktopMobileKeyBar({ sendMessage, onCopyCombo, onHeldChan
   }, [sendMessage]);
 
   const sendCombo = useCallback((codes: readonly string[]) => {
+    if (onSas && isSasChord(codes)) { onSas(); return; }
     // Press down in order, release in reverse — mirrors physically pressing then releasing a
     // chord (last key down first key up would read as a different shortcut on some apps).
     codes.forEach((code) => sendMessage({ type: "key", code, down: true }));
     [...codes].reverse().forEach((code) => sendMessage({ type: "key", code, down: false }));
     if (isCopyChord(codes)) onCopyCombo?.();
-  }, [sendMessage, onCopyCombo]);
+  }, [sendMessage, onCopyCombo, onSas]);
 
   return (
     <div

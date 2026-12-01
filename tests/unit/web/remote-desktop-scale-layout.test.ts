@@ -9,13 +9,19 @@ import { describe, it, expect } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-const VIEWER = resolve(import.meta.dir, "../../../src/web/components/remote-desktop/remote-desktop-window-content.tsx");
-const source = readFileSync(VIEWER, "utf-8");
+/** Every file that lays the desktop canvas out: the shared viewer screen, and PPM's floating
+ *  window for as long as it still renders its own copy of that screen. */
+const VIEWERS = [
+  "../../../src/web/remote-viewer/remote-viewer-desktop.tsx",
+  "../../../src/web/components/remote-desktop/remote-desktop-window-content.tsx",
+].map((rel) => resolve(import.meta.dir, rel)).filter((file) => readFileSync(file, "utf-8").includes("<canvas"));
 
+for (const VIEWER of VIEWERS) {
+const source = readFileSync(VIEWER, "utf-8");
 /** The JSX of the scroll container and the canvas inside it. */
 const scrollBox = source.slice(source.indexOf("overflow-auto") - 200, source.indexOf("</div>", source.indexOf("overflow-auto")));
 
-describe("remote-desktop scale modes — canvas layout", () => {
+describe(`remote-desktop scale modes — canvas layout (${VIEWER.split(/[\/]/).pop()})`, () => {
   it("centres the oversized canvas with auto margins, never with justify-center", () => {
     // `justify-content: center` on a scroll container distributes a child's overflow to BOTH
     // sides, and the half before the scroll origin is unreachable — scrolled fully left and up,
@@ -43,3 +49,4 @@ describe("remote-desktop scale modes — canvas layout", () => {
     }
   });
 });
+}

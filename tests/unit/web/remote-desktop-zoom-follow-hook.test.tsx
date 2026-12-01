@@ -5,8 +5,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { useRef } from "react";
 import { mount, uninstallDom, type Mounted } from "../../helpers/react-dom.tsx";
-import { useRemoteDesktopTouch } from "../../../src/web/components/remote-desktop/use-remote-desktop-touch.ts";
-import { FOLLOW_EDGE_MARGIN_PX } from "../../../src/web/components/remote-desktop/remote-desktop-zoom-follow.ts";
+import { useRemoteDesktopTouch } from "../../../src/web/remote-viewer/use-remote-desktop-touch.ts";
+import { FOLLOW_EDGE_MARGIN_PX } from "../../../src/web/remote-viewer/remote-desktop-zoom-follow.ts";
 
 const BOX = { left: 0, top: 0, width: 400, height: 400, right: 400, bottom: 400, x: 0, y: 0 };
 

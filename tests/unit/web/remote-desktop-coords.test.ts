@@ -1,6 +1,6 @@
 // Run in Docker if the host segfaults: docker run --rm -v "$PWD":/app -w /app oven/bun bun test tests/unit/web/remote-desktop-coords.test.ts
 import { describe, it, expect } from "bun:test";
-import { fractionFromPoint, fractionFromZoomedPoint, letterboxedContentRect } from "../../../src/web/components/remote-desktop/remote-desktop-coords.ts";
+import { fractionFromPoint, fractionFromZoomedPoint, letterboxedContentRect } from "../../../src/web/remote-viewer/remote-desktop-coords.ts";
 
 describe("fractionFromPoint", () => {
   it("maps the canvas center to 0.5/0.5", () => {

@@ -9,7 +9,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   fitLocalMode, resolutionChoices, resolutionLabel,
-} from "../../../src/web/components/remote-desktop/remote-desktop-resolution-list.ts";
+} from "../../../src/web/remote-viewer/remote-desktop-resolution-list.ts";
 import type { HostMode } from "../../../src/web/components/remote-desktop/use-remote-desktop-readiness.ts";
 
 function mode(p: Partial<HostMode> & { id: string; width: number; height: number }): HostMode {

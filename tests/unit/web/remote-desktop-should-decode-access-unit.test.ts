@@ -1,6 +1,6 @@
 // Run in Docker if the host segfaults: docker run --rm -v "$PWD":/app -w /app oven/bun bun test tests/unit/web/remote-desktop-should-decode-access-unit.test.ts
 import { describe, it, expect } from "bun:test";
-import { shouldDecodeAccessUnit } from "../../../src/web/components/remote-desktop/use-h264-canvas-decoder.ts";
+import { shouldDecodeAccessUnit } from "../../../src/web/remote-viewer/use-h264-canvas-decoder.ts";
 
 describe("shouldDecodeAccessUnit", () => {
   it("drops a delta access unit before any keyframe has been seen (initial connect, or right after an auto-recovered decode error)", () => {

@@ -10,7 +10,7 @@
  * advertises @100 has *nothing* ticked in the menu, because the id that is live was dropped.
  * So `current` wins within a group and the refresh only breaks the remaining ties.
  */
-import type { HostMode } from "./use-remote-desktop-readiness";
+import type { HostMode } from "./remote-viewer-host-types";
 
 /** One row of the resolution menu. */
 export interface ResolutionChoice {

@@ -5,8 +5,8 @@
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import { mount, uninstallDom, type Mounted } from "../../helpers/react-dom.tsx";
-import { useRemoteDesktopVirtualKeyboard } from "../../../src/web/components/remote-desktop/use-remote-desktop-virtual-keyboard.ts";
-import { KEYBOARD_PADDING as PAD } from "../../../src/web/components/remote-desktop/remote-desktop-soft-keyboard.ts";
+import { useRemoteDesktopVirtualKeyboard } from "../../../src/web/remote-viewer/use-remote-desktop-virtual-keyboard.ts";
+import { KEYBOARD_PADDING as PAD } from "../../../src/web/remote-viewer/remote-desktop-soft-keyboard.ts";
 
 let mounted: Mounted | null = null;
 let sent: Record<string, unknown>[] = [];

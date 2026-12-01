@@ -16,7 +16,7 @@ import { TEXT_CONTROL_HEIGHT } from "@/lib/control-size";
 import { cn } from "@/lib/utils";
 import { CURSOR_SIZES, type RemoteDesktopCursorSize } from "./remote-desktop-cursor-size";
 import { fitLocalMode, localScreenSize, resolutionChoices } from "./remote-desktop-resolution-list";
-import type { HostMode } from "./use-remote-desktop-readiness";
+import type { HostMode } from "./remote-viewer-host-types";
 
 export interface RemoteDesktopMobileSettingsProps {
   statsVisible: boolean;
