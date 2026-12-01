@@ -168,6 +168,9 @@ for(const [port,home,file,sql] of [
         if(!child)await Bun.sleep(20);
     }
     assert.ok(child && child!==driver);
+    const links=async id=>(await (await fetch("http://127.0.0.1:"+port+"/api/project/demo/chat/sessions/"+id+"/links",{headers:{Authorization:"Bearer "+token}})).json()).data;
+    assert.deepEqual(await links(child),[{sessionId:driver,relations:["parent"]}]);
+    assert.ok((await links(driver)).some(r=>r.sessionId===child && r.relations.includes("child")));
     const [,stopped]=await post("project/demo/specs/fixture-2/stop",{});
     assert.equal(stopped.data.spec.tasks[0].status,"todo");
     assert.equal(stopped.data.spec.runLive,false);

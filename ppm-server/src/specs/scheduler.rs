@@ -319,6 +319,7 @@ impl Controller {
             let title = format!("Task {id} · {}", task["title"].as_str().unwrap());
             let codex = self.provider == "codex";
             let mode = self.permission.clone();
+            let parent=view["sessionId"].as_str().map(str::to_owned);
             let session = api::db(s.clone(), {
                 let name = name.clone();
                 move |db| {
@@ -329,6 +330,8 @@ impl Controller {
                         &title.chars().take(120).collect::<String>(),
                         codex,
                     )?;
+                    tx.execute("INSERT INTO session_titles(session_id,title) VALUES(?,?)",rusqlite::params![session,title.chars().take(120).collect::<String>()])?;
+                    if let Some(parent)=parent {crate::collab::record_spawn(&tx,&session,&parent,&name)?;}
                     if !mode.is_empty() {
                         tx.execute(
                             "INSERT INTO chat_permission_modes VALUES(?,?)",
