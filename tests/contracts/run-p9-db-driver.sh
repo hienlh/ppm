@@ -17,8 +17,8 @@ reference=${PPM_REFERENCE:-"$repo/../ppm"}
 binary=${PPM_RS_BINARY:?set PPM_RS_BINARY}
 rust_port=${PPM_RS_PORT:-8363}
 ts_port=${PPM_TS_PORT:-8365}
-all_suites="connections introspection query-edit rollback exports audit mcp"
-[ "$engine" = sqlite ] && all_suites="sqlite-saved"
+all_suites="connections introspection query-edit rollback exports audit mcp structure-edit"
+[ "$engine" = sqlite ] && all_suites="sqlite-saved structure-edit"
 [ "$want" = all ] && want=$all_suites
 [ -x "$binary" ] || { echo "no binary" >&2; exit 1; }
 "$here/preflight.sh"

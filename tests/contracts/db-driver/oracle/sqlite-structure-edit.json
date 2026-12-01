@@ -1,0 +1,1365 @@
+{
+  "engine": "sqlite",
+  "suite": "structure-edit",
+  "image": "none",
+  "steps": [
+    {
+      "label": "connect rw",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "sqlite",
+          "name": "DDL fixture",
+          "connectionConfig": {
+            "path": "%FILE%"
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": null,
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "DDL fixture",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<data>/library.sqlite",
+            "single_database": true,
+            "type": "sqlite",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "connect ro",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "sqlite",
+          "name": "Read-only DDL fixture",
+          "connectionConfig": {
+            "path": "%FILE%"
+          },
+          "readonly": 1
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": null,
+            "group_name": null,
+            "id": 2,
+            "logged_in": false,
+            "name": "Read-only DDL fixture",
+            "password_mode": "save",
+            "readonly": 1,
+            "server": "<data>/library.sqlite",
+            "single_database": true,
+            "type": "sqlite",
+            "user": null
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw preview new table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "create",
+            "current": {
+              "name": "ddl_sample_rw",
+              "columns": [
+                {
+                  "id": "one",
+                  "name": "seq",
+                  "type": "INTEGER"
+                },
+                {
+                  "id": "two",
+                  "name": "note",
+                  "type": "TEXT"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "CREATE TABLE \"ddl_sample_rw\" (\n  \"seq\" INTEGER,\n  \"note\" TEXT\n);",
+            "statements": [
+              {
+                "sql": "CREATE TABLE \"ddl_sample_rw\" (\n  \"seq\" INTEGER,\n  \"note\" TEXT\n);"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply stale script",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "create",
+            "current": {
+              "name": "ddl_sample_rw",
+              "columns": [
+                {
+                  "id": "one",
+                  "name": "seq",
+                  "type": "INTEGER"
+                },
+                {
+                  "id": "two",
+                  "name": "note",
+                  "type": "TEXT"
+                }
+              ]
+            }
+          },
+          "sql": "SELECT 1"
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "CREATE TABLE \"ddl_sample_rw\" (\n  \"seq\" INTEGER,\n  \"note\" TEXT\n);",
+            "statements": [
+              {
+                "sql": "CREATE TABLE \"ddl_sample_rw\" (\n  \"seq\" INTEGER,\n  \"note\" TEXT\n);"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "error": "The table has changed since this script was made. Review the new script and save again.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "rw apply new table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "create",
+            "current": {
+              "name": "ddl_sample_rw",
+              "columns": [
+                {
+                  "id": "one",
+                  "name": "seq",
+                  "type": "INTEGER"
+                },
+                {
+                  "id": "two",
+                  "name": "note",
+                  "type": "TEXT"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw preview name taken",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "create",
+            "current": {
+              "name": "ddl_sample_rw",
+              "columns": [
+                {
+                  "id": "one",
+                  "name": "seq",
+                  "type": "INTEGER"
+                },
+                {
+                  "id": "two",
+                  "name": "note",
+                  "type": "TEXT"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "error": "There is already a table or view named ddl_sample_rw",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "rw preview missing table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "ddl_sample_rw_missing"
+          }
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table ddl_sample_rw_missing not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "rw preview missing column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "drop-column",
+            "table": "ddl_sample_rw",
+            "column": "absent"
+          }
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Column absent not found in ddl_sample_rw",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "rw preview rename column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "rename-column",
+            "table": "ddl_sample_rw",
+            "column": "note",
+            "newName": "text value"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "ALTER TABLE \"ddl_sample_rw\" RENAME COLUMN \"note\" TO \"text value\";",
+            "statements": [
+              {
+                "sql": "ALTER TABLE \"ddl_sample_rw\" RENAME COLUMN \"note\" TO \"text value\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply rename column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "rename-column",
+            "table": "ddl_sample_rw",
+            "column": "note",
+            "newName": "text value"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw insert",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "INSERT INTO ddl_sample_rw (seq) VALUES (7)"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw preview backup",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "backup-table",
+            "table": "ddl_sample_rw",
+            "newName": "ddl_sample_rw_copy"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "CREATE TABLE \"ddl_sample_rw_copy\" (\n  \"seq\" INTEGER,\n  \"text value\" TEXT\n);\nINSERT INTO \"ddl_sample_rw_copy\" (\"seq\", \"text value\") SELECT \"seq\", \"text value\" FROM \"ddl_sample_rw\";",
+            "statements": [
+              {
+                "sql": "CREATE TABLE \"ddl_sample_rw_copy\" (\n  \"seq\" INTEGER,\n  \"text value\" TEXT\n);"
+              },
+              {
+                "sql": "INSERT INTO \"ddl_sample_rw_copy\" (\"seq\", \"text value\") SELECT \"seq\", \"text value\" FROM \"ddl_sample_rw\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply backup",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "backup-table",
+            "table": "ddl_sample_rw",
+            "newName": "ddl_sample_rw_copy"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw preview truncate",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "ddl_sample_rw"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "DELETE FROM \"ddl_sample_rw\";",
+            "statements": [
+              {
+                "sql": "DELETE FROM \"ddl_sample_rw\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply truncate",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "ddl_sample_rw"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw original count",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT count(*) AS n FROM ddl_sample_rw"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "INTEGER"
+              }
+            ],
+            "rows": [
+              [
+                0
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw backup data",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/query",
+        "body": {
+          "sql": "SELECT seq FROM ddl_sample_rw_copy"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "seq",
+                "type": "INTEGER"
+              }
+            ],
+            "rows": [
+              [
+                7
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply rename table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "rename-table",
+            "table": "ddl_sample_rw",
+            "newName": "ddl_sample_rw_renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw preview drop ddl_sample_rw_renamed",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "ddl_sample_rw_renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "DROP TABLE \"ddl_sample_rw_renamed\";",
+            "statements": [
+              {
+                "sql": "DROP TABLE \"ddl_sample_rw_renamed\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply drop ddl_sample_rw_renamed",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "ddl_sample_rw_renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw preview drop ddl_sample_rw_copy",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "ddl_sample_rw_copy"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "DROP TABLE \"ddl_sample_rw_copy\";",
+            "statements": [
+              {
+                "sql": "DROP TABLE \"ddl_sample_rw_copy\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "rw apply drop ddl_sample_rw_copy",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "ddl_sample_rw_copy"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file preview new table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/preview?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "create",
+            "current": {
+              "name": "ddl_sample_file",
+              "columns": [
+                {
+                  "id": "one",
+                  "name": "seq",
+                  "type": "INTEGER"
+                },
+                {
+                  "id": "two",
+                  "name": "note",
+                  "type": "TEXT"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "CREATE TABLE \"ddl_sample_file\" (\n  \"seq\" INTEGER,\n  \"note\" TEXT\n);",
+            "statements": [
+              {
+                "sql": "CREATE TABLE \"ddl_sample_file\" (\n  \"seq\" INTEGER,\n  \"note\" TEXT\n);"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file apply stale script",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/apply?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "create",
+            "current": {
+              "name": "ddl_sample_file",
+              "columns": [
+                {
+                  "id": "one",
+                  "name": "seq",
+                  "type": "INTEGER"
+                },
+                {
+                  "id": "two",
+                  "name": "note",
+                  "type": "TEXT"
+                }
+              ]
+            }
+          },
+          "sql": "SELECT 1"
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "CREATE TABLE \"ddl_sample_file\" (\n  \"seq\" INTEGER,\n  \"note\" TEXT\n);",
+            "statements": [
+              {
+                "sql": "CREATE TABLE \"ddl_sample_file\" (\n  \"seq\" INTEGER,\n  \"note\" TEXT\n);"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "error": "The table has changed since this script was made. Review the new script and save again.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file apply new table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/apply?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "create",
+            "current": {
+              "name": "ddl_sample_file",
+              "columns": [
+                {
+                  "id": "one",
+                  "name": "seq",
+                  "type": "INTEGER"
+                },
+                {
+                  "id": "two",
+                  "name": "note",
+                  "type": "TEXT"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file preview name taken",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/preview?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "create",
+            "current": {
+              "name": "ddl_sample_file",
+              "columns": [
+                {
+                  "id": "one",
+                  "name": "seq",
+                  "type": "INTEGER"
+                },
+                {
+                  "id": "two",
+                  "name": "note",
+                  "type": "TEXT"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 409,
+        "type": "application/json",
+        "body": {
+          "error": "There is already a table or view named ddl_sample_file",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file preview missing table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/preview?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "ddl_sample_file_missing"
+          }
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Table ddl_sample_file_missing not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file preview missing column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/preview?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "drop-column",
+            "table": "ddl_sample_file",
+            "column": "absent"
+          }
+        }
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Column absent not found in ddl_sample_file",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "file preview rename column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/preview?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "rename-column",
+            "table": "ddl_sample_file",
+            "column": "note",
+            "newName": "text value"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "ALTER TABLE \"ddl_sample_file\" RENAME COLUMN \"note\" TO \"text value\";",
+            "statements": [
+              {
+                "sql": "ALTER TABLE \"ddl_sample_file\" RENAME COLUMN \"note\" TO \"text value\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file apply rename column",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/apply?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "rename-column",
+            "table": "ddl_sample_file",
+            "column": "note",
+            "newName": "text value"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file insert",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query?path=%FILE%",
+        "body": {
+          "sql": "INSERT INTO ddl_sample_file (seq) VALUES (7)"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "modify",
+            "columns": [],
+            "rows": [],
+            "rowsAffected": 1
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file preview backup",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/preview?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "backup-table",
+            "table": "ddl_sample_file",
+            "newName": "ddl_sample_file_copy"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "CREATE TABLE \"ddl_sample_file_copy\" (\n  \"seq\" INTEGER,\n  \"text value\" TEXT\n);\nINSERT INTO \"ddl_sample_file_copy\" (\"seq\", \"text value\") SELECT \"seq\", \"text value\" FROM \"ddl_sample_file\";",
+            "statements": [
+              {
+                "sql": "CREATE TABLE \"ddl_sample_file_copy\" (\n  \"seq\" INTEGER,\n  \"text value\" TEXT\n);"
+              },
+              {
+                "sql": "INSERT INTO \"ddl_sample_file_copy\" (\"seq\", \"text value\") SELECT \"seq\", \"text value\" FROM \"ddl_sample_file\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file apply backup",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/apply?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "backup-table",
+            "table": "ddl_sample_file",
+            "newName": "ddl_sample_file_copy"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file preview truncate",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/preview?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "ddl_sample_file"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "DELETE FROM \"ddl_sample_file\";",
+            "statements": [
+              {
+                "sql": "DELETE FROM \"ddl_sample_file\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file apply truncate",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/apply?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "ddl_sample_file"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file original count",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query?path=%FILE%",
+        "body": {
+          "sql": "SELECT count(*) AS n FROM ddl_sample_file"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "n",
+                "type": "INTEGER"
+              }
+            ],
+            "rows": [
+              [
+                0
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file backup data",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/query?path=%FILE%",
+        "body": {
+          "sql": "SELECT seq FROM ddl_sample_file_copy"
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "changeType": "select",
+            "columns": [
+              {
+                "name": "seq",
+                "type": "INTEGER"
+              }
+            ],
+            "rows": [
+              [
+                7
+              ]
+            ],
+            "rowsAffected": 0
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file apply rename table",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/apply?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "rename-table",
+            "table": "ddl_sample_file",
+            "newName": "ddl_sample_file_renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file preview drop ddl_sample_file_renamed",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/preview?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "ddl_sample_file_renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "DROP TABLE \"ddl_sample_file_renamed\";",
+            "statements": [
+              {
+                "sql": "DROP TABLE \"ddl_sample_file_renamed\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file apply drop ddl_sample_file_renamed",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/apply?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "ddl_sample_file_renamed"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file preview drop ddl_sample_file_copy",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/preview?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "ddl_sample_file_copy"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "recreate": false,
+            "sql": "DROP TABLE \"ddl_sample_file_copy\";",
+            "statements": [
+              {
+                "sql": "DROP TABLE \"ddl_sample_file_copy\";"
+              }
+            ],
+            "transactional": true,
+            "warnings": []
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "file apply drop ddl_sample_file_copy",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/file/structure/apply?path=%FILE%",
+        "body": {
+          "change": {
+            "kind": "drop-table",
+            "table": "ddl_sample_file_copy"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {},
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "readonly preview",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "numbers"
+          }
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — changing the structure is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "unknown connection preview",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/structure/preview",
+        "body": {}
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "invalid change preview",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/preview",
+        "body": {
+          "change": {
+            "kind": "unknown"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "change.kind is not a structure change PPM knows",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "readonly apply",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{ro}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "truncate-table",
+            "table": "numbers"
+          }
+        }
+      },
+      "response": {
+        "status": 403,
+        "type": "application/json",
+        "body": {
+          "error": "Connection is readonly — changing the structure is disabled. Change this in PPM web UI.",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "unknown connection apply",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/99999/structure/apply",
+        "body": {}
+      },
+      "response": {
+        "status": 404,
+        "type": "application/json",
+        "body": {
+          "error": "Connection not found",
+          "ok": false
+        }
+      }
+    },
+    {
+      "label": "invalid change apply",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections/{rw}/structure/apply",
+        "body": {
+          "change": {
+            "kind": "unknown"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "type": "application/json",
+        "body": {
+          "error": "change.kind is not a structure change PPM knows",
+          "ok": false
+        }
+      }
+    }
+  ]
+}
