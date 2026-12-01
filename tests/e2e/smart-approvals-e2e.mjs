@@ -204,13 +204,11 @@ try {
   await bypassRow.getByText(/^On: in Bypass/).waitFor({ timeout: 10000 });
   await page.waitForTimeout(300);
   await shot(page, "desktop-1440-approvals-bypass-switch-on");
-  await mobile.goto(`${web}/project/${NAME}?openSettings=approvals`);
-  const mobileRow = mobile.locator('[data-testid="hard-limits-in-bypass"]:visible').first();
-  await mobileRow.waitFor({ timeout: 30000 });
-  await mobileRow.scrollIntoViewIfNeeded();
-  await mobileRow.getByText(/^On: in Bypass/).waitFor({ timeout: 10000 });
-  await mobile.waitForTimeout(300);
-  await shot(mobile, "phone-390-approvals-bypass-switch-on");
+  // Close the Settings window (it would otherwise come back over the chat after the next load).
+  const titleBar = page.getByLabel("Settings title bar");
+  await titleBar.focus();
+  await titleBar.press("Escape");
+  await bypassRow.waitFor({ state: "detached", timeout: 10000 });
   record("Settings → Approvals turns the always-ask limits on for Bypass");
 
   // 4c. With the switch on, a release in Bypass asks, with the "Always asks" banner.
@@ -230,7 +228,7 @@ try {
   await shot(page, "desktop-1440-bypass-hard-limit-card");
   // The phone keeps tabs of its own: open the release chat from its chat list.
   await mobile.goto(`${web}/project/${NAME}`);
-  await mobile.locator("text=Release chat").locator("visible=true").first().click({ timeout: 30000 });
+  await mobile.getByText("Release chat", { exact: true }).locator("visible=true").first().click({ timeout: 30000 });
   await mobile.locator("[data-hard-limits]").waitFor({ timeout: 30000 });
   await mobile.locator("[data-hard-limits]").scrollIntoViewIfNeeded();
   await mobile.waitForTimeout(300);
@@ -238,6 +236,16 @@ try {
   await page.locator("[data-approval-request]").getByRole("button", { name: "Deny" }).click();
   await until("release denied", async () => (await api("/__cards-test/approvals")).answers.some((a) => !a.approved));
   record("with the switch on, a release in Bypass asks, with the Always asks banner");
+
+  // The switch on a phone: Settings opens as a tab of its own there.
+  await mobile.goto(`${web}/project/${NAME}?openSettings=approvals`);
+  const mobileRow = mobile.locator('[data-testid="hard-limits-in-bypass"]:visible').first();
+  await mobileRow.waitFor({ timeout: 30000 });
+  await mobileRow.scrollIntoViewIfNeeded();
+  await mobileRow.getByText(/^On: in Bypass/).waitFor({ timeout: 10000 });
+  await mobile.waitForTimeout(300);
+  await shot(mobile, "phone-390-approvals-bypass-switch-on");
+  record("the phone shows the switch in Settings → Approvals");
 
   // 5. Smart: the judge allows a lint run; the card is marked AI-approved.
   const lintChat = await newChat("Lint chat");
