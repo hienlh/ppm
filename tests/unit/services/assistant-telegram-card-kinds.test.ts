@@ -150,7 +150,7 @@ describe("the end of a card", () => {
   });
 
   const AT = Date.UTC(2026, 11, 1, 13, 33, 12);
-  const opts = { zone: "Asia/Saigon", now: AT + 60_000 };
+  const opts = { zone: "Asia/Saigon", now: AT + 60_000, detail: "full" as const };
   const choices = {
     options: [{ id: "tonight", label: "Ship tonight", description: "Merge and release tonight" }, { id: "wait", label: "Wait <review>" }],
   };
@@ -178,6 +178,11 @@ describe("the end of a card", () => {
     expect(visible(cardEndLine(ok, { ...opts, detail: "title" }))).toBe("✅ You gave your OK on its draft\nin PPM · 20:33");
   });
 
+  it("names nothing when the caller does not say how much the project shows", () => {
+    const pressed = card({ status: "answered", payload: choices, answer: { by: "user", channel: "ppm", at: AT, choice: { id: "tonight", label: "Ship tonight" } } });
+    expect(visible(cardEndLine(pressed, { zone: "Asia/Saigon", now: AT }))).toBe("✅ You chose one of its choices\nin PPM · 20:33");
+  });
+
   it("keeps the old ending for a reply, a dismissal and a press PPM undid", () => {
     expect(visible(cardEndLine(card({ status: "answered", answer: { by: "user", channel: "telegram", at: AT, note: "You replied on Telegram" } }), opts))).toBe("You replied on Telegram");
     expect(visible(cardEndLine(card({ status: "dismissed", answer: { by: "user", channel: "ppm", at: AT } }), opts))).toBe("Dismissed.");
@@ -190,6 +195,11 @@ describe("the toast of a pressed button", () => {
     expect(pressedToast(answered({ by: "user", channel: "telegram", at: 1, choice: { id: "a", label: "Ship\n tonight" } }), "Sent to the nxsys manager."))
       .toBe('You chose "Ship tonight". Sent to the nxsys manager.');
     expect(pressedToast(answered({ by: "user", channel: "telegram", at: 1, ok: true }), "Sent to the nxsys manager.")).toBe("You gave your OK. Sent to the nxsys manager.");
+  });
+
+  it("shows a label's hidden characters as its button did", () => {
+    expect(pressedToast(answered({ by: "user", channel: "telegram", at: 1, choice: { id: "a", label: "Ship\u202e tonight" } }), "Sent."))
+      .toBe('You chose "Ship⟨U+202E⟩ tonight". Sent.');
   });
 
   it("fits Telegram's 200 characters, keeping where it went whole", () => {

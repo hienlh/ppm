@@ -86,7 +86,7 @@ describe("the answered-cards entry", () => {
   it("leaves a title-only project's choice, draft and words out of a turn that answers on the phone", () => {
     const phone = cardAnswersEntry([okNote, choiceNote], deps({ onPhone: true, detail: () => "title" }))!.text;
     expect(phone).toContain('Title: "Which release plan?"');
-    expect(phone).toContain("Answer: pressed one of its choices. The choice, draft and words are left out here");
+    expect(phone).toContain("Answer: pressed one of its choices. The choice, draft and words are left out: this project shows card titles only on Telegram, and your answer can reach the phone.");
     expect(phone).toContain("Answer: OK on the card's draft.");
     expect(phone).not.toContain("Merge and release");
     expect(phone).not.toContain("Ship tonight");
@@ -106,6 +106,8 @@ describe("the answered-cards entry", () => {
     expect(entry.text).toContain("Title: (the card is no longer stored)");
     expect(entry.text).toContain('#1 20:33 1 Dec (Asia/Saigon) = 2026-12-01T13:33:13.000Z, in PPM: wrote about task ppm/151 (t-1) in project "ppm"');
     expect(cardAnswersEntry([task], deps())!.quotesManagers).toBe(false);
+    // A card no longer stored quotes no manager either: the turn is not marked for it.
+    expect(cardAnswersEntry([gone, task], deps())!.quotesManagers).toBe(false);
   });
 
   it(`writes the latest ${FULL_ANSWERS_LISTED} in full and one line for each older answer`, () => {
@@ -114,6 +116,17 @@ describe("the answered-cards entry", () => {
     expect(text.match(/^#\d+ /gm)).toHaveLength(13);
     expect(text.match(/Title: /g)).toHaveLength(FULL_ANSWERS_LISTED);
     expect(text).toContain(`#13 20:33 1 Dec (Asia/Saigon) = 2026-12-01T13:33:12.000Z, on Telegram: pressed "Ship tonight" on card c0c0c0c0 "Which release plan?".`);
+  });
+
+  it("cuts a long entry at the last whole answer, never inside one", () => {
+    const long: CardAnswerNote = { ...okNote, answer: { type: "reply", text: "x".repeat(380) } };
+    const many = Array.from({ length: 30 }, (_, i) => ({ ...long, at: AT + i * 1000 }));
+    const text = cardAnswersEntry(many, deps())!.text;
+    expect(text.length).toBeLessThanOrEqual(12_000);
+    const last = text.split("\n").at(-1)!;
+    expect(last).toMatch(/^#\d+ to #30: older answers left out; card_lookup lists them\.$/);
+    // Every entry before the note is whole: its words close their quote.
+    for (const line of text.split("\n").filter((l) => l.startsWith("   Answer: their own words"))) expect(line.endsWith('".')).toBe(true);
   });
 
   it("falls back to UTC for a time zone it cannot use", () => {

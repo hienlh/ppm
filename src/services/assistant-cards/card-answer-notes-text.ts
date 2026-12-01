@@ -10,8 +10,9 @@
  * words are quoted the same way, after the vault scrubber.
  *
  * Privacy: a project whose cards show only their titles on Telegram (`telegramDetail: "title"`)
- * keeps its choices, drafts and the user's words out of a turn that answers on the phone; the
- * title, the kind of answer and the time still say which card it was.
+ * keeps its choices, drafts and the user's words out whenever the answer can reach the phone (a
+ * Telegram turn, or a session linked to Telegram, which mirrors every answer); the title, the kind
+ * of answer and the time still say which card it was.
  */
 import { cleanEventText } from "../assistant-watch/watch-event-text.ts";
 import type { AssistantCard } from "../../shared/assistant-cards.ts";
@@ -25,7 +26,7 @@ export interface CardAnswerNotesDeps {
   detail(card: Pick<AssistantCard, "projectKey">): "full" | "title";
   /** The user's time zone (Settings), for the local time beside the exact one. */
   zone?: string;
-  /** The turn answers on the phone (it came from Telegram, or PPM started it). */
+  /** The answer can reach the phone (`answersReachPhone`). */
   onPhone: boolean;
   /** Replaces vault values in the user's own words. */
   scrub?(text: string): string;
@@ -118,8 +119,8 @@ function fullEntry(index: number, n: CardAnswerNote, deps: CardAnswerNotesDeps, 
   lines.push(`   Title: ${card ? quoted(card.title, TITLE_MAX) : "(the card is no longer stored)"}`);
   const hidden = deps.onPhone && (!card || deps.detail(card) === "title");
   if (hidden) {
-    lines.push(`   Answer: ${bareAnswer(n.answer)}. The choice, draft and words are left out here: this project shows card `
-      + "titles only on Telegram. card_lookup shows them in a turn typed in PPM.");
+    lines.push(`   Answer: ${bareAnswer(n.answer)}. The choice, draft and words are left out: this project shows card `
+      + "titles only on Telegram, and your answer can reach the phone. Name the card by its title; the user sees the rest in PPM.");
   } else {
     lines.push(`   Answer: ${answerLine(n.answer, card, scrub)}`);
   }
@@ -154,7 +155,17 @@ export function cardAnswersEntry(noted: readonly CardAnswerNote[], deps: CardAns
   const scrub = deps.scrub ?? ((t: string) => t);
   const newest = [...noted].sort((a, b) => b.at - a.at);
   const lines = newest.map((n, i) => (i < FULL_ANSWERS_LISTED ? fullEntry(i + 1, n, deps, scrub) : briefEntry(i + 1, n, deps)));
-  let text = [CARD_ANSWERS_HEADING, ...lines].join("\n");
-  if (text.length > MAX_ENTRY_CHARS) text = `${text.slice(0, MAX_ENTRY_CHARS - 1)}…`;
-  return { text, quotesManagers: newest.some((n) => n.kind === "card") };
+  // Whole entries only: a cut inside one could split a quote, or a character the API then refuses.
+  const kept = [CARD_ANSWERS_HEADING];
+  let size = CARD_ANSWERS_HEADING.length;
+  for (const [i, line] of lines.entries()) {
+    if (size + line.length + 1 > MAX_ENTRY_CHARS) {
+      kept.push(`#${i + 1} to #${lines.length}: older answers left out; card_lookup lists them.`);
+      break;
+    }
+    kept.push(line);
+    size += line.length + 1;
+  }
+  // A card no longer stored quotes nobody: only a stored card's title or choice is a manager's words.
+  return { text: kept.join("\n"), quotesManagers: newest.some((n) => n.kind === "card" && deps.card(n.cardId) !== null) };
 }

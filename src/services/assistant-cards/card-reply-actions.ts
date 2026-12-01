@@ -95,9 +95,6 @@ export function followupOrigin(actor: CardActor): FollowupOrigin | null {
 
 const where = (channel: string): string => (channel === "telegram" ? "on Telegram" : channel === "chat" ? "in the manager chat" : "in PPM");
 
-/** "14:02" today, "9 Nov 14:02" another day, in the user's zone. */
-export { cardTimeText };
-
 /** "Already answered on Telegram at 22:41": what a second answer is told. */
 export function alreadyAnsweredText(card: AssistantCard, now: number, zone?: string): string {
   const withdrawn = cardWithdrawal(card);

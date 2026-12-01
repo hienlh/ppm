@@ -229,7 +229,7 @@ try {
   const at = (s) => block.indexOf(s);
   assert.ok(at(`card ${priv.id.slice(0, 8)}`) > 0 && at(`card ${priv.id.slice(0, 8)}`) < at(`card ${post.id.slice(0, 8)}`) && at(`card ${post.id.slice(0, 8)}`) < at(`card ${ship.id.slice(0, 8)}`), "newest first");
   assert.ok(block.includes('Title: "PAY-12: rerun the March export?"'));
-  assert.ok(block.includes("Answer: pressed one of its choices. The choice, draft and words are left out here"), "title-only details stay out on the phone");
+  assert.ok(block.includes("Answer: pressed one of its choices. The choice, draft and words are left out: this project shows card titles only on Telegram, and your answer can reach the phone."), "title-only details stay out on the phone");
   assert.ok(!block.includes("PRIVATE-DETAIL") && !block.includes("Rerun on Monday"));
   assert.ok(block.includes('Answer: OK on the draft: send this draft to "Slack #nxsys-dev"'));
   assert.ok(block.includes('Answer: pressed the choice "Test on staging first" (id staging-first). The card says this choice means: "Deploy the branch to staging, run the export once, then merge."'));

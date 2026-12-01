@@ -204,7 +204,7 @@ export async function forwardUserWords(card: AssistantCard, text: string, how: F
   const main = env.mainSession();
   if (main) {
     const answer: NotedCardAnswer = how.ok
-      ? { type: "ok", ...(how.draftSha256 ? { draftTo: how.draftTo ?? "" } : {}) }
+      ? { type: "ok", ...(how.draftSha256 ? { draftTo: how.draftTo ?? card.payload.draft?.to ?? "" } : {}) }
       : how.choice
         ? { type: "choice", id: how.choice.id, label: how.choice.label }
         : { type: "reply", text, ...(how.voice ? { voice: true } : {}), ...(written.length ? { images: written.length } : {}) };

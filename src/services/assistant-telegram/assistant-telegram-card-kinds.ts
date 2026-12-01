@@ -353,7 +353,8 @@ function pressedLine(card: AssistantCard, opts: CardEndLineOptions): string | nu
   const a = card.answer;
   if (card.status !== "answered" || !a || a.by !== "user" || (!a.ok && !a.choice)) return null;
   const counter = { hidden: 0 };
-  const full = (opts.detail ?? "full") === "full";
+  // A caller that does not say gets the cautious level: a label never reaches a title-only phone by omission.
+  const full = (opts.detail ?? "title") === "full";
   const where = a.channel === "telegram" ? "on Telegram" : a.channel === "chat" ? "in the manager chat" : "in PPM";
   const when = `<i>${where} · ${escapeTelegramHtml(cardTimeText(a.at, opts.now ?? Date.now(), opts.zone))}</i>`;
   let what: string;

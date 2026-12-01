@@ -92,6 +92,11 @@ const MAX_THREADED = 500;
  * cards with no project (the digest, a budget pause) are shown in full; the digest keeps each
  * project's own level inside it.
  */
+function realDetail(card: AssistantCard): CardDetail {
+  if (!card.projectKey) return "full";
+  return projectTelegramDetail(card.projectKey) ?? "title";
+}
+
 /** The user's time zone (Settings), for the time under an answered card; undefined when unreadable. */
 function userZone(): string | undefined {
   try {
@@ -99,11 +104,6 @@ function userZone(): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function realDetail(card: AssistantCard): CardDetail {
-  if (!card.projectKey) return "full";
-  return projectTelegramDetail(card.projectKey) ?? "title";
 }
 
 function realLiveCard(sessionId: string, requestId: string): LiveApprovalCard | null {

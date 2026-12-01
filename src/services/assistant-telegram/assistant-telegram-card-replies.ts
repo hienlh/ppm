@@ -23,6 +23,7 @@ import type { CardActor, SpokenWords } from "../assistant-cards/forward-verbatim
 import { decideManagerRules } from "../assistant-managers/manager-rules.service.ts";
 import type { OrgRuleScope } from "../../shared/org-rules.ts";
 import { escapeTelegramHtml } from "../notification-format.ts";
+import { escapeHiddenCharacters } from "../../shared/reveal-hidden-characters.ts";
 import type { InlineKeyboardMarkup } from "../telegram/telegram-types.ts";
 import type { BridgeAction, ManagerCardPress } from "./assistant-telegram-actions.ts";
 import type { ButtonCodes } from "./assistant-telegram-button-codes.ts";
@@ -222,12 +223,12 @@ const TOAST_MAX = 200;
  */
 export function pressedToast(card: AssistantCard, sent: string): string {
   const choice = card.answer?.choice;
-  const label = choice ? choice.label.replace(/\s+/g, " ").trim() : "";
-  const what = choice ? `You chose "${label}".` : card.answer?.ok ? "You gave your OK." : "";
-  const room = TOAST_MAX - sent.length - 1;
-  // A cut label keeps its closing quote: `…".` is three characters.
-  const head = what.length > room ? `${what.slice(0, Math.max(0, room - 3))}…".` : what;
-  return (head ? `${head} ${sent}` : sent).slice(0, TOAST_MAX);
+  const label = choice ? escapeHiddenCharacters(choice.label.replace(/\s+/g, " ").trim()) : "";
+  const what = Array.from(choice ? `You chose "${label}".` : card.answer?.ok ? "You gave your OK." : "");
+  const room = TOAST_MAX - Array.from(sent).length - 1;
+  // A cut label keeps its closing quote: `…".` is three characters. Counted in whole characters.
+  const head = what.length > room ? `${what.slice(0, Math.max(0, room - 3)).join("")}…".` : what.join("");
+  return Array.from(head ? `${head} ${sent}` : sent).slice(0, TOAST_MAX).join("");
 }
 
 /**
