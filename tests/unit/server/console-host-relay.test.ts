@@ -5,7 +5,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import net from "node:net";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -15,7 +15,23 @@ import {
   type ConsoleHostRelayOptions,
 } from "../../../src/server/ws/console-host-relay.ts";
 import { encodeLengthPrefixedFrame, LengthPrefixedFrameDecoder } from "../../../src/services/console-host/length-prefixed-frames.ts";
-import { RELAY_CLOSE } from "../../../src/shared/console-host.ts";
+import { CONSOLE_HOST_RELAY_MAX_FRAME_BYTES, RELAY_CLOSE } from "../../../src/shared/console-host.ts";
+
+/**
+ * The relay records from the protocol's shared test vectors (`vectors/relay.json` beside the
+ * service's PROTOCOL.md). Copied here so this suite runs on its own; a test below checks the
+ * copy still matches whenever the service's folder is in the tree.
+ */
+const RELAY_VECTORS = {
+  maxRecord: 4194304,
+  records: [
+    {
+      frame: "017b2274223a2268656c6c6f222c2276223a312c2270617468223a2272656c6179222c22636c69656e74457068223a224141227d",
+      record: "00000034017b2274223a2268656c6c6f222c2276223a312c2270617468223a2272656c6179222c22636c69656e74457068223a224141227d",
+    },
+    { frame: "10", record: "0000000110" },
+  ],
+};
 
 let seq = 0;
 function pipePath(): string {
@@ -99,12 +115,57 @@ describe("console host relay", () => {
     const svc = await fakeService();
     const { url } = relayServer({ pipePath: () => svc.path });
     const v = await viewer(url);
-    const sent = [new Uint8Array([0, 1, 2, 255]), randomBytes(70_000), new Uint8Array(0), randomBytes(3 * 1024 * 1024)];
+    const sent = [new Uint8Array([0, 1, 2, 255]), randomBytes(70_000), new Uint8Array([0x10]), randomBytes(3 * 1024 * 1024)];
     for (const s of sent) v.ws.send(s);
-    v.ws.send("{\"t\":\"hello\"}");
-    await until(() => svc.frames.length === sent.length + 1);
+    await until(() => svc.frames.length === sent.length);
     for (let i = 0; i < sent.length; i++) expect(Buffer.from(svc.frames[i]!).equals(Buffer.from(sent[i]!))).toBe(true);
-    expect(new TextDecoder().decode(svc.frames[sent.length])).toBe("{\"t\":\"hello\"}");
+  });
+
+  test("records on the pipe are exactly the protocol's test vectors", async () => {
+    const svc = await fakeService();
+    const { url } = relayServer({ pipePath: () => svc.path });
+    const v = await viewer(url);
+    await until(() => svc.conns.length === 1);
+    const raw: Buffer[] = [];
+    svc.conns[0]!.on("data", (d: Buffer) => raw.push(d));
+    for (const r of RELAY_VECTORS.records) v.ws.send(Buffer.from(r.frame, "hex"));
+    const want = Buffer.concat(RELAY_VECTORS.records.map((r) => Buffer.from(r.record, "hex")));
+    await until(() => Buffer.concat(raw).length >= want.length);
+    expect(Buffer.concat(raw).equals(want)).toBe(true);
+    // And back: the service's records arrive as the frames.
+    svc.conns[0]!.write(want);
+    await until(() => v.got.length === RELAY_VECTORS.records.length);
+    expect(v.got.map((g) => Buffer.from(g).toString("hex"))).toEqual(RELAY_VECTORS.records.map((r) => r.frame));
+  });
+
+  test("a text message ends the relay: every frame of the protocol is binary", async () => {
+    const svc = await fakeService();
+    const { url } = relayServer({ pipePath: () => svc.path });
+    const v = await viewer(url);
+    await until(() => svc.conns.length === 1);
+    v.ws.send("{\"t\":\"hello\"}");
+    expect((await v.closed).code).toBe(RELAY_CLOSE.notAFrame);
+    expect(svc.frames.length).toBe(0);
+  });
+
+  test("an empty message ends the relay rather than reaching the service", async () => {
+    const svc = await fakeService();
+    const { url } = relayServer({ pipePath: () => svc.path });
+    const v = await viewer(url);
+    await until(() => svc.conns.length === 1);
+    v.ws.send(new Uint8Array(0));
+    expect((await v.closed).code).toBe(RELAY_CLOSE.notAFrame);
+    expect(svc.frames.length).toBe(0);
+  });
+
+  test("an empty record from the service ends the relay", async () => {
+    const svc = await fakeService();
+    const { url } = relayServer({ pipePath: () => svc.path });
+    const v = await viewer(url);
+    await until(() => svc.conns.length === 1);
+    svc.conns[0]!.write(new Uint8Array(4));
+    expect((await v.closed).code).toBe(RELAY_CLOSE.notAFrame);
+    expect(v.got.length).toBe(0);
   });
 
   test("frames from the service reach the viewer unchanged, however the pipe splits them", async () => {
@@ -112,7 +173,7 @@ describe("console host relay", () => {
     const { url } = relayServer({ pipePath: () => svc.path });
     const v = await viewer(url);
     await until(() => svc.conns.length === 1);
-    const out = [randomBytes(10), randomBytes(200_000), new Uint8Array(0), randomBytes(5)];
+    const out = [randomBytes(10), randomBytes(200_000), new Uint8Array([0x11]), randomBytes(5)];
     const stream = Buffer.concat(out.map((f) => Buffer.from(encodeLengthPrefixedFrame(f))));
     // Odd-sized writes so prefixes and payloads straddle reads.
     for (let off = 0; off < stream.length; off += 7_777) svc.conns[0]!.write(stream.subarray(off, off + 7_777));
@@ -229,6 +290,17 @@ describe("relay upgrade check", () => {
   });
 });
 
+describe("relay vectors", () => {
+  const file = join(import.meta.dir, "../../../native/ppm-console-host/protocol/vectors/relay.json");
+  test("the copy above matches the protocol's vectors, and the frame limit is the protocol's", () => {
+    expect(RELAY_VECTORS.maxRecord).toBe(CONSOLE_HOST_RELAY_MAX_FRAME_BYTES);
+    if (!existsSync(file)) return; // the service's folder joins this tree when the branches are merged
+    const v = JSON.parse(readFileSync(file, "utf8")) as typeof RELAY_VECTORS;
+    expect(v.maxRecord).toBe(RELAY_VECTORS.maxRecord);
+    expect(v.records).toEqual(RELAY_VECTORS.records);
+  });
+});
+
 describe("relay stays blind", () => {
   const files = [
     "src/server/ws/console-host-relay.ts",
@@ -237,7 +309,7 @@ describe("relay stays blind", () => {
   test.each(files)("%s never parses what it carries", (f) => {
     const src = readFileSync(join(import.meta.dir, "../../..", f), "utf8");
     expect(src).not.toMatch(/JSON\.parse/);
-    // Text is only ever encoded (viewer → pipe), never decoded back into a string to look at.
-    expect(src).not.toMatch(/TextDecoder|\.toString\(\s*["'`](utf-?8|hex|base64)/);
+    // Nothing it carries is ever turned into or out of text.
+    expect(src).not.toMatch(/TextDecoder|TextEncoder|\.toString\(\s*["'`](utf-?8|hex|base64)/);
   });
 });

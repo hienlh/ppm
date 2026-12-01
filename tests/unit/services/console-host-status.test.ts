@@ -50,9 +50,9 @@ async function fakeControl(answers: Record<string, string | null>): Promise<{ pa
 
 describe("control client", () => {
   test("sends one JSON line and returns the answer", async () => {
-    const svc = await fakeControl({ hello: "{\"coreVersion\":\"1.0.0\"}" });
+    const svc = await fakeControl({ hello: "{\"ok\":true,\"coreVersion\":\"1.0.0\"}" });
     const r = await controlRequest("hello", {}, { pipePath: svc.path });
-    expect(r).toEqual({ ok: true, answer: { coreVersion: "1.0.0" } });
+    expect(r).toEqual({ ok: true, answer: { ok: true, coreVersion: "1.0.0" } });
     expect(svc.asked).toEqual(["hello"]);
   });
   test("no pipe means the service is absent", async () => {
@@ -73,17 +73,33 @@ describe("control client", () => {
 describe("status", () => {
   test("hello + status become what Settings shows", async () => {
     const svc = await fakeControl({
-      hello: JSON.stringify({ coreVersion: "1.0.0", uiVersion: "1.0.3", protocolVersion: 1 }),
-      status: JSON.stringify({ state: "on", relayEnabled: true, directOrigin: "https://hien-pc.tail1.ts.net:8444", lastSession: { at: "2026-12-01T07:00:00Z", path: "relay" } }),
+      // The control pipe's documented answers.
+      hello: JSON.stringify({ ok: true, coreVersion: "1.0.0", uiVersion: "1.0.3", protocolVersion: 1, minProtocol: 1, relay: true }),
+      status: JSON.stringify({
+        ok: true, mode: "test", expiresAt: 1764633600000, runEndsAt: null,
+        direct: { listening: true, url: "https://hien-pc.tail1.ts.net:8444" },
+        relay: { enabled: true, pipe: "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\ppm-console-host-relay" },
+        session: { path: "relay", since: 1764572400000 }, lockout: { direct: false, relay: false },
+      }),
     });
     expect(await getConsoleHostStatus({ pipePath: svc.path })).toEqual({
       supported: true, service: "on", coreVersion: "1.0.0", uiVersion: "1.0.3", protocolVersion: 1, relayEnabled: true,
-      directOrigin: "https://hien-pc.tail1.ts.net:8444", lastSession: { at: "2026-12-01T07:00:00Z", path: "relay" },
+      directOrigin: "https://hien-pc.tail1.ts.net:8444", directListening: true, mode: "test", expiresAt: 1764633600000,
+      session: { path: "relay", since: 1764572400000 }, lockout: { direct: false, relay: false },
     });
   });
-  test("a service switched off reports off", () => {
-    expect(reduceStatus({}, { state: "off" }).service).toBe("off");
-    expect(reduceStatus({}, { enabled: false }).service).toBe("off");
+  test("a refusal from the service is an error, without its words", async () => {
+    const svc = await fakeControl({ hello: JSON.stringify({ ok: false, error: "<b>anything</b>" }) });
+    const s = await getConsoleHostStatus({ pipePath: svc.path });
+    expect(s.service).toBe("error");
+    expect(s.error).not.toContain("anything");
+  });
+  test("a null uiVersion and no session are simply absent", () => {
+    const s = reduceStatus({ ok: true, coreVersion: "1.0.0", uiVersion: null }, { ok: true, session: null, direct: { listening: false, url: null } });
+    expect(s.uiVersion).toBeUndefined();
+    expect(s.session).toBeUndefined();
+    expect(s.directOrigin).toBeUndefined();
+    expect(s.directListening).toBe(false);
   });
   test("no pipe reports absent; a silent service reports an error", async () => {
     expect((await getConsoleHostStatus({ pipePath: pipePath() })).service).toBe("absent");
@@ -91,12 +107,18 @@ describe("status", () => {
     expect((await getConsoleHostStatus({ pipePath: svc.path, timeoutMs: 200 })).service).toBe("error");
   });
   test("fields of the wrong type or size are dropped, not passed on", () => {
-    const s = reduceStatus({ coreVersion: 7, uiVersion: "x".repeat(65), protocolVersion: 1.5 }, { relayEnabled: "yes", lastSession: { at: "t", path: "elsewhere" } });
+    const s = reduceStatus(
+      { coreVersion: 7, uiVersion: "x".repeat(65), protocolVersion: 1.5, relay: "yes" },
+      { mode: "forever", relay: { enabled: "yes" }, session: { path: "elsewhere", since: 1 }, lockout: { direct: 1, relay: true }, expiresAt: -5 },
+    );
     expect(s.coreVersion).toBeUndefined();
     expect(s.uiVersion).toBeUndefined();
     expect(s.protocolVersion).toBeUndefined();
     expect(s.relayEnabled).toBeUndefined();
-    expect(s.lastSession).toBeUndefined();
+    expect(s.mode).toBeUndefined();
+    expect(s.session).toBeUndefined();
+    expect(s.lockout).toBeUndefined();
+    expect(s.expiresAt).toBeUndefined();
   });
   test("only a bare https origin is accepted as the service's address", () => {
     expect(safeDirectOrigin("https://hien-pc.tail1.ts.net:8444")).toBe("https://hien-pc.tail1.ts.net:8444");
@@ -117,7 +139,11 @@ describe("status", () => {
 describe("pipe locations", () => {
   test("only Windows has a service unless a stand-in is named", () => {
     expect(consoleHostPipes({}, "linux").supported).toBe(false);
-    expect(consoleHostPipes({}, "win32")).toEqual({ supported: true, relay: String.raw`\\.\pipe\ppm-console-host-relay`, control: String.raw`\\.\pipe\ppm-console-host-control` });
+    expect(consoleHostPipes({}, "win32")).toEqual({
+      supported: true,
+      relay: String.raw`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-relay`,
+      control: String.raw`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-control`,
+    });
     expect(consoleHostPipes({ PPM_CONSOLE_HOST_TEST_PIPES: "/tmp/x" }, "linux")).toEqual({ supported: true, relay: "/tmp/x-relay", control: "/tmp/x-control" });
   });
 });

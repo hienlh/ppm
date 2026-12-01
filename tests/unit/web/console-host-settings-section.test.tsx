@@ -80,7 +80,7 @@ describe("Console Host settings", () => {
     statusBody = { supported: true, service: "absent", paths: PATHS };
     view = await mount(<ConsoleHostSettingsSection />);
     await settle();
-    expect(text()).toContain("Not installed");
+    expect(text()).toContain("Not installed or switched off");
     expect(text()).toContain(".\\install.ps1");
     expect([...document.body.querySelectorAll("button")].length).toBe(0);
   });
@@ -91,6 +91,15 @@ describe("Console Host settings", () => {
     await settle();
     expect(text()).toContain("Not available on this platform yet");
     expect(text()).not.toContain("install.ps1");
+  });
+
+  it("the session in progress, a test install and a locked door are shown", async () => {
+    statusBody = { ...RUNNING, mode: "test", expiresAt: Date.now() + 3_600_000, session: { path: "relay", since: Date.now() - 60_000 }, lockout: { direct: false, relay: true } };
+    view = await mount(<ConsoleHostSettingsSection />);
+    await settle();
+    expect(text()).toContain("Through PPM, since");
+    expect(text()).toContain("Test, stops working");
+    expect(text()).toContain("through PPM after too many failed attempts");
   });
 
   it("relay switched off at install is shown, read-only", async () => {

@@ -8,9 +8,10 @@
  * more, which is also why a compromised PPM gains nothing here that its token did not already
  * give it: the service limits relay sessions to what the signed-in user can do on their own.
  *
- * Framing: each WebSocket message becomes one frame on the pipe (4-byte length + bytes), and
- * each frame from the pipe becomes one binary WebSocket message. A text message from the
- * browser is carried as its UTF-8 bytes; everything sent back is binary.
+ * Framing: each WebSocket message becomes one record on the pipe (4-byte big-endian length +
+ * frame), and each record from the pipe becomes one binary WebSocket message. The protocol has
+ * only binary, non-empty frames, so a text message or an empty one ends the relay: carrying
+ * them would only hand the service something it is bound to refuse.
  *
  * One viewer at a time: a new connection takes the relay over from the previous one. Refusing
  * the newcomer instead would lock out a phone whose old socket a tunnel kept half-open after
@@ -87,8 +88,7 @@ export function createConsoleHostRelay(opts: ConsoleHostRelayOptions = DEFAULT_R
   }
 
   function sendToViewer(link: RelayLink, frame: Uint8Array): void {
-    // Bun answers 0 for a dropped message, but also for an empty one (0 bytes written).
-    if (link.ws.send(frame) === 0 && frame.byteLength > 0) {
+    if (link.ws.send(frame) === 0) {
       finish(link, RELAY_CLOSE.serviceClosed, "viewer socket dropped a frame");
       return;
     }
@@ -122,6 +122,7 @@ export function createConsoleHostRelay(opts: ConsoleHostRelayOptions = DEFAULT_R
         throw e;
       }
       for (const f of frames) {
+        if (f.byteLength === 0) { finish(link, RELAY_CLOSE.notAFrame, "empty record from the service"); return; }
         sendToViewer(link, f);
         if (link.done) return;
       }
@@ -152,7 +153,9 @@ export function createConsoleHostRelay(opts: ConsoleHostRelayOptions = DEFAULT_R
     message(ws: RelayWs, msg: string | Uint8Array): void {
       const link = ws.data.relay;
       if (!link || link.done) return;
-      const bytes = typeof msg === "string" ? new TextEncoder().encode(msg) : msg;
+      if (typeof msg === "string") { finish(link, RELAY_CLOSE.notAFrame, "text message from the viewer"); return; }
+      const bytes = msg;
+      if (bytes.byteLength === 0) { finish(link, RELAY_CLOSE.notAFrame, "empty message from the viewer"); return; }
       if (bytes.byteLength > opts.maxFrameBytes) { finish(link, RELAY_CLOSE.tooLarge, "frame from the viewer is over the limit"); return; }
       const frame = encodeLengthPrefixedFrame(bytes);
       link.toService += bytes.byteLength;

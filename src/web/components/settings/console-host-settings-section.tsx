@@ -28,14 +28,15 @@ function serviceLabel(s: ConsoleHostOverview): { text: string; ok: boolean } {
   switch (s.service) {
     case "on": return { text: "Running", ok: true };
     case "off": return { text: "Installed, switched off", ok: false };
-    case "absent": return { text: "Not installed", ok: false };
+    // A switched-off service stops, so its pipe is gone and it reads the same as not installed.
+    case "absent": return { text: "Not installed or switched off", ok: false };
     default: return { text: "Not answering", ok: false };
   }
 }
 
-function when(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+function when(t: string | number): string {
+  const d = new Date(t);
+  return Number.isNaN(d.getTime()) ? String(t) : d.toLocaleString();
 }
 
 export function ConsoleHostSettingsSection() {
@@ -133,16 +134,30 @@ export function ConsoleHostSettingsSection() {
             <dd>{status.relayEnabled ? "Allowed" : "Switched off at install"}</dd>
           </>
         )}
+        {status.mode && (
+          <>
+            <dt className="text-muted-foreground">Mode</dt>
+            <dd>{status.mode === "test" ? `Test${status.expiresAt ? `, stops working ${when(status.expiresAt)}` : ""}` : "Permanent"}</dd>
+          </>
+        )}
         {status.directOrigin && (
           <>
             <dt className="text-muted-foreground">Tailscale page</dt>
-            <dd className="break-all">{status.directOrigin}</dd>
+            <dd className="break-all">{status.directOrigin}{status.directListening === false ? " (not listening)" : ""}</dd>
           </>
         )}
-        {status.lastSession && (
+        {status.session && (
           <>
-            <dt className="text-muted-foreground">Last session</dt>
-            <dd>{when(status.lastSession.at)} · {status.lastSession.path === "direct" ? "Tailscale" : "through PPM"}</dd>
+            <dt className="text-muted-foreground">Session now</dt>
+            <dd>{status.session.path === "direct" ? "Tailscale" : "Through PPM"}, since {when(status.session.since)}</dd>
+          </>
+        )}
+        {(status.lockout?.direct || status.lockout?.relay) && (
+          <>
+            <dt className="text-muted-foreground">Locked out</dt>
+            <dd className="text-destructive">
+              {[status.lockout.direct && "Tailscale", status.lockout.relay && "through PPM"].filter(Boolean).join(" and ")} after too many failed attempts
+            </dd>
           </>
         )}
         {status.paths.last && (

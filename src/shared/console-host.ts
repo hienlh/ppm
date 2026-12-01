@@ -4,10 +4,14 @@
  * PPM never reads it, it only carries its bytes (see `src/server/ws/console-host-relay.ts`).
  */
 
-/** Pipe that carries the sealed channel between PPM and the service, one viewer at a time. */
-export const CONSOLE_HOST_RELAY_PIPE = String.raw`\\.\pipe\ppm-console-host-relay`;
-/** Pipe of the service's narrow control API (one JSON line per request). */
-export const CONSOLE_HOST_CONTROL_PIPE = String.raw`\\.\pipe\ppm-console-host-control`;
+/**
+ * Pipe that carries the sealed channel between PPM and the service. Under
+ * `ProtectedPrefix\Administrators`, so only SYSTEM or an administrator can create the name and
+ * no program of the signed-in user can sit in the service's place.
+ */
+export const CONSOLE_HOST_RELAY_PIPE = String.raw`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-relay`;
+/** Pipe of the service's narrow control API (one JSON line per request), same protection. */
+export const CONSOLE_HOST_CONTROL_PIPE = String.raw`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-control`;
 
 /** Largest single frame the relay carries in either direction. */
 export const CONSOLE_HOST_RELAY_MAX_FRAME_BYTES = 4 * 1024 * 1024;
@@ -27,6 +31,8 @@ export const RELAY_CLOSE = {
   serviceClosed: 4410,
   /** A frame or a buffer went over its limit. */
   tooLarge: 1009,
+  /** Not a frame the relay carries: a text message, or an empty one. */
+  notAFrame: 1003,
   /** The relay is not offered on this host or without PPM authentication. */
   refused: 1008,
 } as const;
@@ -45,8 +51,16 @@ export interface ConsoleHostStatus {
   relayEnabled?: boolean;
   /** `https://<machine>.<tailnet>.ts.net:8444`, when the service knows it. */
   directOrigin?: string;
-  /** ISO time and path of the last session the service saw, if it reports one. */
-  lastSession?: { at: string; path: ConsoleHostTransportPath };
+  /** Whether the service's own HTTPS port is up. */
+  directListening?: boolean;
+  /** `test` runs stop by themselves; `real` is the installed, permanent mode. */
+  mode?: "test" | "real";
+  /** Unix ms when a test install stops working, if it does. */
+  expiresAt?: number;
+  /** The session open right now, if any. */
+  session?: { path: ConsoleHostTransportPath; since: number };
+  /** A door locked after too many failed attempts. */
+  lockout?: { direct: boolean; relay: boolean };
   /** Why `service` is `error`, in words; never contains anything the service sent verbatim. */
   error?: string;
 }
