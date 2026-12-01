@@ -20,6 +20,7 @@
 import net from "node:net";
 import { configService } from "../../services/config.service.ts";
 import { consoleHostPipes } from "../../services/console-host/console-host-pipes.ts";
+import { connectLocalPipe } from "../../services/console-host/local-pipe-connect.ts";
 import {
   encodeLengthPrefixedFrame,
   FrameTooLargeError,
@@ -101,7 +102,11 @@ export function createConsoleHostRelay(opts: ConsoleHostRelayOptions = DEFAULT_R
   }
 
   function connect(link: RelayLink): void {
-    const sock = net.connect({ path: opts.pipePath() });
+    const sock = connectLocalPipe(opts.pipePath(), (e) => {
+      if (link.connected) { finish(link, RELAY_CLOSE.serviceClosed, "the service pipe failed"); return; }
+      if (e.code === "ENOENT") finish(link, RELAY_CLOSE.serviceUnavailable, "the service is not listening");
+      else finish(link, RELAY_CLOSE.serviceBusy, "the service refused the connection");
+    });
     link.sock = sock;
     link.timer = setTimeout(() => finish(link, RELAY_CLOSE.serviceBusy, "the service did not accept in time"), opts.connectTimeoutMs);
     sock.on("connect", () => {
@@ -128,12 +133,9 @@ export function createConsoleHostRelay(opts: ConsoleHostRelayOptions = DEFAULT_R
       }
       if (link.decoder.bufferedBytes > opts.maxFrameBytes + 4) finish(link, RELAY_CLOSE.tooLarge, "partial frame from the service is over the limit");
     });
-    sock.on("error", (e: NodeJS.ErrnoException) => {
-      if (link.connected) { finish(link, RELAY_CLOSE.serviceClosed, "the service pipe failed"); return; }
-      if (e.code === "ENOENT") finish(link, RELAY_CLOSE.serviceUnavailable, "the service is not listening");
-      else finish(link, RELAY_CLOSE.serviceBusy, "the service refused the connection");
-    });
-    sock.on("close", () => finish(link, RELAY_CLOSE.serviceClosed, "the service closed the pipe"));
+    // After the error handler, which `connectLocalPipe` also defers: a failed connect emits
+    // `error` then `close`, and the error is the one that says why.
+    sock.on("close", () => setImmediate(() => finish(link, RELAY_CLOSE.serviceClosed, "the service closed the pipe")));
   }
 
   return {

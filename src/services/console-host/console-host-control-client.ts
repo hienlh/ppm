@@ -6,8 +6,8 @@
  * The answer is data from another process: it is size-capped, parsed defensively, and only
  * known fields are taken out of it (`console-host-status.ts`).
  */
-import net from "node:net";
 import { consoleHostPipes } from "./console-host-pipes.ts";
+import { connectLocalPipe } from "./local-pipe-connect.ts";
 
 export type ControlCommand = "hello" | "status" | "off" | "stage-ui" | "stage-core";
 
@@ -34,18 +34,23 @@ export function controlRequest(
     let settled = false;
     const chunks: Buffer[] = [];
     let size = 0;
-    const sock = net.connect({ path });
+    let sock: ReturnType<typeof connectLocalPipe> | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const done = (r: ControlResult) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      sock.destroy();
+      if (timer) clearTimeout(timer);
+      sock?.destroy();
       resolve(r);
     };
+    const pipe = connectLocalPipe(path, (e) => {
+      done(e.code === "ENOENT" ? { ok: false, reason: "absent" } : { ok: false, reason: "refused", detail: e.code });
+    });
+    sock = pipe;
     // A busy pipe makes Bun wait 30 s before failing; the caller gets an answer sooner.
-    const timer = setTimeout(() => done({ ok: false, reason: "timeout" }), timeoutMs);
-    sock.on("connect", () => sock.write(`${JSON.stringify({ cmd, ...args })}\n`));
-    sock.on("data", (d: Buffer) => {
+    timer = setTimeout(() => done({ ok: false, reason: "timeout" }), timeoutMs);
+    pipe.on("connect", () => pipe.write(`${JSON.stringify({ cmd, ...args })}\n`));
+    pipe.on("data", (d: Buffer) => {
       size += d.length;
       if (size > MAX_ANSWER_BYTES) { done({ ok: false, reason: "bad-answer", detail: "answer too large" }); return; }
       chunks.push(d);
@@ -53,10 +58,7 @@ export function controlRequest(
       const nl = text.indexOf("\n");
       if (nl >= 0) done(parseAnswer(text.slice(0, nl)));
     });
-    sock.on("end", () => done(chunks.length ? parseAnswer(Buffer.concat(chunks).toString("utf8")) : { ok: false, reason: "bad-answer", detail: "empty answer" }));
-    sock.on("error", (e: NodeJS.ErrnoException) => {
-      done(e.code === "ENOENT" ? { ok: false, reason: "absent" } : { ok: false, reason: "refused", detail: e.code });
-    });
+    pipe.on("end", () => done(chunks.length ? parseAnswer(Buffer.concat(chunks).toString("utf8")) : { ok: false, reason: "bad-answer", detail: "empty answer" }));
   });
 }
 

@@ -62,6 +62,19 @@ describe("frame messages", () => {
   });
 });
 
+describe("relay address", () => {
+  it("is the page's own PPM, wss on HTTPS, with PPM's token", async () => {
+    const { consoleHostRelayUrl } = await import("../../../src/web/components/console-host/console-host-relay-url");
+    localStorage.setItem("ppm-auth-token", "tok en");
+    try {
+      expect(consoleHostRelayUrl({ protocol: "https:", host: "ppm.example.com" })).toBe("wss://ppm.example.com/ws/console-host-relay?token=tok%20en");
+      expect(consoleHostRelayUrl({ protocol: "http:", host: "127.0.0.1:3210" })).toBe("ws://127.0.0.1:3210/ws/console-host-relay?token=tok%20en");
+    } finally {
+      localStorage.removeItem("ppm-auth-token");
+    }
+  });
+});
+
 describe("Remote Desktop box", () => {
   it("no service installed: the old viewer, counted as a fallback", async () => {
     statusBody = { supported: true, service: "absent", paths: PATHS };

@@ -177,8 +177,8 @@ export function ConsoleHostSettingsSection() {
           Installing, switching back on and removing need an administrator. Run these in PowerShell opened
           as administrator, from the Console Host folder:
           <ul className="mt-1 list-disc space-y-0.5 pl-5">
-            <li>Install or switch back on: <code>.\install.ps1</code> (add <code>-Relay off</code> to allow Tailscale only)</li>
-            <li>Remove: <code>.\uninstall.ps1</code></li>
+            <li>Install or switch back on: <code className="whitespace-nowrap">.\install.ps1</code> (add <code className="whitespace-nowrap">-Relay off</code> to allow Tailscale only)</li>
+            <li>Remove: <code className="whitespace-nowrap">.\uninstall.ps1</code></li>
           </ul>
         </div>
       )}

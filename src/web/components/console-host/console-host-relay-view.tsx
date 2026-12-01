@@ -1,14 +1,17 @@
 /**
- * The relay path's viewer: the shared Remote Desktop viewer (`src/web/remote-viewer/`) over a
- * `ServiceTransport` that talks to `/ws/console-host-relay`. Both come from the shared viewer
- * package; until that package is merged into this branch, this says so instead of opening a
- * socket that has nothing to speak on it.
+ * The relay path's viewer: the shared Remote Desktop viewer over a `ServiceTransport` that
+ * speaks to `/ws/console-host-relay` (`consoleHostRelayUrl`). The service authenticates the
+ * passkey and limits the session; PPM only carries the bytes.
  *
- * Kept as its own file so the container does not change when the real viewer is plugged in.
+ * The shared viewer (`ConsoleHostViewer` in `src/web/remote-viewer/console-host/`) joins this
+ * branch when the viewer package is merged; then this body becomes
+ *   <ConsoleHostViewer url={consoleHostRelayUrl(window.location)} path="relay"
+ *     settings={usePpmRemoteViewerSettings()} embedded={false} onClose={onClose} />
+ * Until then it says so instead of opening a socket nothing would speak on.
  */
 import { MonitorX } from "@/lib/icons";
 
-export function ConsoleHostRelayView() {
+export function ConsoleHostRelayView(_props: { onClose?: () => void }) {
   return (
     <div
       className="flex h-full w-full flex-col items-center justify-center gap-3 bg-black px-4 text-center text-sm text-white"
