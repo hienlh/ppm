@@ -350,7 +350,7 @@ fn xml_value(v: &XV) -> String {
 
 // ---------------------------------------------------------------------------------------------- SQL
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(super) fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

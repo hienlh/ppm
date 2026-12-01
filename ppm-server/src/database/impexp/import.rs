@@ -188,12 +188,6 @@ pub(crate) async fn start(
         }
         return Err(Failure(StatusCode::FORBIDDEN, MSG.into()));
     }
-    if target.sqlite.is_none() {
-        return Err(Failure(
-            StatusCode::NOT_IMPLEMENTED,
-            "Feature unavailable in this build".into(),
-        ));
-    }
     let pairs = items
         .iter()
         .map(|i| (i.source.clone(), i.target.clone()))
@@ -226,7 +220,8 @@ pub(crate) async fn start(
                 j.items[i]["rowsWritten"] = json!(rows);
                 j.message(
                     "info",
-                    &format!("{}: {} rows written to {}", item.source, crate::database::export_routes::with_commas(rows as u64), item.target),
+                    &format!("{}: {} rows written to {}", item.source, crate::database::export_routes::with_commas(rows as u64),
+                        schema.as_ref().map_or_else(||item.target.clone(),|s|format!("{s}.{}",item.target))),
                 );
             }
             drop(j);
@@ -303,25 +298,16 @@ fn write_file(
             })
             .collect::<Result<Vec<_>, _>>()?
     };
-    let mut db = target
-        .sqlite
-        .as_ref()
-        .unwrap()
-        .open(false)
-        .map_err(|e| e.1)?;
-    let fail = |e: rusqlite::Error| Failure::from(e).1;
-    let tx = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(fail)?;
-    let structure =
-        crate::database::sqlite_catalog::get_structure(&tx, &item.target).map_err(fail)?;
+    let schema = body["schema"].as_str().filter(|s|!s.is_empty()).or(target.postgres.then_some("public"));
+    let (mut db,structure) = super::import_db::Database::open(target,schema,&item.target)?;
     let dialect = Dialect {
-        postgres: false,
-        sqlite: true,
+        postgres: target.postgres,
+        sqlite: target.sqlite.is_some(),
     };
-    let table = dialect.quote_ident(&item.target);
+    let table = dialect.qualify(&item.target,schema);
     let mut ddl = Vec::new();
-    let label = &item.target;
+    let mut steps = Vec::new();
+    let label = schema.map_or_else(||item.target.clone(),|s|format!("{s}.{}",item.target));
     if let Some(live) = &structure {
         if live["kind"] != "table" {
             return Err(format!("{label} is a view: import into a table"));
@@ -331,7 +317,7 @@ fn write_file(
             for fk in live["references"].as_array().into_iter().flatten() {
                 if let Some(child) = fk["table"]
                     .as_str()
-                    .filter(|c| *c != label && !children.contains(c))
+                    .filter(|c| dialect.sqlite && *c != item.target && !children.contains(c))
                 {
                     children.push(child);
                 }
@@ -345,11 +331,11 @@ fn write_file(
                 return Err(format!("{} {verb} onto {label}, so its rows cannot all be deleted: choose Append data, or remove the key in the Structure tab first",children.join(", ")));
             }
             if item.action == "truncate" {
-                ddl.push(format!("DELETE FROM {table}"));
-                jmsg("info", format!("Deleting the rows of {label}"))
+                ddl.push(if dialect.sqlite {format!("DELETE FROM {table}")}else{format!("TRUNCATE TABLE {table}")});
+                steps.push(format!("Deleting the rows of {label}"))
             } else {
                 ddl.push(format!("DROP TABLE {table}"));
-                jmsg("info", format!("Dropping table {label}"))
+                steps.push(format!("Dropping table {label}"))
             }
         }
     } else if item.action == "appendData" {
@@ -358,11 +344,11 @@ fn write_file(
     if structure.is_none() || item.action == "dropCreateTable" {
         let cols = mapped
             .iter()
-            .map(|(_, n)| format!("  {} TEXT", dialect.quote_ident(n)))
+            .map(|(_, n)| format!("  {} {}", dialect.quote_ident(n),if dialect.sqlite{"TEXT"}else if dialect.postgres{"text"}else{"longtext NULL"}))
             .collect::<Vec<_>>()
             .join(",\n");
         ddl.push(format!("CREATE TABLE {table} (\n{cols}\n)"));
-        jmsg("info", format!("Creating table {label}"));
+        steps.push(format!("Creating table {label}"));
     } else if let Some(live) = &structure {
         let mut missing = Vec::new();
         let mut generated = Vec::new();
@@ -424,24 +410,30 @@ fn write_file(
             )
         }
     }
-    for stmt in &ddl {
-        tx.execute(stmt, []).map_err(fail)?;
+    if dialect.postgres { db.execute("BEGIN", vec![])?; }
+    for step in &steps { jmsg("info",step.clone()); }
+    for stmt in &ddl { db.execute(stmt,vec![])?; }
+    if !dialect.postgres && !dialect.sqlite {
+        if !ddl.is_empty() {
+            let engine = if target.kind == "mariadb" { "MariaDB" } else { "MySQL" };
+            jmsg("warning",format!("{}: {engine} commits table changes at once, so \"{}\" is kept even if writing the rows fails",item.source,steps.join("; ")));
+        }
+        db.execute("START TRANSACTION", vec![])?;
     }
     let names = mapped
         .iter()
         .map(|(_, n)| dialect.quote_ident(n))
         .collect::<Vec<_>>()
         .join(", ");
-    let marks = vec!["?"; mapped.len()].join(", ");
+    let marks = (1..=mapped.len()).map(|n|if dialect.postgres{format!("${n}")}else{"?".into()}).collect::<Vec<_>>().join(", ");
     let insert = format!("INSERT INTO {table} ({names}) VALUES ({marks})");
     ddl.push(insert.clone());
     *sql = ddl.join(";\n");
     jmsg("info", format!("Writing rows to {label}"));
     let mut count = 0;
-    let mut stmt = tx.prepare(&insert).map_err(fail)?;
     let kinds=mapped.iter().map(|(_,name)|{
         let ty=structure.as_ref().filter(|_|item.action!="dropCreateTable").and_then(|s|s["columns"].as_array()).and_then(|c|c.iter().find(|c|c["name"].as_str()==Some(name))).and_then(|c|c["type"].as_str()).unwrap_or("TEXT");
-        crate::database::grid::classify_sqlite(ty)
+        if dialect.sqlite {crate::database::grid::classify_sqlite(ty)} else if dialect.postgres {crate::database::grid::classify_postgres(ty)}else{crate::database::grid::classify_mysql(ty)}
     }).collect::<Vec<_>>();
     let mut visit = |row: Vec<Value>| {
         if *job.lock().unwrap().stop.borrow() {
@@ -452,19 +444,17 @@ fn write_file(
         count += 1;
         job.lock().unwrap().items[i]["rowsRead"] = json!(count);
         let values=mapped.iter().zip(&kinds).map(|((index,_),kind)|bind_value(&row[*index],*kind,opts.format!="csv")).collect::<Result<Vec<_>,_>>()?;
-        stmt.execute(rusqlite::params_from_iter(values))
-        .map_err(fail)?;
+        db.execute(&insert,values)?;
         Ok(())
     };
     let warnings=if opts.format=="csv"{csv::read(&mut reader()?, &opts, |_,row|{visit(row)?;Ok(true)})?.warnings}
         else{super::json::read_all(&mut reader()?,&opts,&columns,visit)?};
-    drop(stmt);
     if *job.lock().unwrap().stop.borrow() {
         return Err(format!(
             "stopped after {count} rows; none of them were kept"
         ));
     }
-    tx.commit().map_err(fail)?;
+    db.execute("COMMIT",vec![])?;
     for warning in warnings {
         jmsg("warning", format!("{}: {warning}", item.source))
     }

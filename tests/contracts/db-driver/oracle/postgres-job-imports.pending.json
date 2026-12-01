@@ -1,0 +1,7 @@
+{
+  "engine": "postgres",
+  "suite": "job-imports",
+  "image": "postgres:17-alpine",
+  "steps": 25,
+  "pending": []
+}

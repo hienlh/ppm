@@ -1,0 +1,7 @@
+{
+  "engine": "mysql",
+  "suite": "job-imports",
+  "image": "mysql:8.4",
+  "steps": 25,
+  "pending": []
+}

@@ -43,6 +43,7 @@ url = "2"
 croner = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock","std"] }
 tokio-postgres = "0.7"
+bytes = "1"
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
 tokio-postgres-rustls = { version = "0.14", features = ["ring", "webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

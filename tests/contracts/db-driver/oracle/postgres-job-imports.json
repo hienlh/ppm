@@ -1,0 +1,898 @@
+{
+  "engine": "postgres",
+  "suite": "job-imports",
+  "image": "postgres:17-alpine",
+  "steps": [
+    {
+      "label": "connect catalog",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/connections",
+        "body": {
+          "type": "postgres",
+          "name": "catalog",
+          "connectionConfig": {
+            "connectionString": "%URL%"
+          },
+          "readonly": 0
+        }
+      },
+      "response": {
+        "status": 201,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "ai_access": 1,
+            "allowed_databases": [],
+            "allowed_databases_regex": null,
+            "color": null,
+            "default_database": "<db>",
+            "group_name": null,
+            "id": 1,
+            "logged_in": false,
+            "name": "catalog",
+            "password_mode": "save",
+            "readonly": 0,
+            "server": "<host>",
+            "single_database": true,
+            "type": "postgres",
+            "user": "postgres"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "csv createTable",
+      "request": {
+        "format": "csv",
+        "target": "imported_csv",
+        "action": "createTable"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.csv",
+            "state": "done",
+            "target": "imported_csv"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 5,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Creating table public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.csv: 2 rows written to public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "csv createTable stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_csv ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "csv appendData",
+      "request": {
+        "format": "csv",
+        "target": "imported_csv",
+        "action": "appendData"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.csv",
+            "state": "done",
+            "target": "imported_csv"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 4,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.csv: 2 rows written to public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "csv appendData stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_csv ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "csv truncate",
+      "request": {
+        "format": "csv",
+        "target": "imported_csv",
+        "action": "truncate"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.csv",
+            "state": "done",
+            "target": "imported_csv"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 5,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Deleting the rows of public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.csv: 2 rows written to public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "csv truncate stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_csv ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "csv dropCreateTable",
+      "request": {
+        "format": "csv",
+        "target": "imported_csv",
+        "action": "dropCreateTable"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.csv",
+            "state": "done",
+            "target": "imported_csv"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 6,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Dropping table public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Creating table public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.csv: 2 rows written to public.imported_csv",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "csv dropCreateTable stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_csv ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "json createTable",
+      "request": {
+        "format": "json",
+        "target": "imported_json",
+        "action": "createTable"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.json",
+            "state": "done",
+            "target": "imported_json"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 5,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Creating table public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.json: 2 rows written to public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "json createTable stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_json ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "json appendData",
+      "request": {
+        "format": "json",
+        "target": "imported_json",
+        "action": "appendData"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.json",
+            "state": "done",
+            "target": "imported_json"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 4,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.json: 2 rows written to public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "json appendData stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_json ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "json truncate",
+      "request": {
+        "format": "json",
+        "target": "imported_json",
+        "action": "truncate"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.json",
+            "state": "done",
+            "target": "imported_json"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 5,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Deleting the rows of public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.json: 2 rows written to public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "json truncate stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_json ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "json dropCreateTable",
+      "request": {
+        "format": "json",
+        "target": "imported_json",
+        "action": "dropCreateTable"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.json",
+            "state": "done",
+            "target": "imported_json"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 6,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Dropping table public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Creating table public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.json: 2 rows written to public.imported_json",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "json dropCreateTable stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_json ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "jsonl createTable",
+      "request": {
+        "format": "jsonl",
+        "target": "imported_jsonl",
+        "action": "createTable"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.jsonl",
+            "state": "done",
+            "target": "imported_jsonl"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 5,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Creating table public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.jsonl: 2 rows written to public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "jsonl createTable stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_jsonl ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "jsonl appendData",
+      "request": {
+        "format": "jsonl",
+        "target": "imported_jsonl",
+        "action": "appendData"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.jsonl",
+            "state": "done",
+            "target": "imported_jsonl"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 4,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.jsonl: 2 rows written to public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "jsonl appendData stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_jsonl ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "jsonl truncate",
+      "request": {
+        "format": "jsonl",
+        "target": "imported_jsonl",
+        "action": "truncate"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.jsonl",
+            "state": "done",
+            "target": "imported_jsonl"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 5,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Deleting the rows of public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.jsonl: 2 rows written to public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "jsonl truncate stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_jsonl ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    },
+    {
+      "label": "jsonl dropCreateTable",
+      "request": {
+        "format": "jsonl",
+        "target": "imported_jsonl",
+        "action": "dropCreateTable"
+      },
+      "response": {
+        "endedAt": "time",
+        "files": [],
+        "id": "job",
+        "items": [
+          {
+            "rowsRead": 2,
+            "rowsWritten": 2,
+            "source": "input.jsonl",
+            "state": "done",
+            "target": "imported_jsonl"
+          }
+        ],
+        "kind": "import",
+        "messageCount": 6,
+        "messages": [
+          {
+            "level": "info",
+            "text": "Reading file input.jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Dropping table public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Creating table public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Writing rows to public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "input.jsonl: 2 rows written to public.imported_jsonl",
+            "time": "time"
+          },
+          {
+            "level": "info",
+            "text": "Finished job",
+            "time": "time"
+          }
+        ],
+        "startedAt": "time",
+        "state": "done"
+      }
+    },
+    {
+      "label": "jsonl dropCreateTable stored rows",
+      "request": {
+        "dbCheck": "SELECT id,name FROM imported_jsonl ORDER BY id,name"
+      },
+      "response": [
+        {
+          "id": "1",
+          "name": "Ada"
+        },
+        {
+          "id": "2",
+          "name": "An"
+        }
+      ]
+    }
+  ]
+}
