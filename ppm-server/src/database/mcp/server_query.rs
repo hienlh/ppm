@@ -28,7 +28,7 @@ fn cell(value: &Value) -> String {
 }
 
 #[derive(Default)]
-struct Report {
+pub(super) struct Report {
     parts: Vec<String>,
     count: usize,
     used: usize,
@@ -36,7 +36,7 @@ struct Report {
 }
 
 impl Report {
-    fn event(&mut self, event: Value, limit: usize) {
+    pub(super) fn event(&mut self, event: Value, limit: usize) {
         match event["type"].as_str() {
             Some("start") => self.count = event["statements"].as_array().map_or(0, Vec::len),
             Some("message") => self
@@ -162,7 +162,7 @@ impl Report {
             ));
         }
     }
-    fn text(mut self) -> String {
+    pub(super) fn text(mut self) -> String {
         if self.has_rows {
             self.parts.insert(
                 0,
@@ -217,39 +217,22 @@ pub(super) async fn read(
         log("blocked", Some(&msg), None, None);
         return Ok(text_result(&msg, true));
     }
-    let q = database
-        .map(|d| HashMap::from([("database".into(), d.to_owned())]))
-        .unwrap_or_default();
-    let ready = match introspect_routes::ready(s, id.to_string(), &q, true).await {
-        Ok(r) => r,
-        Err(response) => {
-            let status = response.status().as_u16();
-            let bytes = axum::body::to_bytes(response.into_body(), 65536)
-                .await
-                .map_err(|e| bad(e.to_string()))?;
-            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            let mut msg = v["error"]
-                .as_str()
-                .unwrap_or("Connection unavailable")
-                .to_owned();
-            if status == 428 {
-                msg=format!("Connection \"{name}\" asks for its password, and nobody has logged in to it since PPM started. Ask the user to open it in PPM's Database panel and log in, then call again.");
-            }
-            if status == 424 {
-                msg.push_str(
-                    " Ask the user to install it from Settings → Database Drivers in PPM.",
-                );
-            }
-            log("error", Some(&msg), None, None);
-            return Ok(text_result(&format!("Could not open {name}: {msg}"), true));
+    let cfg = match target(s, conn, database).await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            log("error", Some(&e.1), None, None);
+            return Ok(text_result(
+                &format!("Could not open {name}: {}", e.1),
+                true,
+            ));
         }
     };
-    let timeout_ms = ready
-        .cfg
+    let timeout_ms = cfg
         .timeout_sec()
-        .filter(|n| *n > 0).map(|n| n.min(120) * 1000)
+        .filter(|n| *n > 0)
+        .map(|n| n.min(120) * 1000)
         .unwrap_or(120000);
-    let session = match QuerySession::open(&ready.cfg, true).await {
+    let session = match QuerySession::open(&cfg, true).await {
         Ok(s) => s,
         Err(e) => {
             log("error", Some(&e.message), None, None);
@@ -288,4 +271,39 @@ pub(super) async fn read(
         ));
     }
     Ok(text_result(&text, summary.status != "ok"))
+}
+
+pub(super) async fn target(
+    s: &Server,
+    conn: &Value,
+    database: Option<&str>,
+) -> Result<config::Cfg, Failure> {
+    let id = conn["id"].as_i64().unwrap();
+    let name = conn["name"].as_str().unwrap();
+    let q = database
+        .map(|d| HashMap::from([("database".into(), d.to_owned())]))
+        .unwrap_or_default();
+    match introspect_routes::ready(s, id.to_string(), &q, true).await {
+        Ok(r) => Ok(r.cfg),
+        Err(response) => {
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .map_err(|e| bad(e.to_string()))?;
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let mut msg = v["error"]
+                .as_str()
+                .unwrap_or("Connection unavailable")
+                .to_owned();
+            if status == 428 {
+                msg=format!("Connection \"{name}\" asks for its password, and nobody has logged in to it since PPM started. Ask the user to open it in PPM's Database panel and log in, then call again.");
+            }
+            if status == 424 {
+                msg.push_str(
+                    " Ask the user to install it from Settings → Database Drivers in PPM.",
+                );
+            }
+            Err(bad(msg))
+        }
+    }
 }

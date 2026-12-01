@@ -233,6 +233,7 @@ fn describe(db: &Connection) -> Result<String, Failure> {
 }
 
 mod server_query;
+mod server_write;
 mod approval;
 mod run;
 mod sql;
@@ -304,8 +305,7 @@ async fn call(
     {
         return Err(bad("`max_rows` must be a whole number from 1 to 1000."));
     }
-    if conn["type"] != "sqlite" {
-        if write { return Err(bad("Feature unavailable in this build")); }
+    if conn["type"] != "sqlite" && !write {
         let hint = hint(ai["ppm_tools"]["db_execute"] != false, ai["ppm_tools"]["open_query"] != false);
         return server_query::read(&s,&conn,database.as_deref(),sql,limit as usize,hint).await;
     }
@@ -319,7 +319,7 @@ async fn call(
         if !args["expected_rows"].is_null() && expected.is_none() {
             return Err(bad("`expected_rows` must be a whole number from 0."));
         }
-        for stmt in &statements {
+        for stmt in statements.iter().filter(|_|conn["type"]=="sqlite") {
             if stmt.words.first().is_some_and(|w| {
                 matches!(
                     w.as_str(),
@@ -343,9 +343,17 @@ async fn call(
             }
         }
         let mut params = json!({"reason": reason});
+        if let Some(d)=&database {params["database"]=json!(d);}
+        let server_cfg=if conn["type"]!="sqlite" {
+            server_write::validate(&conn,sql)?;
+            Some(server_query::target(&s,&conn,database.as_deref()).await.map_err(|e|bad(format!("Could not open {name}: {}",e.1)))?)
+        } else {None};
         if let Some(n) = expected { params["expectedRows"] = json!(n); }
         approval::ask(&s, &project, &session, &conn, sql, reason, expected, &params).await?;
         params["approved"] = json!(true);
+        if let Some(cfg)=server_cfg {
+            return server_write::execute(&s,&conn,cfg,database.as_deref(),sql,expected,params).await;
+        }
         audit_params = Some(params);
     }
     let home = s.home.clone();

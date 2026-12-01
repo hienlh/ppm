@@ -61,6 +61,7 @@ pub(super) async fn ask(
         id: id.clone(),
     };
     let mut input = json!({"connectionId":conn["id"],"connectionName":conn["name"],"dbType":conn["type"],"group":conn["group_name"],"color":conn["color"],"readonly":conn["readonly"]==1,"sql":sql,"reason":reason,"passwordRequired":!s.token.is_empty()});
+    if let Some(database)=params.get("database") {input["database"]=database.clone();}
     if let Some(n) = expected {
         input["expectedRows"] = json!(n);
     }
@@ -87,8 +88,9 @@ pub(super) async fn ask(
     let name = conn["name"].as_str().unwrap().to_owned();
     let sql = sql.to_owned();
     let params = params.clone();
+    let kind=conn["type"].as_str().unwrap().to_owned();
     tokio::task::spawn_blocking(move || {
-        if let Err(e) = audit::record_saved(&home,id,&name,audit::Entry {
+        if let Err(e) = audit::record_ai(&home,id,&name,&kind,audit::Entry {
             sql:&sql, source:"ai", operation:audit::operation(&sql), params:Some(params),
             status:"blocked", error:Some(message), count:None, duration:0, result:None,
         }) { eprintln!("Database tool audit write failed: {}",e.1); }

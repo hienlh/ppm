@@ -324,6 +324,13 @@ impl QuerySession {
         out
     }
 
+    pub(crate) async fn transaction_open(&mut self) -> Result<bool,String> {
+        match &mut self.inner {
+            Inner::Pg { .. } => Ok(true),
+            Inner::My {conn,..} => my_transaction_open(conn).await.map_err(|e|e.to_string()),
+        }
+    }
+
     /// Rolls back what a script left open; true when there was something to roll back.
     pub(crate) async fn rollback_open_transaction(&mut self) -> bool {
         match &mut self.inner {
