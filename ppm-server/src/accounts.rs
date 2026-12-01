@@ -5,6 +5,68 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
+use axum::extract::State;
+use crate::basic::settings_store;
+
+fn valid_strategy(value: &Value) -> bool {
+    matches!(value.as_str(), Some("round-robin" | "fill-first" | "lowest-usage"))
+}
+
+fn rotation_settings(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
+    Ok(json!({
+        "strategy": settings_store::get(db, "account_strategy")?.unwrap_or(json!("round-robin")),
+        "maxRetry": settings_store::get(db, "account_max_retry")?.unwrap_or(json!(0)),
+        "cooldownEnabled": settings_store::get(db, "account_cooldown_enabled")?.unwrap_or(json!(false)),
+        "activeCount": 0
+    }))
+}
+
+async fn settings(State(s): State<Server>) -> api::Reply {
+    api::db(s, |db| Ok(api::ok(rotation_settings(db)?))).await
+}
+
+async fn update_settings(State(s): State<Server>, Json(body): Json<Value>) -> api::Reply {
+    api::db(s, move |db| {
+        if let Some(v) = body.get("strategy") {
+            if !valid_strategy(v) {
+                return Err(api::bad("strategy must be round-robin, fill-first, or lowest-usage"));
+            }
+            settings_store::put(db, "account_strategy", v)?;
+        }
+        if let Some(v) = body.get("maxRetry") {
+            if !v.as_f64().is_some_and(|n| n >= 0.0 && n.fract() == 0.0) {
+                return Err(api::bad("maxRetry must be a non-negative integer"));
+            }
+            settings_store::put(db, "account_max_retry", v)?;
+        }
+        if let Some(v) = body.get("cooldownEnabled") {
+            if !v.is_boolean() {
+                return Err(api::bad("cooldownEnabled must be a boolean"));
+            }
+            settings_store::put(db, "account_cooldown_enabled", v)?;
+        }
+        Ok(api::ok(rotation_settings(db)?))
+    }).await
+}
+
+async fn codex_list(State(s): State<Server>) -> api::Reply {
+    api::db(s, |db| {
+        let strategy = settings_store::get(db, "codex_strategy")?.unwrap_or(json!("round-robin"));
+        Ok(api::ok(json!({"accounts":[],"strategy":strategy})))
+    }).await
+}
+
+async fn codex_strategy(State(s): State<Server>, raw: axum::body::Bytes) -> api::Reply {
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let strategy = body["strategy"].clone();
+    if !valid_strategy(&strategy) {
+        return Err(api::bad("strategy must be one of: round-robin, fill-first, lowest-usage"));
+    }
+    api::db(s, move |db| {
+        settings_store::put(db, "codex_strategy", &strategy)?;
+        Ok(api::ok(json!({"strategy":strategy})))
+    }).await
+}
 
 async fn list() -> Json<Value> {
     api::ok(json!([]))
@@ -26,6 +88,7 @@ pub fn routes() -> Router<Server> {
     let claude = Router::new()
         .route("/", get(list))
         .route("/active", get(no_binding))
+        .route("/settings", get(settings).put(update_settings))
         .route("/pick", post(no_binding))
         .route("/usage", get(list))
         .route("/{id}/usage", get(no_snapshot))
@@ -35,8 +98,9 @@ pub fn routes() -> Router<Server> {
     let codex = Router::new()
         .route(
             "/",
-            get(|| async { api::ok(json!({"accounts":[],"strategy":"round-robin"})) }),
+            get(codex_list),
         )
+        .route("/strategy", axum::routing::put(codex_strategy))
         .route("/usage", get(no_snapshot))
         .route("/pick", post(no_binding))
         .fallback(unavailable)
