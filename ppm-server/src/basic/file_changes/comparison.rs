@@ -110,6 +110,23 @@ fn blocks(change: &mut Value, before: &str, after: &str) {
     change["blocks"] = json!(blocks);
 }
 
+pub(super) fn revert_text(before:&str, after:&str, blocks:&[Value], keys:&[Value]) -> Option<String> {
+    let diff = TextDiff::configure().timeout(Duration::from_millis(200)).diff_lines(before,after);
+    let groups = diff.grouped_ops(3);
+    if groups.len() != blocks.len() || keys.iter().filter_map(Value::as_str).any(|k|!blocks.iter().any(|b|b["key"]==k)) {return None;}
+    let old: Vec<_> = before.split_inclusive('\n').collect();
+    let mut new: Vec<_> = after.split_inclusive('\n').collect();
+    for (group,block) in groups.iter().zip(blocks).rev() {
+        if !keys.contains(&block["key"]) {continue;}
+        let first = group.first()?;
+        let last = group.last()?;
+        let from = first.old_range().start..last.old_range().end;
+        let to = first.new_range().start..last.new_range().end;
+        new.splice(to,old[from].iter().copied());
+    }
+    Some(new.concat())
+}
+
 pub(super) fn compare(s: &Session, reader: &Project, path: &Path, include_text: bool) -> Result<Option<Value>, Failure> {
     evaluate(s, reader, path, include_text, None)
 }
@@ -166,6 +183,11 @@ pub(super) fn evaluate(s: &Session, reader: &Project, path: &Path, include_text:
         change["reviewed"] = json!(true);
         for block in change.get_mut("blocks").and_then(Value::as_array_mut).into_iter().flatten() {
             block["kept"] = json!(true);
+        }
+    } else if let Some(old) = base {
+        let kept = super::answers::kept(s,&name,&format!("{:x}",Sha256::digest(old)));
+        for block in change.get_mut("blocks").and_then(Value::as_array_mut).into_iter().flatten() {
+            if block["key"].as_str().is_some_and(|k|kept.contains(k)) {block["kept"] = json!(true);}
         }
     }
     if include_text {

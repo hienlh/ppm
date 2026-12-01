@@ -382,6 +382,29 @@ impl Project {
         };
         copied.map_err(|e| io_error(e, &name))
     }
+    pub(crate) fn replace_reviewed_file(&self,name:&str,bytes:Option<&[u8]>) -> Result<()> {
+        use std::io::Write;
+        let (parent,leaf) = self.parent(name,bytes.is_some())?;
+        let entry = descriptor_path(&parent).join(&leaf);
+        match std::fs::symlink_metadata(&entry) {
+            Ok(meta) if meta.is_symlink() => return Err(bad("This is a symbolic link, so it can only be reverted by hand.")),
+            Ok(meta) if !meta.is_file() || self.protected.refuses(&meta).map_err(|_|forbidden(name))? => return Err(forbidden(name)),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_error(e,name)),
+            _ => {}
+        }
+        if let Some(content) = bytes {
+            let mut tmp = tempfile::NamedTempFile::new_in(descriptor_path(&parent)).map_err(|e|io_error(e,name))?;
+            tmp.write_all(content).map_err(|e|io_error(e,name))?;
+            if let Ok(meta) = std::fs::symlink_metadata(&entry) {
+                tmp.as_file().set_permissions(meta.permissions()).map_err(|e|io_error(e,name))?;
+            }
+            tmp.persist(entry).map_err(|e|io_error(e.error,name))?;
+        } else if let Err(e) = std::fs::remove_file(entry) {
+            if e.kind() != io::ErrorKind::NotFound { return Err(io_error(e,name)); }
+        }
+        Ok(())
+    }
+
     pub fn remove(&self, name: &str) -> Result<()> {
         let (dir, leaf) = self.source(name)?;
         let rel = self.relative(name)?;

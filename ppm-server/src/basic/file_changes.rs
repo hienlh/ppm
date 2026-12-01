@@ -1,11 +1,6 @@
 //! A chat session's file changes: the list, one file's diff, reviewed marks, answers, undo, turn reverts and the turn list.
 //!
-//! ppm-rs keeps no "before" copy of a file when a tool writes it (see docs/deviations.md), so every session it runs has an empty
-//! list and nothing to answer. The routes answer exactly what the reference answers for such a session: the checks on the
-//! session and the body, then "no change" for every file. A file that WOULD be compared (a "before" copy somebody placed in the
-//! session's folder, or a path inside a git repository) needs the reference's line diff, change blocks and edit history, which
-//! are not ported: that request is answered 501 rather than with a guess. So are an Undo whose journal exists and a turn list or
-//! revert for a session that has a transcript. Review marks are the one write done here: unmarking a file.
+//! File comparisons use stored baselines or Git HEAD. Review answers and undo journals live under the session directory.
 use super::resolve;
 use crate::api::{bad, db, ok, project_path, Failure};
 use crate::Server;
@@ -29,6 +24,7 @@ const CRASH: &str = "\0crash";
 const ANSWER_ERROR: &str = "answer must be keep, open or revert, and files must name each file's path and version";
 mod turn_calls;
 mod comparison;
+mod answers;
 
 pub fn routes() -> Router<Server> {
     const B: &str = "/api/project/{name}/chat/sessions/{id}/file-changes";
@@ -123,26 +119,6 @@ fn resolve_in(project: &str, raw: &str) -> PathBuf {
 
 fn inside(project: &str, path: &FsPath) -> bool {
     path.starts_with(resolve(project))
-}
-
-/// Whether the session changed `path`. `Ok(false)` is the reference's "no change"; a file that would need a comparison is not ported.
-fn changed(s: &Session, path: &FsPath) -> Result<bool, Failure> {
-    let text = path.to_string_lossy();
-    let kept = s.chain.iter().any(|id| s.home.join("session-baselines").join(id).join(record_name(&text)).exists());
-    if kept {
-        return Err(unsupported());
-    }
-    if !inside(&s.project_path, path) {
-        return Ok(false);
-    }
-    let mut dir = path.parent().map(FsPath::to_path_buf);
-    while let Some(d) = dir {
-        if d.join(".git").exists() {
-            return Err(unsupported());
-        }
-        dir = d.parent().map(FsPath::to_path_buf);
-    }
-    Ok(false)
 }
 
 fn recorded_paths(s: &Session) -> Vec<String> {
@@ -279,14 +255,14 @@ async fn reviewed(State(server): State<Server>, Path((name, id)): Path<(String, 
 }
 
 /// The files of an answer, or None when one of them does not name a file and a version.
-fn answer_files(value: Option<&Value>) -> Option<Vec<String>> {
+fn answer_files(value: Option<&Value>) -> Option<Vec<&Value>> {
     let Some(Value::Array(files)) = value else { return None };
     if files.is_empty() {
         return None;
     }
     let mut out = Vec::new();
     for f in files.iter().take(MAX_PATHS) {
-        let path = f.get("path").and_then(Value::as_str).filter(|p| !p.is_empty())?;
+        f.get("path").and_then(Value::as_str).filter(|p| !p.is_empty())?;
         f.get("version")?.as_str()?;
         match f.get("keys") {
             None => (),
@@ -297,33 +273,39 @@ fn answer_files(value: Option<&Value>) -> Option<Vec<String>> {
             }
             Some(_) => return None,
         }
-        out.push(path.to_string());
+        out.push(f);
     }
     Some(out)
 }
 
 async fn answer(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
             let body = body_of(&body)?;
             let files = answer_files(body.get("files"));
             let kind = body.get("answer").and_then(Value::as_str).filter(|a| ["keep", "open", "revert"].contains(a));
-            let (Some(_), Some(files)) = (kind, files) else { return Err(bad(ANSWER_ERROR)) };
-            let mut named: Vec<String> = Vec::new();
-            for raw in files {
-                let path = resolve_in(&s.project_path, &raw).to_string_lossy().into_owned();
-                if !named.contains(&path) {
-                    named.push(path);
+            let (Some(kind), Some(files)) = (kind, files) else { return Err(bad(ANSWER_ERROR)) };
+            let reader = crate::files::project::Project::system(&home,guard)?;
+            let mut seen = std::collections::HashSet::new();
+            let mut entries = Vec::new();
+            let mut out = Vec::new();
+            let mut reverts = Vec::new();
+            for f in files {
+                let path = resolve_in(&s.project_path,f["path"].as_str().unwrap()).to_string_lossy().into_owned();
+                if !seen.insert(path.clone()) { continue; }
+                if kind == "revert" {
+                    reverts.push((path,f));
+                } else {
+                    out.push(answers::keep(&s,&reader,&path,f,kind=="keep",&mut entries));
                 }
             }
-            let mut out = Vec::new();
-            for path in named {
-                changed(&s, FsPath::new(&path))?;
-                out.push(json!({"path":path,"stale":true,"file":null}));
-            }
-            Ok(json!({"files":out}))
+            if kind=="revert" {return Ok(answers::revert(&s,&reader,&reverts));}
+            let mut result = json!({"files":out});
+            if let Some(id) = answers::journal(&s,&entries) { result["undoId"] = json!(id); }
+            Ok(result)
         })
         .await,
     )
@@ -331,14 +313,16 @@ async fn answer(State(server): State<Server>, Path((name, id)): Path<(String, St
 
 async fn undo(State(server): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Response {
     let home = server.home.clone();
+    let guard = server.protected.clone();
     finish(
         db(server, move |c| {
             let s = session(c, &home, &name, &id)?;
             let body = body_of(&body)?;
             let Some(undo_id) = body.get("undoId").and_then(Value::as_str).filter(|u| !u.is_empty()) else { return Err(bad("undoId is required")) };
             let shaped = undo_id.len() == 36 && undo_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-');
-            if shaped && home.join("session-baselines").join(&s.id).join("undo").join(format!("{undo_id}.json")).exists() {
-                return Err(unsupported());
+            if shaped {
+                let reader = crate::files::project::Project::system(&home,guard)?;
+                return answers::undo(&s,&reader,undo_id);
             }
             Ok(json!({"stale":true,"files":[]}))
         })
