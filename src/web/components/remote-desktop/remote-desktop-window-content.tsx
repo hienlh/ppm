@@ -26,16 +26,23 @@ import { useRemoteDesktopRecorder } from "./use-remote-desktop-recorder";
 import { saveCanvasScreenshot } from "./remote-desktop-recording";
 import { RemoteDesktopCustomQualityDialog } from "./remote-desktop-custom-quality-dialog";
 import { RemoteDesktopInputBlockedBar } from "./remote-desktop-input-blocked-bar";
+import { ConsoleHostContainer } from "@/components/console-host/console-host-container";
 
 export default function RemoteDesktopWindowContent({ id }: WindowContentProps) {
   const closeWindow = useWindowStore((s) => s.close);
   const onCancel = useCallback(() => closeWindow(id), [closeWindow, id]);
+  // The box picks the way in; the old viewer below, with its gates, is only the fallback for a
+  // host where the sign-in screen service is not installed or is switched off.
   return (
-    <RemoteDesktopWarningGate onCancel={onCancel}>
-      <RemoteDesktopReadinessGate onCancel={onCancel}>
-        <RemoteDesktopViewer />
-      </RemoteDesktopReadinessGate>
-    </RemoteDesktopWarningGate>
+    <ConsoleHostContainer
+      legacy={
+        <RemoteDesktopWarningGate onCancel={onCancel}>
+          <RemoteDesktopReadinessGate onCancel={onCancel}>
+            <RemoteDesktopViewer />
+          </RemoteDesktopReadinessGate>
+        </RemoteDesktopWarningGate>
+      }
+    />
   );
 }
 

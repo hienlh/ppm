@@ -13,6 +13,21 @@ export const CONSOLE_HOST_RELAY_PIPE = String.raw`\\.\pipe\ProtectedPrefix\Admin
 /** Pipe of the service's narrow control API (one JSON line per request), same protection. */
 export const CONSOLE_HOST_CONTROL_PIPE = String.raw`\\.\pipe\ProtectedPrefix\Administrators\ppm-console-host-control`;
 
+/**
+ * Messages between PPM's Remote Desktop box and the service's page framed inside it. The frame
+ * takes nothing from PPM but the box's size: everything a person can do is inside the frame,
+ * on a page PPM cannot change. Both sides check `event.origin` and `event.source`.
+ */
+export const CONSOLE_HOST_FRAME_MESSAGE = "ppm-console-host";
+/** Frame → PPM: the page loaded and reached the service; PPM may show it. */
+export interface ConsoleHostFrameReady { type: typeof CONSOLE_HOST_FRAME_MESSAGE; event: "ready" }
+/** PPM → frame: the box's size in CSS pixels. The only message the frame accepts. */
+export interface ConsoleHostFrameFit { type: typeof CONSOLE_HOST_FRAME_MESSAGE; event: "fit"; width: number; height: number }
+/** Path of the service's page meant for a frame, under its HTTPS origin. */
+export const CONSOLE_HOST_EMBED_PATH = "/embed";
+/** How long the service's page has to say `ready` before PPM tries the relay. */
+export const CONSOLE_HOST_DIRECT_PROBE_MS = 3_000;
+
 /** Largest single frame the relay carries in either direction. */
 export const CONSOLE_HOST_RELAY_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 
