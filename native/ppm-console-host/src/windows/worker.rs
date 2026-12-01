@@ -447,9 +447,14 @@ impl State {
         }
     }
 
-    /// The console shows the normal desktop as the worker classified it last: the clipboard is
-    /// never touched at sign-in, lock, UAC or the secure desktop (security design D13).
-    fn on_working_desktop(&self) -> bool {
+    /// The console shows the normal desktop right now: the clipboard is never touched at sign-in,
+    /// lock, UAC or the secure desktop (security design D13). Classified afresh, like a click, so the
+    /// moment just after Win+L (up to one observation old) cannot read the clipboard.
+    fn on_working_desktop(&mut self) -> bool {
+        if self.follower.refresh() {
+            self.on_desktop_switch();
+        }
+        self.classify_now();
         matches!(self.surface, SurfaceKind::None | SurfaceKind::Elevated)
     }
 
