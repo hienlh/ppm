@@ -17,6 +17,8 @@ mod readonly;
 mod query_session;
 mod script_run;
 mod query_routes;
+mod grid;
+mod grid_routes;
 mod audit;
 mod changeset;
 mod export;
@@ -64,6 +66,9 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/{id}/query", axum::routing::post(query_routes::query))
         .route("/api/db/connections/{id}/query/script", axum::routing::post(query_routes::script))
         .route("/api/db/connections/{id}/query/cancel", axum::routing::post(query_routes::cancel))
+        .route("/api/db/connections/{id}/grid", axum::routing::post(grid_routes::page))
+        .route("/api/db/connections/{id}/grid/count", axum::routing::post(grid_routes::count_rows))
+        .route("/api/db/connections/{id}/grid/values", axum::routing::post(grid_routes::values))
         .route("/api/db/test", axum::routing::post(servers::test_unsaved))
         .route("/api/db/search", get(server_routes::search))
         .route("/api/db/drivers", get(servers::drivers))

@@ -289,7 +289,10 @@ if (mode === "check") {
   else console.log(`CHECK ${engine}/${suiteName}: TS transcript equals the committed golden (${steps.length} steps)`);
 } else if (mode === "paired") {
   summary("PAIRED");
-  for (const step of pending) console.error(`  DIFF ${step.label}: ${JSON.stringify(step.diff).slice(0, 400)}`);
+  for (const step of pending) {
+    const rustBody = step.diff?.path === "$.status" ? "  rust=" + JSON.stringify(step.rs?.body).slice(0, 300) : "";
+    console.error("  DIFF " + step.label + ": " + JSON.stringify(step.diff).slice(0, 400) + rustBody);
+  }
   if (pending.length) exit = 1;
 } else {
   summary("ORACLE");
