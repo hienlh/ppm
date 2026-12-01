@@ -5,6 +5,7 @@ import { isExportTicket } from "../../services/database/grid-export-tickets.ts";
 import { GRID_EXPORT_DOWNLOAD_PREFIX } from "../../shared/db-grid-export.ts";
 import { DOWNLOAD_TICKET_PREFIX, isDownloadTicket } from "../../services/web-browser/download-manager.ts";
 import { err } from "../../types/api.ts";
+import { tokensEqual } from "../../services/token-equal.ts";
 
 /** Auth middleware — checks Bearer token against config */
 export async function authMiddleware(c: Context, next: Next) {
@@ -22,8 +23,8 @@ export async function authMiddleware(c: Context, next: Next) {
 
   const header = c.req.header("Authorization");
   if (header?.startsWith("Bearer ")) {
-    const token = header.slice(7);
-    if (token === authConfig.token) {
+    // Constant time, and an empty token never matches (`tokensEqual`).
+    if (tokensEqual(header.slice(7), authConfig.token)) {
       return next();
     }
   }
@@ -42,7 +43,7 @@ export async function authMiddleware(c: Context, next: Next) {
     const isCardFile = /^\/api\/card-files\/[0-9a-f]{32}$/.test(p);
     if (p.endsWith("/stream") || isMediaPath || isAppIcon || isCardFile || p.endsWith("/image")) {
       const queryToken = c.req.query("token");
-      if (queryToken && queryToken === authConfig.token) {
+      if (tokensEqual(queryToken, authConfig.token)) {
         return next();
       }
     }
