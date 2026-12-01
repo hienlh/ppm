@@ -3,8 +3,9 @@
  * no switch for it:
  * - the service's own page over Tailscale, framed here (or in its own window when PPM is on
  *   plain HTTP), which is the only way to the sign-in, lock and UAC screens;
- * - PPM's copy of the viewer through the relay, limited by the service to what the signed-in
- *   user can do;
+ * - PPM's copy of the viewer through the relay, where the service asks for the passkey again
+ *   before each sensitive action (a UAC prompt, an administrator window, the lock or sign-in
+ *   screen, Ctrl+Alt+Del);
  * - the old Remote Desktop (`legacy`), only while the service is not installed or is off.
  *
  * The frame is only ever told its size (`fit`); everything a person does happens inside it.

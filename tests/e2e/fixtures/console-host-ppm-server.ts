@@ -36,7 +36,11 @@ if (!token || token.length < 16) throw new Error("PPM_CH_TEST_TOKEN required");
 for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "CURSOR_API_KEY"]) delete process.env[key];
 
 // The stand-in's pipes, inside the scratch PPM folder (a named pipe name on Windows).
-const pipePrefix = process.platform === "win32" ? String.raw`\\.\pipe\ppm-e2e-console-host-${process.pid}` : join(ppmHome, "ch");
+// `PPM_CH_EXTERNAL_PIPES` points PPM at a real service instead (the service's developer mode,
+// `console-host-relay-dev-binary-e2e.ts`); the stand-in then never listens.
+const externalPipes = process.env.PPM_CH_EXTERNAL_PIPES?.trim();
+const pipePrefix = externalPipes
+  || (process.platform === "win32" ? String.raw`\\.\pipe\ppm-e2e-console-host-${process.pid}` : join(ppmHome, "ch"));
 process.env.PPM_CONSOLE_HOST_TEST_PIPES = pipePrefix;
 
 const { configService } = await import("../../../src/services/config.service");
@@ -46,8 +50,9 @@ configService.set("host", "127.0.0.1");
 configService.set("port", port);
 await (await import("./answer-feature-intros")).answerFeatureIntrosAtStartup();
 
-// ---- The service's page over HTTPS --------------------------------------------------------
-const certDir = join(ppmHome, "cert");
+// ---- The service's page over HTTPS (stand-in only) -----------------------------------------
+function startEmbed() {
+const certDir = join(ppmHome!, "cert");
 mkdirSync(certDir, { recursive: true });
 const made = Bun.spawnSync(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
   "-keyout", join(certDir, "key.pem"), "-out", join(certDir, "cert.pem"), "-days", "1", "-subj", "/CN=127.0.0.1",
@@ -66,14 +71,16 @@ addEventListener("message", (e) => {
 });
 parent.postMessage({ type: "ppm-console-host", event: "ready" }, "*");
 </script></body>`;
-const embed = Bun.serve({
+return Bun.serve({
   port: 0, hostname: "127.0.0.1",
   tls: { cert: Bun.file(join(certDir, "cert.pem")), key: Bun.file(join(certDir, "key.pem")) },
   fetch: (req) => new URL(req.url).pathname === "/embed"
     ? new Response(EMBED_HTML, { headers: { "Content-Type": "text/html; charset=utf-8" } })
     : new Response("Not Found", { status: 404 }),
 });
-const directOrigin = `https://127.0.0.1:${embed.port}`;
+}
+const embed = externalPipes ? null : startEmbed();
+const directOrigin = embed ? `https://127.0.0.1:${embed.port}` : "https://127.0.0.1:1";
 
 // ---- The stand-in service's pipes ---------------------------------------------------------
 type Mode = "absent" | "on-direct" | "on-no-direct";
@@ -158,6 +165,7 @@ const server = Bun.serve<SocketData>({
     if (url.pathname === "/__ch-test/mode" && req.method === "POST") {
       const { mode: next } = (await req.json()) as { mode: Mode };
       if (!["absent", "on-direct", "on-no-direct"].includes(next)) return new Response("bad mode", { status: 400 });
+      if (externalPipes) return new Response("a real service is attached", { status: 409 });
       await setMode(next);
       return Response.json({ mode, directOrigin });
     }
@@ -200,7 +208,7 @@ const server = Bun.serve<SocketData>({
 });
 async function shutdown() {
   await setMode("absent");
-  embed.stop(true);
+  embed?.stop(true);
   server.stop(true);
   process.exit(0);
 }

@@ -90,7 +90,8 @@ export function ConsoleHostSettingsSection() {
         <p className="text-xs text-muted-foreground leading-relaxed">
           A Windows service that lets Remote Desktop show and use the sign-in screen, the lock screen and
           administrator prompts. Remote Desktop picks the way in by itself: Tailscale when this device has it,
-          otherwise through PPM, where it only works with what your own account can do.
+          otherwise through PPM. Through PPM, each sensitive action (an administrator prompt, the lock or
+          sign-in screen, Ctrl+Alt+Del) asks for your fingerprint again.
         </p>
       </div>
 

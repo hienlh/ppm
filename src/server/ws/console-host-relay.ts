@@ -6,7 +6,8 @@
  * themselves (passkey + ECDH, then AES-GCM). PPM holds no key and must not try to: it does not
  * decode, inspect or log what it carries — only sizes and counts. It is the transport, nothing
  * more, which is also why a compromised PPM gains nothing here that its token did not already
- * give it: the service limits relay sessions to what the signed-in user can do on their own.
+ * give it: it holds no passkey, and the service asks for the passkey again before each sensitive
+ * action on a relay session.
  *
  * Framing: each WebSocket message becomes one record on the pipe (4-byte big-endian length +
  * frame), and each record from the pipe becomes one binary WebSocket message. The protocol has

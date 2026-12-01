@@ -1,7 +1,7 @@
 /**
  * The relay path's viewer: the shared Remote Desktop viewer over a `ServiceTransport` that
  * speaks to `/ws/console-host-relay` (`consoleHostRelayUrl`). The service authenticates the
- * passkey and limits the session; PPM only carries the bytes.
+ * passkey, and asks for it again before each sensitive action; PPM only carries the bytes.
  *
  * The shared viewer (`ConsoleHostViewer` in `src/web/remote-viewer/console-host/`) joins this
  * branch when the viewer package is merged; then this body becomes
