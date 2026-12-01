@@ -222,7 +222,8 @@ await runPaired("Assistant git tools",async kit=>{
   const pickHash=git(A,"rev-parse","conflict").trim();
   rec("cherry-pick: deny",await go("git_history",{action:"cherry_pick",hash:pickHash.slice(0,10)},no));
   rec("revert: allow",await go("git_history",{action:"revert",hash:head(A)}));
-  rec("revert: after",git(A,"log","--format=%s","-2").trim());
+  // Merge parents can have the same timestamp in a fast fixture. Compare the main branch's history.
+  rec("revert: after",git(A,"log","--first-parent","--format=%s","-2").trim());
   rec("tag: allow",await go("git_history",{action:"tag",name:"v1"}));
   rec("tag: after",git(A,"tag","--list").trim());
   rec("tag: at a commit",await go("git_history",{action:"tag",name:"v0.9",at:git(A,"rev-parse","HEAD~3").trim()}));
