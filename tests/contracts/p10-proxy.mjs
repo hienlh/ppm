@@ -9,6 +9,27 @@ const KEY_VALID = "sk-ant-api03-synthetic-valid";
 const KEY_RATELIMIT = "sk-ant-api03-synthetic-rate-limit";
 const KEY_BADAUTH = "sk-ant-api03-synthetic-bad-auth";
 
+async function waitReady(label, url, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = "not ready";
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) return;
+      lastErr = `HTTP ${r.status}`;
+    } catch (e) {
+      lastErr = String(e?.message ?? e);
+    }
+    await Bun.sleep(50);
+  }
+  throw new Error(`${label} (${url}) failed to become ready within ${timeoutMs}ms: ${lastErr}`);
+}
+
+await Promise.all([
+  waitReady("ts server", `http://127.0.0.1:${PORTS.ts}/api/health`),
+  waitReady("rs server", `http://127.0.0.1:${PORTS.rs}/api/health`),
+]);
+
 async function proxyCall(side, path, method = "GET", body, headers = {}) {
   const init = { method, headers: { ...headers } };
   if (body !== undefined) {
@@ -420,13 +441,237 @@ check(
   { tsGap: Math.round(agChatStreamTs.gapMs), rsGap: Math.round(agChatStreamRs.gapMs) },
 );
 
-// Routes 7 & 8: POST /proxy/:provider/v1/images/generations & edits
+// Claude child emitting >200 KiB to stderr before answering must not deadlock pipe
+await compareProxy(
+  "claude child with >64 KiB stderr answers without pipe deadlock",
+  "/proxy/claude/v1/messages",
+  "POST",
+  { model: "claude-sonnet-4-6", messages: [{ role: "user", content: "big-stderr test" }] },
+  authHdr,
+  { expectStatus: 200, normalize: normAnthropicMsg },
+);
+
+// Routes 7 & 8: POST /proxy/:provider/v1/images/generations & edits (refusals)
 await compareProxy("unknown provider images gen", "/proxy/unknown/v1/images/generations", "POST", { prompt: "cat" }, authHdr, { expectStatus: 404 });
 await compareProxy("claude images gen unsupported", "/proxy/claude/v1/images/generations", "POST", { prompt: "cat" }, authHdr, { expectStatus: 400 });
 await compareProxy("claude images gen invalid json", "/proxy/claude/v1/images/generations", "POST", "{bad", authHdr, { expectStatus: 400 });
 await compareProxy("unknown provider images edit", "/proxy/unknown/v1/images/edits", "POST", { prompt: "cat" }, authHdr, { expectStatus: 404 });
 await compareProxy("claude images edit unsupported", "/proxy/claude/v1/images/edits", "POST", { prompt: "cat" }, authHdr, { expectStatus: 400 });
 await compareProxy("claude images edit invalid json", "/proxy/claude/v1/images/edits", "POST", "{bad", authHdr, { expectStatus: 400 });
+
+// 8. Codex provider: two synthetic accounts, true incremental SSE streaming (Anthropic & OpenAI),
+//    provider error after first text, client cancellation, and image generation + edit!
+for (const side of ["ts", "rs"]) {
+  for (const [label, apiKey] of [["codex-a", "fixture-codex-a"], ["codex-b", "fixture-codex-b"]]) {
+    const r = await call(side, "/api/codex-accounts/api-key", "POST", { apiKey, label });
+    assert.equal(r.status, 201, `${side} add codex ${label}: ${JSON.stringify(r.body)}`);
+  }
+}
+await compare("set codex strategy fill-first for paired checks", "/api/codex-accounts/strategy", "PUT", { strategy: "fill-first" }, { expectStatus: 200 });
+
+// 8a. Codex delayed incremental SSE streaming (Anthropic dialect)
+const [cxMsgTs, cxMsgRs] = [
+  await readStreamWithTimings(
+    "ts",
+    "/proxy/codex/v1/messages",
+    { model: "codex", stream: true, messages: [{ role: "user", content: "codex-stream-slow msg" }] },
+    authHdr,
+    "codex-part1-",
+    "codex-part2",
+  ),
+  await readStreamWithTimings(
+    "rs",
+    "/proxy/codex/v1/messages",
+    { model: "codex", stream: true, messages: [{ role: "user", content: "codex-stream-slow msg" }] },
+    authHdr,
+    "codex-part1-",
+    "codex-part2",
+  ),
+];
+check(
+  "POST /proxy/codex/v1/messages SSE matches TS==Rust and streams incrementally",
+  cxMsgTs.status === 200 && cxMsgRs.status === 200
+    && normAnthropicSse(cxMsgTs.text) === normAnthropicSse(cxMsgRs.text)
+    && cxMsgTs.gapMs >= 120 && cxMsgRs.gapMs >= 120,
+  { tsGap: Math.round(cxMsgTs.gapMs), rsGap: Math.round(cxMsgRs.gapMs), ts: normAnthropicSse(cxMsgTs.text), rs: normAnthropicSse(cxMsgRs.text) },
+);
+
+// 8b. Codex delayed incremental SSE streaming (OpenAI dialect)
+const [cxChatTs, cxChatRs] = [
+  await readStreamWithTimings(
+    "ts",
+    "/proxy/codex/v1/chat/completions",
+    { model: "codex", stream: true, messages: [{ role: "user", content: "codex-stream-slow chat" }] },
+    authHdr,
+    "codex-part1-",
+    "codex-part2",
+  ),
+  await readStreamWithTimings(
+    "rs",
+    "/proxy/codex/v1/chat/completions",
+    { model: "codex", stream: true, messages: [{ role: "user", content: "codex-stream-slow chat" }] },
+    authHdr,
+    "codex-part1-",
+    "codex-part2",
+  ),
+];
+check(
+  "POST /proxy/codex/v1/chat/completions SSE matches TS==Rust and streams incrementally",
+  cxChatTs.status === 200 && cxChatRs.status === 200
+    && normOpenAiSse(cxChatTs.text) === normOpenAiSse(cxChatRs.text)
+    && cxChatTs.gapMs >= 120 && cxChatRs.gapMs >= 120,
+  { tsGap: Math.round(cxChatTs.gapMs), rsGap: Math.round(cxChatRs.gapMs), ts: normOpenAiSse(cxChatTs.text), rs: normOpenAiSse(cxChatRs.text) },
+);
+
+// 8c. Codex provider error after first text (both Anthropic & OpenAI SSE)
+const [cxErrMsgTs, cxErrMsgRs] = [
+  await readStreamWithTimings(
+    "ts",
+    "/proxy/codex/v1/messages",
+    { model: "codex", stream: true, messages: [{ role: "user", content: "codex-mid-error msg" }] },
+    authHdr,
+    "before-boom-",
+    "Synthetic provider crash",
+  ),
+  await readStreamWithTimings(
+    "rs",
+    "/proxy/codex/v1/messages",
+    { model: "codex", stream: true, messages: [{ role: "user", content: "codex-mid-error msg" }] },
+    authHdr,
+    "before-boom-",
+    "Synthetic provider crash",
+  ),
+];
+check(
+  "POST /proxy/codex/v1/messages mid-stream provider error matches TS==Rust",
+  cxErrMsgTs.status === 200 && cxErrMsgRs.status === 200
+    && normAnthropicSse(cxErrMsgTs.text) === normAnthropicSse(cxErrMsgRs.text)
+    && cxErrMsgRs.text.includes("before-boom-") && cxErrMsgRs.text.includes("Error: Synthetic provider crash"),
+  { ts: normAnthropicSse(cxErrMsgTs.text), rs: normAnthropicSse(cxErrMsgRs.text) },
+);
+
+const [cxErrChatTs, cxErrChatRs] = [
+  await readStreamWithTimings(
+    "ts",
+    "/proxy/codex/v1/chat/completions",
+    { model: "codex", stream: true, messages: [{ role: "user", content: "codex-mid-error chat" }] },
+    authHdr,
+    "before-boom-",
+    "Synthetic provider crash",
+  ),
+  await readStreamWithTimings(
+    "rs",
+    "/proxy/codex/v1/chat/completions",
+    { model: "codex", stream: true, messages: [{ role: "user", content: "codex-mid-error chat" }] },
+    authHdr,
+    "before-boom-",
+    "Synthetic provider crash",
+  ),
+];
+check(
+  "POST /proxy/codex/v1/chat/completions mid-stream provider error matches TS==Rust",
+  cxErrChatTs.status === 200 && cxErrChatRs.status === 200
+    && normOpenAiSse(cxErrChatTs.text) === normOpenAiSse(cxErrChatRs.text)
+    && cxErrChatRs.text.includes("before-boom-") && cxErrChatRs.text.includes("Error: Synthetic provider crash"),
+  { ts: normOpenAiSse(cxErrChatTs.text), rs: normOpenAiSse(cxErrChatRs.text) },
+);
+
+// 8d. Codex client cancellation after first text (both Anthropic & OpenAI SSE)
+async function cancelAfterFirstChunk(side, path) {
+  const ac = new AbortController();
+  const started = performance.now();
+  const r = await fetch(`http://127.0.0.1:${PORTS[side]}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHdr },
+    body: JSON.stringify({ model: "codex", stream: true, messages: [{ role: "user", content: "codex-cancel-me" }] }),
+    signal: ac.signal,
+  });
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let seen = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      seen += dec.decode(value, { stream: true });
+      if (seen.includes("cancel-first-")) {
+        ac.abort();
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } catch {
+    // AbortError expected
+  }
+  return { status: r.status, sawFirst: seen.includes("cancel-first-"), elapsedMs: performance.now() - started };
+}
+
+for (const path of ["/proxy/codex/v1/messages", "/proxy/codex/v1/chat/completions"]) {
+  const [cTs, cRs] = [await cancelAfterFirstChunk("ts", path), await cancelAfterFirstChunk("rs", path)];
+  check(
+    `POST ${path} client cancel after first chunk closes promptly TS==Rust`,
+    cTs.status === 200 && cRs.status === 200 && cTs.sawFirst && cRs.sawFirst && cTs.elapsedMs < 2500 && cRs.elapsedMs < 2500,
+    { ts: cTs, rs: cRs },
+  );
+}
+// Verify no concurrency slot leaked after cancellations (MAX_CONCURRENT_PROXY_TURNS=4)
+await compareProxy(
+  "codex turn succeeds cleanly after cancelled streams",
+  "/proxy/codex/v1/messages",
+  "POST",
+  { model: "codex", messages: [{ role: "user", content: "post-cancel ping" }] },
+  authHdr,
+  { expectStatus: 200, normalize: normAnthropicMsg },
+);
+
+// 8e. Codex image generation & edit (paired TS==Rust under fill-first)
+const SRC_PNG = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01]),
+  Buffer.from("SRC-IMAGE", "utf8"),
+]);
+const SRC_DATA_URL = `data:image/png;base64,${SRC_PNG.toString("base64")}`;
+
+function normImagesResp(r) {
+  if (typeof r.body !== "object" || !r.body || !Array.isArray(r.body.data)) return r;
+  return {
+    ...r,
+    body: {
+      created: typeof r.body.created === "number" ? "TS" : r.body.created,
+      data: r.body.data.map((d) => ({
+        b64_json: d.b64_json,
+        decodedText: Buffer.from(d.b64_json, "base64").subarray(24).toString("utf8"),
+      })),
+    },
+  };
+}
+
+const [imgGenTs, imgGenRs] = await compareProxy(
+  "codex image generation paired (fill-first)",
+  "/proxy/codex/v1/images/generations",
+  "POST",
+  { prompt: "paired-gen", n: 1 },
+  authHdr,
+  { expectStatus: 200, normalize: normImagesResp },
+);
+check(
+  "codex image generation decoded payload matches expected bytes",
+  Buffer.from(imgGenRs.body.data[0].b64_json, "base64").subarray(24).toString("utf8") === "GEN:acct-a:paired-gen",
+  Buffer.from(imgGenRs.body.data[0].b64_json, "base64").subarray(24).toString("utf8"),
+);
+
+const [imgEditTs, imgEditRs] = await compareProxy(
+  "codex image edit paired (fill-first)",
+  "/proxy/codex/v1/images/edits",
+  "POST",
+  { prompt: "paired-edit", image: SRC_DATA_URL, n: 1 },
+  authHdr,
+  { expectStatus: 200, normalize: normImagesResp },
+);
+check(
+  "codex image edit decoded payload confirms staged input length",
+  Buffer.from(imgEditRs.body.data[0].b64_json, "base64").subarray(24).toString("utf8") === `EDIT:acct-a:paired-edit:INLEN=${SRC_PNG.length}`,
+  Buffer.from(imgEditRs.body.data[0].b64_json, "base64").subarray(24).toString("utf8"),
+);
 
 // Route 10: GET /proxy/stats + /api/settings/proxy requestCount parity
 const [statsTs, statsRs] = await compareProxy("stats after traffic", "/proxy/stats", "GET", undefined, authHdr, { expectStatus: 200 });
@@ -436,6 +681,46 @@ check(
   "settings/proxy requestCount equals /proxy/stats requestCount on both",
   cfgTs.body.data.requestCount === statsTs.body.requestCount && cfgRs.body.data.requestCount === statsRs.body.requestCount,
   { ts: [cfgTs.body.data.requestCount, statsTs.body.requestCount], rs: [cfgRs.body.data.requestCount, statsRs.body.requestCount] },
+);
+
+// 8f. Multi-account round-robin + overlapping generation & edit attribution (documented deviation: TS picks two accounts and fails 502)
+await compare("set codex strategy round-robin", "/api/codex-accounts/strategy", "PUT", { strategy: "round-robin" }, { expectStatus: 200 });
+const [rsGenOverlap, rsEditOverlap] = await Promise.all([
+  proxyCall("rs", "/proxy/codex/v1/images/generations", "POST", { prompt: "overlap-delay tag-gen", n: 1 }, authHdr),
+  proxyCall("rs", "/proxy/codex/v1/images/edits", "POST", { prompt: "overlap-delay tag-edit", image: SRC_DATA_URL, n: 1 }, authHdr),
+]);
+const rsGenDecoded = rsGenOverlap.status === 200 ? Buffer.from(rsGenOverlap.body.data[0].b64_json, "base64").subarray(24).toString("utf8") : "";
+const rsEditDecoded = rsEditOverlap.status === 200 ? Buffer.from(rsEditOverlap.body.data[0].b64_json, "base64").subarray(24).toString("utf8") : "";
+const genAcct = rsGenDecoded.split(":")[1];
+const editAcct = rsEditDecoded.split(":")[1];
+check(
+  "Rust overlapping generation + edit under round-robin pins one account per request with exact per-call attribution",
+  rsGenOverlap.status === 200 && rsEditOverlap.status === 200
+    && rsGenOverlap.body.data.length === 1 && rsEditOverlap.body.data.length === 1
+    && rsGenDecoded === `GEN:${genAcct}:overlap-delay tag-gen`
+    && rsEditDecoded === `EDIT:${editAcct}:overlap-delay tag-edit:INLEN=${SRC_PNG.length}`
+    && genAcct !== editAcct && ["acct-a", "acct-b"].includes(genAcct) && ["acct-a", "acct-b"].includes(editAcct),
+  { rsGenDecoded, rsEditDecoded, genStatus: rsGenOverlap.status, editStatus: rsEditOverlap.status },
+);
+// Confirm TS's documented round-robin mismatch (deviation row in docs/deviations.md)
+const tsRrGen = await proxyCall("ts", "/proxy/codex/v1/images/generations", "POST", { prompt: "ts-rr-check", n: 1 }, authHdr);
+check("TS round-robin double-pick fails 502 (documented deviation)", tsRrGen.status === 502, tsRrGen);
+
+// Overlapping calls on the SAME account home (fill-first) must also keep exact per-call attribution
+await call("rs", "/api/codex-accounts/strategy", "PUT", { strategy: "fill-first" });
+const [same1, same2] = await Promise.all([
+  proxyCall("rs", "/proxy/codex/v1/images/generations", "POST", { prompt: "overlap-delay same-home-1", n: 1 }, authHdr),
+  proxyCall("rs", "/proxy/codex/v1/images/generations", "POST", { prompt: "overlap-delay same-home-2", n: 1 }, authHdr),
+]);
+const s1Dec = same1.status === 200 ? Buffer.from(same1.body.data[0].b64_json, "base64").subarray(24).toString("utf8") : "";
+const s2Dec = same2.status === 200 ? Buffer.from(same2.body.data[0].b64_json, "base64").subarray(24).toString("utf8") : "";
+check(
+  "Rust overlapping calls on same CODEX_HOME serialize snapshot/diff with exact per-call attribution",
+  same1.status === 200 && same2.status === 200
+    && same1.body.data.length === 1 && same2.body.data.length === 1
+    && s1Dec === "GEN:acct-a:overlap-delay same-home-1"
+    && s2Dec === "GEN:acct-a:overlap-delay same-home-2",
+  { s1Dec, s2Dec },
 );
 
 // Log redaction check: neither server log contains proxy auth key or synthetic upstream API keys

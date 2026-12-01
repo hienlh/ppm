@@ -42,6 +42,10 @@ for line in sys.stdin:
     elif frame.get("type") == "user":
         session = frame.get("session_id") or session
         prompt_str = json.dumps(frame.get("message", {}).get("content", ""))
+        if "big-stderr" in prompt_str:
+            # Exceed Linux's 64 KiB pipe buffer before emitting any stdout frame.
+            sys.stderr.write("E" * (200 * 1024) + "\n")
+            sys.stderr.flush()
         if "stream-slow" in prompt_str:
             send({
                 "type": "stream_event",

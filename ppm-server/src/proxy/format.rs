@@ -1,7 +1,7 @@
 //! OpenAI and Anthropic wire-format translation and error/response builders for `/proxy`.
 use axum::{
     http::{header, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};

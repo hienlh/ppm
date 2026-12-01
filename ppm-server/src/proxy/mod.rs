@@ -17,6 +17,7 @@ use format::{anthropic_error, json_response, openai_error};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -27,6 +28,7 @@ pub struct ProxyState {
     pub request_count: Arc<AtomicU64>,
     pub active_turns: Arc<AtomicUsize>,
     pub retry_counts: Arc<Mutex<HashMap<String, u32>>>,
+    pub image_dir_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl ProxyState {
@@ -35,6 +37,12 @@ impl ProxyState {
     }
     pub fn inc_request_count(&self) {
         self.request_count.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn image_dir_lock(&self, dir: &FsPath) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.image_dir_locks.lock().unwrap();
+        map.entry(dir.to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 }
 

@@ -56,9 +56,11 @@ if [ "$suite" = p5-accounts ]; then
     set -- "$@" --ro-bind "$repo/tests/contracts/account-fixture-hosts" /etc/hosts --ro-bind "$scratch/account-bin" /oracle/node_modules/.bin --ro-bind "$scratch/account-bin/codex" /tools/codex
 fi
 if [ "$suite" = p10-proxy ]; then
-    mkdir -p "$scratch/proxy-bin"
+    mkdir -p "$scratch/proxy-bin" "$scratch/codex"
     install -m 700 "$repo/tests/contracts/proxy-fixture-claude.py" "$scratch/proxy-bin/claude"
+    install -m 700 "$repo/tests/contracts/proxy-fixture-codex.py" "$scratch/proxy-bin/codex"
     set -- "$@" --ro-bind "$scratch/proxy-bin/claude" /tools/claude --ro-bind "$scratch/proxy-bin/claude" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
+    set -- "$@" --ro-bind "$scratch/proxy-bin/codex" /tools/codex --ro-bind "$scratch/proxy-bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
     set -- "$@" --ro-bind "$repo/tests/contracts/account-fixture-hosts" /etc/hosts
 fi
 if [ -n "${PPM_CONTRACT_TZ:-}" ]; then set -- --setenv TZ "$PPM_CONTRACT_TZ"; fi
@@ -132,7 +134,12 @@ fi
       export HTTPS_PROXY=http://127.0.0.1:18446 https_proxy=http://127.0.0.1:18446 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
       bun /contracts/proxy-fixture-peer.mjs &
       fake=$!
-      for i in $(seq 1 100); do curl -fs https://api.anthropic.com/health >/dev/null && break; sleep .05; done
+      peer_ok=0
+      for i in $(seq 1 300); do
+        if curl -fs https://api.anthropic.com/health >/dev/null 2>&1; then peer_ok=1; break; fi
+        sleep .05
+      done
+      if [ "$peer_ok" -ne 1 ]; then echo "proxy-fixture-peer failed to become ready" >&2; exit 1; fi
     fi
     if [ "$PPM_CONTRACT" = p7-http ]; then
       mkdir -p /scratch/bin

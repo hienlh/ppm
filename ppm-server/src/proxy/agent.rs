@@ -18,13 +18,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 pub const MAX_CONCURRENT_PROXY_TURNS: usize = 4;
 const BUSY_RETRY_AFTER_S: u64 = 5;
 const FIRST_EVENT_TIMEOUT_SECS: u64 = 90;
 const IDLE_TIMEOUT_SECS: u64 = 300;
+const MAX_CLAUDE_STDERR_BYTES: usize = 4096;
 
 struct TurnSlot {
     counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -166,6 +167,22 @@ async fn spawn_claude_cli(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start claude: {e}"))?;
+    // Drain stderr concurrently (keeping only a bounded tail) so a verbose child can never block on a full OS pipe.
+    if let Some(mut stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut kept = Vec::with_capacity(MAX_CLAUDE_STDERR_BYTES);
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if kept.len() < MAX_CLAUDE_STDERR_BYTES {
+                    let room = MAX_CLAUDE_STDERR_BYTES - kept.len();
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+        });
+    }
     let mut stdin = child.stdin.take().unwrap();
     let msg = json!({
         "type": "user",
@@ -871,59 +888,25 @@ pub async fn forward_agent_messages(s: &Server, provider_id: &str, body: &Value)
             )
             .await;
         }
-        // Codex provider turn (non-streaming collected then emitted as Anthropic SSE)
-        match run_codex_turn(s, &cwd, &full_prompt, model.as_deref(), &[]).await {
-            Ok((text, in_tok, out_tok)) => {
-                drop(slot);
-                let msg_id = format!("msg_{}", now_ms());
-                let mut payload = String::new();
-                payload.push_str(&anthropic_sse(
-                    "message_start",
-                    json!({
-                        "type": "message_start",
-                        "message": {
-                            "id": msg_id, "type": "message", "role": "assistant",
-                            "model": response_model, "content": [],
-                            "stop_reason": null, "stop_sequence": null,
-                            "usage": { "input_tokens": in_tok, "output_tokens": 0 },
-                        }
-                    }),
-                ));
-                payload.push_str(&anthropic_sse(
-                    "content_block_start",
-                    json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
-                ));
-                if !text.is_empty() {
-                    payload.push_str(&anthropic_sse(
-                        "content_block_delta",
-                        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": text } }),
-                    ));
-                }
-                payload.push_str(&anthropic_sse(
-                    "content_block_stop",
-                    json!({ "type": "content_block_stop", "index": 0 }),
-                ));
-                payload.push_str(&anthropic_sse(
-                    "message_delta",
-                    json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn", "stop_sequence": null }, "usage": { "output_tokens": out_tok } }),
-                ));
-                payload.push_str(&anthropic_sse(
-                    "message_stop",
-                    json!({ "type": "message_stop" }),
-                ));
-                sse_response(Body::from(payload))
-            }
-            Err(e) => {
-                drop(slot);
-                anthropic_error(StatusCode::BAD_GATEWAY, e)
-            }
-        }
+        return stream_codex_sse(
+            s.clone(),
+            cwd,
+            full_prompt,
+            model,
+            response_model,
+            Vec::new(),
+            None,
+            slot,
+            CodexSseDialect::Anthropic,
+        )
+        .await;
     } else {
         let res = if provider_id == "claude" {
             run_claude_turn_collect(&cwd, &full_prompt, None, model.as_deref(), None, false, None)
                 .await
         } else {
-            run_codex_turn(s, &cwd, &full_prompt, model.as_deref(), &[]).await
+            let codex_home = resolve_codex_home(s).await;
+            run_codex_turn(&cwd, codex_home.as_deref(), &full_prompt, model.as_deref(), &[]).await
         };
         drop(slot);
         match res {
@@ -1019,48 +1002,32 @@ pub async fn forward_agent_chat(s: &Server, provider_id: &str, body: &Value) -> 
             )
             .await;
         }
-        let res = run_codex_turn(s, &cwd, &full_prompt, model.as_deref(), &image_paths).await;
-        drop(staged_dir);
-        drop(slot);
-        match res {
-            Ok((text, _, _)) => {
-                let chat_id = format!("chatcmpl-{}", now_ms());
-                let created = now_secs();
-                let mut payload = String::new();
-                payload.push_str(&openai_chunk_sse(
-                    &chat_id,
-                    created,
-                    &response_model,
-                    json!({ "role": "assistant", "content": "" }),
-                    None,
-                ));
-                if !text.is_empty() {
-                    payload.push_str(&openai_chunk_sse(
-                        &chat_id,
-                        created,
-                        &response_model,
-                        json!({ "content": text }),
-                        None,
-                    ));
-                }
-                payload.push_str(&openai_chunk_sse(
-                    &chat_id,
-                    created,
-                    &response_model,
-                    json!({}),
-                    Some("stop"),
-                ));
-                payload.push_str("data: [DONE]\n\n");
-                sse_response(Body::from(payload))
-            }
-            Err(e) => openai_error(StatusCode::BAD_GATEWAY, e),
-        }
+        return stream_codex_sse(
+            s.clone(),
+            cwd,
+            full_prompt,
+            model,
+            response_model,
+            image_paths,
+            staged_dir,
+            slot,
+            CodexSseDialect::OpenAi,
+        )
+        .await;
     } else {
         let res = if provider_id == "claude" {
             run_claude_turn_collect(&cwd, &full_prompt, None, model.as_deref(), None, false, None)
                 .await
         } else {
-            run_codex_turn(s, &cwd, &full_prompt, model.as_deref(), &image_paths).await
+            let codex_home = resolve_codex_home(s).await;
+            run_codex_turn(
+                &cwd,
+                codex_home.as_deref(),
+                &full_prompt,
+                model.as_deref(),
+                &image_paths,
+            )
+            .await
         };
         drop(staged_dir);
         drop(slot);
@@ -1071,17 +1038,22 @@ pub async fn forward_agent_chat(s: &Server, provider_id: &str, body: &Value) -> 
     }
 }
 
-async fn run_codex_turn(
-    s: &Server,
+#[derive(Clone, Copy)]
+enum CodexSseDialect {
+    Anthropic,
+    OpenAi,
+}
+
+async fn start_codex_rpc(
     cwd: &Path,
+    codex_home: Option<&Path>,
     prompt: &str,
     model: Option<&str>,
     image_paths: &[String],
-) -> Result<(String, i64, i64), String> {
-    let codex_home = resolve_codex_home(s).await;
+) -> Result<crate::codex::Client, String> {
     let mut rpc = crate::codex::Client::open_scoped(
         cwd,
-        codex_home.as_deref(),
+        codex_home,
         None,
         None,
         None,
@@ -1111,28 +1083,277 @@ async fn run_codex_turn(
     )
     .await
     .map_err(|e| e.to_string())?;
+    Ok(rpc)
+}
+
+/// Stream a Codex agent turn incrementally as Anthropic or OpenAI SSE, closing the Codex child
+/// immediately if the HTTP client disconnects and emitting `\n\nError: <msg>` + closing frames on
+/// mid-stream provider errors (matching TS `proxy-agent-anthropic-bridge.ts` / `proxy-agent-bridge.ts`).
+#[allow(clippy::too_many_arguments)]
+async fn stream_codex_sse(
+    s: Server,
+    cwd: PathBuf,
+    prompt: String,
+    model: Option<String>,
+    response_model: String,
+    image_paths: Vec<String>,
+    staged_dir: Option<tempfile::TempDir>,
+    slot: TurnSlot,
+    dialect: CodexSseDialect,
+) -> Response {
+    let codex_home = resolve_codex_home(&s).await;
+    let mut rpc = match start_codex_rpc(
+        &cwd,
+        codex_home.as_deref(),
+        &prompt,
+        model.as_deref(),
+        &image_paths,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            drop(staged_dir);
+            drop(slot);
+            return match dialect {
+                CodexSseDialect::Anthropic => anthropic_error(StatusCode::BAD_GATEWAY, e),
+                CodexSseDialect::OpenAi => openai_error(StatusCode::BAD_GATEWAY, e),
+            };
+        }
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    tokio::spawn(async move {
+        let _slot = slot;
+        let _staged = staged_dir;
+        let msg_id = format!("msg_{}", now_ms());
+        let chat_id = format!("chatcmpl-{}", now_ms());
+        let created = now_secs();
+
+        let send_text = |tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+                         text: String,
+                         chat_id: &str,
+                         response_model: &str| {
+            let frame = match dialect {
+                CodexSseDialect::Anthropic => anthropic_sse(
+                    "content_block_delta",
+                    json!({
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": { "type": "text_delta", "text": text }
+                    }),
+                ),
+                CodexSseDialect::OpenAi => openai_chunk_sse(
+                    chat_id,
+                    created,
+                    response_model,
+                    json!({ "content": text }),
+                    None,
+                ),
+            };
+            let tx = tx.clone();
+            async move { tx.send(Ok(Bytes::from(frame))).await.is_ok() }
+        };
+
+        // Opening frame(s), matching TS `MessageStreamWriter.open()` / `ChunkWriter.open()`.
+        let opened = match dialect {
+            CodexSseDialect::Anthropic => {
+                let f1 = anthropic_sse(
+                    "message_start",
+                    json!({
+                        "type": "message_start",
+                        "message": {
+                            "id": msg_id, "type": "message", "role": "assistant",
+                            "model": response_model, "content": [],
+                            "stop_reason": null, "stop_sequence": null,
+                            "usage": { "input_tokens": 0, "output_tokens": 0 },
+                        }
+                    }),
+                );
+                let f2 = anthropic_sse(
+                    "content_block_start",
+                    json!({
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": { "type": "text", "text": "" }
+                    }),
+                );
+                tx.send(Ok(Bytes::from(f1))).await.is_ok()
+                    && tx.send(Ok(Bytes::from(f2))).await.is_ok()
+            }
+            CodexSseDialect::OpenAi => tx
+                .send(Ok(Bytes::from(openai_chunk_sse(
+                    &chat_id,
+                    created,
+                    &response_model,
+                    json!({ "role": "assistant", "content": "" }),
+                    None,
+                ))))
+                .await
+                .is_ok(),
+        };
+        if !opened {
+            rpc.close().await;
+            return;
+        }
+
+        let mut started_ev = false;
+        let mut out_tokens: i64 = 0;
+        let mut mid_error: Option<String> = None;
+
+        loop {
+            let timeout_s = if started_ev {
+                IDLE_TIMEOUT_SECS
+            } else {
+                FIRST_EVENT_TIMEOUT_SECS
+            };
+            let next = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    rpc.close().await;
+                    return;
+                }
+                res = tokio::time::timeout(Duration::from_secs(timeout_s), rpc.read()) => res,
+            };
+            let msg = match next {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Ok(Err(e)) => {
+                    mid_error = Some(e.to_string());
+                    break;
+                }
+                Err(_) => {
+                    mid_error = Some(if started_ev {
+                        format!("Agent stalled for {timeout_s}s mid-answer")
+                    } else {
+                        format!("Agent produced no output within {timeout_s}s — check the provider's account is still signed in")
+                    });
+                    break;
+                }
+            };
+            started_ev = true;
+            let method = msg["method"].as_str().unwrap_or("");
+            match method {
+                "item/agentMessage/delta" => {
+                    if let Some(d) = msg["params"]["delta"].as_str().filter(|s| !s.is_empty()) {
+                        if !send_text(&tx, d.to_string(), &chat_id, &response_model).await {
+                            rpc.close().await;
+                            return;
+                        }
+                    }
+                }
+                "turn/completed" => {
+                    if let Some(ot) = msg["params"]["turn"]["usage"]["outputTokens"]
+                        .as_i64()
+                        .or_else(|| msg["params"]["turn"]["usage"]["output_tokens"].as_i64())
+                    {
+                        out_tokens = ot;
+                    }
+                    if msg["params"]["turn"]["status"] == "failed" {
+                        let em = msg["params"]["turn"]["error"]["message"]
+                            .as_str()
+                            .unwrap_or("Codex turn failed");
+                        mid_error = Some(em.to_string());
+                    }
+                    break;
+                }
+                "error" => {
+                    let will_retry = msg["params"]["willRetry"].as_bool() == Some(true);
+                    if !will_retry {
+                        let em = msg["params"]["error"]["message"]
+                            .as_str()
+                            .unwrap_or("Codex error");
+                        mid_error = Some(em.to_string());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(em) = mid_error {
+            let _ = send_text(&tx, format!("\n\nError: {em}"), &chat_id, &response_model).await;
+        }
+
+        // Closing frame(s), matching TS `MessageStreamWriter.close()` / `ChunkWriter.close()`.
+        match dialect {
+            CodexSseDialect::Anthropic => {
+                let _ = tx
+                    .send(Ok(Bytes::from(anthropic_sse(
+                        "content_block_stop",
+                        json!({ "type": "content_block_stop", "index": 0 }),
+                    ))))
+                    .await;
+                let _ = tx
+                    .send(Ok(Bytes::from(anthropic_sse(
+                        "message_delta",
+                        json!({
+                            "type": "message_delta",
+                            "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+                            "usage": { "output_tokens": out_tokens }
+                        }),
+                    ))))
+                    .await;
+                let _ = tx
+                    .send(Ok(Bytes::from(anthropic_sse(
+                        "message_stop",
+                        json!({ "type": "message_stop" }),
+                    ))))
+                    .await;
+            }
+            CodexSseDialect::OpenAi => {
+                let _ = tx
+                    .send(Ok(Bytes::from(openai_chunk_sse(
+                        &chat_id,
+                        created,
+                        &response_model,
+                        json!({}),
+                        Some("stop"),
+                    ))))
+                    .await;
+                let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
+            }
+        }
+        rpc.close().await;
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    sse_response(Body::from_stream(stream))
+}
+
+async fn run_codex_turn(
+    cwd: &Path,
+    codex_home: Option<&Path>,
+    prompt: &str,
+    model: Option<&str>,
+    image_paths: &[String],
+) -> Result<(String, i64, i64), String> {
+    let mut rpc = start_codex_rpc(cwd, codex_home, prompt, model, image_paths).await?;
 
     let mut content = String::new();
     let mut started_ev = false;
-    loop {
+    let res: Result<(String, i64, i64), String> = loop {
         let timeout_s = if started_ev {
             IDLE_TIMEOUT_SECS
         } else {
             FIRST_EVENT_TIMEOUT_SECS
         };
-        let next = tokio::time::timeout(Duration::from_secs(timeout_s), rpc.read())
-            .await
-            .map_err(|_| {
-                if started_ev {
+        let next = match tokio::time::timeout(Duration::from_secs(timeout_s), rpc.read()).await {
+            Ok(v) => v,
+            Err(_) => {
+                break Err(if started_ev {
                     format!("Agent stalled for {timeout_s}s mid-answer")
                 } else {
                     format!("Agent produced no output within {timeout_s}s — check the provider's account is still signed in")
-                }
-            })?;
+                });
+            }
+        };
         let msg = match next {
             Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break Ok((content, 0, 0)),
+            Err(e) => break Err(e.to_string()),
         };
         started_ev = true;
         let method = msg["method"].as_str().unwrap_or("");
@@ -1147,20 +1368,23 @@ async fn run_codex_turn(
                     let em = msg["params"]["turn"]["error"]["message"]
                         .as_str()
                         .unwrap_or("Codex turn failed");
-                    return Err(em.to_string());
+                    break Err(em.to_string());
                 }
-                break;
+                break Ok((content, 0, 0));
             }
             "error" => {
-                let em = msg["params"]["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Codex error");
-                return Err(em.to_string());
+                if msg["params"]["willRetry"].as_bool() != Some(true) {
+                    let em = msg["params"]["error"]["message"]
+                        .as_str()
+                        .unwrap_or("Codex error");
+                    break Err(em.to_string());
+                }
             }
             _ => {}
         }
-    }
-    Ok((content, 0, 0))
+    };
+    rpc.close().await;
+    res
 }
 
 async fn resolve_codex_home(s: &Server) -> Option<PathBuf> {
@@ -1239,21 +1463,36 @@ async fn run_image_turn(
             BUSY_RETRY_AFTER_S,
         )
     })?;
-    let root = resolve_codex_home(s)
-        .await
+    // Pin ONE Codex account home through the entire request (snapshot -> turn -> diff) so
+    // round-robin never watches one account's `generated_images` while Codex writes to another.
+    // A per-directory mutex guarantees two overlapping calls that land on the same `CODEX_HOME`
+    // attribute their outputs cleanly, while two calls on different accounts run concurrently.
+    let codex_home = resolve_codex_home(s).await;
+    let root = codex_home
+        .clone()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("generated_images");
+    let dir_lock = s.proxy.image_dir_lock(&root);
+    let _dir_guard = dir_lock.lock().await;
     let _ = fs::create_dir_all(&root);
     let before = list_images(&root);
     let cwd = proxy_workspace(&s.home);
-    let res = run_codex_turn(s, &cwd, prompt, model, image_paths).await;
-    drop(slot);
-    let (said, _, _) = res.map_err(|e| openai_error(StatusCode::BAD_GATEWAY, e))?;
+    let res = run_codex_turn(&cwd, codex_home.as_deref(), prompt, model, image_paths).await;
+    let (said, _, _) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            drop(_dir_guard);
+            drop(slot);
+            return Err(openai_error(StatusCode::BAD_GATEWAY, e));
+        }
+    };
     let mut produced: Vec<(PathBuf, SystemTime)> = list_images(&root)
         .into_iter()
         .filter(|(p, m)| before.get(p) != Some(m))
         .collect();
     produced.sort_by(|a, b| b.1.cmp(&a.1));
+    drop(_dir_guard);
+    drop(slot);
     if produced.is_empty() {
         let snippet: String = said.trim().chars().take(400).collect();
         let display = if snippet.is_empty() {
