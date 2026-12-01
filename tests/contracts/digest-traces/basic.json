@@ -1,0 +1,25 @@
+{
+ "start": "2026-11-30T17:30:00Z",
+ "steps": [
+  {"op": "cfg", "time": "08:00", "zone": "Asia/Ho_Chi_Minh"},
+  {"op": "managers", "managers": [
+   {"key": "shop", "name": "Shop", "session": "m-shop"},
+   {"key": "bad", "name": "Bad", "session": "m-bad"},
+   {"key": "off", "name": "Off", "session": "m-off", "digest": false},
+   {"key": "docs", "name": "Docs", "session": "m-docs", "titleOnly": true}
+  ]},
+  {"op": "start"},
+  {"op": "advance", "ms": 26999999},
+  {"op": "advance", "ms": 1},
+  {"op": "answer", "session": "m-shop", "items": ["a1", "a2"]},
+  {"op": "answer", "session": "stranger", "items": ["x"]},
+  {"op": "answer", "session": "m-docs-old", "items": []},
+  {"op": "answer", "session": "m-shop", "items": ["replaced"]},
+  {"op": "answer", "session": "m-bad", "items": ["last one"]},
+  {"op": "answer", "session": "m-bad", "items": ["too late"]},
+  {"op": "advance", "ms": 86400000},
+  {"op": "answer", "session": "m-bad", "items": ["day two"]},
+  {"op": "answer", "session": "m-shop", "items": ["day two"]},
+  {"op": "answer", "session": "m-docs", "items": ["day two"]}
+ ]
+}

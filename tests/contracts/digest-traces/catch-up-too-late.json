@@ -1,0 +1,12 @@
+{
+ "start": "2026-12-01T05:00:00Z",
+ "steps": [
+  {"op": "cfg", "time": "08:00", "zone": "Asia/Ho_Chi_Minh"},
+  {"op": "managers", "managers": [
+   {"key": "a", "name": "A", "session": "m-a"}
+  ]},
+  {"op": "start"},
+  {"op": "advance", "ms": 72000000},
+  {"op": "answer", "session": "m-a", "items": ["next day"]}
+ ]
+}

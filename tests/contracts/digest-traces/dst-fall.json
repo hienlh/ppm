@@ -1,0 +1,13 @@
+{
+ "start": "2026-10-30T12:00:00Z",
+ "steps": [
+  {"op": "cfg", "time": "01:30", "zone": "America/New_York"},
+  {"op": "managers", "managers": [
+   {"key": "a", "name": "A", "session": "m-a"}
+  ]},
+  {"op": "start"},
+  {"op": "advance", "ms": 86400000},
+  {"op": "advance", "ms": 86400000},
+  {"op": "advance", "ms": 86400000}
+ ]
+}

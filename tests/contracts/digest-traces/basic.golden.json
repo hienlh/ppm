@@ -1,0 +1,783 @@
+[
+ {
+  "step": 0,
+  "op": "cfg",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 1,
+  "op": "managers",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 2,
+  "op": "start",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 3,
+  "op": "advance",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 4,
+  "op": "advance",
+  "events": [
+   {
+    "e": "ask",
+    "project": "shop",
+    "session": "m-shop",
+    "from": "main"
+   },
+   {
+    "e": "ask",
+    "project": "bad",
+    "session": "m-bad",
+    "from": "main"
+   },
+   {
+    "e": "ask",
+    "project": "docs",
+    "session": "m-docs",
+    "from": "main"
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "bad": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "docs": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {}
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 5,
+  "op": "answer",
+  "events": [
+   {
+    "e": "answer",
+    "session": "m-shop",
+    "ok": true
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "bad": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "docs": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {
+    "shop": [
+     "a1",
+     "a2"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 6,
+  "op": "answer",
+  "events": [
+   {
+    "e": "answer",
+    "session": "stranger",
+    "ok": false,
+    "message": "No morning digest was asked of this chat; use done, failed, needs_decision or urgent."
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "bad": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "docs": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {
+    "shop": [
+     "a1",
+     "a2"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 7,
+  "op": "answer",
+  "events": [
+   {
+    "e": "answer",
+    "session": "m-docs-old",
+    "ok": true
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "bad": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "docs": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {
+    "shop": [
+     "a1",
+     "a2"
+    ],
+    "docs": []
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 8,
+  "op": "answer",
+  "events": [
+   {
+    "e": "answer",
+    "session": "m-shop",
+    "ok": true
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "bad": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "docs": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {
+    "shop": [
+     "replaced"
+    ],
+    "docs": []
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 9,
+  "op": "answer",
+  "events": [
+   {
+    "e": "card",
+    "id": "card-1",
+    "card": {
+     "kind": "digest",
+     "projectName": null,
+     "projectPath": null,
+     "sessionId": null,
+     "title": "Morning digest · 3 projects, 2 items",
+     "payload": {
+      "date": "2026-12-01",
+      "projects": [
+       {
+        "name": "Shop",
+        "state": "answered",
+        "items": [
+         "replaced"
+        ],
+        "waiting": [
+         {
+          "ref": "ppm/1",
+          "title": "Ship",
+          "label": "Waiting on you",
+          "mine": true,
+          "until": null
+         }
+        ],
+        "waitingMine": 1
+       },
+       {
+        "name": "Bad",
+        "state": "answered",
+        "items": [
+         "last one"
+        ]
+       },
+       {
+        "name": "Docs",
+        "state": "answered",
+        "items": [],
+        "titleOnly": true
+       }
+      ],
+      "resurfaced": [
+       {
+        "ref": "ppm/9",
+        "title": "back"
+       }
+      ]
+     },
+     "wake": true
+    }
+   },
+   {
+    "e": "answer",
+    "session": "m-bad",
+    "ok": true
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "bad": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "docs": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {
+    "shop": [
+     "replaced"
+    ],
+    "docs": [],
+    "bad": [
+     "last one"
+    ]
+   },
+   "cardId": "card-1"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1"
+  ]
+ },
+ {
+  "step": 10,
+  "op": "answer",
+  "events": [
+   {
+    "e": "answer",
+    "session": "m-bad",
+    "ok": false,
+    "message": "The morning digest was already put together. Report this as done or needs_decision instead."
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "bad": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "docs": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {
+    "shop": [
+     "replaced"
+    ],
+    "docs": [],
+    "bad": [
+     "last one"
+    ]
+   },
+   "cardId": "card-1"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1"
+  ]
+ },
+ {
+  "step": 11,
+  "op": "advance",
+  "events": [
+   {
+    "e": "ask",
+    "project": "shop",
+    "session": "m-shop",
+    "from": "main"
+   },
+   {
+    "e": "ask",
+    "project": "bad",
+    "session": "m-bad",
+    "from": "main"
+   },
+   {
+    "e": "ask",
+    "project": "docs",
+    "session": "m-docs",
+    "from": "main"
+   }
+  ],
+  "state": {
+   "date": "2026-12-02",
+   "startedAt": 1796173200000,
+   "deadline": 1796176800000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-4",
+     "at": 1796173200000
+    },
+    "bad": {
+     "clientMessageId": "cm-5",
+     "at": 1796173200000
+    },
+    "docs": {
+     "clientMessageId": "cm-6",
+     "at": 1796173200000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {}
+  },
+  "timers": 2,
+  "cards": [
+   "card-1"
+  ]
+ },
+ {
+  "step": 12,
+  "op": "answer",
+  "events": [
+   {
+    "e": "answer",
+    "session": "m-bad",
+    "ok": true
+   }
+  ],
+  "state": {
+   "date": "2026-12-02",
+   "startedAt": 1796173200000,
+   "deadline": 1796176800000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-4",
+     "at": 1796173200000
+    },
+    "bad": {
+     "clientMessageId": "cm-5",
+     "at": 1796173200000
+    },
+    "docs": {
+     "clientMessageId": "cm-6",
+     "at": 1796173200000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {
+    "bad": [
+     "day two"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": [
+   "card-1"
+  ]
+ },
+ {
+  "step": 13,
+  "op": "answer",
+  "events": [
+   {
+    "e": "answer",
+    "session": "m-shop",
+    "ok": true
+   }
+  ],
+  "state": {
+   "date": "2026-12-02",
+   "startedAt": 1796173200000,
+   "deadline": 1796176800000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-4",
+     "at": 1796173200000
+    },
+    "bad": {
+     "clientMessageId": "cm-5",
+     "at": 1796173200000
+    },
+    "docs": {
+     "clientMessageId": "cm-6",
+     "at": 1796173200000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {
+    "bad": [
+     "day two"
+    ],
+    "shop": [
+     "day two"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": [
+   "card-1"
+  ]
+ },
+ {
+  "step": 14,
+  "op": "answer",
+  "events": [
+   {
+    "e": "card",
+    "id": "card-2",
+    "card": {
+     "kind": "digest",
+     "projectName": null,
+     "projectPath": null,
+     "sessionId": null,
+     "title": "Morning digest · 3 projects, 3 items",
+     "payload": {
+      "date": "2026-12-02",
+      "projects": [
+       {
+        "name": "Shop",
+        "state": "answered",
+        "items": [
+         "day two"
+        ],
+        "waiting": [
+         {
+          "ref": "ppm/1",
+          "title": "Ship",
+          "label": "Waiting on you",
+          "mine": true,
+          "until": null
+         }
+        ],
+        "waitingMine": 1
+       },
+       {
+        "name": "Bad",
+        "state": "answered",
+        "items": [
+         "day two"
+        ]
+       },
+       {
+        "name": "Docs",
+        "state": "answered",
+        "items": [
+         "day two"
+        ],
+        "titleOnly": true
+       }
+      ],
+      "resurfaced": [
+       {
+        "ref": "ppm/9",
+        "title": "back"
+       }
+      ]
+     },
+     "wake": true
+    }
+   },
+   {
+    "e": "answer",
+    "session": "m-docs",
+    "ok": true
+   }
+  ],
+  "state": {
+   "date": "2026-12-02",
+   "startedAt": 1796173200000,
+   "deadline": 1796176800000,
+   "asked": {
+    "shop": "m-shop",
+    "bad": "m-bad",
+    "docs": "m-docs"
+   },
+   "names": {
+    "shop": "Shop",
+    "bad": "Bad",
+    "docs": "Docs"
+   },
+   "delivered": {
+    "shop": {
+     "clientMessageId": "cm-4",
+     "at": 1796173200000
+    },
+    "bad": {
+     "clientMessageId": "cm-5",
+     "at": 1796173200000
+    },
+    "docs": {
+     "clientMessageId": "cm-6",
+     "at": 1796173200000
+    }
+   },
+   "taken": {
+    "shop": true,
+    "bad": true,
+    "docs": true
+   },
+   "redelivered": {},
+   "answers": {
+    "bad": [
+     "day two"
+    ],
+    "shop": [
+     "day two"
+    ],
+    "docs": [
+     "day two"
+    ]
+   },
+   "cardId": "card-2"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1",
+   "card-2"
+  ]
+ }
+]

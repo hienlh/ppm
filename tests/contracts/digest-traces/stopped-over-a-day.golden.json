@@ -1,0 +1,401 @@
+[
+ {
+  "step": 0,
+  "op": "cfg",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 1,
+  "op": "managers",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 2,
+  "op": "askMode",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 3,
+  "op": "start",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 4,
+  "op": "advance",
+  "events": [
+   {
+    "e": "ask",
+    "project": "a",
+    "session": "m-a",
+    "from": "main"
+   },
+   {
+    "e": "ask",
+    "project": "b",
+    "session": "m-b",
+    "from": "main"
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b"
+   },
+   "names": {
+    "a": "A",
+    "b": "B"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    }
+   },
+   "taken": {},
+   "redelivered": {},
+   "answers": {}
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 5,
+  "op": "answer",
+  "events": [
+   {
+    "e": "answer",
+    "session": "m-a",
+    "ok": true
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b"
+   },
+   "names": {
+    "a": "A",
+    "b": "B"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "a": true
+   },
+   "redelivered": {},
+   "answers": {
+    "a": [
+     "a"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 6,
+  "op": "stop",
+  "events": [],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b"
+   },
+   "names": {
+    "a": "A",
+    "b": "B"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "a": true
+   },
+   "redelivered": {},
+   "answers": {
+    "a": [
+     "a"
+    ]
+   }
+  },
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 7,
+  "op": "advance",
+  "events": [],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b"
+   },
+   "names": {
+    "a": "A",
+    "b": "B"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "a": true
+   },
+   "redelivered": {},
+   "answers": {
+    "a": [
+     "a"
+    ]
+   }
+  },
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 8,
+  "op": "start",
+  "events": [
+   {
+    "e": "card",
+    "id": "card-1",
+    "card": {
+     "kind": "digest",
+     "projectName": null,
+     "projectPath": null,
+     "sessionId": null,
+     "title": "Morning digest · 2 projects, 1 item",
+     "payload": {
+      "date": "2026-12-01",
+      "projects": [
+       {
+        "name": "A",
+        "state": "answered",
+        "items": [
+         "a"
+        ]
+       },
+       {
+        "name": "B",
+        "state": "no_answer",
+        "items": []
+       }
+      ],
+      "resurfaced": [
+       {
+        "ref": "ppm/9",
+        "title": "back"
+       }
+      ]
+     },
+     "wake": true
+    }
+   },
+   {
+    "e": "ask",
+    "project": "a",
+    "session": "m-a",
+    "from": "main"
+   },
+   {
+    "e": "ask",
+    "project": "b",
+    "session": "m-b",
+    "from": "main"
+   }
+  ],
+  "state": {
+   "date": "2026-12-02",
+   "startedAt": 1796176800000,
+   "deadline": 1796180400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b"
+   },
+   "names": {
+    "a": "A",
+    "b": "B"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-3",
+     "at": 1796176800000
+    },
+    "b": {
+     "clientMessageId": "cm-4",
+     "at": 1796176800000
+    }
+   },
+   "taken": {},
+   "redelivered": {},
+   "answers": {}
+  },
+  "timers": 2,
+  "cards": [
+   "card-1"
+  ]
+ },
+ {
+  "step": 9,
+  "op": "advance",
+  "events": [
+   {
+    "e": "card",
+    "id": "card-2",
+    "card": {
+     "kind": "digest",
+     "projectName": null,
+     "projectPath": null,
+     "sessionId": null,
+     "title": "Morning digest · 2 projects, 0 items",
+     "payload": {
+      "date": "2026-12-02",
+      "projects": [
+       {
+        "name": "A",
+        "state": "no_answer",
+        "items": []
+       },
+       {
+        "name": "B",
+        "state": "no_answer",
+        "items": []
+       }
+      ],
+      "resurfaced": [
+       {
+        "ref": "ppm/9",
+        "title": "back"
+       }
+      ]
+     },
+     "wake": true
+    }
+   }
+  ],
+  "state": {
+   "date": "2026-12-02",
+   "startedAt": 1796176800000,
+   "deadline": 1796180400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b"
+   },
+   "names": {
+    "a": "A",
+    "b": "B"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-3",
+     "at": 1796176800000
+    },
+    "b": {
+     "clientMessageId": "cm-4",
+     "at": 1796176800000
+    }
+   },
+   "taken": {},
+   "redelivered": {},
+   "answers": {},
+   "cardId": "card-2"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1",
+   "card-2"
+  ]
+ },
+ {
+  "step": 10,
+  "op": "answer",
+  "events": [
+   {
+    "e": "answer",
+    "session": "m-b",
+    "ok": false,
+    "message": "The morning digest was already put together. Report this as done or needs_decision instead."
+   }
+  ],
+  "state": {
+   "date": "2026-12-02",
+   "startedAt": 1796176800000,
+   "deadline": 1796180400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b"
+   },
+   "names": {
+    "a": "A",
+    "b": "B"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-3",
+     "at": 1796176800000
+    },
+    "b": {
+     "clientMessageId": "cm-4",
+     "at": 1796176800000
+    }
+   },
+   "taken": {},
+   "redelivered": {},
+   "answers": {},
+   "cardId": "card-2"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1",
+   "card-2"
+  ]
+ }
+]

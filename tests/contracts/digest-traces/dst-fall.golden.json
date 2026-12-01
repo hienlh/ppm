@@ -1,0 +1,230 @@
+[
+ {
+  "step": 0,
+  "op": "cfg",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 1,
+  "op": "managers",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 2,
+  "op": "start",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 3,
+  "op": "advance",
+  "events": [
+   {
+    "e": "ask",
+    "project": "a",
+    "session": "m-a",
+    "from": "main"
+   },
+   {
+    "e": "card",
+    "id": "card-1",
+    "card": {
+     "kind": "digest",
+     "projectName": null,
+     "projectPath": null,
+     "sessionId": null,
+     "title": "Morning digest · 1 project, 0 items",
+     "payload": {
+      "date": "2026-10-31",
+      "projects": [
+       {
+        "name": "A",
+        "state": "no_answer",
+        "items": []
+       }
+      ],
+      "resurfaced": [
+       {
+        "ref": "ppm/9",
+        "title": "back"
+       }
+      ]
+     },
+     "wake": true
+    }
+   }
+  ],
+  "state": {
+   "date": "2026-10-31",
+   "startedAt": 1793424600000,
+   "deadline": 1793428200000,
+   "asked": {
+    "a": "m-a"
+   },
+   "names": {
+    "a": "A"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1793424600000
+    }
+   },
+   "taken": {
+    "a": true
+   },
+   "redelivered": {},
+   "answers": {},
+   "cardId": "card-1"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1"
+  ]
+ },
+ {
+  "step": 4,
+  "op": "advance",
+  "events": [
+   {
+    "e": "ask",
+    "project": "a",
+    "session": "m-a",
+    "from": "main"
+   },
+   {
+    "e": "card",
+    "id": "card-2",
+    "card": {
+     "kind": "digest",
+     "projectName": null,
+     "projectPath": null,
+     "sessionId": null,
+     "title": "Morning digest · 1 project, 0 items",
+     "payload": {
+      "date": "2026-11-01",
+      "projects": [
+       {
+        "name": "A",
+        "state": "no_answer",
+        "items": []
+       }
+      ],
+      "resurfaced": [
+       {
+        "ref": "ppm/9",
+        "title": "back"
+       }
+      ]
+     },
+     "wake": true
+    }
+   }
+  ],
+  "state": {
+   "date": "2026-11-01",
+   "startedAt": 1793511000000,
+   "deadline": 1793514600000,
+   "asked": {
+    "a": "m-a"
+   },
+   "names": {
+    "a": "A"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-2",
+     "at": 1793511000000
+    }
+   },
+   "taken": {
+    "a": true
+   },
+   "redelivered": {},
+   "answers": {},
+   "cardId": "card-2"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1",
+   "card-2"
+  ]
+ },
+ {
+  "step": 5,
+  "op": "advance",
+  "events": [
+   {
+    "e": "ask",
+    "project": "a",
+    "session": "m-a",
+    "from": "main"
+   },
+   {
+    "e": "card",
+    "id": "card-3",
+    "card": {
+     "kind": "digest",
+     "projectName": null,
+     "projectPath": null,
+     "sessionId": null,
+     "title": "Morning digest · 1 project, 0 items",
+     "payload": {
+      "date": "2026-11-02",
+      "projects": [
+       {
+        "name": "A",
+        "state": "no_answer",
+        "items": []
+       }
+      ],
+      "resurfaced": [
+       {
+        "ref": "ppm/9",
+        "title": "back"
+       }
+      ]
+     },
+     "wake": true
+    }
+   }
+  ],
+  "state": {
+   "date": "2026-11-02",
+   "startedAt": 1793601000000,
+   "deadline": 1793604600000,
+   "asked": {
+    "a": "m-a"
+   },
+   "names": {
+    "a": "A"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-3",
+     "at": 1793601000000
+    }
+   },
+   "taken": {
+    "a": true
+   },
+   "redelivered": {},
+   "answers": {},
+   "cardId": "card-3"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1",
+   "card-2",
+   "card-3"
+  ]
+ }
+]
