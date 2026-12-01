@@ -78,6 +78,19 @@ for(const [port,home,file,sql] of [
     assert.equal(cleared[1].data.tasks[0].status,"todo");
     assert.deepEqual(JSON.parse(readFileSync(saved)).tasks,{});
     console.log("PASS reset persisted task and accept repeated reset",port);
+    const interrupted=JSON.parse(readFileSync(saved));
+    interrupted.run={active:true};
+    writeFileSync(saved,JSON.stringify(interrupted));
+    const stop=()=>post("project/demo/specs/fixture-2/stop",{});
+    for(let n=0;n<2;n++){
+        const [status,response]=await stop();
+        assert.equal(status,200);
+        assert.equal(response.data.message,"Stopped.");
+        assert.equal(response.data.spec.run,null);
+        assert.deepEqual(response.data.spec,(await get("fixture-2"))[1].data);
+        assert.equal("run" in JSON.parse(readFileSync(saved)),false);
+    }
+    console.log("PASS stop a persisted run after restart and repeat stop",port);
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
     if(port===8303){

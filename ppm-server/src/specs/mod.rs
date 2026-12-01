@@ -24,6 +24,7 @@ use std::{
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/specs/{slug}/stop", post(tasks::stop))
         .route("/api/project/{name}/specs/{slug}/tasks/{id}/reset", post(tasks::reset))
         .route("/api/project/{name}/specs/{slug}/session", post(attach))
         .route("/api/project/{name}/specs", post(create).get(read::list))
