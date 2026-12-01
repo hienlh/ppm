@@ -1,0 +1,327 @@
+// Paired contract for prompt schedules (/api/schedules) on the reference (8305) and Rust (8303).
+// Both servers are driven concurrently with identical requests; every step is recorded and the two
+// records must match after the fields that legitimately differ (clock stamps, uuids, library text)
+// are scrubbed. Script and session schedules are not part of it (docs/p8-schedules.md).
+import assert from "node:assert/strict";
+import {Database} from "bun:sqlite";
+import {mkdirSync} from "node:fs";
+
+const SERVERS = [
+  [8305, process.env.PPM_HOME, "ppm.db", "SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
+  [8303, process.env.PPM_RS_HOME, "ppm-rs.db", "SELECT token FROM auth"],
+];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const STAMPS = new Set(["created_at", "updated_at", "last_run_at", "started_at", "ended_at"]);
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// What a record keeps of a value: clock stamps and generated ids are checked for shape, not value.
+function scrub(v, key = "") {
+  if (Array.isArray(v)) return v.map(x => scrub(x, key));
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrub(x, k)]));
+  if (typeof v === "string") {
+    if (STAMPS.has(key)) return "<stamp>";
+    if (UUID.test(v)) return "<uuid>";
+    if (key === "next_fire_at") return /^\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z$/.test(v) ? "<minute>" : v;
+    return v.replace(/(sched|missing)-(8303|8305)/g, "$1-<port>").replace(/Invalid cron expression: .*/g, "Invalid cron expression: <library text>").replace(/failed:\d+/, "failed:<run>");
+  }
+  return v;
+}
+
+async function drive(port, home, file, query) {
+  assert(home.startsWith("/scratch/"));
+  const db = new Database(home + "/" + file);
+  db.exec("PRAGMA busy_timeout = 10000");
+  const {token} = db.query(query).get();
+  const headers = {Authorization: "Bearer " + token, "Content-Type": "application/json"};
+  const call = async (method, path, body, raw) => {
+    const response = await fetch("http://127.0.0.1:" + port + "/api" + path, {method, headers, body: raw ?? (body === undefined ? undefined : JSON.stringify(body))});
+    return [response.status, await response.json().catch(() => null)];
+  };
+  const record = [];
+  const note = (label, value) => record.push([label, scrub(value)]);
+  const project = "/scratch/sched-" + port;
+  const frames = [];
+  const open = async () => {
+    const ws = new WebSocket("ws://127.0.0.1:" + port + "/ws/global?token=" + encodeURIComponent(token));
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    ws.onmessage = ({data}) => frames.push(JSON.parse(data));
+    return ws;
+  };
+  const heard = () => frames.filter(f => f.type === "schedules:changed").length;
+  const changed = async (what, action) => {
+    const before = heard();
+    const result = await action();
+    for (let i = 0; i < 40 && heard() === before; i++) await sleep(50);
+    assert(heard() > before, port + " sent no schedules:changed after " + what);
+    return result;
+  };
+  const runsOf = async id => (await call("GET", "/schedules/" + id + "/runs"))[1].data;
+  const waitRun = async (id, runId, ms = 60000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) {
+      const run = (await runsOf(id)).find(r => r.id === runId);
+      if (run && run.status !== "running") return run;
+    }
+    throw Error(port + " run " + runId + " did not finish");
+  };
+  const valid = {name: "Daily report", cron_expr: "0 0 1 1 *", prompt: "write the report", project_path: project};
+  const stable = async id => (await call("GET", "/schedules/" + id))[1].data;
+
+  if (process.env.RESTARTED) {
+    const [, listed] = await call("GET", "/schedules");
+    const byName = Object.fromEntries(listed.data.map(s => [s.name, s]));
+    const far = byName["Seeded future"];
+    assert(far, port + " lost its schedules across a restart");
+    const next = new Date(new Date().getFullYear() + 1, 0, 1).toISOString();
+    assert.equal(far.next_fire_at, next, port + " next fire not recomputed from now");
+    assert.deepEqual(far.next_fires.slice(0, 1), [next]);
+    const runs = (await call("GET", "/schedules/" + far.id + "/runs?limit=50"))[1].data;
+    assert.equal(runs.filter(r => r.error === "orphaned: server restart").length, 1, port + " stale running run not orphaned");
+    assert.equal(runs.filter(r => r.status === "running").length, 1, port + " recent running run was touched");
+    assert.equal(runs.length, 2, port + " 31-day-old run kept");
+    assert.equal(byName["Disabled stays off"].enabled, 0);
+    assert.notEqual(byName["Timed tick"].last_run_at, null, port + " lost the timed run's last_run_at");
+    note("restart-list", listed.data.map(s => ({name: s.name, enabled: s.enabled, status: s.status, mode: s.mode, kind: s.kind, next: s.name === "Timed tick" ? typeof s.next_fire_at : s.next_fire_at})));
+    db.close();
+    return record;
+  }
+
+  mkdirSync(project);
+  assert.equal((await call("POST", "/projects", {name: "sched", path: project}))[0], 201);
+  mkdirSync(project + "-other");
+  assert.equal((await call("POST", "/projects", {name: "sched-other", path: project + "-other"}))[0], 201);
+  const ws = await open();
+
+  // Auth.
+  note("no token", (await fetch("http://127.0.0.1:" + port + "/api/schedules")).status);
+  note("empty list", await call("GET", "/schedules"));
+
+  // Creation is refused with every problem listed.
+  const refusals = [
+    ["array body", null, "[1]"], ["not json", null, "{"], ["empty", {}],
+    ["blank name", {...valid, name: "  "}], ["long name", {...valid, name: "x".repeat(101)}], ["number name", {...valid, name: 5}],
+    ["long description", {...valid, description: "d".repeat(2001)}], ["no project", {...valid, project_path: undefined}], ["empty project", {...valid, project_path: ""}],
+    ["no cron", {...valid, cron_expr: undefined}], ["blank cron", {...valid, cron_expr: "  "}], ["six fields", {...valid, cron_expr: "0 0 0 1 1 *"}],
+    ["bad cron", {...valid, cron_expr: "61 * * * *"}], ["never fires", {...valid, cron_expr: "0 0 30 2 *"}], ["four fields", {...valid, cron_expr: "* * * *"}],
+    ["padded cron", {...valid, cron_expr: " 0 0 1 1 *"}], ["double space", {...valid, cron_expr: "0  0 1 1 *"}], ["plus", {...valid, cron_expr: "0 0 1 * +1"}],
+    ["no prompt", {...valid, prompt: undefined}], ["blank prompt", {...valid, prompt: " \n"}], ["huge prompt", {...valid, prompt: "p".repeat(100001)}],
+    ["script", {...valid, script: "x"}], ["inputs", {...valid, inputs: [{key: "a", label: "A", type: "text"}]}], ["empty inputs ok", {...valid, name: "Empty inputs", inputs: []}, null, true],
+    ["always-on", {...valid, mode: "always-on"}], ["bad mode", {...valid, mode: "sometimes"}], ["bad kind", {...valid, kind: "other"}],
+    ["timeout low", {...valid, timeout_ms: 9999}], ["timeout high", {...valid, timeout_ms: 21600001}], ["timeout float", {...valid, timeout_ms: 10000.5}], ["timeout null", {...valid, timeout_ms: null}],
+    ["turns zero", {...valid, max_turns: 0}], ["turns float", {...valid, max_turns: 1.5}], ["turns string", {...valid, max_turns: "3"}],
+    ["bad mode value", {...valid, permission_mode: "root"}], ["null permission", {...valid, permission_mode: null}],
+    ["zone valid", {...valid, timezone: "Europe/London"}], ["zone invalid", {...valid, timezone: "Mars/Base"}], ["zone empty ok", {...valid, name: "Empty zone", timezone: ""}, null, true],
+    ["input values", {...valid, inputValues: {a: 1}}], ["secrets", {...valid, secrets: {a: "x"}}], ["input values array", {...valid, inputValues: []}],
+    ["bad owner", {...valid, created_by_session_id: "short"}], ["several", {name: "", cron_expr: "x", prompt: "", project_path: ""}],
+  ];
+  const kept = [];
+  for (const [label, body, raw, creates] of refusals) {
+    const out = await call("POST", "/schedules", body ?? undefined, raw);
+    note("create " + label, [out[0], creates ? out[1].ok : out[1]]);
+    if (creates && out[1].ok) kept.push(out[1].data.id);
+  }
+  for (const id of kept) assert.equal((await call("DELETE", "/schedules/" + id))[0], 200);
+
+  // A created schedule: its overview, its fires, and the event a second device hears.
+  const [created, made] = await changed("create", () => call("POST", "/schedules", {...valid, description: "  kept  "}));
+  assert.equal(created, 201);
+  const id = made.data.id;
+  assert.equal(made.data.next_fire_at, made.data.next_fires[0]);
+  assert.equal(made.data.next_fires.length, 3);
+  assert.equal(made.data.permission_mode, "bypassPermissions");
+  assert.equal(made.data.timeout_ms, 1800000);
+  assert.equal(made.data.max_turns, null);
+  assert.equal(made.data.project_name, "sched");
+  assert.equal(made.data.provider_id, "claude");
+  note("created", made);
+  note("get", await call("GET", "/schedules/" + id));
+  note("get /schedules/999", (await call("GET", "/schedules/999"))[0]);
+  // An id that is not all digits is no schedule route: a GET gets the app shell, anything else the plain 404.
+  for (const method of ["GET", "POST", "PATCH", "DELETE"]) {
+    for (const path of ["/schedules/abc", "/schedules/12x", "/schedules/abc/run-now", "/schedules/abc/runs", "/schedules/abc/dismiss", "/schedules/abc/owner"]) {
+      const response = await fetch("http://127.0.0.1:" + port + "/api" + path, {method, headers, body: method === "GET" ? undefined : "{}"});
+      note("non-numeric " + method + " " + path, [response.status, (response.headers.get("content-type") ?? "").toLowerCase(), (await response.text()).slice(0, 15).toLowerCase()]);
+    }
+  }
+  note("session filter bad", await call("GET", "/schedules?session=x"));
+  note("task filter bad", await call("GET", "/schedules?task=nope"));
+  note("task filter empty", await call("GET", "/schedules?task=" + crypto.randomUUID()));
+  note("enabledOnly", (await call("GET", "/schedules?enabledOnly=true"))[1].data.length);
+
+  // Editing.
+  const patch = (body, raw) => call("PATCH", "/schedules/" + id, body, raw);
+  note("patch array body", await patch(undefined, "[]"));
+  note("patch missing", await call("PATCH", "/schedules/999", {name: "x"}));
+  for (const [label, body] of [
+    ["empty name", {name: ""}], ["kind change", {kind: "script"}], ["kind same", {kind: "prompt"}], ["blank project", {project_path: ""}],
+    ["bad cron", {cron_expr: "nope"}], ["blank prompt", {prompt: ""}], ["always-on", {mode: "always-on"}], ["inputs", {inputs: [{key: "a", label: "A", type: "text"}]}],
+    ["timeout", {timeout_ms: 5}], ["turns", {max_turns: -1}], ["permission", {permission_mode: "x"}], ["script", {script: "x"}], ["several", {name: 1, cron_expr: "x", prompt: 3}],
+  ]) note("patch " + label, await patch(body));
+  const before = await stable(id);
+  const noChange = await patch({});
+  assert.equal(noChange[1].data.updated_at, before.updated_at);
+  note("patch empty", noChange);
+  note("patch name", await changed("patch", () => patch({name: "  Renamed  ", description: "d2"})));
+  const recron = (await patch({cron_expr: "30 4 * * *", max_turns: 3, timeout_ms: 20000, permission_mode: "plan"}))[1].data;
+  assert.equal(recron.next_fires.length, 3);
+  assert(recron.next_fires.every(t => new Date(t).getHours() === 4 && new Date(t).getMinutes() === 30), "fires at 04:30 local time");
+  note("patch cron", recron);
+  const off = (await patch({enabled: false}))[1].data;
+  assert.deepEqual(off.next_fires, []);
+  note("disable", off);
+  note("enable", await patch({enabled: true}));
+  note("falsy string enable", (await patch({enabled: ""}))[1].data.enabled);
+  note("truthy string enable", (await patch({enabled: "no"}))[1].data.enabled);
+  note("clear turns", (await patch({max_turns: null}))[1].data.max_turns);
+  await patch({cron_expr: valid.cron_expr, permission_mode: "bypassPermissions", timeout_ms: 1800000});
+
+  // Runs: a prompt through the CLI against the fixture API, its chat, and the history that records it.
+  const first = (await changed("run-now", () => call("POST", "/schedules/" + id + "/run-now")))[1].data;
+  note("run-now", first.wasRunning);
+  assert.equal(typeof first.runId, "number");
+  const done = await waitRun(id, first.runId);
+  assert.equal(done.status, "done", JSON.stringify(done));
+  assert.equal(done.output_truncated, "Reply to: write the report");
+  assert.equal(done.error, null);
+  assert(done.ended_at && done.started_at);
+  const afterFirst = await stable(id);
+  assert(UUID.test(afterFirst.session_id), "the schedule keeps a chat");
+  assert.equal(done.session_id, afterFirst.session_id);
+  assert(afterFirst.last_run_at);
+  assert.equal(afterFirst.last_run.id, first.runId);
+  assert.equal(afterFirst.last_run.status, "done");
+  assert.equal(afterFirst.last_run.session_id, afterFirst.session_id);
+  assert.equal(afterFirst.status.state, "idle");
+  note("after first run", afterFirst);
+  note("first run row", done);
+  const sessions = (await call("GET", "/project/sched/chat/sessions"))[1].data.sessions;
+  assert.equal(sessions.filter(s => s.id === afterFirst.session_id && s.title === "Schedule: Renamed").length, 1, port + " schedule chat not listed");
+  const second = (await call("POST", "/schedules/" + id + "/run-now"))[1].data;
+  const secondDone = await waitRun(id, second.runId);
+  assert.equal(secondDone.session_id, afterFirst.session_id, "the second run resumes the same chat");
+  assert.equal(secondDone.status, "done", JSON.stringify(secondDone));
+  const runs = await runsOf(id);
+  assert.deepEqual(runs.map(r => r.id), [second.runId, first.runId]);
+  note("runs limit 1", (await call("GET", "/schedules/" + id + "/runs?limit=1"))[1].data.map(r => r.id === second.runId));
+  note("runs limit abc", (await call("GET", "/schedules/" + id + "/runs?limit=abc"))[1].data.length);
+  note("runs limit 0", (await call("GET", "/schedules/" + id + "/runs?limit=0"))[1].data.length);
+  note("runs limit -1", (await call("GET", "/schedules/" + id + "/runs?limit=-1"))[1].data.length);
+  note("runs limit 999", (await call("GET", "/schedules/" + id + "/runs?limit=999"))[1].data.length);
+  note("runs missing", (await call("GET", "/schedules/999/runs"))[0]);
+  note("run-now missing", (await call("POST", "/schedules/999/run-now"))[0]);
+
+  // A slow prompt is seen running, from the list and from the schedule.
+  const slow = (await call("POST", "/schedules", {...valid, name: "Slow one", prompt: "be slow please"}))[1].data;
+  const slowRun = (await call("POST", "/schedules/" + slow.id + "/run-now"))[1].data;
+  let seenRunning = false;
+  for (let i = 0; i < 40 && !seenRunning; i++) {
+    seenRunning = (await stable(slow.id)).status.state === "running";
+    if (!seenRunning) await sleep(100);
+  }
+  assert(seenRunning, port + " never reported the slow run as running");
+  const listedRunning = (await call("GET", "/schedules"))[1].data.find(s => s.id === slow.id);
+  assert.equal(listedRunning.last_run.status, "running");
+  const slowDone = await waitRun(slow.id, slowRun.runId, 90000);
+  assert.equal(slowDone.status, "done");
+  assert.equal((await stable(slow.id)).status.state, "idle");
+  note("slow run", [seenRunning, slowDone.output_truncated.startsWith("Working through it slowly")]);
+
+  // A failed run (seeded: the fixture API cannot fail one) raises the red dot, and its key can be dismissed.
+  const broken = (await call("POST", "/schedules", {...valid, name: "Broken folder", project_path: "/scratch/missing-" + port}))[1].data;
+  note("missing folder project name", broken.project_name);
+  const brokenRun = {runId: Number(db.query("INSERT INTO schedule_runs(schedule_id,status,error,ended_at) VALUES(?,'error','boom',datetime('now')) RETURNING id").get(broken.id).id)};
+  const failed = (await runsOf(broken.id)).find(r => r.id === brokenRun.runId);
+  assert.equal(failed.status, "error");
+  note("failed run", failed);
+  note("failed schedule", await stable(broken.id));
+  const key = "failed:" + brokenRun.runId;
+  const dismissPath = "/schedules/" + broken.id + "/dismiss";
+  note("dismiss missing", (await call("POST", "/schedules/999/dismiss", {key}))[0]);
+  note("dismiss no body", await call("POST", dismissPath, undefined, "[]"));
+  note("dismiss no key", await call("POST", dismissPath, {}));
+  note("dismiss number", await call("POST", dismissPath, {key: 5}));
+  note("dismiss stale", await call("POST", dismissPath, {key: "failed:999"}));
+  const dismissed = await changed("dismiss", () => call("POST", dismissPath, {key}));
+  assert.equal(dismissed[1].data.attention_dismissed, key);
+  note("dismissed", [dismissed[0], dismissed[1].data.attention_dismissed]);
+  assert.equal((await call("POST", dismissPath, {key: null}))[1].data.attention_dismissed, null);
+  note("dismiss healthy", (await call("POST", "/schedules/" + id + "/dismiss", {key: "failed:1"}))[0]);
+
+  // Owners.
+  const chat = (await call("POST", "/project/sched/chat/sessions", {title: "Owner chat"}))[1].data.id;
+  const stranger = (await call("POST", "/project/sched-other/chat/sessions", {title: "Other project chat"}))[1].data.id;
+  const owner = (body, raw) => call("PATCH", "/schedules/" + id + "/owner", body, raw);
+  note("owner missing", await call("PATCH", "/schedules/999/owner", {sessionId: null}));
+  note("owner array", await owner(undefined, "[]"));
+  note("owner no key", await owner({}));
+  note("owner number", await owner({sessionId: 5}));
+  note("owner short id", await owner({sessionId: "x"}));
+  note("owner unknown chat", await owner({sessionId: "00000000-0000-4000-8000-000000000000"}));
+  note("owner other project", await owner({sessionId: stranger}));
+  const owned = await changed("owner", () => owner({sessionId: chat}));
+  assert.equal(owned[1].data.created_by_session_id, chat);
+  note("owner set", owned);
+  const ownedView = (await call("GET", "/schedules"))[1].data.find(x => x.id === id);
+    assert.equal(ownedView.created_by_session_id, chat);
+  // The reference names an owner only from `session_titles` (an explicit rename), so a chat that was
+  // only created reads null on both servers; one with a stored title reads it.
+  assert.equal(ownedView.owner_title, null);
+  db.query("INSERT INTO session_titles(session_id,title) VALUES(?,?)").run(chat, "Renamed owner");
+  note("owner view titled", (await call("GET", "/schedules"))[1].data.find(x => x.id === id).owner_title);
+  assert.deepEqual((await call("GET", "/schedules?session=" + chat))[1].data.map(s => s.id), [id]);
+  assert.deepEqual((await call("GET", "/schedules?session=" + stranger))[1].data.map(s => s.id), []);
+  assert.deepEqual(await owner({sessionId: null}), [200, {ok: true, data: {id, created_by_session_id: null}}]);
+  assert.equal((await call("POST", "/schedules", {...valid, name: "Created by chat", created_by_session_id: chat}))[1].data.created_by_session_id, chat);
+
+  // Deleting.
+  note("delete missing", (await call("DELETE", "/schedules/999"))[0]);
+  note("delete", await changed("delete", () => call("DELETE", "/schedules/" + slow.id)));
+  note("deleted get", (await call("GET", "/schedules/" + slow.id))[0]);
+  assert.equal(db.query("SELECT count(*) n FROM schedule_runs WHERE schedule_id=?").get(slow.id).n, 0, "runs go with their schedule");
+
+  // Rust-only: what is not built answers 501 rather than pretending (docs/p8-schedules.md).
+  if (port === 8303) {
+    for (const [method, path, body] of [
+      ["POST", "/schedules", {...valid, kind: "session", target_session_id: chat}], ["POST", "/schedules", {...valid, kind: "script", script: "x"}],
+      ["GET", "/schedules/owners"], ["POST", "/schedules/owners"], ["GET", "/schedules/" + id + "/export"], ["GET", "/schedules/" + id + "/logs"],
+      ["GET", "/schedules/" + id + "/state"], ["PUT", "/schedules/" + id + "/state", {state: null}], ["POST", "/schedules/import", {}],
+    ]) assert.equal((await call(method, path, body))[0], 501, method + " " + path);
+  }
+
+  // The seeds the restart phase reads, and a cron that fires on the real minute.
+  const keep = (await call("POST", "/schedules", {...valid, name: "Disabled stays off", enabled: false}))[1].data;
+  assert.equal(keep.enabled, 0);
+  const seeded = (await call("POST", "/schedules", {...valid, name: "Seeded future"}))[1].data;
+  for (const [age, status] of [["-3 hours", "running"], ["-10 minutes", "running"], ["-31 days", "done"]]) {
+    db.query("INSERT INTO schedule_runs(schedule_id,status,started_at) VALUES(?,?,datetime('now',?))").run(seeded.id, status, age);
+  }
+  const timed = (await call("POST", "/schedules", {...valid, name: "Timed tick", cron_expr: "* * * * *", prompt: "tick prompt", enabled: false}))[1].data;
+  assert.equal((await call("PATCH", "/schedules/" + timed.id, {enabled: true}))[0], 200);
+  let tick = null;
+  for (const end = Date.now() + 120000; Date.now() < end && !tick; await sleep(500)) {
+    tick = (await runsOf(timed.id)).find(r => r.status !== "running");
+  }
+  assert(tick, port + " did not run the minute schedule");
+  assert.equal(tick.status, "done", JSON.stringify(tick));
+  assert.equal(tick.output_truncated, "Reply to: tick prompt");
+  const ticked = await stable(timed.id);
+  assert(Date.parse(ticked.next_fire_at) > Date.now(), "the next fire moves past the one that ran");
+  assert(ticked.last_run_at);
+  note("timed tick", [tick.status, tick.output_truncated, ticked.next_fires.length]);
+  await call("PATCH", "/schedules/" + timed.id, {enabled: false});
+  await call("PATCH", "/schedules/" + timed.id, {enabled: true});
+  await call("PATCH", "/schedules/" + timed.id, {cron_expr: "0 0 1 1 *"});
+  ws.close();
+  db.close();
+  return record;
+}
+
+if (process.env.RESTARTED) {
+  const records = await Promise.all(SERVERS.map(s => drive(...s)));
+  assert.deepEqual(records[1], records[0], "restart state differs between servers");
+  console.log("PASS schedules survived a restart: runs orphaned, next fires recomputed");
+} else {
+  const [reference, rust] = await Promise.all(SERVERS.map(s => drive(...s)));
+  assert.equal(rust.length, reference.length);
+  for (let i = 0; i < reference.length; i++) assert.deepEqual(rust[i], reference[i], "step differs: " + reference[i][0]);
+  console.log("PASS prompt schedules match the reference in", reference.length, "recorded steps");
+}

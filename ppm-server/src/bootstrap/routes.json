@@ -43,11 +43,6 @@
     }
   },
   {
-    "route": "/api/schedules",
-    "phase": 8,
-    "data": []
-  },
-  {
     "route": "/api/logs/issues/summary",
     "phase": 10,
     "data": {

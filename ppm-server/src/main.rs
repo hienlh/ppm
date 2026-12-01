@@ -1,6 +1,7 @@
 mod mcp_http;
 mod group_chat;
 mod notifications;
+mod schedules;
 mod memory;
 mod tasks;
 mod teams;
@@ -33,6 +34,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 #[derive(Clone)]
 pub struct Server {
+    schedules:schedules::Scheduler,
     group_runs:group_chat::engine::Runs,
     memory_install:memory::install::Installer,
     team_outbound:teams::OutboundCache,
@@ -116,6 +118,7 @@ async fn run() -> storage::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
+        schedules:Default::default(),
         group_runs:Default::default(),
         memory_install:Default::default(),
         team_outbound:Default::default(),
@@ -155,6 +158,7 @@ async fn run() -> storage::Result<()> {
         .merge(bootstrap::routes())
         .merge(journal::routes())
         .merge(notifications::routes())
+        .merge(schedules::routes())
         .merge(teams::routes())
         .merge(tasks::routes())
         .merge(group_chat::routes())
@@ -218,14 +222,18 @@ async fn run() -> storage::Result<()> {
         .route("/ws/project/{name}/lsp",get(lsp::socket::upgrade))
         .route("/ws/extensions",get(extensions::upgrade))
         .route("/ws/global",get(api::socket))
-        .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(|uri:axum::http::Uri,headers:axum::http::HeaderMap|async move{
-            if uri.path().starts_with("/assets/") || uri.path().starts_with("/monacoeditorwork/") || headers.get("Sec-Fetch-Dest").and_then(|x|x.to_str().ok()).is_some_and(|v|!matches!(v,"empty"|"document")){
-                return (axum::http::StatusCode::NOT_FOUND,"Not found").into_response();
-            }
-            match tokio::fs::read_to_string("dist/web/index.html").await{Ok(body)=>axum::response::Html(body).into_response(),Err(_)=>axum::http::StatusCode::NOT_FOUND.into_response()}
-        }))).with_state(state);
+        .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).with_state(state);
     let listener = tokio::net::TcpListener::bind(address).await?;
     tokio::spawn(journal::schedule((*root).clone()));
+    tokio::spawn(schedules::serve((*root).clone()));
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// The app shell, for a GET no route and no file answers: only a navigation gets it, never a subresource.
+pub(crate) async fn app_shell(uri:axum::http::Uri,headers:axum::http::HeaderMap)->axum::response::Response{
+    if uri.path().starts_with("/assets/") || uri.path().starts_with("/monacoeditorwork/") || headers.get("Sec-Fetch-Dest").and_then(|x|x.to_str().ok()).is_some_and(|v|!matches!(v,"empty"|"document")){
+        return (axum::http::StatusCode::NOT_FOUND,"Not found").into_response();
+    }
+    match tokio::fs::read_to_string("dist/web/index.html").await{Ok(body)=>axum::response::Html(body).into_response(),Err(_)=>axum::http::StatusCode::NOT_FOUND.into_response()}
 }
