@@ -142,9 +142,12 @@ pub(super) async fn saved_history(
 ) -> Reply {
     let home = s.home.clone();
     api::db(s, move |db| {
-        saved::schema(db)?;
-        let connection = saved::one(db, &id)?;
-        history_page(&home, &q, connection["id"].as_i64(), None)
+        servers::schema(db)?;
+        let connection_id = match servers::find(db, &id)? {
+            Some(server) => Some(server.id),
+            None => saved::one(db, &id)?["id"].as_i64(),
+        };
+        history_page(&home, &q, connection_id, None)
     }).await
 }
 
