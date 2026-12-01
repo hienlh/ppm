@@ -1,0 +1,188 @@
+// Paired fixture: a chat session's file-changes routes (list, diff, reviewed, answer, undo, revert-turn, turns) for every input
+// they refuse or answer with "no change", on sessions that kept no "before" copy. ppm-rs keeps none (docs/deviations.md), so what
+// needs the reference's line diff is not paired: it is asserted to answer 501 on ppm-rs alone (the "gap" checks at the end).
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
+import { compare, compareIds, compareSides, call, check, finish, maskPaths, HOMES } from "/contracts/basic-lib.mjs";
+
+const roots = { ts: "/scratch/basic-fc/ts/p", rs: "/scratch/basic-fc/rs/p" };
+const others = { ts: "/scratch/basic-fc/ts/q", rs: "/scratch/basic-fc/rs/q" };
+for (const p of [...Object.values(roots), ...Object.values(others)]) mkdirSync(p, { recursive: true });
+for (const side of ["ts", "rs"]) writeFileSync(roots[side] + "/a.txt", "one\ntwo\n");
+maskPaths("/scratch/basic-fc/ts/", "/scratch/basic-fc/rs/");
+const raw = (text) => ({ raw: text, type: "application/json" });
+const P = "/api/project/p/chat/sessions/";
+const sha = (path) => createHash("sha256").update(path).digest("hex");
+
+await compareSides("add project p", "/api/projects", "POST", { ts: { path: roots.ts, name: "p" }, rs: { path: roots.rs, name: "p" } }, { normalize: ({ status }) => ({ status }) });
+await compareSides("add project q", "/api/projects", "POST", { ts: { path: others.ts, name: "q" }, rs: { path: others.rs, name: "q" } }, { normalize: ({ status }) => ({ status }) });
+
+// ---- a session PPM has no record of and keeps nothing for: every check, then "no change" everywhere
+const S = P + "s1/file-changes";
+const matrix = [
+  ["POST", P + "bad%20id/file-changes", {}],
+  ["POST", P + "..%2Fx/file-changes", {}],
+  ["POST", "/api/project/nope/chat/sessions/s1/file-changes", {}],
+  ["GET", "/api/project/nope/chat/sessions/s1/file-changes/turns"],
+  ["POST", S, {}],
+  ["POST", S, { paths: ["a.txt", 5, "/etc/hostname", "nope.txt", "../x", "", "sub/../a.txt"] }],
+  ["POST", S, { paths: "a.txt" }],
+  ["POST", S, raw("{nope")],
+  ["POST", S, raw("5")],
+  ["POST", S, raw("null")],
+  ["GET", S + "/diff"],
+  ["GET", S + "/diff?path="],
+  ["GET", S + "/diff?path=a.txt"],
+  ["GET", S + "/diff?path=/etc/hostname&path=a.txt"],
+  ["POST", S + "/reviewed", {}],
+  ["POST", S + "/reviewed", { files: [] }],
+  ["POST", S + "/reviewed", { files: [], reviewed: "yes" }],
+  ["POST", S + "/reviewed", { files: [], reviewed: true }],
+  ["POST", S + "/reviewed", { files: [{ path: "a.txt", version: "x" }, { path: "", version: "y" }, { path: "b.txt" }, 5, null], reviewed: true }],
+  ["POST", S + "/reviewed", { files: [{ path: "a.txt", version: "x" }, { path: "./a.txt", version: "x" }], reviewed: false }],
+  ["POST", S + "/reviewed", raw("null")],
+  ["POST", S + "/answer", {}],
+  ["POST", S + "/answer", { answer: "keep", files: [] }],
+  ["POST", S + "/answer", { answer: "keep" }],
+  ["POST", S + "/answer", { answer: "bogus", files: [{ path: "a.txt", version: "x" }] }],
+  ["POST", S + "/answer", { answer: "keep", files: [{ path: "a.txt" }] }],
+  ["POST", S + "/answer", { answer: "keep", files: [{ path: "", version: "x" }] }],
+  ["POST", S + "/answer", { answer: "keep", files: [{ path: "a.txt", version: "x", keys: "k" }] }],
+  ["POST", S + "/answer", { answer: "keep", files: [{ path: "a.txt", version: "x", keys: [] }] }],
+  ["POST", S + "/answer", { answer: "keep", files: [{ path: "a.txt", version: "x", keys: [5, ""] }] }],
+  ["POST", S + "/answer", { answer: "keep", files: [{ path: "a.txt", version: "x" }] }],
+  ["POST", S + "/answer", { answer: "open", files: [{ path: "a.txt", version: "x", keys: ["k"] }, { path: "./a.txt", version: "y" }, { path: "/etc/hostname", version: "z" }] }],
+  ["POST", S + "/answer", { answer: "revert", files: [{ path: "a.txt", version: "x", keys: ["k"] }] }],
+  ["POST", S + "/answer", raw("[]")],
+  ["POST", S + "/answer", raw("null")],
+  ["POST", S + "/undo", {}],
+  ["POST", S + "/undo", { undoId: "" }],
+  ["POST", S + "/undo", { undoId: 5 }],
+  ["POST", S + "/undo", { undoId: "nope" }],
+  ["POST", S + "/undo", { undoId: "00000000-0000-4000-8000-000000000001" }],
+  ["POST", S + "/undo", raw("null")],
+  ["POST", S + "/revert-turn", {}],
+  ["POST", S + "/revert-turn", { calls: [] }],
+  ["POST", S + "/revert-turn", { calls: ["", 5] }],
+  ["POST", S + "/revert-turn", { calls: ["toolu_x"] }],
+  ["POST", S + "/revert-turn", { calls: ["toolu_x"], apply: [] }],
+  ["POST", S + "/revert-turn", { calls: ["toolu_x"], apply: [{ path: "a.txt" }] }],
+  ["POST", S + "/revert-turn", { calls: ["toolu_x"], apply: "a.txt" }],
+  ["POST", S + "/revert-turn", { calls: ["toolu_x"], apply: [{ path: "a.txt", version: "x" }] }],
+  ["POST", S + "/revert-turn", raw("null")],
+  ["GET", S + "/turns"],
+  ["GET", S + "/turns?limit=3&providerId=codex"],
+  ["GET", S + "/turns?limit=0"],
+  ["GET", S + "/turns?providerId=nope"],
+  ["GET", S + "/count"],
+];
+for (const [method, path, body] of matrix) await compare(JSON.stringify(body ?? "").slice(0, 70), path, method, body);
+for (const method of ["GET", "POST"]) await compare("needs login", S + (method === "GET" ? "/turns" : ""), method, method === "POST" ? {} : undefined, { login: false });
+
+// ---- sessions PPM created: the same answers, ids masked
+const make = async (project, title) => {
+  const ids = {};
+  for (const side of ["ts", "rs"]) ids[side] = (await call(side, "/api/project/" + project + "/chat/sessions", "POST", { providerId: "claude", title })).body.data.id;
+  return ids;
+};
+const one = await make("p", "One");
+const at = (ids, tail) => ({ ts: P + ids.ts + "/file-changes" + tail, rs: P + ids.rs + "/file-changes" + tail });
+const ask = (label, ids, tail, method, body, opts) => compareIds(label, ids, (id) => P + id + "/file-changes" + tail, method, body, opts);
+await ask("created: list", one, "", "POST", {});
+await ask("created: list with paths", one, "", "POST", { paths: ["a.txt", "/etc/hostname", "missing.txt"] });
+await ask("created: diff of an unchanged file", one, "/diff?path=a.txt", "GET");
+await ask("created: reviewed true", one, "/reviewed", "POST", { files: [{ path: "a.txt", version: "x" }], reviewed: true });
+await ask("created: answer", one, "/answer", "POST", { answer: "keep", files: [{ path: "a.txt", version: "x" }] });
+await ask("created: revert-turn", one, "/revert-turn", "POST", { calls: ["toolu_a"] });
+await ask("created: turns", one, "/turns", "GET");
+await ask("created: count", one, "/count", "GET");
+
+// another project's session, and the project's own session asked through another project
+const theirs = await make("q", "Theirs");
+await ask("a session of another project is not found", theirs, "", "POST", {});
+await ask("a session of another project: turns", theirs, "/turns", "GET");
+await ask("a session of another project: diff", theirs, "/diff?path=a.txt", "GET");
+await ask("a session of another project: undo", theirs, "/undo", "POST", { undoId: "x" });
+
+// a session PPM has no record of that has kept writes: not found (the project's own check cannot vouch for it)
+const home = (side) => HOMES[side] + "/session-baselines";
+for (const side of ["ts", "rs"]) {
+  mkdirSync(home(side) + "/ghost", { recursive: true });
+  writeFileSync(home(side) + "/ghost/" + sha(roots[side] + "/a.txt") + ".json", JSON.stringify({ path: roots[side] + "/a.txt", existed: true, content: "x", capturedAt: new Date().toISOString() }));
+}
+for (const [method, tail, body] of [["POST", "", {}], ["GET", "/turns"], ["GET", "/diff?path=a.txt"], ["POST", "/reviewed", { files: [], reviewed: true }]]) {
+  await compare("unrecorded session with kept writes " + tail, P + "ghost/file-changes" + tail, method, body);
+}
+// ... and one that kept only review marks is still passed
+for (const side of ["ts", "rs"]) mkdirSync(home(side) + "/marksonly/reviewed", { recursive: true });
+await compare("unrecorded session with only marks", P + "marksonly/file-changes", "POST", {});
+
+// ---- unmarking: a mark in force is cleared once; a parent's mark is seen through a fork
+const mark = (side, id, path, extra = {}) => {
+  mkdirSync(home(side) + "/" + id + "/reviewed", { recursive: true });
+  writeFileSync(home(side) + "/" + id + "/reviewed/" + sha(path) + ".json", JSON.stringify({ path, existed: true, content: "one\n", hash: "h", version: "1:1", markedAt: "2026-11-01T00:00:00.000Z", ...extra }));
+};
+const readMark = (side, id, path) => {
+  const file = home(side) + "/" + id + "/reviewed/" + sha(path) + ".json";
+  if (!existsSync(file)) return null;
+  const { markedAt, ...rest } = JSON.parse(readFileSync(file, "utf8"));
+  return { ...rest, markedAt: typeof markedAt };
+};
+for (const side of ["ts", "rs"]) mark(side, one[side], roots[side] + "/a.txt");
+await ask("unmark a marked file", one, "/reviewed", "POST", { files: [{ path: "a.txt", version: "v" }], reviewed: false });
+{
+  const [a, b] = ["ts", "rs"].map((side) => readMark(side, one[side], roots[side] + "/a.txt"));
+  const sorted = (v) => JSON.stringify(v, Object.keys(v ?? {}).sort());
+  check("the cleared record is written", sorted(a).replaceAll(roots.ts, "@P") === sorted(b).replaceAll(roots.rs, "@P") && a?.cleared === true, { ts: a, rs: b });
+}
+await ask("unmark it again", one, "/reviewed", "POST", { files: [{ path: "a.txt", version: "v" }], reviewed: false });
+await ask("unmark an unmarked file", one, "/reviewed", "POST", { files: [{ path: "nothing.txt", version: "v" }], reviewed: false });
+
+const parent = await make("p", "Parent");
+for (const side of ["ts", "rs"]) mark(side, parent[side], roots[side] + "/a.txt");
+const child = await make("p", "Child");
+for (const side of ["ts", "rs"]) {
+  const db = new Database(HOMES[side] + "/" + (side === "ts" ? "ppm.db" : "ppm-rs.db"));
+  db.exec("PRAGMA busy_timeout=5000");
+  if (side === "ts") db.query("INSERT INTO session_branches(child_id,parent_id,fork_msg_id,root_id) VALUES (?,?,?,?)").run(child[side], parent[side], "m", parent[side]);
+  else db.query("INSERT INTO chat_branches(child,parent) VALUES (?,?)").run(child[side], parent[side]);
+  db.close();
+}
+await ask("unmark through a fork", child, "/reviewed", "POST", { files: [{ path: "a.txt", version: "v" }], reviewed: false });
+{
+  const [a, b] = ["ts", "rs"].map((side) => ({ own: readMark(side, child[side], roots[side] + "/a.txt"), parent: readMark(side, parent[side], roots[side] + "/a.txt")?.cleared ?? false }));
+  const tree = (side) => readdirSync(home(side), { recursive: true }).filter((n) => n.includes(child[side]) || n.includes(parent[side])).map((n) => n.split(child[side]).join("CHILD").split(parent[side]).join("PARENT"));
+  const canon = (v) => JSON.stringify(v, (_, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
+  check("the fork holds the cleared record, the parent's mark stays", canon(a).replaceAll(roots.ts, "@P") === canon(b).replaceAll(roots.rs, "@P") && a.own?.cleared === true && a.parent === false, { ts: a, rs: b, trees: [tree("ts"), tree("rs")], ids: [child, parent] });
+}
+await ask("unmark through a fork again", child, "/reviewed", "POST", { files: [{ path: "a.txt", version: "v" }], reviewed: false });
+await ask("a fork's count", child, "/count", "GET");
+
+// ---- not paired: what needs the reference's line diff answers 501 here (the reference compares), never a made-up answer
+const gap = async (label, method, tail, body) => {
+  const r = await call("rs", P + gapId + "/file-changes" + tail, method, body);
+  check("gap: " + label + " -> 501", r.status === 501 && r.body?.ok === false, { status: r.status, body: r.body });
+};
+const gapIds = await make("p", "Gap");
+const gapId = gapIds.rs;
+mkdirSync(home("rs") + "/" + gapId, { recursive: true });
+writeFileSync(home("rs") + "/" + gapId + "/" + sha(roots.rs + "/a.txt") + ".json", JSON.stringify({ path: roots.rs + "/a.txt", existed: true, content: "zero\n", capturedAt: new Date().toISOString() }));
+await gap("a list with a kept 'before'", "POST", "", {});
+await gap("a diff of a file with a kept 'before'", "GET", "/diff?path=a.txt");
+await gap("an answer on a file with a kept 'before'", "POST", "/answer", { answer: "keep", files: [{ path: "a.txt", version: "x" }] });
+await gap("reviewed on a file with a kept 'before'", "POST", "/reviewed", { files: [{ path: "a.txt", version: "x" }], reviewed: true });
+mkdirSync(home("rs") + "/" + gapId + "/undo", { recursive: true });
+writeFileSync(home("rs") + "/" + gapId + "/undo/00000000-0000-4000-8000-0000000000aa.json", "{}");
+await gap("an undo whose journal exists", "POST", "/undo", { undoId: "00000000-0000-4000-8000-0000000000aa" });
+{
+  // a path inside a git repository would be compared with HEAD
+  const gitRoot = "/scratch/basic-fc/rs/gitp";
+  mkdirSync(gitRoot + "/.git", { recursive: true });
+  writeFileSync(gitRoot + "/f.txt", "x\n");
+  const add = await call("rs", "/api/projects", "POST", { path: gitRoot, name: "gitp" });
+  const id = (await call("rs", "/api/project/gitp/chat/sessions", "POST", { providerId: "claude", title: "G" })).body.data.id;
+  const r = await call("rs", "/api/project/gitp/chat/sessions/" + id + "/file-changes", "POST", { paths: ["f.txt"] });
+  check("gap: a path inside a git repository -> 501", add.status === 201 && r.status === 501, { add: add.status, status: r.status });
+}
+finish("basic-file-changes");

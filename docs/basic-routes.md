@@ -17,8 +17,45 @@ Every row names the suite that exercises the route against the pinned TypeScript
 
 | Batch | Suite (sha256) | Binary (sha256) | Result |
 |---|---|---|---|
-| 1. Projects | `basic-projects.mjs` `01ef2e74ba78...` + `basic-lib.mjs` `26100095840d...` | `73ab602f25fa...` (head `eddef696` + batch 2 edits; rerun after batch 2) | 95 pass, 0 fail |
-| 2. Tags and chat metadata | `basic-sessions.mjs` `dff8c874f02c...` + `basic-lib.mjs` `26100095840d...` | `73ab602f25fa...` | 142 pass, 0 fail |
+| 1. Projects | `basic-projects.mjs` `01ef2e74ba78` | `8fddb786f983` | 95 pass, 0 fail |
+| 2. Tags and chat metadata | `basic-sessions.mjs` `dff8c874f02c` | `8fddb786f983` | 142 pass, 0 fail |
+| 3. Chat models, prewarm, debug, account, cancel, side question, images, uploads | `basic-chat.mjs` `b07b25d7abeb` | `8fddb786f983` | 224 pass, 0 fail |
+| 3. Tasks, pre-compact messages, context usage | `basic-chat-reads.mjs` `6186f3e62c78` | `8fddb786f983` | 45 pass, 0 fail |
+| 3. Turns, turn, export.md, turn-window | `basic-turns.mjs` `6f971f825c3e` | `8fddb786f983` | 89 pass, 0 fail |
+| 3. Chat status, global running | `basic-chat-status.mjs` `be925c7072aa` | `8fddb786f983` | 42 pass, 0 fail |
+| 3. Chat search | `basic-chat-search.mjs` `1f7f49b724fd` | `8fddb786f983` | 45 pass, 0 fail |
+| 3. Chat fork | `basic-chat-fork.mjs` `0f04f967b6fe` | `8fddb786f983` | 26 pass, 0 fail |
+| 3. Headless send (POST messages) | `basic-chat-send.mjs` `204499151f89` | `8fddb786f983` | 44 pass, 0 fail |
+| 3. File changes (7 routes) | `basic-file-changes.mjs` `f6ab5e1543e1` | `8fddb786f983` | 90 pass, 0 fail |
+| 4. Approval rules | `basic-approvals.mjs` `2745d1285e0d` | `8fddb786f983` | 57 pass, 0 fail |
+| 4. Device name, theme, themes, keybindings | `basic-settings-appearance.mjs` `bfee1b9d0da8` | `8fddb786f983` | 239 pass, 0 fail |
+| 4. Proxy, auth password, design, AI providers | `basic-settings-access.mjs` `a0b0bd437d7a` | `8fddb786f983` | 200 pass, 0 fail |
+| 4. Session trace, config key | `basic-settings-config.mjs` `0bae055c06ed` | `8fddb786f983` | 192 pass, 0 fail |
+| 4. MCP server settings | `basic-settings-mcp.mjs` `3ad851f52f65` | `8fddb786f983` | 149 pass, 0 fail |
+| 5. Tab-tools MCP, CORS preflight | `basic-tab-tools.mjs` `00bc25c2eaa4` | `8fddb786f983` | 41 pass, 0 fail |
+| 5. MCP sign-in flows | `basic-mcp-auth.mjs` `d3bad8f7d22f` | `8fddb786f983` | 57 pass, 0 fail |
+| 6. Process details, kill, signal | `basic-system-procs.mjs` `c282792fa9e8` | `8fddb786f983` | 82 pass, 0 fail |
+| 6. Event loop, resources, hardware, host, app icon, services | `basic-system-info.mjs` `e76edab54a4f` | `8fddb786f983` | 92 pass, 0 fail |
+| Sweep: every listed 501/405 pair is mounted | `basic-coverage-sweep.mjs` `bf79ec87ef3a` | `8fddb786f983` | 110 pairs, none 501/405 |
+
+All 20 suites above (the sweep is one of them; the batch rows are grouped by route family) were re-run in one sequence on the final binary of the standalone branch (`8fddb786f983...`, source head `9d6a855`, tree `be27ad24ea51...`) with `basic-lib.mjs` `3c4f5dc5f7de` and `run-p1.sh` `bf87ee0ae1ff`, after the global CORS layer landed, because that layer touches every response. 0 failures.
+
+### Integrated on main `e4aed596`
+
+Branch `p1-p7-basic-integrated`, head `9c15a83b`: the six commits `ad24d247`..`8c3bac53` that main did not have, picked on top of main. Conflicts were in `run-p1.sh` (main's `$PPM_TS_PORT` and suite list kept, `basic-system-info`'s fake host tools and `basic-mcp-auth` added), `ppm-server/src/main.rs` (design-mcp, db-tools-mcp and `design_share::protect_shell` kept, tab-tools-mcp, the mcp-auth callback and the CORS wrap added) and `docs/deviations.md` (both sides' rows kept). One change beyond the merge: the CORS layer leaves `/s` and `/s/*` alone, because the reference mounts the design share pages ahead of its CORS layer (they set their own headers and answer OPTIONS themselves).
+
+Binary `8111e518cb1e...` (sha256 `8111e518cb1eb8c991235c68eaf36096c9a9e947f152420dd774319a872c1a97`), tree `d3985b346a91...`, built with `CARGO_TARGET_DIR=~/.cache/ppm-rs-basic-integrate-target`. All 20 suites: 0 failures, counts as in the table (approvals 57, chat-fork 26, chat 224, chat-reads 45, chat-search 45, chat-send 44, chat-status 42, sweep 1 check over 110 pairs, file-changes 90, mcp-auth 57, projects 95, sessions 142, settings-access 200, settings-appearance 239, settings-config 192, settings-mcp 149, system-info 92, system-procs 82, tab-tools 41, turns 89). `basic-chat.mjs` is main's copy (`c5048a1d8e38`), the rest are unchanged. Main's design-share suites on the same binary: p9-guest 6, p9-preview 20, p9-comments 168, p9-comments-notify 14 paired checks (own runner), all green; p9-route-coverage prints the same ts/rs statuses.
+
+Still open and explicit: a valid file-changes request that needs the reference's line diff (a kept "before" copy, a path inside a git repository, an Undo journal, a turn list or revert for a session with a transcript) answers 501 on ppm-rs.
+
+## What is not paired
+
+- 31 account credential pairs (P10), 6 Clawbot pairs and `PUT /api/settings/clawbot` (P8), `PUT /api/settings/query-audit` and `DELETE /api/settings/query-audit/logs` (P9): still 501, by assignment.
+- The file-changes routes are paired only where the reference answers "no change" (no "before" copy kept, no git repository above the file). A compared file, a kept "before" copy, an Undo journal, or a session with a transcript answers 501 here, never a guess. See the file-changes row in `deviations.md`.
+- `tab-tools-mcp` is paired as seen without a chat's capability token; the token path is not implemented.
+- Services are paired through fake `systemctl` and `journalctl` only; real systemd, launchd and Windows are untested.
+
+Every other deviation found is in `docs/deviations.md`.
 
 ### Batch 1 pairs
 

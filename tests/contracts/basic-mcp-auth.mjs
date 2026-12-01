@@ -1,0 +1,232 @@
+// Paired fixture: MCP sign-in (status, start, the flow, its callback and confirm, the public redirect target) against a fake
+// OAuth-protected MCP server that both servers' real Claude CLI talk to. Each side signs in to a server of its own.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { call, check, finish } from "/contracts/basic-lib.mjs";
+
+const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
+const same = (label, a, b) => check(label, JSON.stringify(canon(a)) === JSON.stringify(canon(b)), { ts: canon(a), rs: canon(b) });
+const both = async (path, method = "GET", body, opts) => ({ ts: await call("ts", path, method, body, opts), rs: await call("rs", path, method, body, opts) });
+
+/** A fake MCP server that wants OAuth: 401 until a token from /token arrives. */
+function fakeServer() {
+  const log = [];
+  let origin = "";
+  const server = Bun.serve({
+    port: 0, hostname: "127.0.0.1",
+    async fetch(req) {
+      const url = new URL(req.url);
+      log.push(req.method + " " + url.pathname);
+      const json = (v, status = 200, headers = {}) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json", ...headers } });
+      if (url.pathname === "/.well-known/oauth-protected-resource" || url.pathname.startsWith("/.well-known/oauth-protected-resource/")) return json({ resource: origin + "/mcp", authorization_servers: [origin] });
+      if (url.pathname.startsWith("/.well-known/oauth-authorization-server") || url.pathname.startsWith("/.well-known/openid-configuration")) {
+        return json({ issuer: origin, authorization_endpoint: origin + "/authorize", token_endpoint: origin + "/token", registration_endpoint: origin + "/register", response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"], code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"] });
+      }
+      if (url.pathname === "/register") { const b = await req.json().catch(() => ({})); return json({ client_id: "fake-client", redirect_uris: b.redirect_uris ?? [], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }, 201); }
+      if (url.pathname === "/token") return json({ access_token: "good-token", token_type: "Bearer", expires_in: 3600, refresh_token: "refresh-token" });
+      if (url.pathname === "/mcp") {
+        if (req.headers.get("authorization") !== "Bearer good-token") return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "Content-Type": "application/json", "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` } });
+        if (req.method === "GET" || req.method === "DELETE") return new Response(null, { status: 405 });
+        const msg = await req.json().catch(() => ({}));
+        if (msg.id === undefined) return new Response(null, { status: 202 });
+        if (msg.method === "initialize") return json({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: msg.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake-oauth", version: "1" } } });
+        if (msg.method === "tools/list") return json({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } });
+        return json({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  origin = "http://127.0.0.1:" + server.port;
+  return { server, origin, log };
+}
+
+const fakes = { ts: fakeServer(), rs: fakeServer() };
+const home = "/scratch/home";
+mkdirSync(home, { recursive: true });
+const cfgPath = home + "/.claude.json";
+const cfg = existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, "utf8") || "{}") : {};
+cfg.mcpServers = { ...(cfg.mcpServers ?? {}) };
+for (const side of ["ts", "rs"]) for (const n of ["a", "b", "c", "d", "e"]) cfg.mcpServers[`oauthy-${side}-${n}`] = { type: "http", url: fakes[side].origin + "/mcp?s=" + n };
+writeFileSync(cfgPath, JSON.stringify(cfg));
+const name = (side, n) => `oauthy-${side}-${n}`;
+
+// what each side's flow looks like, with this run's ports, ids and one-off values taken out
+const flowView = (side, r, extra = {}) => {
+  const link = r.body?.data?.authUrl;
+  const body = JSON.parse(JSON.stringify(r.body));
+  if (link) body.data.authUrl = "LINK";
+  let text = JSON.stringify({ s: r.status, t: r.type, b: body });
+  text = text.split(fakes[side].origin).join("ORIGIN").split("oauthy-" + side).join("oauthy");
+  const v = JSON.parse(text);
+  const d = v.b?.data;
+  if (d) {
+    d.id = typeof d.id;
+    if (link) {
+      const u = new URL(link);
+      d.authUrl = { origin: u.origin.replace(fakes[side].origin, "ORIGIN"), path: u.pathname, params: Object.fromEntries([...u.searchParams].map(([k, val]) => [k, ["state", "code_challenge"].includes(k) ? "…" : val.replace(fakes[side].origin.replace("http://", "http%3A%2F%2F"), "ORIGIN").replace(fakes[side].origin, "ORIGIN").replace(/localhost:\d+/, "localhost:PORT")])) };
+    }
+  }
+  return { ...v, ...extra };
+};
+const authOf = (r) => new URL(r.body.data.authUrl);
+
+// ---- status
+{
+  const r = await both("/api/mcp-auth/status?fresh=1");
+  const view = (side, x) => ({ s: x.status, b: (x.body.data ?? []).filter((e) => e.name.startsWith("oauthy-" + side)).map((e) => ({ ...e, name: e.name.replace(side + "-", "") })).sort((a, b) => a.name.localeCompare(b.name)) });
+  same("status lists the fake servers", view("ts", r.ts), view("rs", r.rs));
+  check("status shows needs-auth", view("ts", r.ts).b.length === 5 && view("ts", r.ts).b.every((e) => e.status === "needs-auth"), view("ts", r.ts));
+  same("status for the other side has the same shape", { n: r.ts.body.data.length }, { n: r.rs.body.data.length });
+  await both("/api/mcp-auth/status");
+  const cached = await both("/api/mcp-auth/status");
+  same("status again (cached)", { s: cached.ts.status, n: cached.ts.body.data.length }, { s: cached.rs.status, n: cached.rs.body.data.length });
+}
+for (const [label, path] of [["a project nobody knows", "?project=nope"], ["the Assistant's project", "?project=__assistant__"], ["an empty project", "?project="], ["a path outside every project", "?project=/etc"]]) {
+  const r = await both("/api/mcp-auth/status" + path);
+  same("status with " + label + " -> " + r.ts.status, { s: r.ts.status, b: r.ts.body.ok === false ? r.ts.body : r.ts.body.data.length > 0 }, { s: r.rs.status, b: r.rs.body.ok === false ? r.rs.body : r.rs.body.data.length > 0 });
+}
+{
+  const r = await both("/api/mcp-auth/status", "GET", undefined, { login: false });
+  same("status without the login", { s: r.ts.status, b: r.ts.body }, { s: r.rs.status, b: r.rs.body });
+}
+
+// ---- start: what the body must be
+for (const [label, body] of [["no body", undefined], ["an empty object", {}], ["a list", []], ["a number", 5], ["a blank server", { server: "" }], ["a number as server", { server: 5 }], ["an unknown server", { server: "nothing-here" }]]) {
+  const r = await both("/api/mcp-auth/start", "POST", body);
+  same("start with " + label + " -> " + r.ts.status, { s: r.ts.status, t: r.ts.type, b: r.ts.body.data ? { ...r.ts.body.data, id: "ID" } : r.ts.body }, { s: r.rs.status, t: r.rs.type, b: r.rs.body.data ? { ...r.rs.body.data, id: "ID" } : r.rs.body });
+}
+{
+  const r = await both("/api/mcp-auth/start", "POST", { raw: "null", type: "application/json" });
+  same("start with null -> " + r.ts.status, { s: r.ts.status, b: r.ts.body }, { s: r.rs.status, b: r.rs.body });
+  const t = await both("/api/mcp-auth/start", "POST", { raw: "{nope", type: "application/json" });
+  same("start with text that is not JSON -> " + t.ts.status, { s: t.ts.status, b: t.ts.body }, { s: t.rs.status, b: t.rs.body });
+  for (const project of ["nope", "__assistant__"]) {
+    const p = await both("/api/mcp-auth/start", "POST", { server: "x", project });
+    same("start in project " + project + " -> " + p.ts.status, { s: p.ts.status, b: p.ts.body }, { s: p.rs.status, b: p.rs.body });
+  }
+  const n = await both("/api/mcp-auth/start", "POST", { server: "x" }, { login: false });
+  same("start without the login", { s: n.ts.status, b: n.ts.body }, { s: n.rs.status, b: n.rs.body });
+}
+
+// ---- a sign-in through the pasted address
+const started = {};
+for (const side of ["ts", "rs"]) started[side] = await call(side, "/api/mcp-auth/start", "POST", { server: name(side, "a") });
+same("start a sign-in -> " + started.ts.status, flowView("ts", started.ts), flowView("rs", started.rs));
+check("the flow is waiting with a link", started.ts.body.data?.status === "waiting" && Boolean(started.ts.body.data?.authUrl), started.ts.body);
+const flowId = (side) => started[side].body.data.id;
+{
+  const r = {};
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + flowId(side));
+  same("read the flow", flowView("ts", r.ts), flowView("rs", r.rs));
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + flowId(side), "GET", undefined, { login: false });
+  same("read the flow without the login", { s: r.ts.status, b: r.ts.body }, { s: r.rs.status, b: r.rs.body });
+}
+// a second start for the same server cancels the first
+const again = {};
+for (const side of ["ts", "rs"]) again[side] = await call(side, "/api/mcp-auth/start", "POST", { server: name(side, "a") });
+same("start again for the same server", flowView("ts", again.ts), flowView("rs", again.rs));
+{
+  const r = {};
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + flowId(side));
+  same("the first flow was cancelled", flowView("ts", r.ts), flowView("rs", r.rs));
+  for (const side of ["ts", "rs"]) started[side] = again[side];
+}
+// pasted addresses that do not work leave the flow waiting
+for (const [label, body] of [["no body", undefined], ["a blank url", { url: "  " }], ["a number", { url: 5 }], ["a list", []], ["an address that is too long", { url: "http://x/" + "a".repeat(16_400) }], ["an address of nothing", { url: "nope" }], ["an address with the wrong state", { url: "http://localhost:1/callback?code=c&state=wrong" }]]) {
+  const r = {};
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + flowId(side) + "/callback", "POST", body);
+  same("paste " + label + " -> " + r.ts.status, flowView("ts", r.ts), flowView("rs", r.rs));
+}
+{
+  const r = {};
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/00000000-0000-4000-8000-000000000000/callback", "POST", { url: "http://x/?code=1" });
+  same("paste into a flow nobody knows -> " + r.ts.status, { s: r.ts.status, b: r.ts.body }, { s: r.rs.status, b: r.rs.body });
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/00000000-0000-4000-8000-000000000000/confirm", "POST");
+  same("confirm a flow nobody knows -> " + r.ts.status, { s: r.ts.status, b: r.ts.body }, { s: r.rs.status, b: r.rs.body });
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + flowId(side) + "/confirm", "POST");
+  same("confirm before access is granted -> " + r.ts.status, flowView("ts", r.ts), flowView("rs", r.rs));
+}
+// the right address finishes it
+{
+  const r = {};
+  for (const side of ["ts", "rs"]) {
+    const link = authOf(started[side]);
+    const target = new URL(link.searchParams.get("redirect_uri"));
+    target.searchParams.set("code", "the-code");
+    target.searchParams.set("state", link.searchParams.get("state"));
+    r[side] = await call(side, "/api/mcp-auth/flows/" + flowId(side) + "/callback", "POST", { url: "  " + target.href + "  " });
+  }
+  same("paste the right address -> " + r.ts.status, flowView("ts", r.ts), flowView("rs", r.rs));
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + flowId(side));
+  same("the flow after it finished", flowView("ts", r.ts), flowView("rs", r.rs));
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + flowId(side) + "/callback", "POST", { url: "http://localhost:1/callback?code=c&state=s" });
+  same("paste into a finished flow", flowView("ts", r.ts), flowView("rs", r.rs));
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + flowId(side) + "/confirm", "POST");
+  same("confirm a finished flow", flowView("ts", r.ts), flowView("rs", r.rs));
+  const s = await both("/api/mcp-auth/status?fresh=1");
+  const view = (side, x) => (x.body.data ?? []).filter((e) => e.name.startsWith("oauthy-" + side)).map((e) => [e.name.replace(side + "-", ""), e.status]).sort();
+  same("status after a sign-in", view("ts", s.ts), view("rs", s.rs));
+  check("the signed-in server is connected", view("ts", s.ts).some(([n, st]) => n === "oauthy-a" && st === "connected"), view("ts", s.ts));
+}
+// cancel
+{
+  const second = {};
+  for (const side of ["ts", "rs"]) second[side] = await call(side, "/api/mcp-auth/start", "POST", { server: name(side, "b") });
+  same("start a sign-in to cancel", flowView("ts", second.ts), flowView("rs", second.rs));
+  const r = {};
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + second[side].body.data.id, "DELETE");
+  same("cancel it", flowView("ts", r.ts), flowView("rs", r.rs));
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + second[side].body.data.id, "DELETE");
+  same("cancel it again", flowView("ts", r.ts), flowView("rs", r.rs));
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + second[side].body.data.id, "DELETE", undefined, { login: false });
+  same("cancel without the login", { s: r.ts.status, b: r.ts.body }, { s: r.rs.status, b: r.rs.body });
+}
+// the address the browser comes back to (custom redirect, through the public page)
+{
+  const third = {};
+  for (const side of ["ts", "rs"]) third[side] = await call(side, "/api/mcp-auth/start", "POST", { server: name(side, "c"), origin: "https://ppm.example" }, { headers: { "X-Forwarded-Host": "ppm.example" } });
+  same("start with a custom redirect", flowView("ts", third.ts), flowView("rs", third.rs));
+  const plain = {};
+  for (const side of ["ts", "rs"]) plain[side] = await call(side, "/api/mcp-auth/start", "POST", { server: name(side, "d"), origin: "https://elsewhere.example" }, { headers: { "X-Forwarded-Host": "ppm.example" } });
+  same("start with an origin that is not this host", flowView("ts", plain.ts), flowView("rs", plain.rs));
+  for (const side of ["ts", "rs"]) await call(side, "/api/mcp-auth/flows/" + plain[side].body.data.id, "DELETE");
+  const html = (x) => ({ s: x.status, t: x.type, b: typeof x.body === "string" ? x.body.replace(/oauthy-(ts|rs)-/g, "oauthy-") : x.body });
+  const r = {};
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/callback?code=c", "GET", undefined, { login: false });
+  same("the redirect target with no state -> " + r.ts.status, html(r.ts), html(r.rs));
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/callback?code=c&state=wrong", "GET", undefined, { login: false });
+  same("the redirect target with the wrong state -> " + r.ts.status, html(r.ts), html(r.rs));
+  for (const side of ["ts", "rs"]) {
+    const link = authOf(third[side]);
+    r[side] = await call(side, "/api/mcp-auth/callback?code=the-code&state=" + encodeURIComponent(link.searchParams.get("state")), "GET", undefined, { login: false });
+  }
+  same("the redirect target with the right state -> " + r.ts.status, html(r.ts), html(r.rs));
+  for (const side of ["ts", "rs"]) {
+    const link = authOf(third[side]);
+    r[side] = await call(side, "/api/mcp-auth/callback?code=the-code&state=" + encodeURIComponent(link.searchParams.get("state")), "GET", undefined, { login: false });
+  }
+  same("the redirect target replayed -> " + r.ts.status, html(r.ts), html(r.rs));
+  for (const side of ["ts", "rs"]) r[side] = await call(side, "/api/mcp-auth/flows/" + third[side].body.data.id);
+  same("the flow the page finished", flowView("ts", r.ts), flowView("rs", r.rs));
+}
+// the CLI's own listener receives the code; the flow notices by watching the server's status
+{
+  const e = {};
+  for (const side of ["ts", "rs"]) e[side] = await call(side, "/api/mcp-auth/start", "POST", { server: name(side, "e") });
+  same("start a sign-in the CLI's own listener will finish", flowView("ts", e.ts), flowView("rs", e.rs));
+  for (const side of ["ts", "rs"]) {
+    const link = authOf(e[side]);
+    const target = new URL(link.searchParams.get("redirect_uri"));
+    target.searchParams.set("code", "the-code");
+    target.searchParams.set("state", link.searchParams.get("state"));
+    await fetch(target.href).catch(() => null);
+  }
+  const seen = {};
+  for (let i = 0; i < 24 && !(seen.ts?.body.data?.status === "done" && seen.rs?.body.data?.status === "done"); i++) {
+    await Bun.sleep(500);
+    for (const side of ["ts", "rs"]) seen[side] = await call(side, "/api/mcp-auth/flows/" + e[side].body.data.id);
+  }
+  same("the flow noticed the sign-in", flowView("ts", seen.ts), flowView("rs", seen.rs));
+  check("the flow is done", seen.ts.body.data?.status === "done", seen.ts.body);
+}
+finish("basic-mcp-auth");
+for (const f of Object.values(fakes)) f.server.stop(true);
