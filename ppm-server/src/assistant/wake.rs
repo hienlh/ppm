@@ -641,12 +641,12 @@ pub mod tests {
     #[tokio::test]
     async fn a_busy_session_waits_for_its_turn_to_end_and_its_wait_is_interrupted() {
         let r = rig();
-        *r.control.live.lock().unwrap() = Some(Live { running: true, card: false, provider_id: None });
+        *r.control.live.lock().unwrap() = Some(Live { running: true, card: false, provider_id: None, turn_id: None });
         r.source.items.lock().unwrap().push(FakeSource::item("w1", false, false));
         r.queue.pump("a1").await;
         assert!(r.control.sent.lock().unwrap().is_empty());
         assert_eq!(r.waits.load(Ordering::SeqCst), 1);
-        *r.control.live.lock().unwrap() = Some(Live { running: false, card: true, provider_id: None });
+        *r.control.live.lock().unwrap() = Some(Live { running: false, card: true, provider_id: None, turn_id: None });
         r.queue.pump("a1").await;
         assert!(r.control.sent.lock().unwrap().is_empty(), "a card in the way");
         assert_eq!(r.waits.load(Ordering::SeqCst), 1, "a card does not interrupt a wait");
@@ -837,7 +837,7 @@ mod wake_trace {
             match op {
                 "setQuiet" => *quiet.lock().unwrap() = step["value"].as_bool().unwrap(),
                 "setLive" => {
-                    *s.live.lock().unwrap() = step["running"].as_bool().map(|running| Live { running, card: step["card"].as_bool().unwrap_or(false), provider_id: Some("claude".into()) })
+                    *s.live.lock().unwrap() = step["running"].as_bool().map(|running| Live { running, card: step["card"].as_bool().unwrap_or(false), provider_id: Some("claude".into()), turn_id: None })
                 }
                 "setItems" => {
                     *source.items.lock().unwrap() = step["items"].as_array().unwrap().iter().map(|i| Item {
@@ -858,7 +858,7 @@ mod wake_trace {
                         turn_still_running: false, origin: None, project_name: "__assistant__".into(), provider_id: "claude".into(),
                     });
                 }
-                "approvalResolved" => { let _ = tx.send(Lifecycle::ApprovalResolved { session_id: session, request_id: String::new(), approved: true, reason: String::new() }); }
+                "approvalResolved" => { let _ = tx.send(Lifecycle::ApprovalResolved { session_id: session, request_id: String::new(), approved: true, reason: String::new(), by: None, answers: None }); }
                 "migrated" => { let _ = tx.send(Lifecycle::Migrated { old_session_id: step["old"].as_str().unwrap().into(), new_session_id: step["new"].as_str().unwrap().into() }); }
                 other => panic!("unknown op {other}"),
             }

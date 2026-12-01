@@ -1,0 +1,1737 @@
+{
+ "blocks": [],
+ "cuts": [],
+ "answers": [],
+ "urls": [],
+ "formats": [],
+ "pointers": [],
+ "answerCards": [],
+ "trackers": [
+  {
+   "i": 0,
+   "name": "a named turn answers its reply; the text between tool calls is gathered",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": [
+      {
+       "origin": {
+        "channel": "telegram",
+        "chatId": "42",
+        "replyTo": 7,
+        "messageId": 9
+       },
+       "repliedAt": 1000000
+      }
+     ]
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "telegram",
+        "chatId": "42",
+        "replyTo": 7,
+        "messageId": 9
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "reply": "go ahead",
+       "text": "Looking.\n\nYes, go ahead; it costs 5 dollars.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 1,
+   "name": "no turn_started: the first end after the send is judged after the grace, when idle and the turn is the same",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "Done and dusted, 100%.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 2,
+   "name": "judged turn is not the latest: nothing is sent (no onUnanswered)",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "The named turn.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 3,
+   "name": "judged turn is not the latest: onUnanswered gives the reply up",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "telegram",
+        "chatId": "5"
+       },
+       "sessionId": "S",
+       "repliedAt": 1000000
+      }
+     ],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 4,
+   "name": "the chat is busy at the grace: unanswered; a stop of the reply is dropped",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "repliedAt": 1000000
+      }
+     ],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 5,
+   "name": "queued behind a turn: that turn's end is not its own; the turn that names it is",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": []
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": [
+      {
+       "origin": {
+        "channel": "ppm"
+       },
+       "repliedAt": 1000000
+      }
+     ]
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "My answer.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 6,
+   "name": "pushed into a running turn: the answer is what follows the words",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": [
+      {
+       "origin": {
+        "channel": "ppm"
+       },
+       "repliedAt": 1000000
+      }
+     ]
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "After the words.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 7,
+   "name": "pushed into a running turn, but the turn that ended is not the one it joined",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "repliedAt": 1000000
+      }
+     ],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 8,
+   "name": "the turn ended before the send returned",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "Quick answer.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 9,
+   "name": "ended before the send returned, then it turned out queued",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 10,
+   "name": "no delivered value counts as started",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "Hi.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 11,
+   "name": "a stopped turn: delivered stopped, nothing else",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "telegram",
+        "chatId": "5"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "",
+       "overflow": false,
+       "stopped": true
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 12,
+   "name": "a failed turn carries its error",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "",
+       "overflow": false,
+       "stopped": true,
+       "error": "Max turns"
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 13,
+   "name": "a turn still running at a builtin's end is not an end",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "Part one. Part two.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 14,
+   "name": "a card the manager made while answering is the answer; its confirmation is dropped",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "telegram",
+        "chatId": "5",
+        "messageId": 11
+       },
+       "sessionId": "S",
+       "newCards": [
+        {
+         "id": "n1",
+         "title": "Decide: deploy?"
+        }
+       ],
+       "repliedAt": 1000000,
+       "text": "",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 15,
+   "name": "a card made with no text at all still answers",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [
+        {
+         "id": "n1",
+         "title": "Decide"
+        }
+       ],
+       "repliedAt": 1000000,
+       "text": "",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 16,
+   "name": "a card made by a turn queued behind is not counted",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": []
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "Plain answer.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 17,
+   "name": "a turn that wrote nothing delivers nothing, unless asked to",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 18,
+   "name": "deliverEmpty hands over an empty turn too",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 19,
+   "name": "two replies in one chat each gather their own copy",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 2,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 2,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 2,
+     "result": [
+      {
+       "origin": {
+        "channel": "ppm"
+       },
+       "repliedAt": 1000000
+      },
+      {
+       "origin": {
+        "channel": "telegram",
+        "chatId": "9"
+       },
+       "repliedAt": 1000000
+      }
+     ]
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 2,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "First half. Second half.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 20,
+   "name": "abandon forgets a reply; a later end sends nothing",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 21,
+   "name": "a rename moves the reply's chat",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "new-id",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "Answer under the new id.",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 22,
+   "name": "an event for a chat nobody is following is ignored; a card for an unknown chat too",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": []
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 23,
+   "name": "a reply whose turn never came ages out at the next expect",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 2,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 2,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 2,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 24,
+   "name": "at most 200 replies are followed",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 201,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 201,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 201,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 201,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 201,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c3",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "x",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 200,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 200,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 200,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 25,
+   "name": "clear forgets everything",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 26,
+   "name": "the buffer is bounded; the oldest blocks go first and the answer is flagged as cut",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+       "overflow": true
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 27,
+   "name": "one block over the buffer is cut where it stands",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "text": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+       "overflow": true
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  },
+  {
+   "i": 28,
+   "name": "a reply kept at most 8000 characters",
+   "steps": [
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [],
+     "unanswered": [],
+     "size": 1,
+     "result": null
+    },
+    {
+     "delivered": [
+      {
+       "cardId": "c1",
+       "origin": {
+        "channel": "ppm"
+       },
+       "sessionId": "S",
+       "newCards": [],
+       "repliedAt": 1000000,
+       "reply": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+       "text": "ok then",
+       "overflow": false
+      }
+     ],
+     "unanswered": [],
+     "size": 0,
+     "result": null
+    }
+   ]
+  }
+ ]
+}
+

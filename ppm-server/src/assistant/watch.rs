@@ -821,7 +821,7 @@ mod tests {
     #[tokio::test]
     async fn a_watched_chat_ending_wakes_the_assistant_once_and_the_report_is_pushed() {
         let r = rig();
-        *r.wake.control.live.lock().unwrap() = Some(Live { running: true, card: false, provider_id: None });
+        *r.wake.control.live.lock().unwrap() = Some(Live { running: true, card: false, provider_id: None, turn_id: None });
         let WatchResult::Watching { created: true, watch } = r.svc.watch(request(false)) else { panic!("watching") };
         assert_eq!(watch["title"], "Deploy staging");
         assert_eq!(watch["status"], "active");

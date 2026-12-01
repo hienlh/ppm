@@ -2,6 +2,8 @@
 //! zone, the manager chat a card came from, and the chat engine behind `telegram::ports` (which delivers the words, answers
 //! an approval a card mirrors, and learns that the user wrote).
 use super::card_actions::{Cards, Chats, Env, Transition};
+use super::card_followup;
+use super::card_followup_tracker::{Expect, FollowupHandle};
 use super::card_forward::{ForwardEnv, ForwardTarget, LiveForward};
 use super::card_images::{write_reply_images, ValidImage, WrittenImage};
 use super::card_store;
@@ -212,6 +214,10 @@ impl ForwardEnv for Live {
         for p in paths {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    fn expect_followup(&self, input: Expect) -> Option<FollowupHandle> {
+        Some(card_followup::tracker()?.expect(input))
     }
 }
 

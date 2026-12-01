@@ -1,0 +1,2032 @@
+{
+ "approvals": [
+  {
+   "i": 0,
+   "name": "bash short",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [
+     {
+      "label": "Folder",
+      "value": "/home/me/ppm"
+     }
+    ],
+    "text": "git status",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<b>Folder:</b> /home/me/ppm\n<pre><code class=\"language-bash\">git status</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 1,
+   "name": "bash background",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [
+     {
+      "label": "Runs",
+      "value": "in the background"
+     }
+    ],
+    "text": "bun test",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<b>Runs:</b> in the background\n<pre><code class=\"language-bash\">bun test</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 2,
+   "name": "powershell argv",
+   "deciding": {
+    "kind": "command",
+    "title": "PowerShell",
+    "facts": [],
+    "text": "Get-ChildItem -Recurse",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>PowerShell</b>\n<pre><code class=\"language-bash\">Get-ChildItem -Recurse</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 3,
+   "name": "bash markup stays as it runs",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [],
+    "text": "echo '<b>&</b>' > \"a\" && cat `x` $(y)",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-bash\">echo '&lt;b&gt;&amp;&lt;/b&gt;' &gt; &quot;a&quot; &amp;&amp; cat `x` $(y)</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 4,
+   "name": "bash hidden characters shown",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [],
+    "text": "rm⟨U+202E⟩ -rf /tmp/x⟨U+200B⟩",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-bash\">rm⟨U+202E⟩ -rf /tmp/x⟨U+200B⟩</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 5,
+   "name": "bash secret hides and blocks allow",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [],
+    "text": "curl -H 'cookie: a=1' https://x/y?token=s3cret",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-bash\">curl -H 'cookie: [REDACTED]' https://x/y?token=[REDACTED]</code></pre>\n<i>🔒 2 secret-looking values hidden.</i>\n⚠️ Part of this was hidden as a secret, so it cannot be allowed here — open it in PPM to decide.",
+    "allow": false
+   }
+  },
+  {
+   "i": 6,
+   "name": "bash fits exactly at the limit",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [],
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-bash\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 7,
+   "name": "bash one over the limit",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [],
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-bash\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n…</code></pre>\n⚠️ Too long to review here — open it in PPM to decide.",
+    "allow": false
+   }
+  },
+  {
+   "i": 8,
+   "name": "bash fits with words",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [],
+    "text": "echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; ",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-bash\">echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; echo hi; </code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 9,
+   "name": "bash long is previewed",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [],
+    "text": "echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; ",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-bash\">echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello world; echo hello w\n…</code></pre>\n⚠️ Too long to review here — open it in PPM to decide.",
+    "allow": false
+   }
+  },
+  {
+   "i": 10,
+   "name": "bash short secret grows past the limit once redacted",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [],
+    "text": "pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a pwd=a ",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-bash\">pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED] pwd=[REDACTED]\n…</code></pre>\n<i>🔒 580 secret-looking values hidden.</i>\n⚠️ Too long to review here — open it in PPM to decide.",
+    "allow": false
+   }
+  },
+  {
+   "i": 11,
+   "name": "bash command cut by the provider",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [],
+    "text": "cat /etc/hosts … [truncated 900 chars]",
+    "lang": "bash",
+    "complete": false,
+    "incompleteReason": "The request was cut short before it reached PPM; open the chat in PPM to see all of it."
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-bash\">cat /etc/hosts … [truncated 900 chars]</code></pre>\n⚠️ The request was cut short before it reached PPM; open the chat in PPM to see all of it.",
+    "allow": false
+   }
+  },
+  {
+   "i": 12,
+   "name": "bash with no command",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "text": "{\n  \"cmd\": \"ls\"\n}",
+    "lang": "json",
+    "complete": false,
+    "facts": [],
+    "incompleteReason": "Part of this request could not be read; open the chat in PPM to see all of it."
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-json\">{\n  &quot;cmd&quot;: &quot;ls&quot;\n}</code></pre>\n⚠️ Part of this request could not be read; open the chat in PPM to see all of it.",
+    "allow": false
+   }
+  },
+  {
+   "i": 13,
+   "name": "write",
+   "deciding": {
+    "kind": "write",
+    "title": "Write",
+    "facts": [
+     {
+      "label": "File",
+      "value": "/home/me/a.txt"
+     }
+    ],
+    "text": "hello\nworld",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Write</b>\n<b>File:</b> /home/me/a.txt\n<pre>hello\nworld</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 14,
+   "name": "write without content is incomplete",
+   "deciding": {
+    "kind": "write",
+    "title": "Write",
+    "facts": [
+     {
+      "label": "File",
+      "value": "/home/me/a.txt"
+     }
+    ],
+    "text": "",
+    "lang": "text",
+    "complete": false,
+    "incompleteReason": "Part of this request could not be read; open the chat in PPM to see all of it."
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Write</b>\n<b>File:</b> /home/me/a.txt\n⚠️ Part of this request could not be read; open the chat in PPM to see all of it.",
+    "allow": false
+   }
+  },
+  {
+   "i": 15,
+   "name": "edit",
+   "deciding": {
+    "kind": "edit",
+    "title": "Edit",
+    "facts": [
+     {
+      "label": "File",
+      "value": "/a.ts"
+     },
+     {
+      "label": "Replaces",
+      "value": "every occurrence"
+     }
+    ],
+    "text": "-a\n-b\n+c",
+    "lang": "diff",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Edit</b>\n<b>File:</b> /a.ts\n<b>Replaces:</b> every occurrence\n<pre><code class=\"language-diff\">-a\n-b\n+c</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 16,
+   "name": "multiedit",
+   "deciding": {
+    "kind": "edit",
+    "title": "MultiEdit",
+    "facts": [
+     {
+      "label": "File",
+      "value": "/a.ts"
+     }
+    ],
+    "text": "@@ edit 1 of 2 @@\n-a\n+b\n@@ edit 2 of 2 @@\n-c\n+d",
+    "lang": "diff",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>MultiEdit</b>\n<b>File:</b> /a.ts\n<pre><code class=\"language-diff\">@@ edit 1 of 2 @@\n-a\n+b\n@@ edit 2 of 2 @@\n-c\n+d</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 17,
+   "name": "multiedit with a broken edit",
+   "deciding": {
+    "kind": "edit",
+    "title": "MultiEdit",
+    "facts": [
+     {
+      "label": "File",
+      "value": "/a.ts"
+     }
+    ],
+    "text": "",
+    "lang": "diff",
+    "complete": false,
+    "incompleteReason": "Part of this request could not be read; open the chat in PPM to see all of it."
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>MultiEdit</b>\n<b>File:</b> /a.ts\n⚠️ Part of this request could not be read; open the chat in PPM to see all of it.",
+    "allow": false
+   }
+  },
+  {
+   "i": 18,
+   "name": "codex patch has no diff",
+   "deciding": {
+    "kind": "patch",
+    "title": "Patch",
+    "facts": [
+     {
+      "label": "Files",
+      "value": "a.ts, b.ts"
+     },
+     {
+      "label": "Write access to",
+      "value": "/home/me"
+     },
+     {
+      "label": "Reason",
+      "value": "needs write access"
+     }
+    ],
+    "text": "",
+    "complete": false,
+    "incompleteReason": "The patch's changes are not part of this request; open the chat in PPM to review them."
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Patch</b>\n<b>Files:</b> a.ts, b.ts\n<b>Write access to:</b> /home/me\n<b>Reason:</b> needs write access\n⚠️ The patch's changes are not part of this request; open the chat in PPM to review them.",
+    "allow": false
+   }
+  },
+  {
+   "i": 19,
+   "name": "notebook",
+   "deciding": {
+    "kind": "notebook",
+    "title": "NotebookEdit",
+    "facts": [
+     {
+      "label": "Notebook",
+      "value": "/n.ipynb"
+     },
+     {
+      "label": "Cell",
+      "value": "c1"
+     },
+     {
+      "label": "Cell type",
+      "value": "code"
+     },
+     {
+      "label": "Change",
+      "value": "replace"
+     }
+    ],
+    "text": "print(1)",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>NotebookEdit</b>\n<b>Notebook:</b> /n.ipynb\n<b>Cell:</b> c1\n<b>Cell type:</b> code\n<b>Change:</b> replace\n<pre>print(1)</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 20,
+   "name": "notebook delete needs no source",
+   "deciding": {
+    "kind": "notebook",
+    "title": "NotebookEdit",
+    "facts": [
+     {
+      "label": "Notebook",
+      "value": "/n.ipynb"
+     },
+     {
+      "label": "Change",
+      "value": "delete"
+     }
+    ],
+    "text": "",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>NotebookEdit</b>\n<b>Notebook:</b> /n.ipynb\n<b>Change:</b> delete",
+    "allow": true
+   }
+  },
+  {
+   "i": 21,
+   "name": "webfetch",
+   "deciding": {
+    "kind": "web",
+    "title": "WebFetch",
+    "facts": [
+     {
+      "label": "URL",
+      "value": "https://example.com"
+     }
+    ],
+    "text": "Summarise",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>WebFetch</b>\n<b>URL:</b> https://example.com\n<pre>Summarise</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 22,
+   "name": "websearch",
+   "deciding": {
+    "kind": "web",
+    "title": "WebSearch",
+    "facts": [
+     {
+      "label": "Only these sites",
+      "value": "docs.rs, github.com"
+     },
+     {
+      "label": "Never these sites",
+      "value": "x.example"
+     }
+    ],
+    "text": "rust axum",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>WebSearch</b>\n<b>Only these sites:</b> docs.rs, github.com\n<b>Never these sites:</b> x.example\n<pre>rust axum</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 23,
+   "name": "mcp tool",
+   "deciding": {
+    "kind": "tool",
+    "title": "mcp__ppm-db__db_query",
+    "text": "{\n  \"connection\": \"main\",\n  \"sql\": \"select 1\"\n}",
+    "lang": "json",
+    "facts": [],
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>mcp__ppm-db__db_query</b>\n<pre><code class=\"language-json\">{\n  &quot;connection&quot;: &quot;main&quot;,\n  &quot;sql&quot;: &quot;select 1&quot;\n}</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 24,
+   "name": "mcp tool with string input",
+   "deciding": {
+    "kind": "tool",
+    "title": "Custom",
+    "text": "just text",
+    "lang": "text",
+    "facts": [],
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Custom</b>\n<pre>just text</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 25,
+   "name": "mcp tool with no input",
+   "deciding": {
+    "kind": "tool",
+    "title": "Custom",
+    "text": "null",
+    "lang": "json",
+    "facts": [],
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Custom</b>\n<pre><code class=\"language-json\">null</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 26,
+   "name": "remember is shown by the caller only",
+   "deciding": {
+    "kind": "command",
+    "title": "Bash",
+    "facts": [],
+    "text": "ls",
+    "lang": "bash",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Bash</b>\n<pre><code class=\"language-bash\">ls</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 27,
+   "name": "assistant summary card",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Push main to origin",
+    "facts": [
+     {
+      "label": "Project",
+      "value": "ppm"
+     },
+     {
+      "label": "Warning",
+      "value": "Rewrites nothing"
+     }
+    ],
+    "text": "fix: a thing",
+    "label": "Newest commit pushed",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Push main to origin</b>\n<b>Project:</b> ppm\n<b>Warning:</b> Rewrites nothing\n<b>Newest commit pushed:</b>\n<pre>fix: a thing</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 28,
+   "name": "assistant summary sql body",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Run SQL",
+    "facts": [],
+    "text": "delete from t",
+    "label": "SQL",
+    "lang": "sql",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Run SQL</b>\n<b>SQL:</b>\n<pre><code class=\"language-sql\">delete from t</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 29,
+   "name": "assistant summary to review in ppm",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Too much",
+    "facts": [],
+    "text": "",
+    "lang": "text",
+    "complete": false,
+    "incompleteReason": "This one is only allowed in PPM."
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Too much</b>\n⚠️ This one is only allowed in PPM.",
+    "allow": false
+   }
+  },
+  {
+   "i": 30,
+   "name": "collab message",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Send a message to a Codex chat in \"ppm\"; it runs there as if you sent it",
+    "facts": [
+     {
+      "label": "Project",
+      "value": "ppm"
+     },
+     {
+      "label": "Chat",
+      "value": "Worker (s-1)"
+     },
+     {
+      "label": "Runs in",
+      "value": "Bypass permissions — every tool runs without asking"
+     },
+     {
+      "label": "Mode from",
+      "value": "the mode saved for this chat"
+     },
+     {
+      "label": "Warning",
+      "value": "That chat runs every tool without asking: whatever it does after this message will not ask you first."
+     }
+    ],
+    "text": "Please run the tests",
+    "label": "Message",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Send a message to a Codex chat in &quot;ppm&quot;; it runs there as if you sent it</b>\n<b>Project:</b> ppm\n<b>Chat:</b> Worker (s-1)\n<b>Runs in:</b> Bypass permissions — every tool runs without asking\n<b>Mode from:</b> the mode saved for this chat\n<b>Warning:</b> That chat runs every tool without asking: whatever it does after this message will not ask you first.\n<b>Message:</b>\n<pre>Please run the tests</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 31,
+   "name": "collab create",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Open a new Claude chat in \"ppm\" and give it this task",
+    "facts": [
+     {
+      "label": "Project",
+      "value": "ppm"
+     },
+     {
+      "label": "Title",
+      "value": "Fix it"
+     },
+     {
+      "label": "Model",
+      "value": "the provider's default"
+     },
+     {
+      "label": "Runs in",
+      "value": "Smart — reads and edits in the project run, a small AI judge decides the rest, hard limits ask"
+     },
+     {
+      "label": "Mode from",
+      "value": "the project's mode for new chats"
+     },
+     {
+      "label": "More rights than",
+      "value": "the chat asking for it, which runs in Ask before risky tools (default)"
+     }
+    ],
+    "text": "Fix the bug",
+    "label": "Task",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Open a new Claude chat in &quot;ppm&quot; and give it this task</b>\n<b>Project:</b> ppm\n<b>Title:</b> Fix it\n<b>Model:</b> the provider's default\n<b>Runs in:</b> Smart — reads and edits in the project run, a small AI judge decides the rest, hard limits ask\n<b>Mode from:</b> the project's mode for new chats\n<b>More rights than:</b> the chat asking for it, which runs in Ask before risky tools (default)\n<b>Task:</b>\n<pre>Fix the bug</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 32,
+   "name": "collab create manager",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Create the manager chat for \"ppm\"",
+    "facts": [
+     {
+      "label": "Project",
+      "value": "ppm"
+     },
+     {
+      "label": "Title",
+      "value": "Manager"
+     },
+     {
+      "label": "Runs in",
+      "value": "Ask before risky tools (default)"
+     },
+     {
+      "label": "After this",
+      "value": "PPM Assistant can message this chat without asking, also while you are away."
+     }
+    ],
+    "text": "Run the project",
+    "label": "Task",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Create the manager chat for &quot;ppm&quot;</b>\n<b>Project:</b> ppm\n<b>Title:</b> Manager\n<b>Runs in:</b> Ask before risky tools (default)\n<b>After this:</b> PPM Assistant can message this chat without asking, also while you are away.\n<b>Task:</b>\n<pre>Run the project</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 33,
+   "name": "collab create design",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Open a Claude Design chat for \"Landing\" and give it this task",
+    "facts": [
+     {
+      "label": "Design",
+      "value": "Landing (designs/landing)"
+     },
+     {
+      "label": "Title",
+      "value": "Design chat"
+     },
+     {
+      "label": "Model",
+      "value": "the provider's default"
+     }
+    ],
+    "text": "Make it pop",
+    "label": "Task",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Open a Claude Design chat for &quot;Landing&quot; and give it this task</b>\n<b>Design:</b> Landing (designs/landing)\n<b>Title:</b> Design chat\n<b>Model:</b> the provider's default\n<b>Task:</b>\n<pre>Make it pop</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 34,
+   "name": "collab create without project",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Open a new Codex session and give it this task",
+    "facts": [
+     {
+      "label": "Title",
+      "value": "T"
+     },
+     {
+      "label": "Model",
+      "value": "gpt-5"
+     }
+    ],
+    "text": "",
+    "label": "Task",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Open a new Codex session and give it this task</b>\n<b>Title:</b> T\n<b>Model:</b> gpt-5",
+    "allow": true
+   }
+  },
+  {
+   "i": 35,
+   "name": "collab spec manager",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Allow the manager chat to manage specs in \"ppm\"",
+    "facts": [
+     {
+      "label": "Project",
+      "value": "ppm"
+     },
+     {
+      "label": "What it can do",
+      "value": "Everything you can do in the Spec pane: approve or request changes to each document, run a task, Run all, reset a task, stop, check the suite, switch Thorough TDD"
+     },
+     {
+      "label": "Reset",
+      "value": "Resetting a task in Thorough unlocks its locked tests, so the task's chat can change them"
+     },
+     {
+      "label": "How long",
+      "value": "Until you revoke it in Settings → PPM Assistant; every action is recorded there"
+     }
+    ],
+    "text": "",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Allow the manager chat to manage specs in &quot;ppm&quot;</b>\n<b>Project:</b> ppm\n<b>What it can do:</b> Everything you can do in the Spec pane: approve or request changes to each document, run a task, Run all, reset a task, stop, check the suite, switch Thorough TDD\n<b>Reset:</b> Resetting a task in Thorough unlocks its locked tests, so the task's chat can change them\n<b>How long:</b> Until you revoke it in Settings → PPM Assistant; every action is recorded there",
+    "allow": true
+   }
+  },
+  {
+   "i": 36,
+   "name": "collab browser",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Let this chat drive PPM's web browser",
+    "facts": [
+     {
+      "label": "First page",
+      "value": "https://example.com"
+     },
+     {
+      "label": "What it can do",
+      "value": "Open pages, read them, click and type, on its own tab of PPM's browser"
+     },
+     {
+      "label": "Logins",
+      "value": "Sites the browser is signed in to are signed in for the AI too"
+     }
+    ],
+    "text": "",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Let this chat drive PPM's web browser</b>\n<b>First page:</b> https://example.com\n<b>What it can do:</b> Open pages, read them, click and type, on its own tab of PPM's browser\n<b>Logins:</b> Sites the browser is signed in to are signed in for the AI too",
+    "allow": true
+   }
+  },
+  {
+   "i": 37,
+   "name": "collab escalation",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Message a session that runs with more rights",
+    "facts": [
+     {
+      "label": "Chat",
+      "value": "Other (s-2)"
+     },
+     {
+      "label": "Its mode",
+      "value": "Bypass permissions — every tool runs without asking"
+     },
+     {
+      "label": "Sender's mode",
+      "value": "Ask before risky tools (default)"
+     }
+    ],
+    "text": "do it",
+    "label": "Message",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Message a session that runs with more rights</b>\n<b>Chat:</b> Other (s-2)\n<b>Its mode:</b> Bypass permissions — every tool runs without asking\n<b>Sender's mode:</b> Ask before risky tools (default)\n<b>Message:</b>\n<pre>do it</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 38,
+   "name": "collab pair limit",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Two sessions reached their limit of automatic messages",
+    "facts": [
+     {
+      "label": "Chat",
+      "value": "Other (s-2)"
+     },
+     {
+      "label": "Sent",
+      "value": "20 of 20"
+     },
+     {
+      "label": "Allowing grants",
+      "value": "10 more"
+     }
+    ],
+    "text": "",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Two sessions reached their limit of automatic messages</b>\n<b>Chat:</b> Other (s-2)\n<b>Sent:</b> 20 of 20\n<b>Allowing grants:</b> 10 more",
+    "allow": true
+   }
+  },
+  {
+   "i": 39,
+   "name": "collab schedule uses its summary",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Create a schedule",
+    "facts": [
+     {
+      "label": "When",
+      "value": "daily"
+     }
+    ],
+    "text": "check things",
+    "label": "Prompt",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Create a schedule</b>\n<b>When:</b> daily\n<b>Prompt:</b>\n<pre>check things</pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 40,
+   "name": "collab mode uses its summary",
+   "deciding": {
+    "kind": "endpoint",
+    "title": "Raise the mode",
+    "facts": [
+     {
+      "label": "Warning",
+      "value": "careful"
+     }
+    ],
+    "text": "",
+    "lang": "text",
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Raise the mode</b>\n<b>Warning:</b> careful",
+    "allow": true
+   }
+  },
+  {
+   "i": 41,
+   "name": "collab input that is not a collab card is a tool",
+   "deciding": {
+    "kind": "tool",
+    "title": "ppm:session_collab",
+    "text": "{\n  \"kind\": \"bogus\"\n}",
+    "lang": "json",
+    "facts": [],
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>ppm:session_collab</b>\n<pre><code class=\"language-json\">{\n  &quot;kind&quot;: &quot;bogus&quot;\n}</code></pre>",
+    "allow": true
+   }
+  },
+  {
+   "i": 42,
+   "name": "question card as an approval",
+   "deciding": {
+    "kind": "question",
+    "title": "Question",
+    "text": "[Pick] Which?\n  - A — first\n  - B\n  - (or a typed answer)\n  (several may be chosen)",
+    "lang": "text",
+    "facts": [],
+    "complete": true
+   },
+   "formatted": {
+    "html": "🔐 <b>PPM Assistant wants to</b>\n<b>Question</b>\n<pre>[Pick] Which?\n  - A — first\n  - B\n  - (or a typed answer)\n  (several may be chosen)</pre>",
+    "allow": true
+   }
+  }
+ ],
+ "questions": [
+  {
+   "i": 0,
+   "name": "one pick",
+   "needsPpm": [
+    false
+   ],
+   "other": [
+    "✏️ Other (type it)"
+   ],
+   "plain": "❓ <b>PPM Assistant asks</b>\n\nDeploy now?\n• Yes\n• No — <i>later</i>",
+   "withWords": "❓ <b>PPM Assistant asks</b>\n\nDeploy now?\n• Yes\n• No — <i>later</i>\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>",
+   "stepByStep": false,
+   "list": "❓ <b>PPM Assistant asks</b>\n1. Deploy now?",
+   "worst": [
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nDeploy now?\n• Yes\n• No — <i>later</i>\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Deploy now?\n→ <b>Yes, No</b>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nDeploy now?\n• Yes\n• No — <i>later</i>\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>\n\n→ Your answer: <b>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…</b>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Deploy now?\n→ <b>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…</b>"
+   ],
+   "labels": [
+    "Yes",
+    "No"
+   ]
+  },
+  {
+   "i": 1,
+   "name": "one pick with no free text",
+   "needsPpm": [
+    false
+   ],
+   "other": [
+    "✏️ Other (type it)"
+   ],
+   "plain": "❓ <b>PPM Assistant asks</b>\n\n<b>Env</b> — Where?\n• dev\n• prod",
+   "withWords": "❓ <b>PPM Assistant asks</b>\n\n<b>Env</b> — Where?\n• dev\n• prod",
+   "stepByStep": false,
+   "list": "❓ <b>PPM Assistant asks</b>\n1. Env — Where?",
+   "worst": [
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\n<b>Env</b> — Where?\n• dev\n• prod",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Env — Where?\n→ <b>dev, prod</b>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\n<b>Env</b> — Where?\n• dev\n• prod",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Env — Where?\n→ <b>dev, prod</b>"
+   ],
+   "labels": [
+    "dev",
+    "prod"
+   ]
+  },
+  {
+   "i": 2,
+   "name": "no options, typed",
+   "needsPpm": [
+    false
+   ],
+   "other": [
+    "✏️ Type your answer"
+   ],
+   "plain": "❓ <b>PPM Assistant asks</b>\n\nName it",
+   "withWords": "❓ <b>PPM Assistant asks</b>\n\nName it\n<i>Reply to this card with your answer, or press ✏️ Type your answer.</i>",
+   "stepByStep": false,
+   "list": "❓ <b>PPM Assistant asks</b>\n1. Name it",
+   "worst": [
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nName it\n<i>Reply to this card with your answer, or press ✏️ Type your answer.</i>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Name it\n→ <i>not answered</i>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nName it\n<i>Reply to this card with your answer, or press ✏️ Type your answer.</i>\n\n→ Your answer: <b>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…</b>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Name it\n→ <b>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…</b>"
+   ],
+   "labels": []
+  },
+  {
+   "i": 3,
+   "name": "no options, no typed answer",
+   "needsPpm": [
+    true
+   ],
+   "other": [
+    "✏️ Type your answer"
+   ],
+   "plain": "❓ <b>PPM Assistant asks</b>\n\nStuck\n<i>This needs a typed answer: give it in PPM.</i>",
+   "withWords": "❓ <b>PPM Assistant asks</b>\n\nStuck\n<i>This needs a typed answer: give it in PPM.</i>",
+   "stepByStep": false,
+   "list": "❓ <b>PPM Assistant asks</b>\n1. Stuck",
+   "worst": [
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nStuck\n<i>This needs a typed answer: give it in PPM.</i>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Stuck\n→ <i>not answered</i>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nStuck\n<i>This needs a typed answer: give it in PPM.</i>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Stuck\n→ <i>not answered</i>"
+   ],
+   "labels": []
+  },
+  {
+   "i": 4,
+   "name": "secret",
+   "needsPpm": [
+    true
+   ],
+   "other": [
+    "✏️ Type your answer"
+   ],
+   "plain": "❓ <b>PPM Assistant asks</b>\n\nToken?\n<i>This answer is private: give it in PPM.</i>",
+   "withWords": "❓ <b>PPM Assistant asks</b>\n\nToken?\n<i>This answer is private: give it in PPM.</i>",
+   "stepByStep": false,
+   "list": "❓ <b>PPM Assistant asks</b>\n1. Token?",
+   "worst": [
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nToken?\n<i>This answer is private: give it in PPM.</i>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Token?\n→ <i>not answered</i>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nToken?\n<i>This answer is private: give it in PPM.</i>\n\n→ Your answer: <b>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…</b>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Token?\n→ <b>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…</b>"
+   ],
+   "labels": []
+  },
+  {
+   "i": 5,
+   "name": "several choices",
+   "needsPpm": [
+    false
+   ],
+   "other": [
+    "✏️ Other (type it)"
+   ],
+   "plain": "❓ <b>PPM Assistant asks</b>\n\nWhich? <i>(choose any)</i>\n• a\n• b",
+   "withWords": "❓ <b>PPM Assistant asks</b>\n\nWhich? <i>(choose any)</i>\n• a\n• b\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>",
+   "stepByStep": true,
+   "list": "❓ <b>PPM Assistant asks</b>\n1. Which?",
+   "worst": [
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nWhich? <i>(choose any)</i>\n• a\n• b\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Which?\n→ <b>a, b</b>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nWhich? <i>(choose any)</i>\n• a\n• b\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>\n\n→ Your answer: <b>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…</b>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Which?\n→ <b>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…</b>"
+   ],
+   "labels": [
+    "a",
+    "b"
+   ]
+  },
+  {
+   "i": 6,
+   "name": "two questions",
+   "needsPpm": [
+    false,
+    false
+   ],
+   "other": [
+    "✏️ Other (type it)",
+    "✏️ Other (type it)"
+   ],
+   "plain": "❓ <b>PPM Assistant asks</b>\n\n<b>H1</b> — First?\n• x\n• y\n\nSecond &lt;b&gt;? <i>(choose any)</i>\n• p — <i>d &amp; e</i>",
+   "withWords": "❓ <b>PPM Assistant asks</b>\n\n<b>H1</b> — First?\n• x\n• y\n\nSecond &lt;b&gt;? <i>(choose any)</i>\n• p — <i>d &amp; e</i>\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>",
+   "stepByStep": true,
+   "list": "❓ <b>PPM Assistant asks</b>\n1. H1 — First?\n2. Second &lt;b&gt;?",
+   "worst": [
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/2</b>\n\n<b>H1</b> — First?\n• x\n• y",
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 2/2</b>\n\nSecond &lt;b&gt;? <i>(choose any)</i>\n• p — <i>d &amp; e</i>\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. H1 — First?\n→ <b>x, y</b>\n\n2. Second &lt;b&gt;?\n→ <b>p</b>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/2</b>\n\n<b>H1</b> — First?\n• x\n• y",
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 2/2</b>\n\nSecond &lt;b&gt;? <i>(choose any)</i>\n• p — <i>d &amp; e</i>\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>\n\n→ Your answer: <b>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…</b>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. H1 — First?\n→ <b>x, y</b>\n\n2. Second &lt;b&gt;?\n→ <b>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…</b>"
+   ],
+   "labels": [
+    "x",
+    "y",
+    "p"
+   ]
+  },
+  {
+   "i": 7,
+   "name": "secrets and a long label",
+   "needsPpm": [
+    false
+   ],
+   "other": [
+    "✏️ Other (type it)"
+   ],
+   "plain": "❓ <b>PPM Assistant asks</b>\n\nUse key [REDACTED]?\n• long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long \n• 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+   "withWords": "❓ <b>PPM Assistant asks</b>\n\nUse key [REDACTED]?\n• long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long \n• 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+   "stepByStep": false,
+   "list": "❓ <b>PPM Assistant asks</b>\n1. Use key [REDACTED]?",
+   "worst": [
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nUse key [REDACTED]?\n• long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long \n• 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Use key [REDACTED]?\n→ <b>long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long , 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀</b>",
+    "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nUse key [REDACTED]?\n• long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long \n• 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+    "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Use key [REDACTED]?\n→ <b>long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long , 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀</b>"
+   ],
+   "labels": [
+    "long long long long long long long long long long long long…",
+    "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…"
+   ]
+  }
+ ],
+ "wizards": [
+  {
+   "i": 0,
+   "name": "two questions, nothing chosen",
+   "codes": {
+    "choices": [
+     [
+      "pick|q1|x|",
+      "pick|q1|y|"
+     ],
+     [
+      "toggle|q2|p|",
+      "toggle|q2|q|"
+     ]
+    ],
+    "next": [
+     null,
+     "next|q2||"
+    ],
+    "other": [
+     null,
+     "other|q2||"
+    ],
+    "back": [
+     null,
+     "back|||1",
+     "back|||2"
+    ],
+    "send": "send|||"
+   },
+   "steps": [
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Question 1/2</b>\n\nFirst?\n• x\n• y",
+     "rows": [
+      [
+       {
+        "text": "x",
+        "callback_data": "pick|q1|x|"
+       }
+      ],
+      [
+       {
+        "text": "y",
+        "callback_data": "pick|q1|y|"
+       }
+      ]
+     ]
+    },
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Question 2/2</b>\n\nSecond? <i>(choose any)</i>\n• p\n• q\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>",
+     "rows": [
+      [
+       {
+        "text": "p",
+        "callback_data": "toggle|q2|p|"
+       }
+      ],
+      [
+       {
+        "text": "q",
+        "callback_data": "toggle|q2|q|"
+       }
+      ],
+      [
+       {
+        "text": "✏️ Other (type it)",
+        "callback_data": "other|q2||"
+       }
+      ],
+      [
+       {
+        "text": "« Back",
+        "callback_data": "back|||1"
+       },
+       {
+        "text": "Next »",
+        "callback_data": "next|q2||"
+       }
+      ]
+     ]
+    },
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. First?\n→ <i>not answered</i>\n\n2. Second?\n→ <i>not answered</i>",
+     "rows": [
+      [
+       {
+        "text": "« Back",
+        "callback_data": "back|||2"
+       },
+       {
+        "text": "Send",
+        "callback_data": "send|||"
+       }
+      ]
+     ]
+    }
+   ],
+   "applied": []
+  },
+  {
+   "i": 1,
+   "name": "walk through and send",
+   "codes": {
+    "choices": [
+     [
+      "pick|q1|x|",
+      "pick|q1|y|"
+     ],
+     [
+      "toggle|q2|p|",
+      "toggle|q2|q|"
+     ]
+    ],
+    "next": [
+     null,
+     "next|q2||"
+    ],
+    "other": [
+     null,
+     "other|q2||"
+    ],
+    "back": [
+     null,
+     "back|||1",
+     "back|||2"
+    ],
+    "send": "send|||"
+   },
+   "steps": [
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Question 1/2</b>\n\nFirst?\n• x\n• y",
+     "rows": [
+      [
+       {
+        "text": "x",
+        "callback_data": "pick|q1|x|"
+       }
+      ],
+      [
+       {
+        "text": "✓ y",
+        "callback_data": "pick|q1|y|"
+       }
+      ]
+     ]
+    },
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Question 2/2</b>\n\nSecond? <i>(choose any)</i>\n• p\n• q\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>\n\n→ Your answer: <b>p, typed words</b>",
+     "rows": [
+      [
+       {
+        "text": "✓ p",
+        "callback_data": "toggle|q2|p|"
+       }
+      ],
+      [
+       {
+        "text": "q",
+        "callback_data": "toggle|q2|q|"
+       }
+      ],
+      [
+       {
+        "text": "✏️ Other (type it)",
+        "callback_data": "other|q2||"
+       }
+      ],
+      [
+       {
+        "text": "« Back",
+        "callback_data": "back|||1"
+       },
+       {
+        "text": "Next »",
+        "callback_data": "next|q2||"
+       }
+      ]
+     ]
+    },
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. First?\n→ <b>y</b>\n\n2. Second?\n→ <b>p, typed words</b>",
+     "rows": [
+      [
+       {
+        "text": "« Back",
+        "callback_data": "back|||2"
+       },
+       {
+        "text": "Send",
+        "callback_data": "send|||"
+       }
+      ]
+     ]
+    }
+   ],
+   "applied": [
+    {
+     "toast": "Next question.",
+     "redraw": true,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "y"
+      ]
+     }
+    },
+    {
+     "toast": "Ticked.",
+     "redraw": true,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "q"
+      ]
+     }
+    },
+    {
+     "toast": "Ticked.",
+     "redraw": true,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "p",
+       "q"
+      ]
+     }
+    },
+    {
+     "toast": "Unticked.",
+     "redraw": true,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "p"
+      ]
+     }
+    },
+    {
+     "toast": "Check your answers, then Send.",
+     "redraw": true,
+     "step": 2,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "p"
+      ]
+     }
+    },
+    {
+     "toast": "Back.",
+     "redraw": true,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "p"
+      ]
+     }
+    },
+    {
+     "toast": "This button is from an earlier step.",
+     "redraw": true,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "p"
+      ]
+     }
+    },
+    {
+     "toast": "This button is from an earlier step.",
+     "redraw": true,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "p"
+      ]
+     }
+    },
+    {
+     "toast": "This button is from an earlier step.",
+     "redraw": true,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "p"
+      ]
+     }
+    },
+    {
+     "toast": "This button is no longer valid.",
+     "redraw": false,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "p"
+      ]
+     }
+    },
+    {
+     "toast": "This button is no longer valid.",
+     "redraw": false,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "p"
+      ]
+     }
+    },
+    {
+     "toast": "Got it. Check your answers, then Send.",
+     "redraw": true,
+     "taken": true,
+     "step": 2,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "my own answer"
+      ]
+     }
+    },
+    {
+     "toast": "Every question has an answer: press Send, or Back to change one.",
+     "redraw": true,
+     "taken": false,
+     "step": 2,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "my own answer"
+      ]
+     }
+    },
+    {
+     "toast": "Every question has an answer: press Send, or Back to change one.",
+     "redraw": true,
+     "taken": false,
+     "step": 2,
+     "selection": {
+      "q1": [
+       "y"
+      ],
+      "q2": [
+       "my own answer"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "i": 2,
+   "name": "a left over button and a typed answer for another question",
+   "codes": {
+    "choices": [
+     [
+      "pick|q1|x|"
+     ],
+     [
+      "pick|q2|p|"
+     ]
+    ],
+    "next": [
+     null,
+     null
+    ],
+    "other": [
+     "other|q1||",
+     null
+    ],
+    "back": [
+     null,
+     "back|||1",
+     "back|||2"
+    ],
+    "send": "send|||"
+   },
+   "steps": [
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Question 1/2</b>\n\nFirst?\n• x\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>",
+     "rows": [
+      [
+       {
+        "text": "x",
+        "callback_data": "pick|q1|x|"
+       }
+      ],
+      [
+       {
+        "text": "✏️ Other (type it)",
+        "callback_data": "other|q1||"
+       }
+      ]
+     ]
+    },
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Question 2/2</b>\n\nSecond?\n• p",
+     "rows": [
+      [
+       {
+        "text": "p",
+        "callback_data": "pick|q2|p|"
+       }
+      ],
+      [
+       {
+        "text": "« Back",
+        "callback_data": "back|||1"
+       }
+      ]
+     ]
+    },
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. First?\n→ <i>not answered</i>\n\n2. Second?\n→ <i>not answered</i>",
+     "rows": [
+      [
+       {
+        "text": "« Back",
+        "callback_data": "back|||2"
+       },
+       {
+        "text": "Send",
+        "callback_data": "send|||"
+       }
+      ]
+     ]
+    }
+   ],
+   "applied": [
+    {
+     "toast": "This button is from an earlier step.",
+     "redraw": true,
+     "step": 0,
+     "selection": {}
+    },
+    {
+     "toast": "This button is from an earlier step.",
+     "redraw": true,
+     "step": 0,
+     "selection": {}
+    },
+    {
+     "toast": "That answer was for another question. Press ✏️ Other on this one again.",
+     "redraw": true,
+     "taken": false,
+     "step": 0,
+     "selection": {}
+    },
+    {
+     "toast": "Got it. Next question.",
+     "redraw": true,
+     "taken": true,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "ok"
+      ]
+     }
+    },
+    {
+     "toast": "This question takes one of its choices only.",
+     "redraw": false,
+     "taken": false,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "ok"
+      ]
+     }
+    },
+    {
+     "toast": "Back.",
+     "redraw": true,
+     "step": 0,
+     "selection": {
+      "q1": [
+       "ok"
+      ]
+     }
+    },
+    {
+     "toast": "This button is from an earlier step.",
+     "redraw": true,
+     "step": 0,
+     "selection": {
+      "q1": [
+       "ok"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "i": 3,
+   "name": "single question that takes several",
+   "codes": {
+    "choices": [
+     [
+      "toggle|q1|a|",
+      "toggle|q1|b|",
+      "toggle|q1|c|"
+     ]
+    ],
+    "next": [
+     "next|q1||"
+    ],
+    "other": [
+     null
+    ],
+    "back": [
+     null,
+     "back|||1"
+    ],
+    "send": "send|||"
+   },
+   "steps": [
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Question 1/1</b>\n\nWhich? <i>(choose any)</i>\n• a\n• b\n• c",
+     "rows": [
+      [
+       {
+        "text": "a",
+        "callback_data": "toggle|q1|a|"
+       }
+      ],
+      [
+       {
+        "text": "b",
+        "callback_data": "toggle|q1|b|"
+       }
+      ],
+      [
+       {
+        "text": "c",
+        "callback_data": "toggle|q1|c|"
+       }
+      ],
+      [
+       {
+        "text": "Next »",
+        "callback_data": "next|q1||"
+       }
+      ]
+     ]
+    },
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. Which?\n→ <i>not answered</i>",
+     "rows": [
+      [
+       {
+        "text": "« Back",
+        "callback_data": "back|||1"
+       },
+       {
+        "text": "Send",
+        "callback_data": "send|||"
+       }
+      ]
+     ]
+    }
+   ],
+   "applied": [
+    {
+     "toast": "Tick at least one choice first.",
+     "redraw": false,
+     "step": 0,
+     "selection": {}
+    },
+    {
+     "toast": "Ticked.",
+     "redraw": true,
+     "step": 0,
+     "selection": {
+      "q1": [
+       "c"
+      ]
+     }
+    },
+    {
+     "toast": "Ticked.",
+     "redraw": true,
+     "step": 0,
+     "selection": {
+      "q1": [
+       "a",
+       "c"
+      ]
+     }
+    },
+    {
+     "toast": "Check your answers, then Send.",
+     "redraw": true,
+     "step": 1,
+     "selection": {
+      "q1": [
+       "a",
+       "c"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "i": 4,
+   "name": "typed answer shown on its step",
+   "codes": {
+    "choices": [
+     [
+      "pick|q1|x|"
+     ],
+     []
+    ],
+    "next": [
+     null,
+     null
+    ],
+    "other": [
+     "other|q1||",
+     "other|q2||"
+    ],
+    "back": [
+     null,
+     "back|||1",
+     "back|||2"
+    ],
+    "send": "send|||"
+   },
+   "steps": [
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Question 1/2</b>\n\nFirst?\n• x\n<i>Or answer in your own words: press ✏️ Other, or reply to this card.</i>\n\n→ Your answer: <b>words with &lt;b&gt; and key [REDACTED]</b>",
+     "rows": [
+      [
+       {
+        "text": "x",
+        "callback_data": "pick|q1|x|"
+       }
+      ],
+      [
+       {
+        "text": "✏️ Other (type it)",
+        "callback_data": "other|q1||"
+       }
+      ]
+     ]
+    },
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Question 2/2</b>\n\nSecond?\n<i>Reply to this card with your answer, or press ✏️ Type your answer.</i>\n\n→ Your answer: <b>x</b>",
+     "rows": [
+      [
+       {
+        "text": "✏️ Type your answer",
+        "callback_data": "other|q2||"
+       }
+      ],
+      [
+       {
+        "text": "« Back",
+        "callback_data": "back|||1"
+       }
+      ]
+     ]
+    },
+    {
+     "html": "❓ <b>PPM Assistant asks</b>\n<b>Your answers</b> — check them, then Send.\n\n1. First?\n→ <b>words with &lt;b&gt; and key [REDACTED]</b>\n\n2. Second?\n→ <b>x</b>",
+     "rows": [
+      [
+       {
+        "text": "« Back",
+        "callback_data": "back|||2"
+       },
+       {
+        "text": "Send",
+        "callback_data": "send|||"
+       }
+      ]
+     ]
+    }
+   ],
+   "applied": []
+  }
+ ],
+ "resolutions": [
+  {
+   "i": 0,
+   "line": "✅ <i>Allowed here.</i>"
+  },
+  {
+   "i": 1,
+   "line": "❌ <i>Denied here.</i>"
+  },
+  {
+   "i": 2,
+   "line": "✅ <i>Allowed by the Assistant.</i>"
+  },
+  {
+   "i": 3,
+   "line": "❌ <i>Denied in PPM.</i>"
+  },
+  {
+   "i": 4,
+   "line": "<i>Answered here: a,b; x, y</i>"
+  },
+  {
+   "i": 5,
+   "line": "<i>Answered in PPM: key [REDACTED]</i>"
+  },
+  {
+   "i": 6,
+   "line": "<i>Answered in PPM: long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long </i>"
+  },
+  {
+   "i": 7,
+   "line": "<i>Skipped here.</i>"
+  },
+  {
+   "i": 8,
+   "line": "<i>Answered here</i>"
+  },
+  {
+   "i": 9,
+   "line": "<i>No longer waiting: a new turn started.</i>"
+  },
+  {
+   "i": 10,
+   "line": "<i>No longer waiting: the turn ended.</i>"
+  },
+  {
+   "i": 11,
+   "line": "<i>No longer waiting: a new message was sent instead.</i>"
+  },
+  {
+   "i": 12,
+   "line": "<i>No longer waiting: the turn was stopped.</i>"
+  },
+  {
+   "i": 13,
+   "line": "<i>No longer waiting: the chat was closed.</i>"
+  },
+  {
+   "i": 14,
+   "line": "<i>No longer waiting: the request ended without an answer.</i>"
+  },
+  {
+   "i": 15,
+   "line": "<i>No longer waiting: it expired — nobody answered in time, so nothing was done.</i>"
+  },
+  {
+   "i": 16,
+   "line": "<i>No longer waiting: some new reason &lt;x&gt;.</i>"
+  }
+ ],
+ "lines": [
+  {
+   "remember": "<i>“Allow & remember” approves this kind by itself from now on: Run `git status` &amp; &lt;more&gt;.</i>"
+  },
+  {
+   "remember": "💡 <i>You have allowed this 3 times. “Allow & remember” approves it by itself from now on: Open a new chat.</i>"
+  },
+  {
+   "expiry": "⏳ <i>Expires in 10 minutes (at 22:23). If nobody answers by then, nothing is done.</i>"
+  },
+  {
+   "expiry": "⏳ <i>Expires in 1 minute (at 05:14). If nobody answers by then, nothing is done.</i>"
+  },
+  {
+   "expiry": "⏳ <i>Expires in 1 minute (at 22:13). If nobody answers by then, nothing is done.</i>"
+  },
+  {
+   "expiry": "⏳ <i>Expires in 60 minutes (at 18:13). If nobody answers by then, nothing is done.</i>"
+  },
+  {
+   "expiry": "⏳ <i>Expires in 2 minutes (at 22:14). If nobody answers by then, nothing is done.</i>"
+  },
+  {
+   "expired": "⌛ <b>This card expired</b>: PPM Assistant wants to. Nobody answered in time, so nothing was done."
+  },
+  {
+   "expired": "⌛ <b>This card expired</b>: Chat &lt;x&gt; asks &amp; more. Nobody answered in time, so nothing was done."
+  },
+  {
+   "prompt": "✏️ Type your answer to: <b>What &lt;name&gt; should it have? key [REDACTED]</b>\n<i>Your next message is the answer. Send it within 10 minutes, or press Cancel. Commands still go to the Assistant.</i>",
+   "head": "✏️ Type your answer to: <b>What &lt;name&gt; should it have? key [REDACTED]</b>",
+   "ended": [
+    "✏️ Type your answer to: <b>What &lt;name&gt; should it have? key [REDACTED]</b>\n<i>Answer taken.</i>",
+    "✏️ Type your answer to: <b>What &lt;name&gt; should it have? key [REDACTED]</b>\n<i>Cancelled. Your next message goes to the Assistant.</i>",
+    "✏️ Type your answer to: <b>What &lt;name&gt; should it have? key [REDACTED]</b>\n<i>No longer waiting: the time ran out. Your next message goes to the Assistant.</i>",
+    "✏️ Type your answer to: <b>What &lt;name&gt; should it have? key [REDACTED]</b>\n<i>No longer waiting: the card moved on. Press ✏️ Other again to type an answer.</i>",
+    "✏️ Type your answer to: <b>What &lt;name&gt; should it have? key [REDACTED]</b>\n<i>No longer waiting: you pressed ✏️ Other on another question.</i>",
+    "✏️ Type your answer to: <b>What &lt;name&gt; should it have? key [REDACTED]</b>\n<i>No longer waiting: your next message goes elsewhere.</i>",
+    "✏️ Type your answer to: <b>What &lt;name&gt; should it have? key [REDACTED]</b>\n<i>No longer waiting: the card is no longer open.</i>"
+   ]
+  },
+  {
+   "prompt": "✏️ Type your answer to: <b>long question long question long question long question long question long question long question long question long question long question long question long question long question long question lon…</b>\n<i>Your next message is the answer. Send it within 10 minutes, or press Cancel. Commands still go to the Assistant.</i>",
+   "head": "✏️ Type your answer to: <b>long question long question long question long question long question long question long question long question long question long question long question long question long question long question lon…</b>",
+   "ended": [
+    "✏️ Type your answer to: <b>long question long question long question long question long question long question long question long question long question long question long question long question long question long question lon…</b>\n<i>Answer taken.</i>",
+    "✏️ Type your answer to: <b>long question long question long question long question long question long question long question long question long question long question long question long question long question long question lon…</b>\n<i>Cancelled. Your next message goes to the Assistant.</i>",
+    "✏️ Type your answer to: <b>long question long question long question long question long question long question long question long question long question long question long question long question long question long question lon…</b>\n<i>No longer waiting: the time ran out. Your next message goes to the Assistant.</i>",
+    "✏️ Type your answer to: <b>long question long question long question long question long question long question long question long question long question long question long question long question long question long question lon…</b>\n<i>No longer waiting: the card moved on. Press ✏️ Other again to type an answer.</i>",
+    "✏️ Type your answer to: <b>long question long question long question long question long question long question long question long question long question long question long question long question long question long question lon…</b>\n<i>No longer waiting: you pressed ✏️ Other on another question.</i>",
+    "✏️ Type your answer to: <b>long question long question long question long question long question long question long question long question long question long question long question long question long question long question lon…</b>\n<i>No longer waiting: your next message goes elsewhere.</i>",
+    "✏️ Type your answer to: <b>long question long question long question long question long question long question long question long question long question long question long question long question long question long question lon…</b>\n<i>No longer waiting: the card is no longer open.</i>"
+   ]
+  },
+  {
+   "echo": "some spaced text",
+   "sent": "✅ Answer sent: <b>some spaced text</b>"
+  },
+  {
+   "echo": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word…",
+   "sent": "✅ Answer sent: <b>word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word…</b>"
+  },
+  {
+   "echo": "😀😀 emoji &amp; &lt;tags&gt;",
+   "sent": "✅ Answer sent: <b>😀😀 emoji &amp; &lt;tags&gt;</b>"
+  }
+ ],
+ "answers": [
+  {
+   "i": 0,
+   "error": null
+  },
+  {
+   "i": 1,
+   "error": "\"z\" is not an option of \"q1\" (options: x)."
+  },
+  {
+   "i": 2,
+   "error": null
+  },
+  {
+   "i": 3,
+   "error": "\"q1\" takes one answer, not 2."
+  },
+  {
+   "i": 4,
+   "error": "Every question needs an answer; missing: q2."
+  },
+  {
+   "i": 5,
+   "error": "\"q9\" is not a question on this card (ids: q1)."
+  },
+  {
+   "i": 6,
+   "error": "The answer to \"q1\" must be a list of non-empty strings."
+  },
+  {
+   "i": 7,
+   "error": "Answers must be an object of question id → list of answers."
+  }
+ ]
+}
+

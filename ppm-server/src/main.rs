@@ -301,6 +301,7 @@ async fn run() -> storage::Result<()> {
         .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).layer(axum::middleware::from_fn(design_share::protect_shell)).with_state(state);
     let listener = tokio::net::TcpListener::bind(address).await?;
     assistant::chat_control::install((*root).clone());
+    assistant::card_followup::start((*root).clone());
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));
     tokio::spawn(schedules::serve((*root).clone()));

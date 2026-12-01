@@ -10,7 +10,8 @@
 use super::card_actions::{replies_to_manager, Forward, Forwarded, How};
 use super::card_images::{ValidImage, WrittenImage};
 use super::forward_blocks::{card_context_from, CardContext, UserWords};
-use super::telegram::ports::{BoxFut, DeliverWords, Delivered, Image};
+use super::card_followup_tracker::{Expect, FollowupHandle, Origin};
+use super::telegram::ports::{BoxFut, Delivery, DeliverWords, Delivered, Image};
 use super::telegram::voice_card::{encode_voice_part, VoicePart};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -41,6 +42,11 @@ pub trait ForwardEnv: Send + Sync {
     fn write_images(&self, images: &[ValidImage]) -> std::io::Result<Vec<WrittenImage>>;
     /// Removes images written for words that never went out; nothing refers to them.
     fn discard_images(&self, paths: &[PathBuf]);
+    /// Starts following the turn that will answer words sent under `client_message_id` (TS `expectFollowup`); none when
+    /// nothing follows replies in this process.
+    fn expect_followup(&self, _input: Expect) -> Option<FollowupHandle> {
+        None
+    }
 }
 
 pub fn kind_name(kind: &str) -> &'static str {
@@ -128,6 +134,10 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
     };
     // Chosen here, before the send, so the turn it opens can be followed even when the provider names it first.
     let client_message_id = format!("card-{}", uuid::Uuid::new_v4());
+    // The words go along so the answer can be shown beside the start of what it answers.
+    let following = how.follow_up.as_ref().and_then(Origin::from_value).and_then(|origin| {
+        env.expect_followup(Expect { card_id: card_id.to_owned(), client_message_id: client_message_id.clone(), origin, session_id: target.session_id.clone(), reply: Some(text.to_owned()) })
+    });
     let delivered = env
         .deliver(DeliverWords {
             target_session_id: target.session_id.clone(),
@@ -146,10 +156,22 @@ pub async fn forward_user_words(card: &Value, text: &str, how: How, env: &dyn Fo
     let delivered = match delivered {
         Ok(d) => d,
         Err(error) => {
+            // A send that failed delivered nothing: a reply left followed would wait 12 hours for a turn.
+            if let Some(f) = &following {
+                f.abandon();
+            }
             discard(env, &written);
             return Forwarded::Failed(error);
         }
     };
+    if let Some(f) = &following {
+        f.attach(match delivered.delivered.as_str() {
+            "inserted" => Some(Delivery::Inserted),
+            "queued" => Some(Delivery::Queued),
+            "started" => Some(Delivery::Started),
+            _ => None,
+        });
+    }
     env.user_wrote(&delivered.session_id);
     let mut trace = json!({"cardId":card_id,"channel":actor.channel,"ok":how.ok});
     if let Some((id, _)) = &how.choice {
@@ -220,6 +242,8 @@ mod tests {
     struct Fake {
         case: Value,
         calls: Mutex<Vec<Value>>,
+        /// Set by the tests that follow a reply; the traced cases never do.
+        tracker: Option<FollowupTracker>,
     }
 
     fn uw_json(w: &Uw) -> Value {
@@ -271,7 +295,12 @@ mod tests {
         }
     }
 
+    use super::super::card_followup_tracker::{Cancel, Config as FollowConfig, Deps as FollowDeps, FollowupResult, FollowupTracker, TurnEnd};
+
     impl ForwardEnv for Fake {
+        fn expect_followup(&self, input: Expect) -> Option<FollowupHandle> {
+            self.tracker.as_ref().map(|t| t.expect(input))
+        }
         fn now(&self) -> i64 {
             self.case["now"].as_i64().unwrap_or(1796119200000)
         }
@@ -400,7 +429,7 @@ mod tests {
         let want: Vec<Value> = serde_json::from_str(include_str!("../../../tests/contracts/forward-traces/forward.golden.json")).unwrap();
         assert_eq!(cases.as_array().unwrap().len(), want.len());
         for (case, want) in cases.as_array().unwrap().iter().zip(&want) {
-            let fake = Fake { case: case.clone(), calls: Mutex::new(vec![]) };
+            let fake = Fake { case: case.clone(), calls: Mutex::new(vec![]), tracker: None };
             let result = forward_user_words(&case["card"], case["text"].as_str().unwrap(), how_of(case), &fake).await;
             let calls = fake.calls.lock().unwrap().clone();
             // The pinned one lets a throwing send escape (a rejected promise) after discarding the images; the port
@@ -415,5 +444,77 @@ mod tests {
             }
             assert_eq!(got, want, "{}", case["name"]);
         }
+    }
+
+    /// A tracker whose chat is idle, clock fixed and timers inert; what it delivers is kept.
+    struct Tracked(Mutex<Vec<Value>>);
+    impl FollowDeps for Tracked {
+        fn canonical(&self, s: &str) -> String {
+            s.to_owned()
+        }
+        fn is_idle(&self, _: &str) -> bool {
+            true
+        }
+        fn turn_id(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn now(&self) -> i64 {
+            7
+        }
+        fn set_timer(&self, _: Box<dyn FnOnce() + Send>, _: i64) -> Cancel {
+            Box::new(|| {})
+        }
+        fn deliver(&self, r: FollowupResult) {
+            self.0.lock().unwrap().push(r.to_value());
+        }
+    }
+
+    async fn forward_following(case_at: usize, follow_up: Option<Value>) -> (FollowupTracker, Arc<Tracked>, Forwarded, Vec<Value>) {
+        let cases = resolve(serde_json::from_str(include_str!("../../../tests/contracts/forward-traces/forward.json")).unwrap());
+        let case = cases[case_at].clone();
+        let deps = Arc::new(Tracked(Mutex::new(vec![])));
+        let tracker = FollowupTracker::new(deps.clone(), FollowConfig::default());
+        let fake = Fake { case: case.clone(), calls: Mutex::new(vec![]), tracker: Some(tracker.clone()) };
+        let mut how = how_of(&case);
+        how.follow_up = follow_up;
+        let result = forward_user_words(&case["card"], case["text"].as_str().unwrap(), how, &fake).await;
+        let calls = fake.calls.lock().unwrap().clone();
+        (tracker, deps, result, calls)
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_a_return_address_is_followed_under_the_id_its_words_went_in_with() {
+        let origin = json!({"channel": "telegram", "chatId": "5", "replyTo": 7});
+        let (tracker, deps, result, calls) = forward_following(0, Some(origin.clone())).await;
+        assert!(matches!(result, Forwarded::Manager { .. }));
+        assert_eq!(tracker.size(), 1);
+        // The words went in with `inserted` (the Fake's default): the reply is gathering the running turn.
+        let answering = tracker.answering(Some("mgr-1"));
+        assert_eq!(answering.len(), 1);
+        assert_eq!(answering[0].origin.to_value(), origin);
+        // The turn that names the id the words were sent under is theirs.
+        let id = calls.iter().find_map(|c| c["deliver"]["clientMessageId"].as_str()).unwrap().to_owned();
+        tracker.on_stream("mgr-1", &json!({"type": "turn_started", "clientMessageId": id}));
+        tracker.on_stream("mgr-1", &json!({"type": "text", "content": "Fine."}));
+        tracker.on_turn_ended("mgr-1", TurnEnd::default());
+        let delivered = deps.0.lock().unwrap().clone();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0]["text"], "Fine.");
+        assert_eq!(delivered[0]["reply"], "Please wait.", "the words go along");
+        assert_eq!(delivered[0]["cardId"], "3f2c8a10-1b2c-4d3e-8f90-123456789abc");
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_no_return_address_a_refused_send_or_a_gone_chat_follows_nothing() {
+        let (none, ..) = forward_following(0, None).await;
+        assert_eq!(none.size(), 0, "an OK has no return address");
+        // Case 5: the chat refuses (the images are discarded).
+        let (refused, _, result, _) = forward_following(5, Some(json!({"channel": "ppm"}))).await;
+        assert!(matches!(result, Forwarded::Failed(_)));
+        assert_eq!(refused.size(), 0, "a reply left followed would wait 12 hours for a turn");
+        // Case 4: the manager chat is gone, so nothing was sent and nothing is followed.
+        let (gone, _, result, _) = forward_following(4, Some(json!({"channel": "ppm"}))).await;
+        assert!(matches!(result, Forwarded::Failed(_)));
+        assert_eq!(gone.size(), 0);
     }
 }

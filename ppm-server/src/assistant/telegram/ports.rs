@@ -113,6 +113,8 @@ pub struct Live {
     /// An approval card is up.
     pub card: bool,
     pub provider_id: Option<String>,
+    /// The id of the latest turn the session opened, kept past its end; `None` when unknown.
+    pub turn_id: Option<String>,
 }
 
 pub struct WakeSend {
@@ -154,7 +156,8 @@ pub enum Lifecycle {
     },
     Migrated { old_session_id: String, new_session_id: String },
     ApprovalShown { session_id: String, request_id: String, card: Value },
-    ApprovalResolved { session_id: String, request_id: String, approved: bool, reason: String },
+    /// `by`: who answered (`telegram`, `assistant`, `ws`…); `answers`: a question card's answers, in question order.
+    ApprovalResolved { session_id: String, request_id: String, approved: bool, reason: String, by: Option<String>, answers: Option<Value> },
 }
 
 #[derive(Clone)]

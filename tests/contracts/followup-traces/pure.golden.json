@@ -1,0 +1,545 @@
+{
+ "blocks": [
+  {
+   "i": 0,
+   "throwaway": true,
+   "confirmation": true
+  },
+  {
+   "i": 1,
+   "throwaway": true,
+   "confirmation": true
+  },
+  {
+   "i": 2,
+   "throwaway": true,
+   "confirmation": true
+  },
+  {
+   "i": 3,
+   "throwaway": true,
+   "confirmation": true
+  },
+  {
+   "i": 4,
+   "throwaway": true,
+   "confirmation": true
+  },
+  {
+   "i": 5,
+   "throwaway": true,
+   "confirmation": true
+  },
+  {
+   "i": 6,
+   "throwaway": true,
+   "confirmation": true
+  },
+  {
+   "i": 7,
+   "throwaway": true,
+   "confirmation": true
+  },
+  {
+   "i": 8,
+   "throwaway": true,
+   "confirmation": true
+  },
+  {
+   "i": 9,
+   "throwaway": true,
+   "confirmation": false
+  },
+  {
+   "i": 10,
+   "throwaway": true,
+   "confirmation": false
+  },
+  {
+   "i": 11,
+   "throwaway": true,
+   "confirmation": false
+  },
+  {
+   "i": 12,
+   "throwaway": false,
+   "confirmation": false
+  },
+  {
+   "i": 13,
+   "throwaway": false,
+   "confirmation": false
+  },
+  {
+   "i": 14,
+   "throwaway": false,
+   "confirmation": false
+  },
+  {
+   "i": 15,
+   "throwaway": false,
+   "confirmation": false
+  },
+  {
+   "i": 16,
+   "throwaway": false,
+   "confirmation": false
+  },
+  {
+   "i": 17,
+   "throwaway": true,
+   "confirmation": false
+  },
+  {
+   "i": 18,
+   "throwaway": true,
+   "confirmation": false
+  },
+  {
+   "i": 19,
+   "throwaway": true,
+   "confirmation": false
+  },
+  {
+   "i": 20,
+   "throwaway": true,
+   "confirmation": false
+  }
+ ],
+ "cuts": [
+  {
+   "i": 0,
+   "text": "short",
+   "truncated": false
+  },
+  {
+   "i": 1,
+   "text": "short",
+   "truncated": true
+  },
+  {
+   "i": 2,
+   "text": "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij",
+   "truncated": true
+  },
+  {
+   "i": 3,
+   "text": "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij",
+   "truncated": true
+  },
+  {
+   "i": 4,
+   "text": "abc",
+   "truncated": true
+  },
+  {
+   "i": 5,
+   "text": "abc",
+   "truncated": true
+  },
+  {
+   "i": 6,
+   "text": "trailing   space",
+   "truncated": true
+  },
+  {
+   "i": 7,
+   "text": "",
+   "truncated": false
+  }
+ ],
+ "answers": [
+  {
+   "i": 0,
+   "name": "nothing",
+   "text": "",
+   "overflow": false
+  },
+  {
+   "i": 1,
+   "name": "plain two blocks, no card",
+   "text": "Không ạ, đắt lắm.\n\nDone.",
+   "overflow": false
+  },
+  {
+   "i": 2,
+   "name": "card opened: confirmations drop",
+   "text": "Here is the real answer, and it is long enough to count as real text 12.",
+   "overflow": false
+  },
+  {
+   "i": 3,
+   "name": "card opened: only short lines keep the last",
+   "text": "Được anh.",
+   "overflow": false
+  },
+  {
+   "i": 4,
+   "name": "card opened: only confirmations",
+   "text": "",
+   "overflow": false
+  },
+  {
+   "i": 5,
+   "name": "opened card but no tool seen",
+   "text": "Card sent.\n\nx",
+   "overflow": false
+  },
+  {
+   "i": 6,
+   "name": "fits: earlier blocks kept",
+   "text": "First part of the answer.\n\nSecond part of the answer.",
+   "overflow": false
+  },
+  {
+   "i": 7,
+   "name": "last alone over the cap",
+   "text": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+   "overflow": true
+  },
+  {
+   "i": 8,
+   "name": "earlier whole block goes",
+   "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…\n\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "overflow": true
+  },
+  {
+   "i": 9,
+   "name": "earlier block cut to fit",
+   "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…\n\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "overflow": true
+  },
+  {
+   "i": 10,
+   "name": "cut would leave under the minimum",
+   "text": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "overflow": true
+  },
+  {
+   "i": 11,
+   "name": "two earlier, shifted",
+   "text": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb…\n\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "overflow": true
+  },
+  {
+   "i": 12,
+   "name": "overflow flag carried",
+   "text": "Short answer.",
+   "overflow": true
+  },
+  {
+   "i": 13,
+   "name": "surrogate at the cut",
+   "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\n\n😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+   "overflow": true
+  }
+ ],
+ "urls": [
+  {
+   "i": 0,
+   "url": "https://ppm.example.com/chat?x=1",
+   "public": true,
+   "placed": {
+    "button": {
+     "text": "Open in PPM",
+     "url": "https://ppm.example.com/chat?x=1"
+    }
+   }
+  },
+  {
+   "i": 1,
+   "url": "https://example.com",
+   "public": true,
+   "placed": {
+    "button": {
+     "text": "Open in PPM",
+     "url": "https://example.com"
+    }
+   }
+  },
+  {
+   "i": 2,
+   "url": "http://ppm.example.com",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: http://ppm.example.com"
+   }
+  },
+  {
+   "i": 3,
+   "url": "https://localhost:8080/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://localhost:8080/"
+   }
+  },
+  {
+   "i": 4,
+   "url": "https://foo.localhost/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://foo.localhost/"
+   }
+  },
+  {
+   "i": 5,
+   "url": "https://printer.local/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://printer.local/"
+   }
+  },
+  {
+   "i": 6,
+   "url": "https://192.168.1.5/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://192.168.1.5/"
+   }
+  },
+  {
+   "i": 7,
+   "url": "https://10.0.0.1/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://10.0.0.1/"
+   }
+  },
+  {
+   "i": 8,
+   "url": "https://172.20.1.1/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://172.20.1.1/"
+   }
+  },
+  {
+   "i": 9,
+   "url": "https://172.32.1.1/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://172.32.1.1/"
+   }
+  },
+  {
+   "i": 10,
+   "url": "https://8.8.8.8/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://8.8.8.8/"
+   }
+  },
+  {
+   "i": 11,
+   "url": "https://singlelabel/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://singlelabel/"
+   }
+  },
+  {
+   "i": 12,
+   "url": "https://user:pw@example.com/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://user:pw@example.com/"
+   }
+  },
+  {
+   "i": 13,
+   "url": "https://[::1]/",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: https://[::1]/"
+   }
+  },
+  {
+   "i": 14,
+   "url": "https://EXAMPLE.com/a b",
+   "public": true,
+   "placed": {
+    "button": {
+     "text": "Open in PPM",
+     "url": "https://EXAMPLE.com/a b"
+    }
+   }
+  },
+  {
+   "i": 15,
+   "url": "not a url",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: not a url"
+   }
+  },
+  {
+   "i": 16,
+   "url": "",
+   "public": false,
+   "placed": {
+    "inline": "Open in PPM: "
+   }
+  }
+ ],
+ "formats": [
+  {
+   "i": 0,
+   "name": "full answer with link",
+   "html": "💬 <b>The manager's answer to your reply</b> · My &lt;Proj&gt;\n<b>Yes</b>, go ahead. It costs &lt;$5&gt; &amp; is safe.",
+   "markup": {
+    "inline_keyboard": [
+     [
+      {
+       "text": "Open in PPM",
+       "url": "https://ppm.example.com/chat?a=1&b=2"
+      }
+     ]
+    ]
+   },
+   "fallbackHtml": "💬 <b>The manager's answer to your reply</b> · My &lt;Proj&gt;\n<b>Yes</b>, go ahead. It costs &lt;$5&gt; &amp; is safe.\n\nOpen in PPM: https://ppm.example.com/chat?a=1&amp;b=2"
+  },
+  {
+   "i": 1,
+   "name": "full, no link",
+   "html": "💬 <b>The manager's answer to your reply</b>\nPlain answer."
+  },
+  {
+   "i": 2,
+   "name": "full, local link goes into the text",
+   "html": "💬 <b>The manager's answer to your reply</b> · P\nPlain answer.\n\nOpen in PPM: http://localhost:8080/x?a=1&amp;b=2"
+  },
+  {
+   "i": 3,
+   "name": "title only",
+   "html": "💬 <b>The manager's answer to your reply</b> · P\n<i>The manager answered your reply; the details stay in PPM for this project.</i>",
+   "markup": {
+    "inline_keyboard": [
+     [
+      {
+       "text": "Open in PPM",
+       "url": "https://ppm.example.com/x"
+      }
+     ]
+    ]
+   },
+   "fallbackHtml": "💬 <b>The manager's answer to your reply</b> · P\n<i>The manager answered your reply; the details stay in PPM for this project.</i>\n\nOpen in PPM: https://ppm.example.com/x"
+  },
+  {
+   "i": 4,
+   "name": "title only with a note and label",
+   "html": "<b>Label</b>\n<i>Kept in PPM &lt;here&gt;.</i>"
+  },
+  {
+   "i": 5,
+   "name": "stopped",
+   "html": "⏹ <i>The manager's turn was stopped before it answered; see the chat.</i> · P",
+   "markup": {
+    "inline_keyboard": [
+     [
+      {
+       "text": "Open in PPM",
+       "url": "https://ppm.example.com/x"
+      }
+     ]
+    ]
+   },
+   "fallbackHtml": "⏹ <i>The manager's turn was stopped before it answered; see the chat.</i> · P\n\nOpen in PPM: https://ppm.example.com/x"
+  },
+  {
+   "i": 6,
+   "name": "stopped, no link or project",
+   "html": "⏹ <i>The manager's turn was stopped before it answered; see the chat.</i>"
+  },
+  {
+   "i": 7,
+   "name": "secret hidden",
+   "html": "💬 <b>The manager's answer to your reply</b>\ntoken [REDACTED] and more\n<i>🔒 1 secret-looking value hidden.</i>"
+  },
+  {
+   "i": 8,
+   "name": "two secrets",
+   "html": "💬 <b>The manager's answer to your reply</b>\na [REDACTED] b [REDACTED]\n<i>🔒 2 secret-looking values hidden.</i>"
+  },
+  {
+   "i": 9,
+   "name": "hidden characters shown",
+   "html": "💬 <b>The manager's answer to your reply</b>\na⟨U+202E⟩b⟨U+200B⟩c"
+  },
+  {
+   "i": 10,
+   "name": "long answer cut",
+   "html": "💬 <b>The manager's answer to your reply</b> · P\nSentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence number one. Sentence\n<i>… see the chat for the rest.</i>"
+  },
+  {
+   "i": 11,
+   "name": "overflow said",
+   "html": "💬 <b>The manager's answer to your reply</b>\nShort.\n<i>… see the chat for the rest.</i>"
+  },
+  {
+   "i": 12,
+   "name": "project name with spaces",
+   "html": "💬 <b>The manager's answer to your reply</b> · a b c\nHi"
+  }
+ ],
+ "pointers": [
+  {
+   "i": 0,
+   "html": "<i>↩ The manager answered with a new card:</i> <b>Approve &lt;deploy&gt;</b> · P",
+   "markup": {
+    "inline_keyboard": [
+     [
+      {
+       "text": "Open in PPM",
+       "url": "https://ppm.example.com/x"
+      }
+     ]
+    ]
+   },
+   "fallbackHtml": "<i>↩ The manager answered with a new card:</i> <b>Approve &lt;deploy&gt;</b> · P\n\nOpen in PPM: https://ppm.example.com/x"
+  },
+  {
+   "i": 1,
+   "html": "<i>↩ The manager answered with a new card:</i> <b>One</b>, <b>Two</b>, <b>Three</b>"
+  },
+  {
+   "i": 2,
+   "html": "<i>↩ The manager answered with a new card:</i> <b>One</b>, <b>Two</b>, <b>Three</b> <i>and 2 more</i> · P Q\n\nOpen in PPM: http://192.168.1.2/x"
+  },
+  {
+   "i": 3,
+   "html": "<i>↩ The manager answered with a new card:</i> <b>Key [REDACTED] and newline</b> · P"
+  }
+ ],
+ "answerCards": [
+  {
+   "i": 0,
+   "answer": true
+  },
+  {
+   "i": 1,
+   "answer": true
+  },
+  {
+   "i": 2,
+   "answer": true
+  },
+  {
+   "i": 3,
+   "answer": false
+  },
+  {
+   "i": 4,
+   "answer": false
+  },
+  {
+   "i": 5,
+   "answer": false
+  },
+  {
+   "i": 6,
+   "answer": true
+  }
+ ],
+ "trackers": []
+}
+

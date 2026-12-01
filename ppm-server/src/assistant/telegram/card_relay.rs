@@ -204,13 +204,32 @@ pub struct LiveStore(pub Server);
 
 impl RelayStore for LiveStore {
     fn add_ref(&self, card_id: &str, chat: &str, message_id: i64) {
+        self.record(card_id, chat, message_id, false);
+    }
+
+    fn refs(&self, card_id: &str) -> Vec<(String, i64)> {
+        let stored = open(&self.0).ok().and_then(|db| db.query_row("SELECT telegram_refs_json FROM assistant_cards WHERE id=?", [card_id], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten());
+        let all: Vec<Value> = stored.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+        all.iter().filter(|r| r["followUp"] != true).filter_map(|r| Some((r["chatId"].as_str()?.to_owned(), r["messageId"].as_i64()?))).collect()
+    }
+
+    fn failed(&self, card_id: &str, why: &str) {
+        // The Rust card table has no `outbound_error` column yet: the reason is in the log.
+        eprintln!("[telegram] card {card_id}: Telegram refused it: {why}");
+    }
+}
+
+impl LiveStore {
+    /// Records a message of the card; `follow_up` marks the manager's answer to a reply, which is kept apart from the
+    /// card's own copies and is never one to answer under.
+    pub fn record(&self, card_id: &str, chat: &str, message_id: i64, follow_up: bool) {
         let result = open(&self.0).and_then(|mut db| {
             let tx = db.transaction().map_err(|e| e.to_string())?;
             let stored: Option<Option<String>> = tx.query_row("SELECT telegram_refs_json FROM assistant_cards WHERE id=?", [card_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
             let Some(stored) = stored else { return Ok(()) };
             let mut refs: Vec<Value> = stored.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
             refs.retain(|r| !(r["chatId"] == chat && r["messageId"] == message_id));
-            refs.push(json!({"chatId": chat, "messageId": message_id}));
+            refs.push(if follow_up { json!({"chatId": chat, "messageId": message_id, "followUp": true}) } else { json!({"chatId": chat, "messageId": message_id}) });
             let (follow, copies): (Vec<Value>, Vec<Value>) = refs.into_iter().partition(|r| r["followUp"] == true);
             let keep = |mut v: Vec<Value>, max: usize| {
                 let extra = v.len().saturating_sub(max);
@@ -224,17 +243,6 @@ impl RelayStore for LiveStore {
         if let Err(e) = result {
             eprintln!("[telegram] card {card_id}: could not record its message: {e}");
         }
-    }
-
-    fn refs(&self, card_id: &str) -> Vec<(String, i64)> {
-        let stored = open(&self.0).ok().and_then(|db| db.query_row("SELECT telegram_refs_json FROM assistant_cards WHERE id=?", [card_id], |r| r.get::<_, Option<String>>(0)).optional().ok().flatten().flatten());
-        let all: Vec<Value> = stored.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
-        all.iter().filter(|r| r["followUp"] != true).filter_map(|r| Some((r["chatId"].as_str()?.to_owned(), r["messageId"].as_i64()?))).collect()
-    }
-
-    fn failed(&self, card_id: &str, why: &str) {
-        // The Rust card table has no `outbound_error` column yet: the reason is in the log.
-        eprintln!("[telegram] card {card_id}: Telegram refused it: {why}");
     }
 }
 
