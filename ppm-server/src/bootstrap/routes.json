@@ -24,11 +24,6 @@
     }
   },
   {
-    "route": "/api/chat/sessions/running",
-    "phase": 5,
-    "data": []
-  },
-  {
     "route": "/api/logs/issues/summary",
     "phase": 10,
     "data": {

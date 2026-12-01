@@ -305,7 +305,7 @@ pub(crate) fn flagged(record: &Value) -> bool {
         || record["origin"]["kind"] == "task-notification"
 }
 
-fn real_prompt(record: &Value) -> bool {
+pub(crate) fn real_prompt(record: &Value) -> bool {
     record["type"] == "user" && !flagged(record) && record_text(&record["message"]).is_some_and(|t| prompt_text_of(&t).is_some())
 }
 
@@ -456,7 +456,7 @@ fn resolve(project: &str, project_path: &str, query: &HashMap<String, String>, i
     Ok(Session { id: id.to_string(), path, project_path: project_path.to_string(), project: project.to_string() })
 }
 
-fn title_of(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn title_of(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {
     if let Some(t) = c.query_row("SELECT title FROM session_titles WHERE session_id=?1", [id], |r| r.get::<_, String>(0)).optional()? {
         return Ok(Some(t));
     }

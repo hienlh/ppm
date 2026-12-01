@@ -9,6 +9,7 @@ pub mod appearance;
 pub mod approvals;
 pub mod chat_misc;
 pub mod chat_reads;
+pub mod chat_status;
 pub mod json_error;
 pub mod jsonl_parse;
 pub mod projects;
@@ -30,6 +31,7 @@ pub fn routes() -> axum::Router<crate::Server> {
         .merge(sessions::routes())
         .merge(chat_misc::routes())
         .merge(chat_reads::routes())
+        .merge(chat_status::routes())
         .merge(approvals::routes())
         .merge(turn_usage::routes())
         .merge(appearance::routes())

@@ -220,6 +220,12 @@ impl Chats {
     pub(crate) fn live(&self, project: &str, id: &str) -> Option<LiveChat> {
         self.0.lock().unwrap().get(&format!("{project}/{id}")).map(live_of)
     }
+    /// What an open chat shows now (phase, pending approval), or None for a chat nobody has opened.
+    pub(crate) fn state_of(&self, project: &str, id: &str) -> Option<Value> {
+        let handle = self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned()?;
+        let state = handle.state.lock().unwrap().clone();
+        Some(state)
+    }
 }
 /// Whether a Claude chat's conversation is on disk (a chat never started has none).
 pub(crate) fn transcript_exists(path: &str, id: &str) -> bool {
@@ -606,6 +612,8 @@ impl Turn {
                 }
                 input=rx.recv()=>{let Some(v)=input else{return Ok(())};match v["type"].as_str(){
                     Some("cancel")=>{self.queue_paused=!self.queue.is_empty();conn.cancel().await?;
+                        // The status route reads a stopped turn from here: the transcript does not say who stopped it.
+                        {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
                         self.state.lock().unwrap()["pendingApproval"]=Value::Null;
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
