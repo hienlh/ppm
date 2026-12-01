@@ -394,6 +394,65 @@ async function probePage(side) {
     resumedStats.ts?.resumedCount === 5 && resumedStats.ts?.sent === 5 && resumedStats.ts?.acks === 5
       && JSON.stringify(resumedStats.ts) === JSON.stringify(resumedStats.rs),
     resumedStats);
+
+  // Slow link + wheel scales down startScreencast dimensions, then settle restores full size (TS==Rust)
+  const slowStarts = {};
+  for (const side of ["ts", "rs"]) {
+    v1[side].send({ type: "navigate", url: "http://example.test/scale-slow" });
+    await v1[side].waitFor(() => v1[side].msgs.some((m) => m.type === "tabs" && m.list.some((t) => t.url === "http://example.test/scale-slow")));
+    const binsBefore = v1[side].bins.length;
+    v1[side].send({ type: "viewport", cssWidth: 1280, cssHeight: 800, dpr: 1, mobile: false });
+    await v1[side].waitFor(() => v1[side].bins.length - binsBefore >= 2);
+    // Feed 4 slow ACKs spaced 250ms apart (~4 fps while viewer-limited at MAX_IN_FLIGHT=2).
+    for (let i = 0; i < 4; i++) {
+      await Bun.sleep(250);
+      await v1[side].waitFor(() => v1[side].bins.length - binsBefore > i);
+      const seq = readSeq(v1[side].bins[binsBefore + i]);
+      v1[side].send({ type: "frame.ack", seq });
+    }
+    await Bun.sleep(40);
+    // Wheel scroll on a slow limited link lowers pictureScale to 0.5 -> 640x400.
+    v1[side].send({ type: "wheel", xFrac: 0.5, yFrac: 0.5, dx: 0, dy: 120 });
+    await Bun.sleep(60);
+    // Wait past SETTLE_MS (120ms) -> restores full 1280x800.
+    await Bun.sleep(200);
+    slowStarts[side] = (await probePage(side))?.starts ?? [];
+  }
+  const hasReduced = (arr) => arr.some((s) => s.maxWidth === 640 && s.maxHeight === 400);
+  const endsFull = (arr) => arr.length >= 3 && arr[0].maxWidth === 1280 && arr[arr.length - 1].maxWidth === 1280 && arr[arr.length - 1].maxHeight === 800;
+  check("slow link + wheel scales startScreencast down to 640x400 and settle restores 1280x800 (TS==Rust)",
+    hasReduced(slowStarts.ts) && endsFull(slowStarts.ts)
+      && JSON.stringify(slowStarts.ts) === JSON.stringify(slowStarts.rs),
+    slowStarts);
+
+  // Fast link + wheel preserves full 1280x800 resolution (never scales down) (TS==Rust)
+  const fastStarts = {};
+  for (const side of ["ts", "rs"]) {
+    v1[side].send({ type: "navigate", url: "http://example.test/scale-fast" });
+    await v1[side].waitFor(() => v1[side].msgs.some((m) => m.type === "tabs" && m.list.some((t) => t.url === "http://example.test/scale-fast")));
+    const binsBefore = v1[side].bins.length;
+    v1[side].send({ type: "viewport", cssWidth: 1280, cssHeight: 800, dpr: 1, mobile: false });
+    // Immediately ACK 4 frames as soon as each arrives so inFlight never hits MAX_IN_FLIGHT=2.
+    let acked = 0;
+    const deadline = Date.now() + 1500;
+    while (acked < 4 && Date.now() < deadline) {
+      while (acked < v1[side].bins.length - binsBefore && acked < 4) {
+        const seq = readSeq(v1[side].bins[binsBefore + acked]);
+        v1[side].send({ type: "frame.ack", seq });
+        acked++;
+      }
+      await Bun.sleep(10);
+    }
+    v1[side].send({ type: "wheel", xFrac: 0.5, yFrac: 0.5, dx: 0, dy: 120 });
+    await Bun.sleep(220);
+    fastStarts[side] = (await probePage(side))?.starts ?? [];
+  }
+  check("fast link + wheel preserves full 1280x800 startScreencast dimensions (TS==Rust)",
+    fastStarts.ts.length >= 1
+      && fastStarts.ts.every((s) => s.maxWidth === 1280 && s.maxHeight === 800)
+      && fastStarts.rs.length >= 1
+      && fastStarts.rs.every((s) => s.maxWidth === 1280 && s.maxHeight === 800),
+    fastStarts);
 }
 
 // ---- 7. Uploads + File Chooser flow

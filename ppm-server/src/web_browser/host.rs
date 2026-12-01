@@ -167,17 +167,96 @@ impl HeldInput {
     }
 }
 
+const LINK_WINDOW_MS: i64 = 2000;
+const SCROLL_TARGET_FPS: f64 = 12.0;
+
 #[derive(Default)]
-struct PacerState {
+pub(crate) struct LinkMonitor {
+    acks: Vec<i64>,
+    limited: Vec<i64>,
+}
+
+impl LinkMonitor {
+    pub(crate) fn on_viewer_ack(&mut self, at: i64) {
+        self.acks.push(at);
+        self.prune(at);
+    }
+
+    pub(crate) fn on_viewer_limited(&mut self, at: i64) {
+        if self.limited.last().copied() == Some(at) {
+            return;
+        }
+        self.limited.push(at);
+        self.prune(at);
+    }
+
+    pub(crate) fn link_fps(&mut self, now: i64) -> Option<f64> {
+        self.prune(now);
+        if self.limited.is_empty() || self.acks.len() < 3 {
+            return None;
+        }
+        let span = self.acks.last()? - self.acks.first()?;
+        (span > 0).then(|| ((self.acks.len() - 1) as f64 * 1000.0) / span as f64)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.acks.clear();
+        self.limited.clear();
+    }
+
+    fn prune(&mut self, now: i64) {
+        let from = now - LINK_WINDOW_MS;
+        self.acks.retain(|&t| t >= from);
+        self.limited.retain(|&t| t >= from);
+    }
+}
+
+pub(crate) fn choose_scale(moving: bool, link_fps: Option<f64>, cap_fps: f64) -> f64 {
+    let Some(fps) = link_fps else {
+        return 1.0;
+    };
+    if !moving {
+        return 1.0;
+    }
+    let target = cap_fps.min(SCROLL_TARGET_FPS);
+    for (scale, bytes_ratio) in [(1.0, 1.0), (0.75, 0.57), (0.5, 0.29)] {
+        if fps / bytes_ratio >= target {
+            return scale;
+        }
+    }
+    0.5
+}
+
+pub(crate) struct PacerState {
     session_id: Option<String>,
-    in_flight: usize,
-    chrome_unacked: usize,
+    pub(crate) in_flight: usize,
+    pub(crate) chrome_unacked: usize,
     chrome_session: i64,
     last_ack_at: Option<Instant>,
     ack_timer: Option<JoinHandle<()>>,
     settle_timer: Option<JoinHandle<()>>,
     input_pending: bool,
     held_since_input: bool,
+    scale: f64,
+    link: LinkMonitor,
+}
+
+impl Default for PacerState {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            in_flight: 0,
+            chrome_unacked: 0,
+            chrome_session: 0,
+            last_ack_at: None,
+            ack_timer: None,
+            settle_timer: None,
+            input_pending: false,
+            held_since_input: false,
+            scale: 1.0,
+            link: LinkMonitor::default(),
+        }
+    }
 }
 
 impl PacerState {
@@ -195,12 +274,24 @@ impl PacerState {
         self.session_id = None;
         if reset_in_flight {
             self.in_flight = 0;
+            self.scale = 1.0;
+            self.link.reset();
         }
         self.chrome_unacked = 0;
         self.chrome_session = 0;
         self.last_ack_at = None;
         self.input_pending = false;
         self.held_since_input = false;
+    }
+
+    /// Record arrival of a Chrome screencast frame: only frames queued for the viewer
+    /// consume an in-flight ACK slot; dropped frames still need Chrome ACK accounting.
+    pub(crate) fn note_chrome_frame(&mut self, queued_to_viewer: bool, chrome_session: i64) {
+        if queued_to_viewer {
+            self.in_flight += 1;
+        }
+        self.chrome_unacked += 1;
+        self.chrome_session = chrome_session;
     }
 }
 
@@ -279,6 +370,7 @@ fn now_ms() -> i64 {
 pub struct WebBrowserState {
     inner: Arc<Mutex<Inner>>,
     start_lock: Arc<tokio::sync::Mutex<()>>,
+    restream_lock: Arc<tokio::sync::Mutex<()>>,
     pub nonces: Arc<NonceStore>,
     pub downloads: Arc<DownloadManager>,
     frame_seq: Arc<AtomicU32>,
@@ -289,6 +381,7 @@ impl Default for WebBrowserState {
         Self {
             inner: Arc::new(Mutex::new(Inner::default())),
             start_lock: Arc::new(tokio::sync::Mutex::new(())),
+            restream_lock: Arc::new(tokio::sync::Mutex::new(())),
             nonces: Arc::new(NonceStore::default()),
             downloads: Arc::new(DownloadManager::default()),
             frame_seq: Arc::new(AtomicU32::new(0)),
@@ -1059,13 +1152,12 @@ impl WebBrowserState {
                             .unwrap_or(800.0)
                             .round()
                             .clamp(0.0, 65535.0) as u16;
-                        let _ = ctrl.send_binary(encode_picture_frame(seq, w, h, &jpeg));
+                        let queued = ctrl.send_binary(encode_picture_frame(seq, w, h, &jpeg));
                         {
                             let mut g = self.inner.lock().unwrap();
                             if g.pacer.session_id.as_deref() == Some(sid) {
-                                g.pacer.in_flight += 1;
-                                g.pacer.chrome_unacked += 1;
-                                g.pacer.chrome_session = p["sessionId"].as_i64().unwrap_or(0);
+                                g.pacer
+                                    .note_chrome_frame(queued, p["sessionId"].as_i64().unwrap_or(0));
                             }
                         }
                         self.pacer_maybe_ack();
@@ -1316,6 +1408,7 @@ impl WebBrowserState {
     }
 
     async fn restream_inner(&self, new_viewer: bool) {
+        let _guard = self.restream_lock.lock().await;
         let (prev_stop, work) = {
             let mut g = self.inner.lock().unwrap();
             let has_ctrl = g
@@ -1329,7 +1422,14 @@ impl WebBrowserState {
                 .and_then(|id| g.tabs.iter().find(|t| &t.info.id == id))
                 .cloned();
             let prev_sid = g.pacer.session_id.clone();
-            g.pacer.clear_timers();
+            if let Some(t) = g.pacer.ack_timer.take() {
+                t.abort();
+            }
+            if new_viewer {
+                if let Some(t) = g.pacer.settle_timer.take() {
+                    t.abort();
+                }
+            }
             g.pacer.session_id = None;
             if !has_ctrl || cdp.is_none() || tab.is_none() {
                 g.streamed_tab_id = None;
@@ -1341,25 +1441,34 @@ impl WebBrowserState {
                 g.streamed_tab_id = Some(tab.info.id.clone());
                 if new_viewer {
                     g.pacer.in_flight = 0;
+                    g.pacer.scale = 1.0;
+                    g.pacer.link.reset();
                 }
                 g.pacer.chrome_unacked = 0;
                 g.pacer.chrome_session = 0;
                 g.pacer.last_ack_at = None;
                 g.pacer.session_id = Some(tab.session_id.clone());
                 let prev = prev_sid.map(|s| (cdp.clone(), s));
-                (prev, Some((cdp, tab.session_id, g.viewport, g.jpeg_quality)))
+                (
+                    prev,
+                    Some((cdp, tab.session_id, g.viewport, g.jpeg_quality, g.pacer.scale)),
+                )
             }
         };
         if let Some((cdp, sid)) = prev_stop {
             let _ = cdp.send("Page.stopScreencast", json!({}), Some(&sid)).await;
         }
-        let Some((cdp, sid, vp, quality)) = work else {
+        let Some((cdp, sid, vp, quality, pacer_scale)) = work else {
             return;
         };
         if new_viewer {
             apply_viewport(&cdp, &sid, vp).await;
         }
-        let scale = vp.dpr.min(2.0);
+        let scale = if pacer_scale < 1.0 {
+            pacer_scale
+        } else {
+            vp.dpr.min(2.0)
+        };
         let _ = cdp
             .send(
                 "Page.startScreencast",
@@ -1385,6 +1494,7 @@ impl WebBrowserState {
                 return;
             }
             if g.pacer.in_flight >= MAX_IN_FLIGHT_FRAMES {
+                g.pacer.link.on_viewer_limited(now_ms());
                 if g.pacer.input_pending {
                     g.pacer.held_since_input = true;
                 }
@@ -1444,6 +1554,7 @@ impl WebBrowserState {
     fn pacer_ack(&self) {
         {
             let mut g = self.inner.lock().unwrap();
+            g.pacer.link.on_viewer_ack(now_ms());
             if g.pacer.in_flight > 0 {
                 g.pacer.in_flight -= 1;
             }
@@ -1451,33 +1562,57 @@ impl WebBrowserState {
         self.pacer_maybe_ack();
     }
 
-    fn pacer_note_input(&self) {
-        let mut g = self.inner.lock().unwrap();
-        if g.pacer.session_id.is_none() {
-            return;
-        }
-        g.pacer.input_pending = true;
-        if g.pacer.chrome_unacked > 0 {
-            g.pacer.held_since_input = true;
-        }
-        if let Some(t) = g.pacer.settle_timer.take() {
-            t.abort();
-        }
-        let me = self.clone();
-        g.pacer.settle_timer = Some(tokio::spawn(async move {
-            tokio::time::sleep(SETTLE_MS).await;
-            let stale = {
-                let mut g = me.inner.lock().unwrap();
-                g.pacer.settle_timer = None;
-                let was_held = g.pacer.held_since_input;
-                g.pacer.input_pending = false;
-                g.pacer.held_since_input = false;
-                was_held
-            };
-            if stale {
-                me.restream_inner(false).await;
+    fn pacer_note_input(&self, scrolling: bool) {
+        let refresh_now = {
+            let mut g = self.inner.lock().unwrap();
+            if g.pacer.session_id.is_none() {
+                return;
             }
-        }));
+            g.pacer.input_pending = true;
+            if g.pacer.chrome_unacked > 0 {
+                g.pacer.held_since_input = true;
+            }
+            let mut should_refresh = false;
+            if scrolling && g.pacer.scale == 1.0 {
+                let cap_fps = if g.auto_fps {
+                    super::settings::AUTO_FPS_CAP
+                } else {
+                    g.fps_cap.clamp(5, 30)
+                } as f64;
+                let link_fps = g.pacer.link.link_fps(now_ms());
+                let next_scale = choose_scale(true, link_fps, cap_fps);
+                if next_scale < 1.0 {
+                    g.pacer.scale = next_scale;
+                    should_refresh = true;
+                }
+            }
+            if let Some(t) = g.pacer.settle_timer.take() {
+                t.abort();
+            }
+            let me = self.clone();
+            g.pacer.settle_timer = Some(tokio::spawn(async move {
+                tokio::time::sleep(SETTLE_MS).await;
+                let stale = {
+                    let mut g = me.inner.lock().unwrap();
+                    g.pacer.settle_timer = None;
+                    let was_stale = g.pacer.held_since_input || g.pacer.scale < 1.0;
+                    g.pacer.input_pending = false;
+                    g.pacer.held_since_input = false;
+                    g.pacer.scale = 1.0;
+                    was_stale
+                };
+                if stale {
+                    me.restream_inner(false).await;
+                }
+            }));
+            should_refresh
+        };
+        if refresh_now {
+            let me = self.clone();
+            tokio::spawn(async move {
+                me.restream_inner(false).await;
+            });
+        }
     }
 
     pub async fn on_client_message(&self, home: &std::path::Path, viewer: &ViewerHandle, msg: ClientMessage) {
@@ -1723,7 +1858,7 @@ impl WebBrowserState {
                     }
                     current
                 };
-                self.pacer_note_input();
+                self.pacer_note_input(false);
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
                     let x = (x_frac.clamp(0.0, 1.0) * vp.css_width as f64).round();
                     let y = (y_frac.clamp(0.0, 1.0) * vp.css_height as f64).round();
@@ -1752,7 +1887,7 @@ impl WebBrowserState {
                 dy,
             } => {
                 self.inner.lock().unwrap().last_input_at = now_ms();
-                self.pacer_note_input();
+                self.pacer_note_input(true);
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
                     let x = (x_frac.clamp(0.0, 1.0) * vp.css_width as f64).round();
                     let y = (y_frac.clamp(0.0, 1.0) * vp.css_height as f64).round();
@@ -1789,7 +1924,7 @@ impl WebBrowserState {
                         g.held_input.key_up(&code);
                     }
                 }
-                self.pacer_note_input();
+                self.pacer_note_input(false);
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
                     let mods = (if modifiers.alt { 1 } else { 0 })
                         | (if modifiers.ctrl { 2 } else { 0 })
@@ -1834,7 +1969,7 @@ impl WebBrowserState {
             }
             ClientMessage::Text { text } => {
                 self.inner.lock().unwrap().last_input_at = now_ms();
-                self.pacer_note_input();
+                self.pacer_note_input(false);
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
                     let _ = cdp
                         .send(
@@ -1851,7 +1986,7 @@ impl WebBrowserState {
                 sel_end,
             } => {
                 self.inner.lock().unwrap().last_input_at = now_ms();
-                self.pacer_note_input();
+                self.pacer_note_input(false);
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
                     let _ = cdp
                         .send(
@@ -1864,7 +1999,7 @@ impl WebBrowserState {
             }
             ClientMessage::Touch { phase, points } => {
                 self.inner.lock().unwrap().last_input_at = now_ms();
-                self.pacer_note_input();
+                self.pacer_note_input(true);
                 if let (Some(cdp), Some(tab)) = (cdp, active_tab) {
                     let pts: Vec<Value> = points
                         .iter()

@@ -36,7 +36,8 @@ const heldKeys = new Set();
 let heldButtons = 0;
 let keyUps = [];
 let mouseReleases = 0;
-let burstSession = null; // { sessionId, sent, acks, max }
+let burstSession = null; // { sessionId, sent, acks, max, delayMs }
+let screencastStarts = [];
 
 function createTabRecord(url = "about:blank", title = "New Tab") {
   const n = nextTab++;
@@ -214,6 +215,8 @@ async function handleCommand(msg) {
           heldButtons = 0;
           keyUps = [];
           mouseReleases = 0;
+        } else if (url === "http://example.test/scale-slow" || url === "http://example.test/scale-fast") {
+          screencastStarts = [];
         }
         return;
       }
@@ -260,8 +263,9 @@ async function handleCommand(msg) {
       reply({});
       const tab = tabBySession(sessionId);
       if (sessionId) {
+        screencastStarts.push({ maxWidth: Number(params.maxWidth ?? 0), maxHeight: Number(params.maxHeight ?? 0) });
         if (tab?.url === "http://example.test/burst") {
-          burstSession = { sessionId, sent: 1, acks: 0, max: 5 };
+          burstSession = { sessionId, sent: 1, acks: 0, max: 5, delayMs: 10 };
           setTimeout(() => {
             if (!burstSession || burstSession.sessionId !== sessionId) return;
             send({
@@ -270,6 +274,34 @@ async function handleCommand(msg) {
               params: {
                 data: TINY_JPEG_B64,
                 sessionId: 101,
+                metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
+              },
+            });
+          }, 10);
+        } else if (tab?.url === "http://example.test/scale-slow") {
+          burstSession = { sessionId, sent: 1, acks: 0, max: 30, delayMs: 5 };
+          setTimeout(() => {
+            if (!burstSession || burstSession.sessionId !== sessionId) return;
+            send({
+              sessionId,
+              method: "Page.screencastFrame",
+              params: {
+                data: TINY_JPEG_B64,
+                sessionId: 201,
+                metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
+              },
+            });
+          }, 5);
+        } else if (tab?.url === "http://example.test/scale-fast") {
+          burstSession = { sessionId, sent: 1, acks: 0, max: 30, delayMs: 55 };
+          setTimeout(() => {
+            if (!burstSession || burstSession.sessionId !== sessionId) return;
+            send({
+              sessionId,
+              method: "Page.screencastFrame",
+              params: {
+                data: TINY_JPEG_B64,
+                sessionId: 301,
                 metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
               },
             });
@@ -303,6 +335,7 @@ async function handleCommand(msg) {
           burstSession.sent++;
           const nextFrameSid = 100 + burstSession.sent;
           const sid = sessionId;
+          const delay = burstSession.delayMs ?? 10;
           setTimeout(() => {
             if (!burstSession || burstSession.sessionId !== sid) return;
             send({
@@ -314,7 +347,7 @@ async function handleCommand(msg) {
                 metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
               },
             });
-          }, 10);
+          }, delay);
         }
       }
       return;
@@ -344,6 +377,14 @@ async function handleCommand(msg) {
               sent: burstSession?.sent ?? 0,
               acks: burstSession?.acks ?? 0,
             }),
+          },
+        });
+      }
+      if (tab?.url === "http://example.test/scale-slow" || tab?.url === "http://example.test/scale-fast") {
+        return reply({
+          result: {
+            type: "string",
+            value: JSON.stringify({ starts: screencastStarts }),
           },
         });
       }
