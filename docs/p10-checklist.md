@@ -28,7 +28,7 @@ The counts below are unique HTTP registrations in the [pinned inventory](api-inv
 | share-host | 5 | Main | Pending family gate |
 | tailscale | 4 | Main | Pending family gate |
 | cloud | 8 | Main | Pending family gate |
-| loopback | 1 | Main | Pending family gate |
+| loopback | 1 | Main | Paired `p10-loopback` passed 11 checks, including delivery to the private listener and rejection of credentials and non-loopback addresses. |
 | speech | 11 | Settings and integrations | Pending family gate |
 | vault | 18 | Settings and integrations | Pending family gate |
 | proxy | 10 | Settings and integrations | Pending family gate |

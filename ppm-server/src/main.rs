@@ -1,4 +1,5 @@
 mod mcp_http;
+mod loopback;
 mod group_chat;
 mod notifications;
 mod schedules;
@@ -297,6 +298,7 @@ async fn run() -> storage::Result<()> {
         .route("/api/design-preview/content/{token}/{*asset}",get(design_preview::content))
         .route("/api/ext-mcp",axum::routing::any(extensions::mcp::handle))
         .route("/api/html-preview/content/{token}/{*asset}",get(files::preview::content))
+        .route("/api/loopback/callback",axum::routing::post(loopback::callback))
         .route("/api/health",get(move ||async move{api::ok(json!({"status":"running","instanceId":instance}))}))
         .route("/api/info",get(||async{api::ok(json!({"version":"0.26.48","minimal_mode":false,"device_name":null,"tunnel_active":false}))}))
         .route("/ws/health",get(|ws:axum::extract::WebSocketUpgrade|async{ws.on_upgrade(|_|async{})}))
