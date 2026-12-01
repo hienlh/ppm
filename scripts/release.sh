@@ -152,16 +152,28 @@ run bun run build:web      || fail "build:web failed."
 # receives its file contents but spins forever waiting for the AMD loader.
 run bun scripts/copy-monaco.ts || fail "copy-monaco failed."
 run bun scripts/precompress-web.ts || fail "precompress-web failed."
+# The Console Host's viewer package (`native/ppm-console-host/ui/`): it ships in the npm package and
+# beside the binary, and PPM hands it to the service with `stage-ui`. Its manifest carries the PPM
+# version, so a release rebuilds it; then every file is checked against that manifest.
+run bun run build:console-host-ui || fail "build:console-host-ui failed."
+if [ "$DRY_RUN" != "1" ]; then
+  bun -e 'import { checkBundledUi } from "./src/services/console-host/console-host-bundle.ts";
+const r = checkBundledUi("native/ppm-console-host/ui");
+if (!r.ok) { console.error(r.error); process.exit(1); }
+console.log(`  -> viewer package ${r.ui.version}, ${r.ui.files.length} files`);' || fail "the viewer package does not match its manifest."
+fi
 
 # Skill assets are generated artifacts kept in git (mirrors the published pkg).
 # Commit + push them if regeneration changed anything, so the tag we cut below
 # matches exactly what npm ships.
 if [ "$DRY_RUN" = "1" ]; then
-  echo "  [dry-run] would commit + push regenerated assets/skills to origin/$BRANCH if they changed"
-elif [ -n "$(git status --porcelain assets/skills)" ]; then
+  echo "  [dry-run] would commit + push regenerated assets/skills and the viewer package to origin/$BRANCH if they changed"
+elif [ -n "$(git status --porcelain assets/skills native/ppm-console-host/ui)" ]; then
   echo "  -> skill assets changed — committing"
+  # `-A` on the viewer package: a rebuild removes the old hashed files as well as adding new ones.
   git add assets/skills
-  git commit -q -m "chore: regenerate skill assets for $TAG"
+  git add -A native/ppm-console-host/ui
+  git commit -q -m "chore: regenerate skill assets and the viewer package for $TAG"
   git push origin "$BRANCH" || fail "pushing skill-asset commit failed (remote moved?)."
 fi
 
@@ -253,6 +265,8 @@ else
       mkdir -p "dist/$name/cli"
       cp "dist/$artifact" "dist/$name/ppm.exe"
       cp -r dist/web "dist/$name/web"
+      mkdir -p "dist/$name/console-host"
+      cp -r native/ppm-console-host/ui "dist/$name/console-host/ui"
       cp "$CLI_CACHE/$plat/package/claude.exe" "dist/$name/cli/claude.exe" || fail "cli copy failed for $name."
       (cd dist && zip -qr "${name}.zip" "$name") || fail "zip failed for $name."
       rm -rf "dist/$name"
@@ -261,6 +275,8 @@ else
       mkdir -p "dist/$artifact-pkg/cli"
       cp "dist/$artifact" "dist/$artifact-pkg/ppm"
       cp -r dist/web "dist/$artifact-pkg/web"
+      mkdir -p "dist/$artifact-pkg/console-host"
+      cp -r native/ppm-console-host/ui "dist/$artifact-pkg/console-host/ui"
       cp "$CLI_CACHE/$plat/package/claude" "dist/$artifact-pkg/cli/claude" || fail "cli copy failed for $artifact."
       chmod +x "dist/$artifact-pkg/cli/claude"
       tar -czf "dist/${artifact}.tar.gz" -C "dist/$artifact-pkg" . || fail "tar failed for $artifact."
