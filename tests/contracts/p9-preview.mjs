@@ -4,6 +4,7 @@ import {Database} from "bun:sqlite";
 const clients=[];
 const printers=[];
 const guests=[];
+const owners=[];
 const canvases=[];
 for(const [port,home,file,lookup] of [
   [process.env.PPM_TS_PORT,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
@@ -41,6 +42,23 @@ for(const [port,home,file,lookup] of [
   const shareBody=await share.json();
   assert.equal(share.status,201,JSON.stringify(shareBody));
   const link=shareBody.data.link.path;
+  owners.push(async () => {
+    const headers={Authorization:"Bearer "+token};
+    const url=base+"/api/project/studio/designs/sample/shares";
+    const list=await fetch(url,{headers});
+    assert.deepEqual((await list.json()).data.links,[shareBody.data.link]);
+    const id=shareBody.data.link.id;
+    const remove=u=>fetch(u,{method:"DELETE",headers});
+    const foreign=await remove(url.replace("/sample/","/different/")+"/"+id);
+    assert.equal(foreign.status,404);
+    const deleted=await remove(url+"/"+id);
+    assert.equal(deleted.status,200);
+    assert.deepEqual((await deleted.json()).data,{deleted:id});
+    assert.equal((await fetch(base+link+"/f/systems/default/tokens.css")).status,404);
+    const empty=await fetch(url,{headers});
+    assert.deepEqual((await empty.json()).data.links,[]);
+    return foreign.json();
+  });
   guests.push(async(tail,kitIsDesign=false)=>{
     if(kitIsDesign)writeFileSync(path+"/designs/kit/design.json","{}");
     const r=await fetch(base+link+"/f/"+tail);
@@ -111,3 +129,7 @@ const [canvasTs,canvasRs]=await Promise.all(canvases.map(run=>run()));
 assert.equal(canvasTs[1],"1");
 assert.deepEqual(canvasRs,canvasTs);
 console.log("PASS instrumented canvas bytes, CSS generations and refresh");
+
+const [ownerTs,ownerRs]=await Promise.all(owners.map(run=>run()));
+assert.deepEqual(ownerRs,ownerTs);
+console.log("PASS share listing, scoped deletion and guest invalidation");

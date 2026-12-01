@@ -170,3 +170,58 @@ pub(crate) async fn create(
         Ok((StatusCode::CREATED,api::ok(json!({"link":{"id":id,"path":format!("/s/{token}"),"label":label,"snapshotId":version,"snapshotCreatedAt":pin.created,"createdAt":time,"updatedAt":time,"expiresAt":exp,"revokedAt":null,"status":"active"}}))).into_response())
     }).await
 }
+
+pub(crate) async fn delete(
+    State(s): State<Server>,
+    Path((name, slug, id)): Path<(String, String, String)>,
+) -> Result<Response, Failure> {
+    api::db(s, move |db| {
+        let project = api::project_path(db, &name)?;
+        schema(db)?;
+        let removed = db.execute(
+            "DELETE FROM design_share_links WHERE project_path=? AND slug=? AND id=?",
+            params![project, slug, id],
+        )?;
+        if removed == 0 {
+            return Ok(refusal(
+                StatusCode::NOT_FOUND,
+                "Share link not found",
+                "not-found",
+            ));
+        }
+        Ok(api::ok(json!({"deleted": id})).into_response())
+    })
+    .await
+}
+
+pub(crate) async fn list(
+    State(s): State<Server>,
+    Path((name, slug)): Path<(String, String)>,
+) -> Result<Response, Failure> {
+    let state = s.clone();
+    api::db(s, move |db| {
+        let project = api::project_path(db, &name)?;
+        if !slug_ok(&slug) {
+            return Ok(refusal(StatusCode::BAD_REQUEST, "Invalid design slug", "bad-input"));
+        }
+        schema(db)?;
+        let mut stmt = db.prepare("SELECT id,code_hash,code_version,snapshot_id,label,created_at,updated_at,expires_at,revoked_at FROM design_share_links WHERE project_path=? AND slug=? ORDER BY created_at,id")?;
+        let mut rows = stmt.query(params![project,slug])?;
+        let mut links = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id:String = row.get(0)?;
+            let token = code(&state,&id,row.get(2)?)?;
+            let current = hash(&token) == row.get::<_,String>(1)?;
+            let version:String = row.get(3)?;
+            let snapshot = pin(&state,&project,&slug,&version);
+            let exp:Option<i64> = row.get(7)?;
+            let rev:Option<i64> = row.get(8)?;
+            let status = if rev.is_some() { "revoked" } else if !current { "needs-new-code" } else if snapshot.is_none() { "design-missing" } else if exp.is_some_and(|t| t <= now()) { "expired" } else { "active" };
+            links.push(json!({"id":id,"label":row.get::<_,String>(4)?,"snapshotId":version,
+                "snapshotCreatedAt":snapshot.map(|v|v.created),"createdAt":row.get::<_,i64>(5)?,
+                "updatedAt":row.get::<_,i64>(6)?,"expiresAt":exp,"revokedAt":rev,"status":status,
+                "path":(current && rev.is_none()).then(||format!("/s/{token}"))}));
+        }
+        Ok(api::ok(json!({"links":links})).into_response())
+    }).await
+}
