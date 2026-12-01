@@ -38,7 +38,15 @@ Every row names the suite that exercises the route against the pinned TypeScript
 | 6. Event loop, resources, hardware, host, app icon, services | `basic-system-info.mjs` `e76edab54a4f` | `8fddb786f983` | 92 pass, 0 fail |
 | Sweep: every listed 501/405 pair is mounted | `basic-coverage-sweep.mjs` `bf79ec87ef3a` | `8fddb786f983` | 110 pairs, none 501/405 |
 
-All 21 suites were re-run in one sequence on the final binary (`8fddb786f983...`, source head `9d6a855`, tree `be27ad24ea51...`) with `basic-lib.mjs` `3c4f5dc5f7de` and `run-p1.sh` `bf87ee0ae1ff`, after the global CORS layer landed, because that layer touches every response. 0 failures.
+All 20 suites above (the sweep is one of them; the batch rows are grouped by route family) were re-run in one sequence on the final binary of the standalone branch (`8fddb786f983...`, source head `9d6a855`, tree `be27ad24ea51...`) with `basic-lib.mjs` `3c4f5dc5f7de` and `run-p1.sh` `bf87ee0ae1ff`, after the global CORS layer landed, because that layer touches every response. 0 failures.
+
+### Integrated on main `e4aed596`
+
+Branch `p1-p7-basic-integrated`, head `9c15a83b`: the six commits `ad24d247`..`8c3bac53` that main did not have, picked on top of main. Conflicts were in `run-p1.sh` (main's `$PPM_TS_PORT` and suite list kept, `basic-system-info`'s fake host tools and `basic-mcp-auth` added), `ppm-server/src/main.rs` (design-mcp, db-tools-mcp and `design_share::protect_shell` kept, tab-tools-mcp, the mcp-auth callback and the CORS wrap added) and `docs/deviations.md` (both sides' rows kept). One change beyond the merge: the CORS layer leaves `/s` and `/s/*` alone, because the reference mounts the design share pages ahead of its CORS layer (they set their own headers and answer OPTIONS themselves).
+
+Binary `8111e518cb1e...` (sha256 `8111e518cb1eb8c991235c68eaf36096c9a9e947f152420dd774319a872c1a97`), tree `d3985b346a91...`, built with `CARGO_TARGET_DIR=~/.cache/ppm-rs-basic-integrate-target`. All 20 suites: 0 failures, counts as in the table (approvals 57, chat-fork 26, chat 224, chat-reads 45, chat-search 45, chat-send 44, chat-status 42, sweep 1 check over 110 pairs, file-changes 90, mcp-auth 57, projects 95, sessions 142, settings-access 200, settings-appearance 239, settings-config 192, settings-mcp 149, system-info 92, system-procs 82, tab-tools 41, turns 89). `basic-chat.mjs` is main's copy (`c5048a1d8e38`), the rest are unchanged. Main's design-share suites on the same binary: p9-guest 6, p9-preview 20, p9-comments 168, p9-comments-notify 14 paired checks (own runner), all green; p9-route-coverage prints the same ts/rs statuses.
+
+Still open and explicit: a valid file-changes request that needs the reference's line diff (a kept "before" copy, a path inside a git repository, an Undo journal, a turn list or revert for a session with a transcript) answers 501 on ppm-rs.
 
 ## What is not paired
 
