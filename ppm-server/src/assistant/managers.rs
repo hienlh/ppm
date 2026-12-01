@@ -111,7 +111,15 @@ async fn check(
         let key=project_path(db,&project)?;
         validate_chat(db,&project,&id)?;
         let mode:Option<String>=db.query_row("SELECT mode FROM chat_permission_modes WHERE id=?",[&id],|r|r.get(0)).optional()?;
-        let previous:Option<(String,Option<String>)>=db.query_row("SELECT m.session_id,coalesce(t.title,s.title) FROM manager_chats m LEFT JOIN session_titles t ON t.session_id=m.session_id LEFT JOIN chat_sessions s ON s.id=m.session_id WHERE project_key=?",[key],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let previous:Option<(String,Option<String>)>=db.query_row(
+            "SELECT m.session_id,coalesce(nullif(t.title,''),CASE WHEN started.id IS NOT NULL THEN nullif(s.title,'') END)
+               FROM manager_chats m LEFT JOIN session_titles t ON t.session_id=m.session_id
+               LEFT JOIN chat_sessions s ON s.id=m.session_id
+               LEFT JOIN claude_started_sessions started ON started.id=m.session_id
+              WHERE m.project_key=?",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
         let already=previous.as_ref().is_some_and(|(sid,_)|sid==&id);
         let replaces=previous.filter(|(sid,_)|sid!=&id).map(|(sid,title)|json!({"sessionId":sid,"title":title}));
         let config=crate::chat::prepare::config(db)?;
@@ -157,7 +165,8 @@ async fn create(State(s): State<Server>, Path(project): Path<String>, raw: Bytes
 }
 
 async fn set_manager(s: Server, project: String, existing: Option<String>, title: String) -> Reply {
-    api::db(s.clone(), move |db| {
+    let project_name = project.clone();
+    let (key, id, mode, previous, touched) = api::db(s.clone(), move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let key = project_path(&tx, &project)?;
         let (id,mode)=if let Some(id)=existing {
@@ -170,6 +179,29 @@ async fn set_manager(s: Server, project: String, existing: Option<String>, title
             tx.execute("INSERT INTO chat_permission_modes(id,mode) VALUES(?,?)",params![id,mode])?;
             (id,Some(mode))
         };
+        let mut touched = vec![project.clone()];
+        let other_projects: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT m.project_key, coalesce(p.name, '')
+                   FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
+                  WHERE m.session_id=?1 AND m.project_key<>?2",
+            )?;
+            let rows = stmt
+                .query_map(params![&id, &key], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (other_key, other_name) in other_projects {
+            retire_row(&tx, &other_key)?;
+            let name = if other_name.is_empty() {
+                other_key.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned()
+            } else {
+                other_name
+            };
+            if !name.is_empty() && !touched.contains(&name) {
+                touched.push(name);
+            }
+        }
         let previous: Option<String> = tx.query_row(
             "SELECT session_id FROM manager_chats WHERE project_key=?", [&key], |r| r.get(0)
         ).optional()?;
@@ -193,13 +225,94 @@ async fn set_manager(s: Server, project: String, existing: Option<String>, title
         if previous.as_deref()!=Some(&id) {
             crate::tasks::manager_assigned(&tx,&key,now)?;
         }
-        let managers=summaries(&tx,&s)?;
         tx.commit()?;
-        announce(&s,&project,managers);
-        let mut result=json!({"sessionId":id,"replaced":previous.filter(|old|old!=&id)});
-        if let Some(mode)=mode{result["providerId"]=json!("claude");result["permissionMode"]=json!(mode);}
-        Ok(api::ok(result))
-    }).await
+        Ok((key, id, mode, previous, touched))
+    }).await?;
+    crate::org::seed_manager_rules(
+        &s,
+        crate::org::RulesTarget {
+            project_key: key.clone(),
+            project_path: key,
+            project_name,
+            session_id: id.clone(),
+        },
+    )
+    .await;
+    announce_managers_for(&s, &touched).await;
+    let mut result=json!({"sessionId":id,"replaced":previous.filter(|old|old!=&id)});
+    if let Some(mode)=mode{result["providerId"]=json!("claude");result["permissionMode"]=json!(mode);}
+    Ok(api::ok(result))
+}
+
+fn retire_row(db: &Connection, key: &str) -> rusqlite::Result<bool> {
+    db.execute(
+        "INSERT OR REPLACE INTO manager_project_settings(project_key,digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at)
+         SELECT project_key,digest,telegram_detail,approves,rules_approved,rules_accepted,rules_proposed,rules_pending_hash,rules_approved_at FROM manager_chats WHERE project_key=?",
+        [key],
+    )?;
+    Ok(db.execute("DELETE FROM manager_chats WHERE project_key=?", [key])? > 0)
+}
+
+pub(crate) fn forget_session_in_db(db: &Connection, ids: &[String]) -> Result<Vec<String>, Failure> {
+    let mut touched = Vec::new();
+    for id in ids {
+        let mut stmt = db.prepare(
+            "SELECT m.project_key, m.project_path, p.name
+               FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key
+              WHERE m.session_id=?",
+        )?;
+        let rows: Vec<(String, String, Option<String>)> = stmt
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for (key, path, name) in rows {
+            if retire_row(db, &key)? {
+                let project = name.unwrap_or_else(|| {
+                    path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned()
+                });
+                if !project.is_empty() && !touched.contains(&project) {
+                    touched.push(project);
+                }
+            }
+        }
+    }
+    Ok(touched)
+}
+
+pub(crate) async fn announce_managers_for(s: &Server, projects: &[String]) {
+    if let Ok(managers) = api::db(s.clone(), {
+        let s = s.clone();
+        move |db| summaries(db, &s)
+    })
+    .await
+    {
+        let _ = s.events.send(json!({"type":"assistant:managers_changed","managers":managers}).to_string());
+        for project in projects {
+            if !project.is_empty() {
+                let _ = s.events.send(json!({"type":"sessions:list_changed","projectName":project}).to_string());
+            }
+        }
+    }
+}
+
+pub(crate) async fn announce_if_manager(s: &Server, session_id: &str) {
+    let sid = session_id.to_owned();
+    let project = api::db(s.clone(), move |db| {
+        let row: Option<(String, Option<String>)> = db
+            .query_row(
+                "SELECT m.project_path, p.name FROM manager_chats m LEFT JOIN projects p ON p.path=m.project_key WHERE m.session_id=?",
+                [&sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(path, name)| {
+            name.unwrap_or_else(|| path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("").to_owned())
+        }))
+    })
+    .await;
+    if let Ok(Some(name)) = project {
+        announce_managers_for(s, &[name]).await;
+    }
 }
 
 fn announce(s: &Server, project: &str, managers: Vec<Value>) {

@@ -882,6 +882,9 @@ impl Turn {
         self.state.lock().unwrap()["turnStop"]=Value::Null;
         self.preview.lock().unwrap().model=Some(msg["model"].as_str().or(provider["model"].as_str()).unwrap_or("claude-opus-5-5").to_owned());
         let limit=provider["max_turns"].as_u64().unwrap_or(1000).to_string();
+        if !msg["content"].as_str().unwrap_or("").trim_start().starts_with('/') {
+            crate::org::check_manager_rules(&self.server, &self.id).await;
+        }
         let mut user_content=msg["content"].clone();
         if self.started && super::history::transcript_path(&self.cwd.to_string_lossy(),&self.id)
             .is_ok_and(|p|p.symlink_metadata().is_err_and(|e|e.kind()==io::ErrorKind::NotFound)) {
