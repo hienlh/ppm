@@ -1,0 +1,386 @@
+//! In-process SOCKS5 egress guard (`egress-process.ts`, `socks5-server.ts`, `address-policy.ts`).
+//! Every connection from PPM's browser passes through this loopback SOCKS5 proxy.
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{broadcast, Notify},
+    task::JoinHandle,
+};
+
+pub const EGRESS_CANARY_HOST: &str = "ppm-egress-canary.invalid";
+const BLOCK_REPORT_EVERY: Duration = Duration::from_secs(5);
+const METADATA_HOSTS: [&str; 5] = [
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+    "metadata.azure.internal",
+];
+
+#[derive(Debug, Clone)]
+pub struct EgressOptions {
+    pub allow_localhost: bool,
+    pub allow_lan: bool,
+    pub blocked_local_ports: HashSet<u16>,
+    pub blocked_host_names: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockedEvent {
+    pub url: String,
+    pub reason: &'static str,
+}
+
+pub struct EgressGuard {
+    pub port: u16,
+    opts: Arc<Mutex<EgressOptions>>,
+    canary: Arc<Notify>,
+    canary_seen: Arc<std::sync::atomic::AtomicBool>,
+    blocked_tx: broadcast::Sender<BlockedEvent>,
+    task: JoinHandle<()>,
+}
+
+impl EgressGuard {
+    pub async fn start(opts: EgressOptions) -> Result<Self, String> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|e| format!("failed to bind egress guard: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("egress local_addr failed: {e}"))?
+            .port();
+        let opts = Arc::new(Mutex::new(opts));
+        let canary = Arc::new(Notify::new());
+        let canary_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (blocked_tx, _) = broadcast::channel(64);
+        let rate_limit = Arc::new(Mutex::new(HashMap::<String, Instant>::new()));
+
+        let opts_c = opts.clone();
+        let canary_c = canary.clone();
+        let canary_seen_c = canary_seen.clone();
+        let blocked_c = blocked_tx.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let o = opts_c.clone();
+                let c = canary_c.clone();
+                let cs = canary_seen_c.clone();
+                let b = blocked_c.clone();
+                let rl = rate_limit.clone();
+                tokio::spawn(async move {
+                    let _ = handle_client(stream, o, c, cs, b, rl).await;
+                });
+            }
+        });
+
+        Ok(Self {
+            port,
+            opts,
+            canary,
+            canary_seen,
+            blocked_tx,
+            task,
+        })
+    }
+
+    pub fn update(&self, opts: EgressOptions) {
+        *self.opts.lock().unwrap() = opts;
+    }
+
+    pub fn subscribe_blocked(&self) -> broadcast::Receiver<BlockedEvent> {
+        self.blocked_tx.subscribe()
+    }
+
+    pub fn canary_handle(&self) -> (Arc<Notify>, Arc<std::sync::atomic::AtomicBool>) {
+        (self.canary.clone(), self.canary_seen.clone())
+    }
+
+    pub fn stop(&self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for EgressGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn is_local_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    let n = n.trim_end_matches('.');
+    if n.is_empty() {
+        return false;
+    }
+    if !n.contains('.') {
+        return true;
+    }
+    [".local", ".lan", ".home.arpa", ".internal", ".localhost", ".ts.net"]
+        .iter()
+        .any(|s| n.ends_with(s))
+}
+
+fn is_metadata_host(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    let n = n.trim_end_matches('.');
+    METADATA_HOSTS.contains(&n)
+}
+
+fn is_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4 == Ipv4Addr::new(169, 254, 169, 254) || v4 == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_metadata_ip(IpAddr::V4(v4));
+            }
+            v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254)
+        }
+    }
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    }
+}
+
+fn is_private_or_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_lan_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_unique_local()
+                || (seg0 & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+        }
+    }
+}
+
+pub(crate) fn check_ip_policy(
+    ip: IpAddr,
+    port: u16,
+    hostname: Option<&str>,
+    opts: &EgressOptions,
+) -> Result<(), &'static str> {
+    if is_metadata_ip(ip) {
+        return Err("metadata");
+    }
+    if is_loopback_ip(ip) {
+        if opts.blocked_local_ports.contains(&port) {
+            return Err("own-port");
+        }
+        if hostname.is_some_and(|h| !is_local_name(h)) {
+            return Err("public-name-inward");
+        }
+        if !opts.allow_localhost {
+            return Err("private-address");
+        }
+        return Ok(());
+    }
+    if is_private_or_lan_ip(ip) {
+        if hostname.is_some_and(|h| !is_local_name(h)) {
+            return Err("public-name-inward");
+        }
+        if !opts.allow_lan {
+            return Err("private-address");
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+async fn send_reply(stream: &mut TcpStream, rep: u8) {
+    let reply = [0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+    let _ = stream.write_all(&reply).await;
+}
+
+fn emit_blocked(
+    tx: &broadcast::Sender<BlockedEvent>,
+    rl: &Mutex<HashMap<String, Instant>>,
+    host: &str,
+    port: u16,
+    reason: &'static str,
+) {
+    let key = format!("{host}:{port}");
+    let mut map = rl.lock().unwrap();
+    let now = Instant::now();
+    if map
+        .get(&key)
+        .is_some_and(|at| now.saturating_duration_since(*at) < BLOCK_REPORT_EVERY)
+    {
+        return;
+    }
+    if map.len() > 512 {
+        map.clear();
+    }
+    map.insert(key.clone(), now);
+    let _ = tx.send(BlockedEvent { url: key, reason });
+}
+
+async fn handle_client(
+    mut client: TcpStream,
+    opts: Arc<Mutex<EgressOptions>>,
+    canary: Arc<Notify>,
+    canary_seen: Arc<std::sync::atomic::AtomicBool>,
+    blocked_tx: broadcast::Sender<BlockedEvent>,
+    rate_limit: Arc<Mutex<HashMap<String, Instant>>>,
+) -> std::io::Result<()> {
+    let mut head = [0u8; 2];
+    client.read_exact(&mut head).await?;
+    if head[0] != 0x05 {
+        return Ok(());
+    }
+    let nmethods = head[1] as usize;
+    let mut methods = vec![0u8; nmethods];
+    client.read_exact(&mut methods).await?;
+    if !methods.contains(&0x00) {
+        client.write_all(&[0x05, 0xff]).await?;
+        return Ok(());
+    }
+    client.write_all(&[0x05, 0x00]).await?;
+
+    let mut req = [0u8; 4];
+    client.read_exact(&mut req).await?;
+    if req[0] != 0x05 || req[1] != 0x01 {
+        send_reply(&mut client, 0x07).await;
+        return Ok(());
+    }
+    let (host_str, literal_ip): (String, Option<IpAddr>) = match req[3] {
+        0x01 => {
+            let mut buf = [0u8; 4];
+            client.read_exact(&mut buf).await?;
+            let ip = IpAddr::V4(Ipv4Addr::from(buf));
+            (ip.to_string(), Some(ip))
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            client.read_exact(&mut len).await?;
+            let mut buf = vec![0u8; len[0] as usize];
+            client.read_exact(&mut buf).await?;
+            let name = String::from_utf8_lossy(&buf).into_owned();
+            let parsed = name.parse::<IpAddr>().ok();
+            (name, parsed)
+        }
+        0x04 => {
+            let mut buf = [0u8; 16];
+            client.read_exact(&mut buf).await?;
+            let ip = IpAddr::V6(Ipv6Addr::from(buf));
+            (ip.to_string(), Some(ip))
+        }
+        _ => {
+            send_reply(&mut client, 0x08).await;
+            return Ok(());
+        }
+    };
+    let mut port_buf = [0u8; 2];
+    client.read_exact(&mut port_buf).await?;
+    let port = u16::from_be_bytes(port_buf);
+
+    let normalized = host_str.trim().to_ascii_lowercase();
+    let normalized = normalized.trim_end_matches('.');
+    if literal_ip.is_none() && normalized == EGRESS_CANARY_HOST {
+        send_reply(&mut client, 0x00).await;
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match client.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        head.extend_from_slice(&buf[..n]);
+                        if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 8192 {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        let _ = client
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        let _ = client.shutdown().await;
+        canary_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        canary.notify_waiters();
+        return Ok(());
+    }
+
+    let snapshot = opts.lock().unwrap().clone();
+    if is_metadata_host(normalized) {
+        emit_blocked(&blocked_tx, &rate_limit, &host_str, port, "metadata");
+        send_reply(&mut client, 0x02).await;
+        return Ok(());
+    }
+    if snapshot.blocked_host_names.contains(normalized) {
+        emit_blocked(&blocked_tx, &rate_limit, &host_str, port, "own-port");
+        send_reply(&mut client, 0x02).await;
+        return Ok(());
+    }
+
+    let target_addr: SocketAddr = if let Some(ip) = literal_ip {
+        if let Err(reason) = check_ip_policy(ip, port, None, &snapshot) {
+            emit_blocked(&blocked_tx, &rate_limit, &host_str, port, reason);
+            send_reply(&mut client, 0x02).await;
+            return Ok(());
+        }
+        SocketAddr::new(ip, port)
+    } else {
+        let resolved: Vec<SocketAddr> = match tokio::net::lookup_host((normalized, port)).await {
+            Ok(iter) => iter.collect(),
+            Err(_) => {
+                emit_blocked(&blocked_tx, &rate_limit, &host_str, port, "dns-failed");
+                send_reply(&mut client, 0x04).await;
+                return Ok(());
+            }
+        };
+        if resolved.is_empty() {
+            emit_blocked(&blocked_tx, &rate_limit, &host_str, port, "dns-failed");
+            send_reply(&mut client, 0x04).await;
+            return Ok(());
+        }
+        for addr in &resolved {
+            if let Err(reason) = check_ip_policy(addr.ip(), port, Some(normalized), &snapshot) {
+                emit_blocked(&blocked_tx, &rate_limit, &host_str, port, reason);
+                send_reply(&mut client, 0x02).await;
+                return Ok(());
+            }
+        }
+        resolved[0]
+    };
+
+    let mut upstream = match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target_addr)).await {
+        Ok(Ok(s)) => s,
+        _ => {
+            send_reply(&mut client, 0x05).await;
+            return Ok(());
+        }
+    };
+    send_reply(&mut client, 0x00).await;
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
+}

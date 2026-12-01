@@ -46,6 +46,7 @@ mod design_shots;
 mod design_preview;
 mod database;
 mod vault;
+mod web_browser;
 use axum::response::IntoResponse;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
@@ -109,6 +110,7 @@ pub struct Server {
     watches: files::watch::Registry,
     leases: metrics::Leases,
     vault: vault::VaultState,
+    pub(crate) web_browser: web_browser::WebBrowserState,
     home: std::sync::Arc<std::path::PathBuf>,
     token: api::LiveToken,
     events: tokio::sync::broadcast::Sender<String>,
@@ -223,6 +225,7 @@ async fn run() -> storage::Result<()> {
         watches: Default::default(),
         leases: Default::default(),
         vault: Default::default(),
+        web_browser: Default::default(),
         home: home.into(),
         token: api::LiveToken::new(token),
         events: tokio::sync::broadcast::channel(128).0,
@@ -237,6 +240,7 @@ async fn run() -> storage::Result<()> {
         .merge(basic::routes())
         .merge(ops::debug_crash::routes())
         .merge(ops::upgrade::routes())
+        .merge(web_browser::routes())
         .merge(session_trace::routes())
         .merge(logs::routes())
         .merge(database::routes())
@@ -335,6 +339,7 @@ async fn run() -> storage::Result<()> {
         .route("/ws/project/{project}/chat/{id}",get(chat::socket::upgrade))
         .route("/ws/project/{name}/lsp",get(lsp::socket::upgrade))
         .route("/ws/extensions",get(extensions::upgrade))
+        .route("/ws/web-browser",get(web_browser::ws_upgrade))
         .route("/ws/global",get(api::socket))
         .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).layer(axum::middleware::from_fn(design_share::protect_shell)).with_state(state);
     // Outside the router, so a preflight is answered even where a route exists but not for that method (axum adds `Allow` to those).
@@ -346,6 +351,15 @@ async fn run() -> storage::Result<()> {
         app
     };
     let listener = tokio::net::TcpListener::bind(address).await?;
+    if let Ok(addr) = listener.local_addr() {
+        root.web_browser.register_own_port(addr.port());
+    }
+    {
+        let wb_home = root.home.clone();
+        tokio::spawn(async move {
+            web_browser::cdp::kill_orphan_chrome(&wb_home).await;
+        });
+    }
     assistant::chat_control::install((*root).clone());
     let devices=root.devices.clone();
     let chats=root.chats.clone();
