@@ -928,7 +928,10 @@ impl Turn {
                     drop(conn);
                     conn=Connection::spawn(cli.as_ref(),&self.cwd,&login,&args)?;
                     if mode=="bypassPermissions"{conn.initialize().await?;}else{conn.initialize_with(json!({"subtype":"initialize","hooks":{"PreToolUse":[{"hookCallbackIds":["approve-write"]}]}})).await?;}
-                    conn.send(&initial_frame).await?;
+                    // Once the turn has shown output, the transcript holds it: sending the prompt
+                    // again would start the turn over, so the CLI is asked to carry on instead.
+                    if answer.is_empty() && tools.is_empty() {conn.send(&initial_frame).await?;}
+                    else {conn.send(&json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,"message":{"role":"user","content":crate::basic::turns::CONTINUE_NUDGE}})).await?;}
                 }
                 _=async {match grace {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>{
                     grace=None; background_request=None;
@@ -992,7 +995,7 @@ impl Turn {
                 }},
                 frame=conn.receive(),if retry_at.is_none()=>{let f=frame?;
                     if let Some((id,_))=account.clone(){
-                        if answer.is_empty() && tools.is_empty() && pending.is_empty() && live_tasks.is_empty() && steered.is_empty() && turn==initial_frame["uuid"]{
+                        if pending.is_empty() && steered.is_empty() && turn==initial_frame["uuid"]{
                             use crate::accounts::retry::{self,Failure};
                             // Another account takes the turn at once: the same message is sent again on it.
                             macro_rules! switch_to {($exclude:expr,$reason:expr)=>{
@@ -1020,7 +1023,7 @@ impl Turn {
                                     }
                                     Failure::Limit(ref text,at)=>{
                                         retry::park(self.server.clone(),id.clone(),at).await.map_err(|e|io::Error::other(e.1))?;
-                                        usage_limited.push(id.clone());
+                                        if !usage_limited.contains(&id){usage_limited.push(id.clone());}
                                         if switch_to!(usage_limited.clone(),"Usage limit reached — switching account"){continue 'frames;}
                                         format!("All accounts have hit their usage limit. Resets {text}. Add another account in Settings → Accounts or wait for the reset.")
                                     }
@@ -1028,7 +1031,7 @@ impl Turn {
                                         // A server error is Anthropic's, not the account's: it waits on the same account.
                                         if matches!(failure,Failure::Transient) {
                                             retry::rate_limited(self.server.clone(),id.clone(),retries).await.map_err(|e|io::Error::other(e.1))?;
-                                            rate_limited.push(id.clone());
+                                            if !rate_limited.contains(&id){rate_limited.push(id.clone());}
                                             if switch_to!(rate_limited.clone(),"Rate limited — switching account"){continue 'frames;}
                                         }
                                         // Waiting only helps a lone account: with several, every one has now said no.
@@ -1047,6 +1050,11 @@ impl Turn {
                                 let mut done=json!({"type":"done","sessionId":self.id});
                                 if !(matches!(failure,Failure::Transient) && f["type"]=="result") {done["resultSubtype"]=json!("error_during_execution");}
                                 self.record_provider_stop(&message,done["resultSubtype"].as_str()).await?;
+                                // A turn refused after it showed output still keeps that output, as an ended turn does.
+                                if !answer.is_empty() || !tools.is_empty() {
+                                    let (id,user,recorded_turn,answer,tools)=(self.id.clone(),std::mem::take(&mut active_content),turn.clone(),std::mem::take(&mut answer),std::mem::take(&mut tools));
+                                    api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&recorded_turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
+                                }
                                 self.claude_done(done);return Ok(()) }
                             }
                         }

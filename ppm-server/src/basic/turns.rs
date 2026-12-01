@@ -83,7 +83,7 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("pattern"))
 }
 
-const CONTINUE_NUDGE: &str = "Continue from where you left off.";
+pub(crate) const CONTINUE_NUDGE: &str = "Continue from where you left off.";
 
 /// `message` without its leading `<ppm-shared-context>` block.
 pub(crate) fn strip_shared_context(message: &str) -> String {
