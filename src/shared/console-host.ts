@@ -52,3 +52,27 @@ export interface ConsoleHostStatus {
 }
 
 export type ConsoleHostTransportPath = "direct" | "relay";
+
+/**
+ * How one Remote Desktop opening went:
+ * - `direct`: the service's own page framed inside PPM (device on Tailscale, PPM on HTTPS);
+ * - `direct-window`: the same page in its own window, because PPM itself is plain HTTP and a
+ *   frame inside an insecure page gets no passkeys;
+ * - `relay`: PPM's copy of the viewer through `/ws/console-host-relay`;
+ * - `legacy`: the old Remote Desktop, only while the service is not installed or is off;
+ * - `blocked`: the service is on but neither of its paths can be used from this page.
+ */
+export const CONSOLE_HOST_OPEN_PATHS = ["direct", "direct-window", "relay", "legacy", "blocked"] as const;
+export type ConsoleHostOpenPath = (typeof CONSOLE_HOST_OPEN_PATHS)[number];
+
+export interface ConsoleHostPathStats {
+  counts: Record<ConsoleHostOpenPath, number>;
+  /** Openings that had to use the old path on a host where the service is supported. */
+  fallbacks: number;
+  last?: { path: ConsoleHostOpenPath; at: string; reason?: string };
+}
+
+/** `GET /api/console-host/status`. */
+export interface ConsoleHostOverview extends ConsoleHostStatus {
+  paths: ConsoleHostPathStats;
+}

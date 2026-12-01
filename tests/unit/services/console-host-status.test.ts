@@ -1,0 +1,136 @@
+/**
+ * PPM's reading of the Console Host control pipe and its record of how openings went, against
+ * a stand-in service on a real local pipe.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { controlRequest } from "../../../src/services/console-host/console-host-control-client.ts";
+import {
+  getConsoleHostStatus,
+  reduceStatus,
+  safeDirectOrigin,
+  turnConsoleHostOff,
+} from "../../../src/services/console-host/console-host-status.ts";
+import { readPathStats, recordPathUsed } from "../../../src/services/console-host/console-host-path-stats.ts";
+import { consoleHostPipes } from "../../../src/services/console-host/console-host-pipes.ts";
+
+let seq = 0;
+const pipePath = () => {
+  const id = `${process.pid}-${Date.now()}-${seq++}`;
+  return process.platform === "win32" ? String.raw`\\.\pipe\ppm-test-console-host-control-` + id : join(tmpdir(), `ppm-chc-${id}.sock`);
+};
+
+const cleanups: Array<() => void> = [];
+afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
+
+/** A control pipe that answers each command from a table; records what it was asked. */
+async function fakeControl(answers: Record<string, string | null>): Promise<{ path: string; asked: string[] }> {
+  const path = pipePath();
+  const asked: string[] = [];
+  const server = net.createServer((c) => {
+    let buf = "";
+    c.on("data", (d) => {
+      buf += d.toString();
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      const req = JSON.parse(buf.slice(0, nl)) as { cmd: string };
+      asked.push(req.cmd);
+      const a = answers[req.cmd];
+      if (a === null) return; // never answers
+      c.end(`${a ?? "{\"error\":\"unknown\"}"}\n`);
+    });
+    c.on("error", () => {});
+  });
+  await new Promise<void>((r) => server.listen(path, r));
+  cleanups.push(() => server.close());
+  return { path, asked };
+}
+
+describe("control client", () => {
+  test("sends one JSON line and returns the answer", async () => {
+    const svc = await fakeControl({ hello: "{\"coreVersion\":\"1.0.0\"}" });
+    const r = await controlRequest("hello", {}, { pipePath: svc.path });
+    expect(r).toEqual({ ok: true, answer: { coreVersion: "1.0.0" } });
+    expect(svc.asked).toEqual(["hello"]);
+  });
+  test("no pipe means the service is absent", async () => {
+    expect(await controlRequest("hello", {}, { pipePath: pipePath() })).toEqual({ ok: false, reason: "absent" });
+  });
+  test("a service that never answers times out", async () => {
+    const svc = await fakeControl({ hello: null });
+    const r = await controlRequest("hello", {}, { pipePath: svc.path, timeoutMs: 200 });
+    expect(r).toEqual({ ok: false, reason: "timeout" });
+  });
+  test("an answer that is not a JSON object is rejected", async () => {
+    const svc = await fakeControl({ hello: "[1,2]" });
+    const r = await controlRequest("hello", {}, { pipePath: svc.path });
+    expect(r.ok).toBe(false);
+  });
+});
+
+describe("status", () => {
+  test("hello + status become what Settings shows", async () => {
+    const svc = await fakeControl({
+      hello: JSON.stringify({ coreVersion: "1.0.0", uiVersion: "1.0.3", protocolVersion: 1 }),
+      status: JSON.stringify({ state: "on", relayEnabled: true, directOrigin: "https://hien-pc.tail1.ts.net:8444", lastSession: { at: "2026-12-01T07:00:00Z", path: "relay" } }),
+    });
+    expect(await getConsoleHostStatus({ pipePath: svc.path })).toEqual({
+      supported: true, service: "on", coreVersion: "1.0.0", uiVersion: "1.0.3", protocolVersion: 1, relayEnabled: true,
+      directOrigin: "https://hien-pc.tail1.ts.net:8444", lastSession: { at: "2026-12-01T07:00:00Z", path: "relay" },
+    });
+  });
+  test("a service switched off reports off", () => {
+    expect(reduceStatus({}, { state: "off" }).service).toBe("off");
+    expect(reduceStatus({}, { enabled: false }).service).toBe("off");
+  });
+  test("no pipe reports absent; a silent service reports an error", async () => {
+    expect((await getConsoleHostStatus({ pipePath: pipePath() })).service).toBe("absent");
+    const svc = await fakeControl({ hello: null });
+    expect((await getConsoleHostStatus({ pipePath: svc.path, timeoutMs: 200 })).service).toBe("error");
+  });
+  test("fields of the wrong type or size are dropped, not passed on", () => {
+    const s = reduceStatus({ coreVersion: 7, uiVersion: "x".repeat(65), protocolVersion: 1.5 }, { relayEnabled: "yes", lastSession: { at: "t", path: "elsewhere" } });
+    expect(s.coreVersion).toBeUndefined();
+    expect(s.uiVersion).toBeUndefined();
+    expect(s.protocolVersion).toBeUndefined();
+    expect(s.relayEnabled).toBeUndefined();
+    expect(s.lastSession).toBeUndefined();
+  });
+  test("only a bare https origin is accepted as the service's address", () => {
+    expect(safeDirectOrigin("https://hien-pc.tail1.ts.net:8444")).toBe("https://hien-pc.tail1.ts.net:8444");
+    expect(safeDirectOrigin("https://hien-pc.tail1.ts.net:8444/")).toBe("https://hien-pc.tail1.ts.net:8444");
+    expect(safeDirectOrigin("http://hien-pc.tail1.ts.net:8444")).toBeUndefined();
+    expect(safeDirectOrigin("https://evil.example/path")).toBeUndefined();
+    expect(safeDirectOrigin("https://u:p@host:8444")).toBeUndefined();
+    expect(safeDirectOrigin("javascript:alert(1)")).toBeUndefined();
+  });
+  test("off is sent to the service and reported", async () => {
+    const svc = await fakeControl({ off: "{\"ok\":true}" });
+    expect(await turnConsoleHostOff({ pipePath: svc.path })).toEqual({ ok: true });
+    expect(svc.asked).toEqual(["off"]);
+    expect((await turnConsoleHostOff({ pipePath: pipePath() })).ok).toBe(false);
+  });
+});
+
+describe("pipe locations", () => {
+  test("only Windows has a service unless a stand-in is named", () => {
+    expect(consoleHostPipes({}, "linux").supported).toBe(false);
+    expect(consoleHostPipes({}, "win32")).toEqual({ supported: true, relay: String.raw`\\.\pipe\ppm-console-host-relay`, control: String.raw`\\.\pipe\ppm-console-host-control` });
+    expect(consoleHostPipes({ PPM_CONSOLE_HOST_TEST_PIPES: "/tmp/x" }, "linux")).toEqual({ supported: true, relay: "/tmp/x-relay", control: "/tmp/x-control" });
+  });
+});
+
+describe("path counter", () => {
+  test("counts each opening and the fallbacks to the old path", () => {
+    const before = readPathStats();
+    recordPathUsed("relay", undefined, false);
+    const after = recordPathUsed("legacy", "service not installed", true, new Date("2026-12-01T08:00:00Z"));
+    expect(after.counts.relay).toBe(before.counts.relay + 1);
+    expect(after.counts.legacy).toBe(before.counts.legacy + 1);
+    expect(after.fallbacks).toBe(before.fallbacks + 1);
+    expect(after.last).toEqual({ path: "legacy", at: "2026-12-01T08:00:00.000Z", reason: "service not installed" });
+    expect(readPathStats()).toEqual(after);
+  });
+});

@@ -333,6 +333,9 @@ app.get("/api/system/event-loop", async (c) => {
 // Remote desktop (video capture + input) — on by default, opt-out via REMOTE_DESKTOP_ENABLED=0, see remote-desktop-flag.ts
 import { remoteDesktopRoutes } from "./routes/remote-desktop.ts";
 app.route("/api/remote-desktop", remoteDesktopRoutes);
+// Console Host status and emergency off (the service itself is installed by an admin script)
+import { consoleHostRoutes } from "./routes/console-host.ts";
+app.route("/api/console-host", consoleHostRoutes);
 
 // PPM's own web browser (a Chrome on this host streamed into a window) — off until the user
 // turns it on; every route re-checks access itself (`web-browser-access.ts`).
