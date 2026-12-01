@@ -1,4 +1,5 @@
 mod settings;
+mod cards;
 pub(crate) mod sessions;
 mod managers;
 pub(crate) use managers::current_or_retired_project as manager_project_key;
@@ -24,6 +25,7 @@ use serde_json::{json, Value};
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .merge(cards::routes())
         .merge(managers::routes())
         .merge(telegram::routes())
         .route("/api/assistant/settings",get(settings::get))

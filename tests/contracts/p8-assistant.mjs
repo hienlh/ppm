@@ -39,12 +39,19 @@ for (const [port,home,file,query] of [
   assert.equal((await request("GET","notes")).data.used,4000);
   assert.deepEqual((await request("GET","waiting")).data,{total:0,byProject:{}});
   const seed=new Database(home+"/"+file);
+  let cardNumber=0;
   const insert=seed.query("INSERT INTO assistant_cards(id,kind,status,title,payload_json,created_at,updated_at) VALUES(?,?,?,'Fixture',?,1,1)");
   for(const [kind,status,projectName] of [["approval","open","alpha"],["question","open","alpha"],["urgent","open","beta"],["budget","open",null],["done","open","beta"],["approval","answered","alpha"]]){
-    insert.run(crypto.randomUUID(),kind,status,JSON.stringify({projectName}));
+    const id="00000000-0000-4000-8000-"+String(++cardNumber).padStart(12,"0");
+    insert.run(id,kind,status,JSON.stringify({projectName}));
   }
   seed.close();
   assert.deepEqual((await request("GET","waiting")).data,{total:4,byProject:{alpha:2,beta:1}});
+  assert.equal((await request("GET","cards/open")).data.cards.length,4);
+  assert.equal((await request("GET","cards/open?project=alpha")).data.cards.length,2);
+  assert.equal((await request("GET","cards?limit=2")).data.nextBefore,1);
+  assert.equal((await request("GET","cards?before=1")).data.cards.length,0);
+  for(const q of ["limit=101","before=0","project="])assert.equal((await request("GET","cards?"+q)).ok,false);
   const base="http://127.0.0.1:"+port+"/api/";
   assert.deepEqual((await request("GET","managers")).data.managers,[]);
   const post=async(path,body)=>(await (await fetch(base+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)})).json()).data;
