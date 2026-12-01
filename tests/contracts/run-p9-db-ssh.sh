@@ -21,6 +21,12 @@ rust_port=${PPM_RS_PORT:-8373}
 ts_port=${PPM_TS_PORT:-8375}
 all_suites="ssh-driver ssh-agent"
 [ "$want" = all ] && want=$all_suites
+# ssh-tls needs a database that serves TLS and a recorder on the last leg: it runs alone, against containers of its own.
+tls=0
+case "$want" in
+ssh-tls) tls=1 ;;
+*ssh-tls*) echo "ssh-tls runs alone: it starts different containers" >&2; exit 2 ;;
+esac
 [ -x "$binary" ] || { echo "no binary" >&2; exit 1; }
 "$here/preflight.sh"
 for port in "$rust_port" "$ts_port"; do
@@ -31,10 +37,12 @@ mkdir -p "$scratch/home" "$scratch/sock" "$scratch/state" "$scratch/out" "$scrat
 chmod 700 "$scratch/ssh"
 relay_pids=
 agent_pid=
+tlspriv=
 cleanup() {
     for p in $relay_pids $agent_pid; do kill "$p" 2>/dev/null || true; done
     "$here/ssh-containers.sh" stop "$scratch/state" || true
     python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$scratch"
+    [ -z "$tlspriv" ] || python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$tlspriv"
 }
 trap cleanup EXIT
 # Scratch keys: one without a passphrase, one with, an RSA one, and one the sshd does not know.
@@ -45,8 +53,31 @@ ssh-keygen -q -t rsa -b 2048 -N '' -C ppm-fixture-rsa -f "$scratch/ssh/id_rsa"
 ssh-keygen -q -t ed25519 -N '' -C ppm-fixture-stranger -f "$scratch/ssh/id_unauthorized"
 cat "$scratch/ssh/id_ed25519.pub" "$scratch/ssh/id_ed25519_pass.pub" "$scratch/ssh/id_rsa.pub" > "$scratch/ssh/authorized"
 chmod 600 "$scratch"/ssh/id_*
-"$here/ssh-containers.sh" start "$engine" "$scratch/state" "$scratch/ssh/authorized"
+tlsdir=
+if [ "$tls" = 1 ]; then
+    # Throwaway CAs and a server certificate that names db.fixture.test and nothing else (the sshd container resolves it to
+    # itself): a client that verifies the tunnel's own 127.0.0.1 or `localhost` finds no match. The CAs' certificates go to the
+    # sandbox as the SSL tab's files; the server's key goes only to the database container.
+    tlspriv=$(mktemp -d); chmod 700 "$tlspriv"; tlsdir=$tlspriv/db; mkdir -p "$tlsdir" "$scratch/ssh-tls"
+    (cd "$tlspriv" &&
+        for ca in ca ca2; do
+            openssl genrsa -out "$ca.key" 2048 2>/dev/null
+            openssl req -x509 -new -key "$ca.key" -sha256 -days 2 -subj "/CN=ppm-rs ssh-tls fixture $ca" -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -out "$ca.pem" 2>/dev/null
+        done
+        openssl genrsa -out server.key 2048 2>/dev/null
+        openssl req -new -key server.key -subj /CN=ppm-fixture-db -out server.csr 2>/dev/null
+        printf 'subjectAltName=DNS:db.fixture.test\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n' > server.ext
+        openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -sha256 -days 2 -extfile server.ext -out server.crt 2>/dev/null
+        cp ca.pem server.crt server.key "$tlsdir/"; chmod 644 "$tlsdir"/*; chmod 755 "$tlsdir"
+        cp ca.pem ca2.pem "$scratch/ssh-tls/"; chmod 644 "$scratch/ssh-tls"/*)
+fi
+"$here/ssh-containers.sh" start "$engine" "$scratch/state" "$scratch/ssh/authorized" $tlsdir
 . "$scratch/state/ssh.env"
+if [ "$tls" = 1 ]; then
+    # The recorder's lines (stdout of the sshd container; sshd itself logs to stderr), followed into a file the sandbox reads.
+    docker logs -f "$CID" 2>/dev/null > "$scratch/final.events" &
+    relay_pids="$relay_pids $!"
+fi
 db_port=$(sed -n 's/^PORT=//p' "$scratch/state/$engine.env")
 db_password=$(sed -n 's/^PASSWORD=//p' "$scratch/state/$engine.env")
 db_image=$(sed -n 's/^IMAGE=//p' "$scratch/state/$engine.env")
@@ -58,7 +89,7 @@ ssh-agent -D -a "$scratch/ssh/agent.sock" >/dev/null 2>&1 &
 agent_pid=$!
 for i in $(seq 1 50); do [ -S "$scratch/ssh/agent.sock" ] && break; sleep 0.1; done
 SSH_AUTH_SOCK="$scratch/ssh/agent.sock" ssh-add -q "$scratch/ssh/id_ed25519"
-python3 "$here/relay.py" unix2tcp "$scratch/sock/db.sock" "$db_port" & relay_pids="$!"
+python3 "$here/relay.py" unix2tcp "$scratch/sock/db.sock" "$db_port" & relay_pids="$relay_pids $!"
 python3 "$here/relay.py" unix2tcp "$scratch/sock/ssh-ts.sock" "$SSH_PORT" "$scratch/ssh-ts.count" & relay_pids="$relay_pids $!"
 python3 "$here/relay.py" unix2tcp "$scratch/sock/ssh-rs.sock" "$SSH_PORT" "$scratch/ssh-rs.count" & relay_pids="$relay_pids $!"
 for i in $(seq 1 50); do [ -S "$scratch/sock/db.sock" ] && [ -S "$scratch/sock/ssh-ts.sock" ] && [ -S "$scratch/sock/ssh-rs.sock" ] && break; sleep 0.1; done

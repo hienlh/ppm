@@ -1,0 +1,523 @@
+{
+  "engine": "postgres",
+  "suite": "ssh-tls",
+  "image": "postgres:17-alpine",
+  "steps": [
+    {
+      "label": "install the ssh driver",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/drivers/ssh/install"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "displayName": "SSH tunnel",
+            "engines": [],
+            "homepage": "https://github.com/mscdex/ssh2",
+            "id": "ssh",
+            "installed": {
+              "bytes": 663593,
+              "sha256": "a65516d034a4a7ccfd8db860a4a24388afaa27990ff502c2eb2734ed7b7a3a35",
+              "version": "1.17.0"
+            },
+            "installing": false,
+            "license": "MIT",
+            "package": "ssh2",
+            "removing": false,
+            "state": "installed",
+            "usedFor": "connections through an SSH tunnel",
+            "version": "1.17.0"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "verify-full, the name in the certificate",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@db.fixture.test:5432/%DB%?sslmode=verify-full",
+            "ssl": {
+              "ca": "/scratch/ssh-tls/ca.pem"
+            },
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": true,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "db.fixture.test:5432",
+            "tls": "TLSv1.3",
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "verify-full, a name the certificate lacks",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%?sslmode=verify-full",
+            "ssl": {
+              "ca": "/scratch/ssh-tls/ca.pem"
+            },
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: ERR_TLS_CERT_ALTNAME_INVALID\nServer: localhost:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate /scratch/ssh-tls/ca.pem\nSSH: tester@<ssh-host> with password\nChecked from the PPM host (<hostname>).",
+            "error": "Hostname/IP does not match certificate's altnames: Host: localhost. is not in the cert's altnames: DNS:db.fixture.test",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "verify-full, an address the certificate lacks",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@127.0.0.1:5432/%DB%?sslmode=verify-full",
+            "ssl": {
+              "ca": "/scratch/ssh-tls/ca.pem"
+            },
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: ERR_TLS_CERT_ALTNAME_INVALID\nServer: 127.0.0.1:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate /scratch/ssh-tls/ca.pem\nSSH: tester@<ssh-host> with password\nChecked from the PPM host (<hostname>).",
+            "error": "Hostname/IP does not match certificate's altnames: IP: 127.0.0.1 is not in the cert's list: ",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "verify-full, another CA",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@db.fixture.test:5432/%DB%?sslmode=verify-full",
+            "ssl": {
+              "ca": "/scratch/ssh-tls/ca2.pem"
+            },
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: UNABLE_TO_VERIFY_LEAF_SIGNATURE\nServer: db.fixture.test:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: sslmode=verify-full\nSSL files: CA certificate /scratch/ssh-tls/ca2.pem\nSSH: tester@<ssh-host> with password\nChecked from the PPM host (<hostname>).",
+            "error": "unable to verify the first certificate",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "verify-ca ignores the name",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%?sslmode=verify-ca",
+            "ssl": {
+              "ca": "/scratch/ssh-tls/ca.pem"
+            },
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": false,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": "TLSv1.3",
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "verify-ca, another CA",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@db.fixture.test:5432/%DB%?sslmode=verify-ca",
+            "ssl": {
+              "ca": "/scratch/ssh-tls/ca2.pem"
+            },
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "details": "The server's certificate was not accepted. Connect without verifying it, or give PPM the certificate of the authority that signed it.\nCode: UNABLE_TO_VERIFY_LEAF_SIGNATURE\nServer: db.fixture.test:5432 (PostgreSQL), as the SSH server sees it\nUser: postgres\nSSL: sslmode=verify-ca\nSSL files: CA certificate /scratch/ssh-tls/ca2.pem\nSSH: tester@<ssh-host> with password\nChecked from the PPM host (<hostname>).",
+            "error": "unable to verify the first certificate",
+            "ok": false
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "require checks nothing",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%?sslmode=require",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": false,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": "TLSv1.3",
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "disable",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%?sslmode=disable",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": false,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": null,
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "no mode given",
+      "request": {
+        "method": "POST",
+        "path": "/api/db/test",
+        "body": {
+          "type": "postgres",
+          "connectionConfig": {
+            "connectionString": "postgres://postgres:%PW%@localhost:5432/%DB%",
+            "ssh": {
+              "enabled": true,
+              "host": "127.0.0.1",
+              "port": "%SSHPORT%",
+              "user": "%SSHUSER%",
+              "auth": "password",
+              "password": "%SSHPW%"
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "body": {
+          "data": {
+            "databases": [
+              "postgres",
+              "<db>",
+              "<db>"
+            ],
+            "ok": true,
+            "ssh": [
+              {
+                "fingerprint": "<fingerprint>",
+                "firstSeen": false,
+                "host": "<ssh-host>"
+              }
+            ],
+            "target": "localhost:5432",
+            "tls": null,
+            "version": "PostgreSQL 17.11"
+          },
+          "ok": true
+        }
+      }
+    },
+    {
+      "label": "wire, verify-full",
+      "request": {
+        "wire": true,
+        "host": "db.fixture.test",
+        "mode": "verify-full"
+      },
+      "response": {
+        "saved": 201,
+        "query": 200,
+        "wire": {
+          "connections": true,
+          "channels": [
+            "tls"
+          ],
+          "plainMarkers": [],
+          "passwordInClear": false
+        }
+      }
+    },
+    {
+      "label": "wire, verify-ca",
+      "request": {
+        "wire": true,
+        "host": "localhost",
+        "mode": "verify-ca"
+      },
+      "response": {
+        "saved": 201,
+        "query": 200,
+        "wire": {
+          "connections": true,
+          "channels": [
+            "tls"
+          ],
+          "plainMarkers": [],
+          "passwordInClear": false
+        }
+      }
+    },
+    {
+      "label": "wire, require",
+      "request": {
+        "wire": true,
+        "host": "localhost",
+        "mode": "require"
+      },
+      "response": {
+        "saved": 201,
+        "query": 200,
+        "wire": {
+          "connections": true,
+          "channels": [
+            "tls"
+          ],
+          "plainMarkers": [],
+          "passwordInClear": false
+        }
+      }
+    },
+    {
+      "label": "wire, disable",
+      "request": {
+        "wire": true,
+        "host": "localhost",
+        "mode": "disable"
+      },
+      "response": {
+        "saved": 201,
+        "query": 200,
+        "wire": {
+          "connections": true,
+          "channels": [
+            "plain"
+          ],
+          "plainMarkers": [
+            "tlsmark-4"
+          ],
+          "passwordInClear": false
+        }
+      }
+    },
+    {
+      "label": "wire, no mode given",
+      "request": {
+        "wire": true,
+        "host": "localhost",
+        "mode": null
+      },
+      "response": {
+        "saved": 201,
+        "query": 200,
+        "wire": {
+          "connections": true,
+          "channels": [
+            "plain"
+          ],
+          "plainMarkers": [
+            "tlsmark-5"
+          ],
+          "passwordInClear": false
+        }
+      }
+    }
+  ]
+}

@@ -254,9 +254,37 @@ function record(label, request, ts, rs) {
   steps.push({ label, request, ts, ...(rs === undefined ? {} : { rs }), same: rs === undefined ? null : diff === null, ...(diff ? { diff } : {}), ...(native ? { nativeMetadata: native } : {}) });
 }
 
+// What crossed the last leg of an SSH tunnel (the SSH server's own connection to the database), read by the recorder that
+// sits there (final-leg-relay.py; only the ssh-tls runs start one) and followed into /scratch/final.events by the runner.
+const FINAL_EVENTS = "/scratch/final.events";
+const finalEvents = () => (existsSync(FINAL_EVENTS) ? readFileSync(FINAL_EVENTS, "utf8").split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l)) : []);
+const finalLegMark = () => finalEvents().length;
+/** The connections the recorder saw since `mark`, once they have all ended: channels used, markers sent in clear, password in clear. */
+async function finalLeg(mark) {
+  let last = -1, still = 0;
+  for (let waited = 0; waited < 8000 && still < 700; waited += 100) {
+    await new Promise((r) => setTimeout(r, 100));
+    const n = finalEvents().length;
+    still = n === last && n > mark ? still + 100 : 0;
+    last = n;
+  }
+  const seen = finalEvents().slice(mark).filter((e) => e.channel !== "refused");
+  return {
+    connections: seen.length > 0,
+    channels: [...new Set(seen.map((e) => e.channel))].sort(),
+    plainMarkers: [...new Set(seen.flatMap((e) => e.plainMarkers))].map((m) => m.replace(/^tlsmark-(ts|rs)-/, "tlsmark-")).sort(),
+    passwordInClear: seen.some((e) => e.passwordInClear),
+  };
+}
+
 const ctx = {
   engine, mode, sides, user, record, fileOf, ssh,
-  urlFor,
+  urlFor, finalLegMark, finalLeg,
+  /** SQL on the database server as its administrator, bypassing PPM (MySQL: `FLUSH PRIVILEGES` empties the password cache, so the next login is a full one). */
+  async admin(text) {
+    const client = await adminClient();
+    try { await client.run(text); } finally { await client.close(); }
+  },
   /** One request on both servers. `expect` is the status the TS oracle must answer; anything else fails the suite. */
   async step(label, method, path, body, { expect, rs = true, binary = false, timeoutMs } = {}) {
     const options = { binary, timeoutMs };

@@ -135,7 +135,28 @@ The separate TLS runner checks connection results, diagnostics and evidence of e
 ## What these fixtures do **not** cover (say so before relying on them)
 
 - MariaDB (`type: "mariadb"`): no MariaDB image was used.
-- SSH tunnels, SSL files and certificate settings, `isolationLevel` effects, a standby/read-only server, long-running
+- SSH tunnels with a driver other than PostgreSQL/MySQL (see the SSH section below), `isolationLevel` effects, a standby/read-only server, long-running
   timeouts (`queryTimeoutSec`), more than one concurrent export beyond the slot limit.
 - Structure editing (`/structure/preview`, `/structure/apply`) and the import/export jobs (`/impexp/*`).
 - `?database=` on a server connection is exercised only on the allowed database and the refusals.
+
+## SSH tunnels (`tests/contracts/run-p9-db-ssh.sh <postgres|mysql> <ssh-driver|ssh-agent|ssh-tls|all> [oracle|paired|check]`)
+
+One disposable sshd container with the database container in its network namespace (the database has no address of its own),
+scratch keys, password and passphrase made per run, a private ssh-agent started and stopped by saved PID. `ssh-driver`: 424
+before install, install, password and key logins, bastion, host-key trust, failures, and teardown counted at the sshd per
+server (Disconnect, Delete, removing the driver). `ssh-agent`: the agent method and `GET /api/db/ssh/agent`. `all` runs those two.
+
+`ssh-tls` runs alone, against a database that serves TLS with a certificate naming only `db.fixture.test` (the sshd resolves
+it to itself). A recorder inside the sshd container (`final-leg-relay.py`) reads the last leg, the SSH server's own plain-TCP
+connection to the database. Cases: verify-full with the right name, a name and an address the certificate lacks, another CA,
+verify-ca (name ignored), require, disable, no mode. Wire checks per side: the last leg is TLS (no marker in clear) for
+verify-full / verify-ca / require, plain for disable / no mode, and the database password is never on it in clear text
+(MySQL's password cache is flushed first, so authentication is the full one). Both sides verify against the database's host
+name as written in the connection, not the tunnel's `127.0.0.1`.
+
+Rust MySQL cannot be handed a stream, so it dials a loopback TCP port that carries exactly one connection into the tunnel
+(not a unix socket: mysql_async skips TLS on a socket and sends the caching_sha2 password in clear, and the last leg is plain).
+The TLS verification name is set with `with_danger_tls_hostname_override`. Mutation checks, each of which makes `paired`
+fail: the driver trusting the connection as private (`if true || …` in `continue_caching_sha2_password_auth`), and verifying
+against the loopback address instead of the database host.
