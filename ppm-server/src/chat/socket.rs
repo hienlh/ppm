@@ -79,27 +79,44 @@ impl Preview {
     fn finish(&mut self) {
         self.ended=Some(jiff::Timestamp::now().to_string());
         if !self.current.is_empty() {
-            let mut text=String::new();
-            let mut units=0;
-            for c in self.current.chars() {
-                if units+c.len_utf16()>300 {while units>=300{units-=text.pop().unwrap().len_utf16()}text.push('…');break}
-                text.push(c);units+=c.len_utf16();
-            }
-            let mut quoted=String::new();
-            let mut chars=text.chars().peekable();
-            while let Some(c)=chars.next(){
-                quoted.push(c);
-                if matches!(c,'`'|'~'){
-                    let mut run=1;
-                    while chars.next_if_eq(&c).is_some(){run+=1}
-                    for _ in 1..run{if run>=3{quoted.push('​')}quoted.push(c)}
-                }
-            }
-            self.last=Some(quoted);
+            self.last=Some(bounded_line(&self.current, 300));
         }
         self.current.clear();
         self.space=false;
     }
+}
+fn bounded_line(value: &str, limit: usize) -> String {
+    let mut text = String::new();
+    let mut units = 0;
+    for c in value.chars() {
+        if units + c.len_utf16() > limit {
+            while units >= limit {
+                units -= text.pop().unwrap().len_utf16()
+            }
+            text.push('…');
+            break;
+        }
+        text.push(c);
+        units += c.len_utf16();
+    }
+    let mut quoted = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        quoted.push(c);
+        if matches!(c, '`' | '~') {
+            let mut run = 1;
+            while chars.next_if_eq(&c).is_some() {
+                run += 1
+            }
+            for _ in 1..run {
+                if run >= 3 {
+                    quoted.push('​')
+                }
+                quoted.push(c)
+            }
+        }
+    }
+    quoted
 }
 #[derive(Clone)]
 pub(super) struct Handle {
@@ -144,7 +161,10 @@ pub(crate) async fn deliver_collab(s:Server,project:String,id:String,delivery:&s
     let handle=open_session(s.clone(),project,id.clone(),false,true).await?;
     s.collab_unread.add(sender,&id,delivery);
     let result=handle.submit(json!({"type":"message","clientMessageId":delivery,"content":body,"model":model,"_collabExpectedMode":expected_mode})).map_err(|e|api::bad(e.to_string()));
-    if result.is_err(){s.collab_unread.taken(delivery)}
+    if result.is_err(){s.collab_unread.taken(delivery)} else {
+        let state=handle.state.lock().unwrap();
+        provider_card(&s,&id,&state["pendingApproval"]);
+    }
     result
 }
 async fn open_session(s:Server,project:String,session:String,requested_codex:bool,ordinary_existing:bool)->Result<Handle,api::Failure>{
@@ -206,6 +226,48 @@ async fn attach(mut ws: WebSocket, h: Handle) {
         }
     }
 }
+fn provider_card(server: &Server, session: &str, event: &Value) {
+    let Some(tool) = event["tool"].as_str() else {
+        return;
+    };
+    if tool == "ppm:session_collab" {
+        return;
+    }
+    let (kind, title) = if tool == "AskUserQuestion" {
+        let questions = event["questions"]
+            .as_array()
+            .filter(|q| !q.is_empty())
+            .or_else(|| event["input"]["questions"].as_array());
+        let first = questions
+            .and_then(|q| q.first())
+            .and_then(|q| q["question"].as_str())
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+        let count = questions.map_or(0, Vec::len);
+        let title = match first {
+            Some(text) if count > 1 => format!("{text} (+{} more)", count - 1),
+            Some(text) => text.into(),
+            None => "A question".into(),
+        };
+        ("question", title)
+    } else {
+        let title = if tool == "ppm:db_execute" {
+            "A database change"
+        } else {
+            event["summary"]["headline"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if tool.is_empty() { "An approval" } else { tool })
+        };
+        ("approval", title.to_owned())
+    };
+    let flat = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    server.collab_waits.target_card(
+        session,
+        json!({"kind":kind,"title":bounded_line(&flat,160)}),
+    );
+}
 struct Turn {
     preview:Arc<Mutex<Preview>>,
     project:String,
@@ -263,7 +325,10 @@ impl Turn {
                 s["phase"] = event["phase"].clone();
             }
             Some("queue_state") => s["queue"] = event["queue"].clone(),
-            Some("approval_request") => s["pendingApproval"] = event.clone(),
+            Some("approval_request") => {
+                s["pendingApproval"] = event.clone();
+                provider_card(&self.server,&self.id,&event);
+            }
             Some("text") if event["parentToolUseId"].is_null() => {if let Some(chunk)=event["content"].as_str(){self.preview.lock().unwrap().append(chunk)}},
             Some("done") => {
                 self.preview.lock().unwrap().finish();

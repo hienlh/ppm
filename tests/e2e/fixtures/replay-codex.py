@@ -82,7 +82,7 @@ for line in sys.stdin:
             (Path.cwd()/"delivery-provenance").write_text(ref["sessionId"])
             notice("item/agentMessage/delta",{"delta":"collab receipt","itemId":"r","turnId":turn})
             done()
-        elif scenario.endswith("approval fixture"):
+        elif scenario.endswith("approval fixture") or ("paired child needs approval" in scenario and "<ppm-from-session-v1>" in scenario):
             emit({"id":"approval-fixture","method":"item/commandExecution/requestApproval","params":{"threadId":thread,"turnId":turn,"itemId":"marker","command":"printf fixture","cwd":str(Path.cwd()),"reason":"fixture decision"}})
         elif scenario.endswith("specs fixture"):
             import urllib.request
@@ -160,6 +160,11 @@ for line in sys.stdin:
                     assert child["status"]["spawnedBy"]==thread and child["status"]["depth"]==1
                     assert child["reply"]["replied"] and child["reply"]["text"]=="paired child reply"
                     assert child["status"]["sessionId"]==(Path.cwd()/"spawned-thread").read_text()
+                send["params"]["arguments"]={"session_id":child["status"]["sessionId"],"message":"paired child needs approval","wait":True}
+                request=urllib.request.Request(sessions["url"],data=json.dumps(send).encode(),headers=session_headers)
+                with urllib.request.urlopen(request,timeout=10) as response:
+                    outcome=json.loads(json.load(response)["result"]["content"][0]["text"])
+                    assert outcome["reply"]=={"replied":False,"reason":"waiting_for_user","card":{"kind":"approval","title":"Bash"}}, outcome
                 try:
                     urllib.request.urlopen(urllib.request.Request(sessions["url"],data=wire,headers=headers),timeout=5)
                     raise AssertionError("sessions endpoint accepted a specs token")

@@ -83,6 +83,15 @@ impl Waits {
             })
             .count()
     }
+    pub(crate) fn target_card(&self, target: &str, card: Value) {
+        let mut waits = self.0.lock().unwrap();
+        let keys: Vec<_> = waits.keys().filter(|(_, id)| id == target).cloned().collect();
+        for key in keys {
+            if let Some(entry) = waits.remove(&key) {
+                let _ = entry.done.send(json!({"replied":false,"reason":"waiting_for_user","card":card}));
+            }
+        }
+    }
     pub(crate) fn user_message(&self, caller: &str) {
         self.settle(caller, None, json!({
             "replied":false, "reason":"interrupted", "by":{"kind":"user","queued":true},
@@ -135,6 +144,21 @@ pub(super) async fn stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn card_releases_only_waiters_for_its_session() {
+        let waits = Waits::default();
+        let first = waits.start("caller", "child", "one").unwrap();
+        let second = waits.start("peer", "child", "two").unwrap();
+        let other = waits.start("caller", "another", "three").unwrap();
+        let card = json!({"kind":"approval","title":"Bash"});
+        waits.target_card("child", card.clone());
+        for wait in [first, second] {
+            let reply = wait.outcome(Duration::from_secs(1)).await;
+            assert_eq!(reply, json!({"replied":false,"reason":"waiting_for_user","card":card}));
+        }
+        waits.turn_ended("another", "three");
+        assert_eq!(other.outcome(Duration::from_secs(1)).await["reason"], "turn_ended_without_reply");
+    }
     #[tokio::test]
     async fn turn_end_and_stop_are_scoped_to_the_delivery() {
         let waits = Waits::default();
