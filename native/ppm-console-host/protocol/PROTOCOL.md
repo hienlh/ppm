@@ -194,7 +194,7 @@ that surface is open. Releases always pass. The direct path never asks.
 | `audio{on}` | Speaker loopback on/off (off by default) |
 | `clipboard{text}` | Paste into the host, ≤ 1 MB. Needs control on (else `blocked{view-only}`), the normal desktop only (sign-in, lock, UAC: `blocked{not-desktop}`; an admin window in front on the relay: `blocked{needs-direct}`). One paste or pull per 250 ms (`blocked{rate-limited}`). Not answered |
 | `clipboard-pull` | Ask for the host clipboard, same rules as `clipboard`. Answered by `clipboard{text}`, or `blocked{unsupported}` when it holds no text, is over 1 MB or does not answer within 3 s |
-| `privacy{on}` | Black screen at the machine |
+| `privacy{on}` | Black screen and blocked mouse and keyboard at the machine; the pictures still show the desktop. Direct path only (relay: `blocked{needs-direct}`), control on, from the normal desktop (`blocked{not-desktop}`); `on: false` always passes. Answered `privacy{on}` with what actually happened (`on: false` if the machine could not do it, e.g. Windows older than 10 2004). Off at the start of every session, a resume included, and turned off when the session ends. Sign-in, lock and UAC are not covered: they show on their own desktop. Ctrl+Alt+Del at the machine lifts the input block |
 | `ack{seq}` | Last video `seq` drawn; drives congestion control (see How the service sends video). A viewer that never acks is never treated as congested |
 | `keyframe` | Ask for a keyframe (decoder reset) |
 | `ping{n}` | Answered by `pong{n}` |

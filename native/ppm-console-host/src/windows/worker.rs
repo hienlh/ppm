@@ -6,6 +6,7 @@
 
 use super::capture::{capture_gdi, list_displays, virtual_screen, Duplication, Frame};
 use super::cursor::CursorReader;
+use super::privacy::{block_local_input, Curtain};
 use crate::displays::{pick, DisplayInfo};
 use super::desktop::DesktopFollower;
 use super::input;
@@ -64,6 +65,8 @@ struct State {
     /// Draw the pointer into the pictures: neither capture method includes it by itself.
     cursor_on: bool,
     cursor: CursorReader,
+    /// Privacy mode: the black window and the virtual-screen rectangle it covers.
+    curtain: Option<(Curtain, (i32, i32, i32, i32))>,
 }
 
 pub fn run(up_name: &str, down_name: &str) -> i32 {
@@ -129,6 +132,7 @@ pub fn run(up_name: &str, down_name: &str) -> i32 {
         reported_displays: false,
         cursor_on: true,
         cursor: CursorReader::default(),
+        curtain: None,
     };
     st.log(&format!("worker started in session {session}"));
     let mut next_observe = Instant::now();
@@ -213,6 +217,15 @@ impl State {
                     Ok(()) => self.log(&format!("clipboard: {} characters pasted in", text.chars().count())),
                     Err(e) => self.log(&format!("clipboard paste failed: {e}")),
                 }
+            }
+            WorkerCommand::Privacy(on) => {
+                if on {
+                    self.privacy_on();
+                } else {
+                    self.privacy_off();
+                }
+                let up = self.curtain.is_some();
+                self.send_report(&WorkerReport::Privacy { on: up });
             }
             WorkerCommand::ClipboardGet => {
                 let text = if !self.on_working_desktop() {
@@ -369,6 +382,36 @@ impl State {
         ((px - vl as f64) / (vw as f64 - 1.0), (py - vt as f64) / (vh as f64 - 1.0))
     }
 
+    fn privacy_on(&mut self) {
+        if self.curtain.is_some() {
+            return;
+        }
+        if !self.on_working_desktop() {
+            return self.log("privacy mode refused: not on the normal desktop");
+        }
+        let rect = virtual_screen();
+        match Curtain::raise(rect) {
+            Ok(curtain) => match block_local_input(true) {
+                Ok(()) => {
+                    self.curtain = Some((curtain, rect));
+                    self.log("privacy mode on");
+                }
+                // Black at the machine with its mouse still live would be half a privacy mode.
+                Err(e) => self.log(&format!("privacy mode refused: {e}")),
+            },
+            Err(e) => self.log(&format!("privacy mode refused: {e}")),
+        }
+    }
+
+    fn privacy_off(&mut self) {
+        if self.curtain.take().is_some() {
+            if let Err(e) = block_local_input(false) {
+                self.log(&format!("unblocking local input: {e}"));
+            }
+            self.log("privacy mode off");
+        }
+    }
+
     /// The console shows the normal desktop as the worker classified it last: the clipboard is
     /// never touched at sign-in, lock, UAC or the secure desktop (security design D13).
     fn on_working_desktop(&self) -> bool {
@@ -424,6 +467,22 @@ impl State {
         }
         self.reported_displays = true;
         self.report_displays();
+        // A monitor came or went: the curtain must cover the new virtual screen.
+        if let Some((_, rect)) = &self.curtain {
+            let now = virtual_screen();
+            if *rect != now {
+                self.curtain = None;
+                match Curtain::raise(now) {
+                    Ok(c) => self.curtain = Some((c, now)),
+                    Err(e) => {
+                        // The old curtain is already gone; let go of the machine's input too.
+                        let _ = block_local_input(false);
+                        self.log(&format!("privacy mode ended: {e}"));
+                        self.send_report(&WorkerReport::Privacy { on: false });
+                    }
+                }
+            }
+        }
     }
 
     /// Classify what the attached desktop shows and report it when it changed (and once at start,

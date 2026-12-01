@@ -47,12 +47,14 @@ struct FakeScreen {
     cursor: Mutex<Vec<bool>>,
     clipboard: Mutex<Option<String>>,
     clipboard_reply: Mutex<Option<Option<String>>>,
+    privacy: Mutex<(bool, u64)>,
 }
 
 impl Screen for FakeScreen {
     fn view(&self) -> ScreenView {
         let surface = *self.surface.lock().unwrap();
-        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, video_seq: self.feed.lock().unwrap().last(), encoder: "fake".into(), displays: self.displays.lock().unwrap().clone(), display: *self.display.lock().unwrap(), width: 1920, height: 1080, instance: *self.instance.lock().unwrap(), refused: *self.refused.lock().unwrap(), refused_target: *self.refused_target.lock().unwrap(), refused_image: "taskmgr.exe".into() }
+        let (privacy, privacy_version) = *self.privacy.lock().unwrap();
+        ScreenView { surface, desktop: Some("Default".into()), surface_version: 1, video_seq: self.feed.lock().unwrap().last(), encoder: "fake".into(), displays: self.displays.lock().unwrap().clone(), display: *self.display.lock().unwrap(), width: 1920, height: 1080, instance: *self.instance.lock().unwrap(), refused: *self.refused.lock().unwrap(), refused_target: *self.refused_target.lock().unwrap(), refused_image: "taskmgr.exe".into(), privacy, privacy_version }
     }
     fn input(&self, ev: protocol::InputEvent, approval: Option<Approval>) {
         if !matches!(ev, protocol::InputEvent::ReleaseAll) {
@@ -88,6 +90,11 @@ impl Screen for FakeScreen {
     }
     fn cursor(&self, on: bool) {
         self.cursor.lock().unwrap().push(on);
+    }
+    /// Like the worker, which answers every privacy command with the state it ended in.
+    fn privacy(&self, on: bool) {
+        let mut p = self.privacy.lock().unwrap();
+        *p = (on, p.1 + 1);
     }
     fn clipboard_set(&self, text: &str) {
         *self.clipboard.lock().unwrap() = Some(text.to_string());
@@ -135,7 +142,7 @@ impl World {
     fn new(surface: SurfaceKind) -> Self {
         let identity = ServiceIdentity { static_key: SigningKey::from_slice(&[9u8; 32]).unwrap(), direct_rp_id: RP.into(), direct_origin: ORIGIN.into(), machine_name: "HIEN-PC".into(), core_version: "1.0.0".into(), relay_enabled: true, allow_localhost_relay: false };
         let gate = Gatekeeper::new(identity, CredentialStore::default(), Lockouts::default(), None, Box::new(counter_random(5)));
-        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
+        Self { gate: Arc::new(gate), screen: Arc::new(FakeScreen { surface: Mutex::new(surface), inputs: Mutex::new(vec![]), guarded: Mutex::new(vec![]), instance: Mutex::new(0), refused_target: Mutex::new(0), refused: Mutex::new(0), feed: Mutex::new(VideoFeed::default()), keyframes: Mutex::new(0), quality: Mutex::new(vec![]), displays: Mutex::new(vec![]), display: Mutex::new(0), cursor: Mutex::new(vec![]), clipboard: Mutex::new(None), clipboard_reply: Mutex::new(None), privacy: Mutex::new((false, 0)) }), stop: Arc::new(AtomicBool::new(false)), started: Instant::now() }
     }
 
     fn now(&self) -> u64 {
@@ -514,4 +521,27 @@ fn the_clipboard_works_on_the_desktop_with_control_and_nowhere_else() {
     link.send(&v.seal(&json!({"t":"clipboard-pull"}))).unwrap();
     let b = next(&mut link, &mut v, "blocked");
     assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("not-desktop"), Some("lock")));
+}
+/// Privacy mode needs control and the direct path, and goes off when the session ends.
+#[test]
+fn privacy_mode_is_direct_only_and_ends_with_the_session() {
+    let w = World::new(SurfaceKind::None);
+    let (mut link, mut v, session, svc) = enroll(&w, Path::Direct, Some("nPHONE"), 10, &Authenticator::new(10));
+    assert_eq!(session["caps"]["privacy"], true);
+    link.send(&v.seal(&json!({"t":"privacy","on":true}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "view-only");
+    link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut link, &mut v, "control");
+    link.send(&v.seal(&json!({"t":"privacy","on":true}))).unwrap();
+    assert_eq!(next(&mut link, &mut v, "privacy")["on"], true);
+    assert!(w.screen.privacy.lock().unwrap().0);
+    drop(link);
+    svc.join().unwrap();
+    assert!(!w.screen.privacy.lock().unwrap().0, "the session ended, so privacy mode did");
+
+    let (mut r, mut rv, _, _rsvc) = enroll(&w, Path::Relay, None, 11, &Authenticator::new(11));
+    r.send(&rv.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut r, &mut rv, "control");
+    r.send(&rv.seal(&json!({"t":"privacy","on":true}))).unwrap();
+    assert_eq!(next(&mut r, &mut rv, "blocked")["reason"], "needs-direct");
 }

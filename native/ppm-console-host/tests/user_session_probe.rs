@@ -129,3 +129,44 @@ fn the_pointer_shape_is_read_and_drawn() {
     println!("{changed} pixels changed by the pointer");
     assert!(changed > 0, "the pointer shows up in the picture");
 }
+/// The privacy curtain stays out of both captures. A small curtain in a corner of the primary
+/// display, up for under a second, so the developer's screen is barely touched; local input is not
+/// blocked here.
+#[test]
+#[ignore]
+fn the_privacy_curtain_is_left_out_of_the_capture() {
+    use ppm_console_host::windows::privacy::Curtain;
+    let rect = (0, 0, 200, 200);
+    let black = |f: &ppm_console_host::windows::capture::Frame| {
+        f.bgra.chunks_exact(4).filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8).count() as f64 / (f.width * f.height) as f64
+    };
+    let before = capture_gdi(Some((0, 0, 200, 200))).expect("GDI capture");
+    // Duplication opened first: its first picture comes at once, later ones only on a change.
+    let mut dup = Duplication::open(None).expect("DXGI");
+    let _ = dup.next(500);
+    let curtain = Curtain::raise(rect).expect("curtain up and excluded from capture");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let gdi = capture_gdi(Some((0, 0, 200, 200))).expect("GDI capture");
+    println!("black share: before {:.2}, GDI with curtain {:.2}", black(&before), black(&gdi));
+    // A fresh duplication hands out the whole desktop as it is now, curtain included if it shows.
+    drop(dup);
+    let mut dup = Duplication::open(None).expect("DXGI");
+    let mut dxgi = None;
+    for _ in 0..30 {
+        if let Some(f) = dup.next(100).expect("AcquireNextFrame") {
+            dxgi = Some(f);
+            break;
+        }
+    }
+    drop(curtain);
+    assert!(black(&gdi) < 0.95, "GDI saw the curtain");
+    match dxgi {
+        Some(f) => {
+            let corner: Vec<u8> = (0..200usize).flat_map(|y| f.bgra[y * f.width as usize * 4..y * f.width as usize * 4 + 800].to_vec()).collect();
+            let c = ppm_console_host::windows::capture::Frame { left: 0, top: 0, width: 200, height: 200, bgra: corner };
+            println!("DXGI with curtain {:.2}", black(&c));
+            assert!(black(&c) < 0.95, "DXGI saw the curtain");
+        }
+        None => println!("DXGI handed out no picture in 3 s (a still screen); not judged"),
+    }
+}

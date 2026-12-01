@@ -99,6 +99,10 @@ fn read_reports(mut up: File, hub: Hub, generation: u64) {
                     hub.set_displays(generation, displays, selected);
                 }
                 Ok(WorkerReport::Clipboard { text }) => hub.set_clipboard_reply(generation, text),
+                Ok(WorkerReport::Privacy { on }) => {
+                    log::line(&format!("privacy mode is {}", if on { "on" } else { "off" }));
+                    hub.set_privacy(generation, on);
+                }
                 Ok(WorkerReport::Encoder { name }) => {
                     log::line(&format!("encoder: {name}"));
                     hub.set_encoder(generation, name);

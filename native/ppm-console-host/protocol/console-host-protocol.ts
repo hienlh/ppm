@@ -120,6 +120,7 @@ export interface ConsoleCaps {
   codecs: Array<"h264" | "jpeg">;
   audio: boolean;
   clipboard: boolean;
+  /** `privacy{on}` is offered. A relay session is answered `blocked{needs-direct}` all the same; it is off at the start of every session. */
   privacy: boolean;
   sas: boolean;
   /** The pictures can carry the host's mouse pointer, switched by `cursor{on}`. `false` means a `cursor` message is answered `blocked{unsupported}`. */

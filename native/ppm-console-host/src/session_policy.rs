@@ -213,8 +213,25 @@ pub fn clipboard_decision(control: bool, path: Path, surface: SurfaceKind) -> Re
     }
 }
 
+/// Whether a session may turn privacy mode on now (security design D16): it blocks the machine's
+/// own mouse and keyboard, which the signed-in user cannot do, so the relay never may (D18.4);
+/// with control on, from the normal desktop. Turning it off is always allowed.
+pub fn privacy_decision(control: bool, path: Path, surface: SurfaceKind) -> Result<(), BlockedReason> {
+    if !control {
+        return Err(BlockedReason::ViewOnly);
+    }
+    if path != Path::Direct {
+        return Err(BlockedReason::NeedsDirect);
+    }
+    match surface {
+        SurfaceKind::None | SurfaceKind::Elevated => Ok(()),
+        _ => Err(BlockedReason::NotDesktop),
+    }
+}
+
 #[cfg(test)]
-mod tests {    use super::*;
+mod tests {
+    use super::*;
     use crate::viewer_messages::parse_viewer;
 
     fn msg(json: &str) -> ViewerMsg {
@@ -380,5 +397,15 @@ mod tests {    use super::*;
         for s in [Login, Lock, Uac, Secure, Unknown] {
             assert_eq!(clipboard_decision(true, Path::Direct, s), Err(BlockedReason::NotDesktop), "{s:?}");
         }
+    }
+
+    #[test]
+    fn privacy_mode_is_the_direct_path_s_with_control_on_the_desktop() {
+        use SurfaceKind::*;
+        assert_eq!(privacy_decision(false, Path::Direct, None), Err(BlockedReason::ViewOnly));
+        assert_eq!(privacy_decision(true, Path::Relay, None), Err(BlockedReason::NeedsDirect));
+        assert_eq!(privacy_decision(true, Path::Direct, None), Ok(()));
+        assert_eq!(privacy_decision(true, Path::Direct, Elevated), Ok(()));
+        assert_eq!(privacy_decision(true, Path::Direct, Lock), Err(BlockedReason::NotDesktop));
     }
 }

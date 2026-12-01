@@ -13,7 +13,7 @@ use crate::protocol;
 use crate::quality::{ratio_and_fps, Choice, DEFAULT_TIER};
 use crate::sealed_frame::{KIND_CONTROL, KIND_VIDEO, MAX_SERVICE_FRAME, MAX_VIEWER_FRAME};
 use crate::service_messages::*;
-use crate::session_policy::{clipboard_decision, Decision, RELAY_CONFIRMATIONS};
+use crate::session_policy::{clipboard_decision, privacy_decision, Decision, RELAY_CONFIRMATIONS};
 use crate::surface::SurfaceKind;
 use crate::displays::DisplayInfo;
 use crate::video_feed::Pending;
@@ -38,6 +38,8 @@ pub trait Screen {
     fn draws_cursor(&self) -> bool;
     /// Draw the pointer into the pictures, or stop.
     fn cursor(&self, on: bool);
+    /// Privacy mode at the machine on or off; the outcome comes back in `ScreenView::privacy`.
+    fn privacy(&self, on: bool);
     /// Put text on the console's clipboard.
     fn clipboard_set(&self, text: &str);
     /// Ask for the clipboard's text; the answer comes back through `clipboard_reply`.
@@ -72,6 +74,9 @@ pub struct ScreenView {
     pub refused: u64,
     pub refused_target: u64,
     pub refused_image: String,
+    /// Privacy mode is up at the machine, and a count that moves with every answer about it.
+    pub privacy: bool,
+    pub privacy_version: u64,
 }
 
 const POLL: Duration = Duration::from_millis(15);
@@ -135,6 +140,11 @@ impl Out<'_> {
 /// Returns why it ended.
 pub fn run(link: &mut dyn FrameLink, mut g: Grant, gate: &Gatekeeper, screen: &dyn Screen, clock: &Clock, stopping: &dyn Fn() -> bool, log: &dyn Fn(&str)) -> ByeReason {
     let reason = serve(link, &mut g, gate, screen, clock, stopping, log);
+    // Privacy mode never outlives the session that asked for it (security design D16).
+    if screen.view().privacy {
+        screen.privacy(false);
+        log("privacy mode turned off: the session ended");
+    }
     screen.streaming(false);
     screen.input(protocol::InputEvent::ReleaseAll, None);
     gate.connection_closed(&g, clock());
@@ -170,7 +180,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         control: gate.control(g),
         displays: displays(&view),
         display: shown(&view) as u16,
-        caps: Caps { codecs: screen.codecs(), audio: false, clipboard: true, privacy: false, sas: true, cursor: screen.draws_cursor(), enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
+        caps: Caps { codecs: screen.codecs(), audio: false, clipboard: true, privacy: true, sas: true, cursor: screen.draws_cursor(), enroll_code: path == Path::Direct, confirm: path == Path::Relay && RELAY_CONFIRMATIONS },
         quality,
         expires_at: gate.expires_at_ms(g),
         core_version: gate.core_version(),
@@ -201,6 +211,7 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     let mut last_clipboard = 0u64;
     // When the pending clipboard read was asked for; an answer with none pending is thrown away.
     let mut pull_since: Option<u64> = None;
+    let mut seen_privacy = view.privacy_version;
     let _ = screen.clipboard_reply();
     loop {
         let now = clock();
@@ -253,6 +264,12 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             }
             seen_displays = now_displays.clone();
             if !out.msg(&ServiceMsg::Displays { displays: now_displays.0, display: now_displays.1 as u16 }) {
+                return ByeReason::Closed;
+            }
+        }
+        if v.privacy_version != seen_privacy {
+            seen_privacy = v.privacy_version;
+            if !out.msg(&ServiceMsg::Privacy { on: v.privacy }) {
                 return ByeReason::Closed;
             }
         }
@@ -416,7 +433,15 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
                     }
                 }
             },
-            ViewerMsg::Audio { .. } | ViewerMsg::Privacy { .. } => {                blocked(&mut out, BlockedReason::Unsupported)
+            ViewerMsg::Privacy { on: false } => screen.privacy(false),
+            ViewerMsg::Privacy { on: true } => match privacy_decision(gate.control(out.g), path, surface) {
+                Err(reason) => blocked(&mut out, reason),
+                Ok(()) => {
+                    log("privacy mode asked for");
+                    screen.privacy(true);
+                }
+            },
+            ViewerMsg::Audio { .. } => {                blocked(&mut out, BlockedReason::Unsupported)
             }
             ViewerMsg::ConfirmBegin {} => {
                 let fresh = refused_click.take().filter(|(_, _, t)| now.saturating_sub(*t) <= REFUSED_TARGET_FOR_MS);

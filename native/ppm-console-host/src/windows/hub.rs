@@ -48,6 +48,8 @@ struct Inner {
     cursor: bool,
     /// The worker's answer to the last clipboard read, until the session takes it.
     clipboard_reply: Option<Option<String>>,
+    /// Whether the worker has privacy mode up, and a count of its answers so each one reaches the session.
+    privacy: (bool, u64),
     /// Which worker the hub listens to. Reports from a replaced worker carry an older number and
     /// are ignored, so its last surface or frame can never stand in for the new worker's.
     generation: u64,
@@ -75,7 +77,7 @@ impl Hub {
             refused_target: 0,
             refused_image: String::new(),
         };
-        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, wanted_display: None, cursor: true, clipboard_reply: None, generation: 0 };
+        let inner = Inner { snap, feed: VideoFeed::default(), down: None, streaming: false, method, quality: None, jpeg_only, wanted_display: None, cursor: true, clipboard_reply: None, privacy: (false, 0), generation: 0 };
         Self { inner: Arc::new((Mutex::new(inner), Condvar::new())) }
     }
 
@@ -134,6 +136,10 @@ impl Hub {
         inner.snap.desktop = None;
         inner.snap.surface_version += 1;
         inner.feed.clear();
+        // Privacy mode dies with the worker process (its window and BlockInput go with it).
+        if inner.privacy.0 {
+            inner.privacy = (false, inner.privacy.1 + 1);
+        }
         drop(inner);
         self.changed();
     }
@@ -235,6 +241,17 @@ impl Hub {
         if inner.generation == generation {
             inner.clipboard_reply = Some(text);
         }
+    }
+
+    pub fn set_privacy(&self, generation: u64, on: bool) {
+        let mut inner = self.lock();
+        if inner.generation == generation {
+            inner.privacy = (on, inner.privacy.1 + 1);
+        }
+    }
+
+    pub fn privacy_state(&self) -> (bool, u64) {
+        self.lock().privacy
     }
 
     pub fn take_clipboard_reply(&self) -> Option<Option<String>> {

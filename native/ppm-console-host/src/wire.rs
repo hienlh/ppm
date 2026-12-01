@@ -47,6 +47,8 @@ pub enum WorkerReport {
     Displays { displays: Vec<DisplayInfo>, selected: Option<String> },
     /// Answer to `ClipboardGet`: the clipboard's text, or `None` when it holds none or could not be read.
     Clipboard { text: Option<String> },
+    /// Whether privacy mode is up now; sent after every `Privacy` command, whatever came of it.
+    Privacy { on: bool },
 }
 
 /// Service to worker.
@@ -74,6 +76,8 @@ pub enum WorkerCommand {
     ClipboardSet { text: String },
     /// Read the clipboard's text; answered by `WorkerReport::Clipboard`.
     ClipboardGet,
+    /// Black screen and blocked mouse and keyboard at the machine (security design D16), or back to normal.
+    Privacy(bool),
 }
 
 impl<'de> Deserialize<'de> for SurfaceKind {

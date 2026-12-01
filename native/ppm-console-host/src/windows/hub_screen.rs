@@ -16,7 +16,10 @@ impl Screen for Hub {
             Some(ServerMsg::Capture { width, height, .. }) => (*width, *height),
             _ => (0, 0),
         };
+        let privacy = self.privacy_state();
         ScreenView {
+            privacy: privacy.0,
+            privacy_version: privacy.1,
             surface: snap.surface,
             desktop: snap.desktop,
             surface_version: snap.surface_version,
@@ -70,6 +73,10 @@ impl Screen for Hub {
 
     fn cursor(&self, on: bool) {
         self.send(&WorkerCommand::Cursor(on));
+    }
+
+    fn privacy(&self, on: bool) {
+        self.send(&WorkerCommand::Privacy(on));
     }
 
     fn clipboard_set(&self, text: &str) {
