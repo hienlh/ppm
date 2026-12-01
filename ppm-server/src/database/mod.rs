@@ -1,5 +1,6 @@
 pub(crate) mod mcp;
 mod saved;
+mod secret_box;
 mod audit;
 mod changeset;
 mod export;
