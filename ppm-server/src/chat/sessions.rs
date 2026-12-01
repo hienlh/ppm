@@ -17,13 +17,14 @@ async fn spec(State(server): State<Server>, Path((name, id)): Path<(String, Stri
     api::db(server, move |db| {
         api::project_path(db, &name)?;
         let binding = db.query_row(
-            "SELECT b.slug,b.task_id,s.id IS NOT NULL FROM spec_session_bindings b
+            "SELECT b.slug,b.task_id,CASE WHEN c.id IS NOT NULL THEN 'codex' WHEN s.id IS NOT NULL THEN 'claude' END FROM spec_session_bindings b
              LEFT JOIN chat_sessions s ON s.id=b.session_id
-             WHERE b.project=? AND b.session_id=?",
+             LEFT JOIN codex_sessions c ON c.id=b.session_id OR c.thread_id=b.session_id
+             WHERE b.project=?1 AND (b.session_id=?2 OR c.thread_id=?2 OR c.id=?2)",
             [name, id], |row| Ok(json!({
                 "slug": row.get::<_, String>(0)?,
                 "taskId": row.get::<_, Option<String>>(1)?,
-                "providerId": row.get::<_, bool>(2)?.then_some("claude"),
+                "providerId": row.get::<_, Option<String>>(2)?,
             })),
         ).optional()?;
         Ok(api::ok(json!(binding)))

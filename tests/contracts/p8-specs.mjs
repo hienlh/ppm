@@ -32,6 +32,13 @@ for(const [port,home,file,sql] of [
         for(let n=0;n<100&&!events.length;n++) await Bun.sleep(10);
         assert.deepEqual(events.shift(),{type:"spec:changed",projectName:"demo",slug:view.slug});
     }
+    const sessionId="fixture-spec-driver";
+    const bound=await create({title:"Bound",sessionId});
+    assert.equal(bound[0],201);
+    const lookup=await fetch("http://127.0.0.1:"+port+"/api/project/demo/specs/by-session/"+sessionId,{headers:{Authorization:"Bearer "+token}});
+    assert.deepEqual(await lookup.json(),{ok:true,data:{slug:"bound",taskId:null,providerId:null}});
+    assert.deepEqual(await create({title:"Another",sessionId}),[409,{ok:false,error:'This chat already drives the spec "bound"'}]);
+    console.log("PASS spec driver binding and duplicate rejection",port);
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
     if(port===8303){

@@ -10,6 +10,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
+use rusqlite::OptionalExtension;
 use rustix::fs::{mkdirat, openat, Mode, OFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -111,13 +112,14 @@ async fn create(
     }
     let view = api::db(s.clone(), move |db| {
         let path = api::project_path(db, &name)?;
-        create_in_project(&s, &name, &path, &b, &title)
+        create_in_project(db, &s, &name, &path, &b, &title)
     })
     .await?;
     Ok((StatusCode::CREATED, api::ok(view)))
 }
 
 fn create_in_project(
+    db: &mut rusqlite::Connection,
     s: &Server,
     name: &str,
     path: &str,
@@ -168,6 +170,21 @@ fn create_in_project(
         .join("specs")
         .join(&format!("{:x}", Sha256::digest(path.as_bytes()))[..16]);
     fs::create_dir_all(&state_dir).map_err(internal)?;
+    let binding = if session.is_empty() {
+        None
+    } else {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous=tx.query_row("SELECT slug FROM spec_session_bindings WHERE project=? AND session_id IN (?,(SELECT id FROM codex_sessions WHERE thread_id=?),(SELECT thread_id FROM codex_sessions WHERE id=?))",rusqlite::params![name,session,session,session],|r|r.get::<_,String>(0)).optional()?;
+        if let Some(bound) =
+            previous.filter(|v| valid(v) && state_dir.join(format!("{v}.json")).is_file())
+        {
+            return Err(Failure(
+                StatusCode::CONFLICT,
+                format!("This chat already drives the spec \"{bound}\""),
+            ));
+        }
+        Some(tx)
+    };
     let (slug, dir) = reserve(&parent, &base)?;
     let mut reservation = Reservation {
         parent: &parent,
@@ -225,6 +242,13 @@ fn create_in_project(
     serde_json::to_writer(&mut temp, &state).map_err(internal)?;
     temp.persist(state_dir.join(format!("{slug}.json")))
         .map_err(internal)?;
+    if let Some(tx) = binding {
+        let result=tx.execute("INSERT INTO spec_session_bindings(session_id,project,slug,task_id) VALUES(?,?,?,NULL) ON CONFLICT(session_id) DO UPDATE SET project=excluded.project,slug=excluded.slug,task_id=NULL",rusqlite::params![session,name,slug]).and_then(|_|tx.commit());
+        if let Err(e) = result {
+            fs::remove_file(state_dir.join(format!("{slug}.json"))).map_err(internal)?;
+            return Err(e.into());
+        }
+    }
     reservation.committed = true;
     let _ = s
         .events
