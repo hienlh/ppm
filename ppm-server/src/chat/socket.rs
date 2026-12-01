@@ -172,6 +172,96 @@ impl Chats {
         if let Some(error)=state["lastError"].as_str(){result["lastError"]=json!(error);}
         result
     }
+    /// Marks every open Assistant session for an `assistant_permissions` restart at its first idle point,
+    /// mirroring `onAssistantSettingsSaved` / `restartForBindingIfIdle` in `ws/chat.ts`. Ordinary chats are untouched.
+    pub(crate) fn on_assistant_permissions_changed(&self, server: &Server) {
+        let targets: Vec<(String, Handle)> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, h)| {
+                k.strip_prefix("__assistant__/")
+                    .map(|id| (id.to_owned(), h.clone()))
+            })
+            .collect();
+        for (id, handle) in targets {
+            let aborted = {
+                let state = handle.state.lock().unwrap();
+                let mut preview = handle.preview.lock().unwrap();
+                preview.binding_restart_pending = true;
+                preview.restart_why = Some("assistant_permissions".into());
+                consume_idle_restart(&state, &mut preview, handle.provider.as_str(), &id)
+            };
+            if let Some((trace_id, provider_id, reason)) = aborted {
+                crate::session_trace::record_server_event(
+                    server,
+                    &trace_id,
+                    None,
+                    "server",
+                    "ws",
+                    Some(provider_id),
+                    "turn_aborted",
+                    &json!({"type": "turn_aborted", "reason": reason}),
+                );
+            }
+        }
+    }
+    /// Completes a deferred restart once `project/id` is idle with no pending approval or queued messages.
+    pub(crate) fn restart_if_idle(&self, server: &Server, project: &str, id: &str) {
+        let Some(handle) = self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else {
+            return;
+        };
+        let aborted = {
+            let state = handle.state.lock().unwrap();
+            let mut preview = handle.preview.lock().unwrap();
+            consume_idle_restart(&state, &mut preview, handle.provider.as_str(), id)
+        };
+        if let Some((trace_id, provider_id, reason)) = aborted {
+            crate::session_trace::record_server_event(
+                server,
+                &trace_id,
+                None,
+                "server",
+                "ws",
+                Some(provider_id),
+                "turn_aborted",
+                &json!({"type": "turn_aborted", "reason": reason}),
+            );
+        }
+    }
+}
+
+fn consume_idle_restart(
+    state: &Value,
+    preview: &mut Preview,
+    provider_id: &'static str,
+    session_id: &str,
+) -> Option<(String, &'static str, String)> {
+    if !preview.binding_restart_pending {
+        return None;
+    }
+    let busy = state["phase"] != "idle"
+        || !state["pendingApproval"].is_null()
+        || state["queue"].as_array().is_some_and(|q| !q.is_empty());
+    if busy {
+        return None;
+    }
+    preview.binding_restart_pending = false;
+    let reason = preview
+        .restart_why
+        .take()
+        .unwrap_or_else(|| "extension_binding".into());
+    if !preview.warm {
+        return None;
+    }
+    preview.warm = false;
+    preview.teardown_reason = Some(reason.clone());
+    let trace_id = preview
+        .canonical
+        .clone()
+        .unwrap_or_else(|| session_id.to_owned());
+    Some((trace_id, provider_id, reason))
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Offer {
@@ -193,6 +283,14 @@ struct Preview {
     space: bool,
     /// Who opened the running turn, as the server saw its first message (`None` between turns).
     origin: Option<crate::assistant::full_mode::TurnOrigin>,
+    /// Whether this session has completed a turn and holds warm state (mirrors TS `hasStreamingSession`).
+    warm: bool,
+    /// Deferred subprocess restart waiting for the session's next idle moment.
+    binding_restart_pending: bool,
+    /// Why a pending restart was requested (e.g. `"assistant_permissions"`).
+    restart_why: Option<String>,
+    /// Why the session was last torn down; reported once as `coldReason` on the next turn's usage.
+    teardown_reason: Option<String>,
 }
 
 /// The turn loop decides whether a wake can start. It must never enqueue one behind a user turn.
@@ -242,6 +340,49 @@ async fn a_wake_yields_to_user_commands_and_is_refused_during_their_turn() {
         ok = result => assert!(!ok.unwrap()),
         _ = &mut busy => panic!("the busy provider received a wake"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn assistant_permissions_restart_fires_immediately_when_idle_and_defers_while_busy() {
+    let idle = json!({"phase":"idle","pendingApproval":null,"queue":[]});
+    let thinking = json!({"phase":"thinking","pendingApproval":null,"queue":[]});
+    let waiting_card = json!({"phase":"idle","pendingApproval":{"requestId":"r1"},"queue":[]});
+
+    // Cold (never ran a turn): no restart reason or abort recorded.
+    let mut cold = Preview::default();
+    cold.binding_restart_pending = true;
+    cold.restart_why = Some("assistant_permissions".into());
+    assert_eq!(consume_idle_restart(&idle, &mut cold, "claude", "s-cold"), None);
+    assert!(!cold.binding_restart_pending);
+    assert_eq!(cold.teardown_reason, None);
+
+    // Idle & warm: restarts at once with reason `assistant_permissions` and consumes warm flag.
+    let mut warm_idle = Preview { warm: true, ..Default::default() };
+    warm_idle.binding_restart_pending = true;
+    warm_idle.restart_why = Some("assistant_permissions".into());
+    assert_eq!(
+        consume_idle_restart(&idle, &mut warm_idle, "claude", "s-idle"),
+        Some(("s-idle".into(), "claude", "assistant_permissions".into()))
+    );
+    assert!(!warm_idle.warm);
+    assert!(!warm_idle.binding_restart_pending);
+    assert_eq!(warm_idle.teardown_reason.as_deref(), Some("assistant_permissions"));
+
+    // Busy (mid-turn or pending card): deferred until idle with no pending card.
+    let mut busy = Preview { warm: true, ..Default::default() };
+    busy.binding_restart_pending = true;
+    busy.restart_why = Some("assistant_permissions".into());
+    assert_eq!(consume_idle_restart(&thinking, &mut busy, "claude", "s-busy"), None);
+    assert!(busy.binding_restart_pending);
+    assert_eq!(busy.teardown_reason, None);
+    assert_eq!(consume_idle_restart(&waiting_card, &mut busy, "claude", "s-busy"), None);
+    assert!(busy.binding_restart_pending);
+    assert_eq!(
+        consume_idle_restart(&idle, &mut busy, "claude", "s-busy"),
+        Some(("s-busy".into(), "claude", "assistant_permissions".into()))
+    );
+    assert_eq!(busy.teardown_reason.as_deref(), Some("assistant_permissions"));
 }
 
 impl Preview {
@@ -765,8 +906,11 @@ impl Turn {
         }
     }
     fn finish_provider_card(&self,id:&str,resolved:Option<Value>){
-        let mut state=self.state.lock().unwrap();
-        self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
+        {
+            let mut state=self.state.lock().unwrap();
+            self.cards.lock().unwrap().finish(&mut state,&self.events,id,resolved);
+        }
+        self.server.chats.restart_if_idle(&self.server,&self.project,&self.id);
     }
     /// A message from the user settles every held card as refused, as it supersedes a card in the reference.
     fn release_held_cards(&mut self){
@@ -1080,7 +1224,11 @@ impl Turn {
             }
         }
         let _stream = LiveStream(self.preview.clone());
-        self.preview.lock().unwrap().stream_start = Some(jiff::Timestamp::now().as_millisecond());
+        let mut cold_reason = {
+            let mut p = self.preview.lock().unwrap();
+            p.stream_start = Some(jiff::Timestamp::now().as_millisecond());
+            p.teardown_reason.take()
+        };
         conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
@@ -1159,6 +1307,7 @@ impl Turn {
                         // The status route reads a stopped turn from here: the transcript does not say who stopped it.
                         {let id=self.id.clone();let _=api::db(self.server.clone(),move|db|{db.execute("INSERT OR REPLACE INTO chat_cancels VALUES (?,?)",rusqlite::params![id,jiff::Timestamp::now().as_millisecond()])?;Ok(())}).await;}
                         {let mut state=self.state.lock().unwrap();state["pendingApproval"]=Value::Null;*self.cards.lock().unwrap()=Cards::default();}
+                        {let mut p=self.preview.lock().unwrap();p.warm=false;p.teardown_reason=Some("ws_cancel".into());}
                         self.held_cards.clear();
                         self.emit(json!({"type":"phase_changed","phase":"idle"}));
                         return Ok(());}
@@ -1382,11 +1531,16 @@ impl Turn {
                         let recorded_turn=turn.clone();let answer=std::mem::take(&mut answer);let tools=std::mem::take(&mut tools);
                         api::db(self.server.clone(),move|db|{super::recovery::record(db,&id,&recorded_turn,&user,&answer,&tools)?;Ok(())}).await.map_err(|e|io::Error::other(e.1))?;
                         self.server.usage.add_cost(f["total_cost_usd"].as_f64());
-                        {
-                            // The turn's token split, kept for the session's usage list.
-                            let (id,result)=(self.id.clone(),f.clone());
-                            let _=api::db(self.server.clone(),move|db|{crate::basic::turn_usage::record(db,&id,&result)?;Ok(())}).await;
-                        }
+                        let turn_usage = {
+                            // The turn's token split, kept for the session's usage list and attached to `done`.
+                            let (id, result, turn_cold) = (self.id.clone(), f.clone(), cold_reason.take());
+                            api::db(self.server.clone(), move |db| {
+                                Ok(crate::basic::turn_usage::record(db, &id, &result, turn_cold.as_deref())?)
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        };
                         if f["subtype"]!="success" && !queue_interrupt{
                             let subtype=f["subtype"].as_str().unwrap_or("error_during_execution");
                             let mut message=match subtype{
@@ -1403,7 +1557,11 @@ impl Turn {
                             self.record_provider_stop(&message,Some(subtype)).await?;
                         }
                         if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
-                        self.claude_done(json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]}));
+                        let mut done_ev = json!({"type":"done","sessionId":self.id,"resultSubtype":f["subtype"],"numTurns":f["num_turns"],"costUsd":f["total_cost_usd"]});
+                        if let Some(usage) = turn_usage {
+                            done_ev["usage"] = usage;
+                        }
+                        self.claude_done(done_ev);
                         if let Some((next_id,next))=steered.pop_front(){
                             self.take_queued();
                             self.store_mode(&next).await?;
@@ -1413,6 +1571,8 @@ impl Turn {
                         }
                         ended=true;
                         if !live_tasks.is_empty(){continue;}
+                        self.preview.lock().unwrap().warm = true;
+                        self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
                         let _=conn.finish().await;return Ok(())},
                     _=>{}
                 }}
@@ -1707,6 +1867,7 @@ impl Turn {
         };
         let client=msg["clientMessageId"].as_str().unwrap_or("");
         if !accepted && !self.accept(&msg).await? {return Ok(());}
+        self.preview.lock().unwrap().teardown_reason = None;
         self.emit(json!({"type":"phase_changed","phase":"initializing"}));
         let spec_access = if !design && !extension && self.project != "__assistant__" {
             Some(crate::specs::mcp::Access::new(&self.server, &self.project, &self.id,sessions_on)?)
@@ -1884,6 +2045,8 @@ impl Turn {
                             if let Some(value)=usage.take(){done["usage"]=value;}
                             if let Some(access)=&design_access{access.schedule_snapshot(&self.server,&self.cwd);}
                             self.emit(done);
+                            self.preview.lock().unwrap().warm = true;
+                            self.server.chats.restart_if_idle(&self.server, &self.project, &self.id);
                             let codex_canonical = canonical.clone();
                             let codex_self_id = self.id.clone();
                             self.server.vault.redactor.schedule_turn_ended(canonical.clone(), move || {

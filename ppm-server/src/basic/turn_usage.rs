@@ -16,9 +16,14 @@ pub fn routes() -> Router<Server> {
 
 /// Keeps the turn's split of tokens from the result's `modelUsage`: summed over the models, labelled by the one
 /// holding the largest prefix. A result with no usage records nothing.
-pub(crate) fn record(c: &Connection, session: &str, result: &Value) -> rusqlite::Result<()> {
+pub(crate) fn record(
+    c: &Connection,
+    session: &str,
+    result: &Value,
+    cold_reason: Option<&str>,
+) -> rusqlite::Result<Option<Value>> {
     let usage = if result["modelUsage"].is_object() { &result["modelUsage"] } else { &result["model_usage"] };
-    let Some(models) = usage.as_object().filter(|m| !m.is_empty()) else { return Ok(()) };
+    let Some(models) = usage.as_object().filter(|m| !m.is_empty()) else { return Ok(None) };
     let (mut input, mut output, mut read, mut write, mut cost) = (0i64, 0i64, 0i64, 0i64, 0f64);
     let (mut model, mut window, mut top) = (String::new(), 0i64, -1i64);
     for (name, u) in models {
@@ -35,11 +40,28 @@ pub(crate) fn record(c: &Connection, session: &str, result: &Value) -> rusqlite:
             window = n("contextWindow");
         }
     }
+    let cold_reason = cold_reason.filter(|r| !r.is_empty());
+    let cold_start: i64 = if cold_reason.is_some() { 1 } else { 0 };
     c.execute(
-        "INSERT INTO turn_usage(session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)",
-        rusqlite::params![session, model, input, output, read, write, window, cost],
+        "INSERT INTO turn_usage(session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start, cold_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        rusqlite::params![session, model, input, output, read, write, window, cost, cold_start, cold_reason],
     )?;
-    Ok(())
+    let prefix = input + read + write;
+    let mut out = json!({
+        "model": model,
+        "inputTokens": input,
+        "outputTokens": output,
+        "cacheReadTokens": read,
+        "cacheWriteTokens": write,
+        "contextWindow": window,
+        "costUsd": cost,
+        "cacheHitRate": if prefix > 0 { read as f64 / prefix as f64 } else { 0.0 },
+        "coldStart": cold_start == 1,
+    });
+    if let Some(reason) = cold_reason {
+        out["coldReason"] = json!(reason);
+    }
+    Ok(Some(out))
 }
 
 /// `Math.min(Number(text) || 30, 200)`: the reference's reading of `?limit=`, which lets a negative number through.
@@ -79,7 +101,9 @@ async fn list(State(s): State<Server>, Path((name, id)): Path<(String, String)>,
     let q = super::query_first(raw.as_deref());
     let limit = limit_of(q.get("limit").map(String::as_str))?;
     db(s, move |c| {
-        project_path(c, &name)?;
+        if name != "__assistant__" {
+            project_path(c, &name)?;
+        }
         let mut st = c.prepare(
             "SELECT id, recorded_at, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, context_window, cost_usd, cold_start, cold_reason, account_id, account_label
              FROM turn_usage WHERE session_id=?1 ORDER BY id DESC LIMIT ?2",

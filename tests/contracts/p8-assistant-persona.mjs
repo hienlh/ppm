@@ -1,11 +1,20 @@
-// Paired TS-vs-Rust contract for P8 Assistant persona, provider defaults, and startup permission modes:
+// Paired TS-vs-Rust contract for P8 Assistant persona, provider defaults, and permission mode changes:
 // 1. Assistant provider defaults (`providers.claude`, `providers.codex` model + effort) appear on Assistant WS
 //    `session_state` and drive the live Claude CLI `model` and `output_config.effort`, without affecting ordinary chats.
 // 2. Persona (`name`, `address_forms`, `soul`), user `instructions`, and section ordering
 //    (`# PPM Assistant` < mode < `## Your persona` < `## The user's own instructions`) match TS identically,
 //    and clearing persona/instructions omits those sections cleanly.
-// 3. Switching `act_on_own` and `permission_mode` (`ask` -> `act_on_own` -> `full` -> `ask`) updates Edit/Write
-//    tool availability and the mode section in fresh Assistant CLI launches identically on TS and Rust.
+// 3. Startup permission modes (`ask` -> `act_on_own` -> `full` -> `ask`) update Edit/Write tool availability and
+//    mode instructions identically on fresh Assistant launches.
+// 4. Open-session permission changes (`startupPermissionsChanged`):
+//    - An already-open idle Assistant chat restarts immediately (`turn_aborted` reason `assistant_permissions` in
+//      session trace), and its next turn on the SAME chat reports WS `done.usage` + `/usage`
+//      `coldStart: true, coldReason: "assistant_permissions"` and runs under the new permissions (no card in Full).
+//    - A non-startup setting save (instructions only) does NOT restart the idle Assistant chat (`coldStart: false`).
+//    - A busy Assistant chat (mid-turn waiting on an approval card) DEFERS its restart until the turn ends and
+//      returns to idle, then records `turn_aborted` (`assistant_permissions`), and its next turn reports
+//      `coldStart: true, coldReason: "assistant_permissions"` and runs under Full mode with no card.
+//    - An open ordinary project chat is completely unaffected (0 `turn_aborted`, `coldStart: false`).
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { Database } from "bun:sqlite";
@@ -60,6 +69,45 @@ async function getRequests() {
   return (await r.json()).requests;
 }
 
+async function traceAbortReasons(side, sessionId) {
+  const r = await call(side, `/api/trace/sessions/${sessionId}`);
+  assert.equal(r.status, 200, `${side}: trace read failed: ${JSON.stringify(r.body)}`);
+  const events = r.body?.data?.events ?? [];
+  return events
+    .filter((e) => e.type === "turn_aborted")
+    .map((e) => e.payload?.reason ?? null);
+}
+
+async function waitForAbortCount(side, sessionId, expected, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  let reasons = [];
+  while (Date.now() < deadline) {
+    reasons = await traceAbortReasons(side, sessionId);
+    if (reasons.length >= expected) return reasons;
+    await Bun.sleep(50);
+  }
+  return reasons;
+}
+
+async function latestUsageCold(side, project, sessionId) {
+  const r = await call(side, `/api/project/${project}/chat/sessions/${sessionId}/usage?limit=1`);
+  assert.equal(r.status, 200, `${side}: usage read failed (${project}/${sessionId}): ${JSON.stringify(r.body)}`);
+  const u = r.body?.data?.turns?.[0]?.usage ?? null;
+  return u ? { coldStart: u.coldStart === true, coldReason: u.coldReason ?? null } : null;
+}
+
+async function latestSettingChange(side) {
+  const r = await call(side, "/api/assistant/settings-changes?limit=1");
+  assert.equal(r.status, 200, `${side}: settings-changes failed: ${JSON.stringify(r.body)}`);
+  const c = r.body?.data?.changes?.[0] ?? null;
+  return c ? { key: c.key, approval: c.approval, after: c.afterText } : null;
+}
+
+function doneCold(doneFrame) {
+  const u = doneFrame?.usage ?? null;
+  return u ? { coldStart: u.coldStart === true, coldReason: u.coldReason ?? null } : null;
+}
+
 function readSessionState(url) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
@@ -76,8 +124,6 @@ function readSessionState(url) {
   });
 }
 
-// First connect creates the live entry; a second concurrent connect hits TS's reconnect branch
-// where TS sends both `model` and `effort` in `session_state` (initial connect only sends `model`).
 async function readWarmSessionState(url) {
   const holder = new WebSocket(url);
   await new Promise((resolve, reject) => {
@@ -92,6 +138,46 @@ async function readWarmSessionState(url) {
   } finally {
     holder.close();
   }
+}
+
+function openChatSocket(side, project, sessionId, providerId = "claude") {
+  const qTok = encodeURIComponent(tokens[side]);
+  const ws = new WebSocket(`ws://127.0.0.1:${PORTS[side]}/ws/project/${project}/chat/${sessionId}?providerId=${providerId}&token=${qTok}`);
+  const waiters = [];
+  const cards = [];
+  let readyResolve;
+  const ready = new Promise((resolve, reject) => {
+    readyResolve = resolve;
+    const t = setTimeout(() => reject(new Error(`${side}: open timeout (${project}/${sessionId})`)), 15000);
+    ws.onerror = () => { clearTimeout(t); reject(new Error(`${side}: ws error (${project}/${sessionId})`)); };
+    readyResolve = () => { clearTimeout(t); resolve(); };
+  });
+  ws.onmessage = (e) => {
+    const f = JSON.parse(e.data);
+    if (f.type === "session_state" && readyResolve) { const r = readyResolve; readyResolve = null; r(); }
+    if (f.type === "approval_request") cards.push(f);
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      if (waiters[i].pred(f)) {
+        const w = waiters.splice(i, 1)[0];
+        clearTimeout(w.timer);
+        w.resolve(f);
+      }
+    }
+  };
+  function waitFor(pred, label, timeoutMs = 45000) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${side}: timeout waiting for ${label}`)), timeoutMs);
+      waiters.push({ pred, resolve, timer });
+    });
+  }
+  async function runTurn(content) {
+    const cardsBefore = cards.length;
+    const doneP = waitFor((f) => f.type === "done", `done (${content})`);
+    ws.send(JSON.stringify({ type: "message", content, clientMessageId: crypto.randomUUID() }));
+    const done = await doneP;
+    return { done, newCards: cards.slice(cardsBefore) };
+  }
+  return { ready, ws, waitFor, runTurn, cards };
 }
 
 function inspectTurnRequest(requests) {
@@ -129,35 +215,23 @@ async function runFreshAssistantTurn(side, title, prompt = "ASSISTANT: projects"
   const id = (await call(side, "/api/project/__assistant__/chat/sessions", "POST", {
     assistant: true, providerId: "claude", title,
   })).body.data.id;
-  const qTok = encodeURIComponent(tokens[side]);
   await resetRequests();
-  const ws = new WebSocket(`ws://127.0.0.1:${PORTS[side]}/ws/project/__assistant__/chat/${id}?providerId=claude&token=${qTok}`);
+  const chat = openChatSocket(side, "__assistant__", id, "claude");
   try {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${side}: turn timeout (${title})`)), 45000);
-      let sent = false;
-      ws.onmessage = (e) => {
-        const f = JSON.parse(e.data);
-        if (f.type === "session_state" && !sent) {
-          sent = true;
-          // Omit `model` and `effort` so Assistant provider defaults must apply.
-          ws.send(JSON.stringify({ type: "message", content: prompt, clientMessageId: crypto.randomUUID() }));
-        }
-        if (f.type === "done") { clearTimeout(timer); resolve(); }
-      };
-      ws.onerror = () => { clearTimeout(timer); reject(new Error(`${side}: ws error (${title})`)); };
-    });
+    await chat.ready;
+    await chat.runTurn(prompt);
     return inspectTurnRequest(await getRequests());
   } finally {
-    ws.close();
+    chat.ws.close();
   }
 }
 
 async function runSide(side) {
-  // 1. Configure Assistant persona, user instructions, and provider defaults (ask mode, act_on_own: false).
+  // 1. Configure Assistant persona, instructions, settings_tools, and provider defaults (ask mode, act_on_own: false).
   const put1 = await call(side, "/api/assistant/settings", "PUT", {
     permission_mode: "ask",
     act_on_own: false,
+    settings_tools: true,
     instructions: "Keep answers short.",
     persona: {
       name: "Mi",
@@ -191,8 +265,7 @@ async function runSide(side) {
   const asstClaudeState = await readWarmSessionState(`ws://127.0.0.1:${PORTS[side]}/ws/project/__assistant__/chat/${asstClaude}?providerId=claude&token=${qTok}`);
   const asstCodexState = await readWarmSessionState(`ws://127.0.0.1:${PORTS[side]}/ws/project/__assistant__/chat/${asstCodex}?providerId=codex&token=${qTok}`);
 
-  // 3. Startup permission modes across transitions: ask -> act_on_own -> full -> ask,
-  //    plus empty persona/instructions omission check.
+  // 3. Startup permission modes across transitions on fresh Assistant launches: ask -> act_on_own -> full -> ask+cleared.
   const tAsk = await runFreshAssistantTurn(side, "Turn Ask");
 
   assert.equal((await call(side, "/api/assistant/settings", "PUT", { ...baseSettings, act_on_own: true })).status, 200);
@@ -210,22 +283,152 @@ async function runSide(side) {
   })).status, 200);
   const tCleared = await runFreshAssistantTurn(side, "Turn Cleared");
 
+  // 4. Open-session permission changes: already-open idle Assistant chat + ordinary chat unaffected.
+  assert.equal((await call(side, "/api/assistant/settings", "PUT", {
+    ...baseSettings, permission_mode: "ask", act_on_own: false, settings_tools: true,
+  })).status, 200);
+
+  const idleAsstId = (await call(side, "/api/project/__assistant__/chat/sessions", "POST", {
+    assistant: true, providerId: "claude", title: "Open Idle Assistant",
+  })).body.data.id;
+  const idleAsst = openChatSocket(side, "__assistant__", idleAsstId, "claude");
+  const ordinaryChat = openChatSocket(side, "personaproj", ordinary, "claude");
+  let openIdleResult;
+  try {
+    await Promise.all([idleAsst.ready, ordinaryChat.ready]);
+    // Warm up both open chats.
+    const idleT1 = await idleAsst.runTurn("ASSISTANT: projects");
+    const ordT1 = await ordinaryChat.runTurn("hello ordinary 1");
+
+    // Non-startup setting save (instructions only) must NOT restart the open idle Assistant chat.
+    assert.equal((await call(side, "/api/assistant/settings", "PUT", {
+      ...baseSettings, permission_mode: "ask", act_on_own: false, settings_tools: true, instructions: "Slightly updated.",
+    })).status, 200);
+    await Bun.sleep(350);
+    const abortsAfterNoopSave = await traceAbortReasons(side, idleAsstId);
+    const idleAfterNoop = await idleAsst.runTurn("ASSISTANT: projects");
+
+    // Startup permission flip while idle (ask -> full): restarts idle Assistant immediately, ordinary chat untouched.
+    assert.equal((await call(side, "/api/assistant/settings", "PUT", {
+      ...baseSettings, permission_mode: "full", act_on_own: true, settings_tools: true,
+    })).status, 200);
+    const idleAbortsAfterFull = await waitForAbortCount(side, idleAsstId, 1);
+    await Bun.sleep(350);
+    const ordAbortsAfterFull = await traceAbortReasons(side, ordinary);
+
+    // Next turn on THAT SAME open Assistant chat: coldReason === "assistant_permissions", and settings_set runs with NO card!
+    const idleT2 = await idleAsst.runTurn('ASSISTANT: set {"changes":[{"key":"device_name","value":"IdleAfterFull"}]}');
+    const idleT2UsageRoute = await latestUsageCold(side, "__assistant__", idleAsstId);
+    const deviceAfterIdle = await latestSettingChange(side);
+
+    // Next turn with no further mode flip is warm again (`coldStart: false`).
+    const idleT3 = await idleAsst.runTurn("ASSISTANT: projects");
+
+    // Ordinary chat's next turn is still warm (`coldStart: false`, no `coldReason`).
+    const ordT2 = await ordinaryChat.runTurn("hello ordinary 2");
+    const ordT2UsageRoute = await latestUsageCold(side, "personaproj", ordinary);
+
+    openIdleResult = {
+      t1Cold: doneCold(idleT1.done),
+      ordT1Cold: doneCold(ordT1.done),
+      abortsAfterNoopSave,
+      afterNoopCold: doneCold(idleAfterNoop.done),
+      idleAbortsAfterFull,
+      ordAbortsAfterFull,
+      t2ColdWs: doneCold(idleT2.done),
+      t2ColdRoute: idleT2UsageRoute,
+      t2Cards: idleT2.newCards.length,
+      deviceAfterIdle,
+      t3ColdWs: doneCold(idleT3.done),
+      ordT2ColdWs: doneCold(ordT2.done),
+      ordT2ColdRoute: ordT2UsageRoute,
+    };
+  } finally {
+    idleAsst.ws.close();
+    ordinaryChat.ws.close();
+  }
+
+  // 5. Busy Assistant chat: permission flip mid-turn (waiting on approval card) DEFERS restart until turn ends!
+  assert.equal((await call(side, "/api/assistant/settings", "PUT", {
+    ...baseSettings, permission_mode: "ask", act_on_own: false, settings_tools: true,
+  })).status, 200);
+  const busyAsstId = (await call(side, "/api/project/__assistant__/chat/sessions", "POST", {
+    assistant: true, providerId: "claude", title: "Open Busy Assistant",
+  })).body.data.id;
+  const busyAsst = openChatSocket(side, "__assistant__", busyAsstId, "claude");
+  let openBusyResult;
+  try {
+    await busyAsst.ready;
+    // Turn 1 warms the session.
+    const busyT1 = await busyAsst.runTurn("ASSISTANT: projects");
+
+    // Start Turn 2: in ask mode, settings_set pauses mid-turn on an approval_request card.
+    const cardP = busyAsst.waitFor((f) => f.type === "approval_request", "busy approval card");
+    const done2P = busyAsst.waitFor((f) => f.type === "done", "busy turn 2 done");
+    busyAsst.ws.send(JSON.stringify({
+      type: "message",
+      content: 'ASSISTANT: set {"changes":[{"key":"device_name","value":"BusyCardApproved"}]}',
+      clientMessageId: crypto.randomUUID(),
+    }));
+    const card = await cardP;
+
+    // Flip to Full mode WHILE busy (mid-turn waiting on the card).
+    assert.equal((await call(side, "/api/assistant/settings", "PUT", {
+      ...baseSettings, permission_mode: "full", act_on_own: true, settings_tools: true,
+    })).status, 200);
+    await Bun.sleep(400);
+    const abortsWhileBusy = await traceAbortReasons(side, busyAsstId);
+
+    // Approve the card so Turn 2 completes cleanly under the pre-change subprocess.
+    busyAsst.ws.send(JSON.stringify({ type: "approval_response", requestId: card.requestId, approved: true }));
+    const busyT2Done = await done2P;
+    const deviceAfterBusyCard = await latestSettingChange(side);
+
+    // Once Turn 2 finishes and returns to idle, the deferred `assistant_permissions` restart fires!
+    const abortsAfterIdle = await waitForAbortCount(side, busyAsstId, 1);
+
+    // Turn 3 on THAT SAME chat: coldReason === "assistant_permissions", and settings_set runs with NO card!
+    const busyT3 = await busyAsst.runTurn('ASSISTANT: set {"changes":[{"key":"device_name","value":"BusyAfterFull"}]}');
+    const busyT3UsageRoute = await latestUsageCold(side, "__assistant__", busyAsstId);
+    const deviceAfterBusyFull = await latestSettingChange(side);
+
+    openBusyResult = {
+      t1Cold: doneCold(busyT1.done),
+      cardTool: card.tool,
+      abortsWhileBusy,
+      t2ColdWs: doneCold(busyT2Done),
+      deviceAfterBusyCard,
+      abortsAfterIdle,
+      t3ColdWs: doneCold(busyT3.done),
+      t3ColdRoute: busyT3UsageRoute,
+      t3Cards: busyT3.newCards.length,
+      deviceAfterBusyFull,
+    };
+  } finally {
+    busyAsst.ws.close();
+  }
+
   return {
     ordinaryUsesAssistantModel: ordinaryState.model === "claude-opus-4-6",
     ordinaryUsesAssistantEffort: ordinaryState.effort === "low",
     asstClaudeState,
     asstCodexState,
     turns: { tAsk, tActOnOwn, tFull, tCleared },
+    openIdleResult,
+    openBusyResult,
   };
 }
 
 const [ts, rs] = [await runSide("ts"), await runSide("rs")];
 assert.deepEqual(rs, ts);
+
+// Provider defaults & ordinary chat isolation
 assert.equal(rs.ordinaryUsesAssistantModel, false);
 assert.equal(rs.ordinaryUsesAssistantEffort, false);
 assert.deepEqual(rs.asstClaudeState, { model: "claude-opus-4-6", effort: "low" });
 assert.deepEqual(rs.asstCodexState, { model: "o3", effort: "medium" });
 
+// Persona, instructions & startup mode transitions
 assert.equal(rs.turns.tAsk.model, "claude-opus-4-6");
 assert.equal(rs.turns.tAsk.effort, "low");
 assert.equal(rs.turns.tAsk.hasEdit, false);
@@ -259,4 +462,31 @@ assert.equal(rs.turns.tCleared.hasPersona, false);
 assert.equal(rs.turns.tCleared.hasUserInstructions, false);
 assert.equal(rs.turns.tCleared.sectionOrderValid, true);
 
-console.log("PASS p8-assistant-persona (TS==Rust: persona & instructions, Claude/Codex provider defaults, ask->act_on_own->full->ask+cleared)");
+// Open idle Assistant chat restart + ordinary chat unaffected
+assert.deepEqual(rs.openIdleResult.t1Cold, { coldStart: false, coldReason: null });
+assert.deepEqual(rs.openIdleResult.ordT1Cold, { coldStart: false, coldReason: null });
+assert.deepEqual(rs.openIdleResult.abortsAfterNoopSave, []);
+assert.deepEqual(rs.openIdleResult.afterNoopCold, { coldStart: false, coldReason: null });
+assert.deepEqual(rs.openIdleResult.idleAbortsAfterFull, ["assistant_permissions"]);
+assert.deepEqual(rs.openIdleResult.ordAbortsAfterFull, []);
+assert.deepEqual(rs.openIdleResult.t2ColdWs, { coldStart: true, coldReason: "assistant_permissions" });
+assert.deepEqual(rs.openIdleResult.t2ColdRoute, { coldStart: true, coldReason: "assistant_permissions" });
+assert.equal(rs.openIdleResult.t2Cards, 0);
+assert.deepEqual(rs.openIdleResult.deviceAfterIdle, { key: "device_name", approval: "full", after: "IdleAfterFull" });
+assert.deepEqual(rs.openIdleResult.t3ColdWs, { coldStart: false, coldReason: null });
+assert.deepEqual(rs.openIdleResult.ordT2ColdWs, { coldStart: false, coldReason: null });
+assert.deepEqual(rs.openIdleResult.ordT2ColdRoute, { coldStart: false, coldReason: null });
+
+// Open busy Assistant chat deferred restart -> idle restart -> next turn coldReason + Full permissions
+assert.deepEqual(rs.openBusyResult.t1Cold, { coldStart: false, coldReason: null });
+assert.equal(rs.openBusyResult.cardTool, "settings_set");
+assert.deepEqual(rs.openBusyResult.abortsWhileBusy, []);
+assert.deepEqual(rs.openBusyResult.t2ColdWs, { coldStart: false, coldReason: null });
+assert.deepEqual(rs.openBusyResult.deviceAfterBusyCard, { key: "device_name", approval: "card", after: "BusyCardApproved" });
+assert.deepEqual(rs.openBusyResult.abortsAfterIdle, ["assistant_permissions"]);
+assert.deepEqual(rs.openBusyResult.t3ColdWs, { coldStart: true, coldReason: "assistant_permissions" });
+assert.deepEqual(rs.openBusyResult.t3ColdRoute, { coldStart: true, coldReason: "assistant_permissions" });
+assert.equal(rs.openBusyResult.t3Cards, 0);
+assert.deepEqual(rs.openBusyResult.deviceAfterBusyFull, { key: "device_name", approval: "full", after: "BusyAfterFull" });
+
+console.log("PASS p8-assistant-persona (TS==Rust: persona/defaults, startup modes, open idle & deferred busy assistant_permissions restart, ordinary unaffected)");
