@@ -35,13 +35,14 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
     --bind "$scratch" /scratch --ro-bind "$scratch/source" /oracle \
     --ro-bind "$reference/node_modules" /oracle/node_modules --ro-bind "$scratch/web" /oracle/dist/web \
     --ro-bind "$(command -v bun)" /tools/bun --ro-bind "$binary" /tools/ppm-server \
+    --ro-bind /usr/bin/true /tools/claude \
     --ro-bind "$repo/tests/e2e" /fixtures --ro-bind "$repo/tests/contracts" /contracts --ro-bind "$repo/scripts/converters" /oracle/scripts/converters \
     --ro-bind "$scratch/web" /app/dist/web --ro-bind "$repo/src" /app/src --ro-bind "$repo/packages" /app/packages --ro-bind "$repo/scripts" /app/scripts --ro-bind "$reference/node_modules" /app/node_modules \
     --chdir /oracle \
-    --setenv SHELL /bin/bash --setenv PPM_CONTRACT p8-telegram-settings --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
+    --setenv SHELL /bin/bash --setenv PPM_CONTRACT "${PPM_CONTRACT:-p8-telegram-settings}" --setenv PPM_PEER "${PPM_PEER:-notification-peers.ts}" --setenv PATH /tools:/usr/bin --setenv HOME /scratch/home \
     --setenv PPM_RS_PORT 8333 --setenv PPM_HOME /scratch/reference --setenv PPM_RS_HOME /scratch/rust \
     /bin/sh -ec '
-    bun /fixtures/fixtures/notification-peers.ts &
+    bun /fixtures/fixtures/$PPM_PEER &
     peers=$!
     for i in $(seq 1 100); do [ -s /scratch/peers.json ] && break; sleep .05; done
     port() { python3 -c "import json,sys;print(json.load(open(\"/scratch/peers.json\"))[sys.argv[1]][sys.argv[2]])" "$1" "$2"; }
@@ -57,5 +58,5 @@ bwrap --unshare-all --die-with-parent --clearenv --ro-bind /usr /usr \
       if curl -fs http://127.0.0.1:8335/api/health >/dev/null && curl -fs http://127.0.0.1:8333/api/health >/dev/null; then break; fi
       sleep 0.1
     done
-    NODE_EXTRA_CA_CERTS=/scratch/push-cert.pem bun /contracts/p8-telegram-settings.mjs
+    NODE_EXTRA_CA_CERTS=/scratch/push-cert.pem bun /contracts/$PPM_CONTRACT.mjs
   '

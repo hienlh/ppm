@@ -134,6 +134,23 @@ pub fn display_name(from: &Value) -> String {
 /// Handle `message`, read from the bot `token`, if it is a connect attempt. True means it was one, answered
 /// whatever the outcome, so the caller must not treat it as anything else.
 pub async fn handle_message(s: &Server, token: &str, message: &Value) -> bool {
+    handle_message_via(s, token, message, None).await
+}
+
+/// Answer through the bridge's own client when it reads the bot (its message body), else the plain one the connect
+/// poller uses.
+async fn say(token: &str, via: Option<&super::client::Client>, chat: &str, text: &str) {
+    match via {
+        Some(c) => {
+            let _ = c.send_message(chat, text, &super::client::SendOptions::default()).await;
+        }
+        None => {
+            let _ = api_client::send_message(token, chat, text).await;
+        }
+    }
+}
+
+pub async fn handle_message_via(s: &Server, token: &str, message: &Value, via: Option<&super::client::Client>) -> bool {
     static START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/start(?:@\w+)?\s+([A-Za-z0-9_-]{16,64})\s*$").unwrap());
     let Some(caps) = message["text"].as_str().and_then(|t| START.captures(t)) else { return false };
     if message["chat"]["id"].is_null() {
@@ -163,11 +180,11 @@ pub async fn handle_message(s: &Server, token: &str, message: &Value) -> bool {
     match outcome {
         Outcome::Rejected => {
             eprintln!("[telegram] Connect rejected for chat {chat_id}: link expired or invalid");
-            let _ = api_client::send_message(token, &chat_id, "This link has expired or was already used. In PPM, open <b>Settings → PPM Assistant → Telegram</b> and tap <b>Connect Telegram</b> again.").await;
+            say(token, via, &chat_id, "This link has expired or was already used. In PPM, open <b>Settings → PPM Assistant → Telegram</b> and tap <b>Connect Telegram</b> again.").await;
         }
         Outcome::NotPrivate => {
             eprintln!("[telegram] Connect refused for chat {chat_id}: not a private chat");
-            let _ = api_client::send_message(token, &chat_id, "Only a private chat can be connected here. Open the link in a private chat with the bot.").await;
+            say(token, via, &chat_id, "Only a private chat can be connected here. Open the link in a private chat with the bot.").await;
         }
         Outcome::Accepted => {
             let from = &message["from"];
@@ -188,7 +205,7 @@ pub async fn handle_message(s: &Server, token: &str, message: &Value) -> bool {
             } else {
                 format!("✅ Connected to <b>{device}</b>. PPM Assistant will answer here once it is turned on in PPM.")
             };
-            let _ = api_client::send_message(token, &chat_id, &text).await;
+            say(token, via, &chat_id, &text).await;
         }
     }
     true

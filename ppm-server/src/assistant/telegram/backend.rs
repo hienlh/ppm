@@ -44,7 +44,8 @@ pub trait Backend: Send + Sync {
     fn status_html(&self) -> BoxFut<String>;
 }
 
-pub struct ServerBackend(pub Server);
+/// `via` is the bridge's own client: a connect link answered while the bridge reads the bot is answered through it.
+pub struct ServerBackend(pub Server, pub Option<std::sync::Arc<super::client::Client>>);
 
 impl ServerBackend {
     fn db(&self) -> Result<Connection, String> {
@@ -92,7 +93,8 @@ impl ServerBackend {
 impl Backend for ServerBackend {
     fn connect(&self, token: &str, message: &Value) -> BoxFut<bool> {
         let (s, token, message) = (self.0.clone(), token.to_owned(), message.clone());
-        Box::pin(async move { connect::handle_message(&s, &token, &message).await })
+        let via = self.1.clone();
+        Box::pin(async move { connect::handle_message_via(&s, &token, &message, via.as_deref()).await })
     }
     fn check_access(&self, chat: &Value, from: &Value) -> Result<(), access::Refusal> {
         self.with(Err(access::Refusal::NotConnected), |db| access::check_access(db, chat, from))
@@ -118,7 +120,7 @@ impl Backend for ServerBackend {
         self.new_session(chat_id, None)
     }
     fn new_session(&self, chat_id: &str, provider: Option<&str>) -> BoxFut<Result<Bound, String>> {
-        let me = ServerBackend(self.0.clone());
+        let me = ServerBackend(self.0.clone(), None);
         let (chat, asked) = (chat_id.to_owned(), provider.map(str::to_owned));
         Box::pin(async move {
             if !me.can_send(&chat) {

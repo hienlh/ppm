@@ -206,7 +206,7 @@ pub async fn sync(s: &Server, restart: bool) {
         (true, _) => {
             stop().await;
             let client = Arc::new(Client::curl(&token));
-            let backend: Arc<dyn Backend> = Arc::new(ServerBackend(s.clone()));
+            let backend: Arc<dyn Backend> = Arc::new(ServerBackend(s.clone(), Some(client.clone())));
             let bot_id = client.bot_id().to_owned();
             let initial = {
                 let b = bot_id.clone();
