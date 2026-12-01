@@ -121,6 +121,11 @@ const savedResults=await Promise.all(listeners.map(async ([port,home,file,lookup
   assert.equal(edited.data.group_name,"reports");
   const editable=await fetch(base+"/"+saved.id+"/config",{headers}).then(r=>r.json());
   assert.deepEqual(editable.data,{type:"sqlite",path});
+  const audit = new Database(home+"/query-audit.db");
+  audit.query("INSERT INTO query_log(connection_id,connection_name,db_type,source,actor,operation,sql,status,row_count,duration_ms) VALUES(?,?,?,?,?,?,?,?,?,?)").run(saved.id,"scratch","sqlite","ai","agent","select","SELECT 42","ok",1,2);
+  audit.close();
+  const history = await fetch(base+"/"+saved.id+"/history?search=42",{headers}).then(r=>r.json());
+  assert.deepEqual(history.data.items.map(r=>[r.sql,r.byAgent,r.durationMs]),[["SELECT 42",true,2]]);
   const removed=await fetch(base+"/"+saved.id,{headers,method:"DELETE"}).then(r=>r.json());
   assert.deepEqual(removed,{ok:true,data:{deleted:true}});
   assert.equal((await fetch(base+"/"+saved.id,{headers})).status,404);

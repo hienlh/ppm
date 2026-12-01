@@ -28,6 +28,7 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/{id}", get(saved::get).delete(saved::remove).put(saved::update))
         .route("/api/db/connections/{id}/config", get(saved::config))
         .route("/api/db/connections/file/history", get(audit::history))
+        .route("/api/db/connections/{id}/history", get(audit::saved_history))
         .route(
             "/api/db/connections/file/changeset/preview",
             axum::routing::post(changeset::preview),

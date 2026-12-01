@@ -20,7 +20,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "password_mode":"save","logged_in":false,"allowed_databases":[],"allowed_databases_regex":null,"default_database":null,"single_database":true,"user":null}),
     )
 }
-fn one(db: &Connection, id: &str) -> Result<Value, Failure> {
+pub(super) fn one(db: &Connection, id: &str) -> Result<Value, Failure> {
     db.query_row(
         &format!(
             "SELECT {COLUMNS} FROM saved_sqlite WHERE id=? OR name=? ORDER BY id=? DESC LIMIT 1"
