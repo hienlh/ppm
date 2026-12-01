@@ -82,10 +82,29 @@ for line in sys.stdin:
             assert server["bearer_token_env_var"] == "PPM_SPECS_MCP_TOKEN"
             assert {"spec_create","spec_status"} <= set(server["enabled_tools"])
             headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["PPM_SPECS_MCP_TOKEN"]}
+            def advertised(server,headers):
+                req=urllib.request.Request(server["url"],data=json.dumps({"jsonrpc":"2.0","id":10,"method":"tools/list"}).encode(),headers=headers)
+                with urllib.request.urlopen(req,timeout=5) as response:
+                    return {x["name"]:x for x in json.load(response)["result"]["tools"]}
+            specs=advertised(server,headers)
+            specs.pop("spec_open_design",None)
+            # The two private peers share /scratch only inside this disposable run.
+            record=Path("/scratch/paired-spec-definitions")
+            if server["url"].split(":")[-1].startswith("8303/"):
+                record.write_text(json.dumps(specs,sort_keys=True))
+            else:
+                assert json.loads(record.read_text())==specs
             try:
                 sessions=config["mcp_servers.ppm_sessions"]
                 assert "session_status" in sessions["enabled_tools"]
                 session_headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ[sessions["bearer_token_env_var"]]}
+                session_defs=advertised(sessions,session_headers)
+                defs={n:session_defs[n] for n in ["send_to_session","session_status","create_session"]}
+                record=Path("/scratch/paired-session-definitions")
+                if sessions["url"].split(":")[-1].startswith("8303/"):
+                    record.write_text(json.dumps(defs,sort_keys=True))
+                else:
+                    assert json.loads(record.read_text())==defs
                 for arguments, expected_error in [({},False),({"session_ids":["bad!"]},True),({"session_ids":[thread]},True)]:
                     message={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_status","arguments":arguments}}
                     wire=json.dumps(message).encode()
