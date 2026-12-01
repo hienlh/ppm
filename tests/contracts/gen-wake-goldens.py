@@ -10,7 +10,7 @@ Optional arguments name the directories to regenerate (default: all).
 import glob, os, subprocess, sys, tempfile
 here = os.path.dirname(os.path.abspath(__file__))
 only = set(sys.argv[1:])
-for directory, runner in (("wake-traces", "wake-trace.ts"), ("digest-traces", "digest-trace.ts"), ("voice-traces", "voice-trace.ts"), ("card-format-traces", "card-format-trace.ts"), ("card-actions-traces", "card-actions-trace.ts")):
+for directory, runner in (("wake-traces", "wake-trace.ts"), ("digest-traces", "digest-trace.ts"), ("voice-traces", "voice-trace.ts"), ("card-format-traces", "card-format-trace.ts"), ("card-actions-traces", "card-actions-trace.ts"), ("forward-block-traces", "forward-blocks-trace.ts")):
     if only and directory not in only:
         continue
     for f in sorted(glob.glob(os.path.join(here, directory, "*.json"))):

@@ -128,11 +128,12 @@ pub trait Env: Send + Sync {
 
 pub trait Forward: Send + Sync {
     fn forward(&self, card: &Value, text: &str, how: How) -> BoxFut<Forwarded>;
-    /// An OK on a card the handed-off work checker raised: its findings go to the manager as a wake the user asked for,
-    /// in place of a bare "OK" the manager could not place. `None` when this process has no such wake.
+    /// Whether this process can wake a manager for the handed-off work checker's card.
     fn has_checker_wake(&self) -> bool {
         false
     }
+    /// An OK on a card the checker raised: its findings go to the manager as a wake the user asked for, in place of a
+    /// bare "OK" the manager could not place. Only called when `has_checker_wake` said yes.
     fn wake_for_checker(&self, _card: &Value, _actor: &Actor) -> Option<BoxFut<Forwarded>> {
         None
     }
