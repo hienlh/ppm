@@ -45,6 +45,9 @@ export interface MockConsoleHostOptions {
   width: number;
   height: number;
   fps?: number;
+  /** The relay confirms each sensitive action with a fingerprint (true), or refuses it outright
+   *  with `needs-direct` (false, the default: only an address of the machine's own may use it). */
+  relayConfirm?: boolean;
   displays?: ConsoleDisplay[];
 }
 
@@ -251,7 +254,7 @@ class Connection {
     this.host.register(this);
     const caps = {
       codecs: ["h264", "jpeg"], audio: true, clipboard: true, privacy: true, sas: true, enrollCode: this.path === "direct",
-      confirm: this.path === "relay",
+      confirm: this.path === "relay" && this.host.opts.relayConfirm === true,
     } as ConsoleCaps & { confirm: boolean };
     this.sessionId = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
     const displays = this.host.opts.displays ?? [{ id: "\\\\.\\DISPLAY1", label: "Mock Monitor", primary: true, x: 0, y: 0, width: this.host.opts.width, height: this.host.opts.height }];
@@ -283,6 +286,7 @@ class Connection {
   private inputVerdict(): string | null {
     if (!this.control) return "view-only";
     if (this.path === "relay" && SENSITIVE_SURFACES.has(this.host.surface)) {
+      if (!this.host.opts.relayConfirm) return "needs-direct";
       const w = this.confirmWindow;
       if (!w || w.surface !== this.host.surface || w.until < Date.now()) return "needs-confirm";
     }
@@ -312,7 +316,7 @@ class Connection {
         return;
       }
       case "confirm-begin": {
-        if (this.path !== "relay") throw new Error("confirmations are for the relay");
+        if (this.path !== "relay" || !this.host.opts.relayConfirm) throw new Error("this path does not confirm actions");
         const nonce = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
         this.pendingConfirm = { n: ++this.confirmN, nonce, surface: this.host.surface, at: Date.now() };
         const process = this.host.surface === "elevated" ? "taskmgr.exe" : null;

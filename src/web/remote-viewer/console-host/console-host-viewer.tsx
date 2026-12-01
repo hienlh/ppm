@@ -114,7 +114,8 @@ export function ConsoleHostViewer({
   // On the relay the service asks for a fingerprint per action on sensitive surfaces; offering the
   // scan up front saves the first click from being refused. Hidden while a confirmation is open.
   const confirmOpen = ch.confirm.open && ch.confirm.open.surface === ch.surface;
-  const actionConfirmOffered = (caps as { confirm?: boolean } | undefined)?.confirm === true
+  const confirmOffered = (caps as { confirm?: boolean } | undefined)?.confirm === true;
+  const actionConfirmOffered = confirmOffered
     && needsActionConfirm(path, ch.surface) && !confirmOpen && !ch.confirm.needed;
   const sas = caps?.sas ? ch.sas : undefined;
   const bar = (
@@ -137,7 +138,8 @@ export function ConsoleHostViewer({
   const extra = (
     <>
       {bar}
-      {needed && (
+      {/* Only a service that offers per-action confirmation (`caps.confirm`) ever gets a prompt. */}
+      {needed && confirmOffered && (
         <ConsoleHostActionConfirm
           label={sensitiveActionLabel(ch.confirm.challenge?.surface ?? needed.surface, needed.kind, ch.confirm.challenge?.process)}
           onApprove={ch.approveConfirm}

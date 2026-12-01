@@ -24,6 +24,10 @@ export const SURFACE_LABEL: Record<SurfaceKind, string> = {
 
 export function blockedText(b: ConsoleBlocked): string {
   switch (b.reason) {
+    // Through PPM the sign-in, lock, UAC, secure and administrator surfaces can be watched but not
+    // used: only an address of the machine's own (Tailscale, its Cloudflare name, PPM Cloud) can.
+    case "needs-direct":
+      return "Through PPM you can only watch this screen. To click it, open Remote Desktop over Tailscale or the machine's own address.";
     case "view-only": return "View only. Turn on Control to click and type.";
     case "rate-limited": return "Too much input at once; some of it was dropped.";
     case "not-desktop": return "That only works on the normal desktop.";

@@ -47,12 +47,12 @@ function wire(host: MockConsoleHost, path: Path) {
 let transports: ServiceTransport[] = [];
 afterEach(() => { for (const t of transports) t.close(); transports = []; });
 
-async function setup(path: Path, opts: { code?: string } = {}) {
+async function setup(path: Path, opts: { code?: string; relayConfirm?: boolean } = {}) {
   const host = await new MockConsoleHost({
     directRpId: "mock-pc.tail0000.ts.net", directOrigin: DIRECT_ORIGIN,
     enrollCodes: { [path]: opts.code ?? "7K3M-9QXR-2ABP" },
     pictures: [{ codec: "jpeg", key: true, data: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) }],
-    width: 640, height: 360, fps: 50,
+    width: 640, height: 360, fps: 50, relayConfirm: opts.relayConfirm,
   }).init();
   const pageOrigin = path === "direct" ? DIRECT_ORIGIN : RELAY_ORIGIN;
   const auth = await new SoftwareAuthenticator(pageOrigin).init();
@@ -117,7 +117,7 @@ describe("service transport against the mock console host", () => {
   });
 
   test("the relay confirms each sensitive action with the session's passkey", async () => {
-    const s = await setup("relay");
+    const s = await setup("relay", { relayConfirm: true });
     const t = s.make();
     await t.connect();
     await until(() => t.currentState === "needs-enroll");
@@ -143,7 +143,7 @@ describe("service transport against the mock console host", () => {
   });
 
   test("the challenge names the admin program before the fingerprint", async () => {
-    const s = await setup("relay");
+    const s = await setup("relay", { relayConfirm: true });
     const t = s.make();
     await t.connect();
     await until(() => t.currentState === "needs-enroll");
@@ -154,6 +154,24 @@ describe("service transport against the mock console host", () => {
     expect(challenge.process).toBe("taskmgr.exe");
     const ok = await t.finishConfirm(challenge);
     expect(ok.surface).toBe("elevated");
+  });
+
+  test("without confirmation, the relay can watch a sensitive surface but not use it", async () => {
+    const s = await setup("relay");
+    const t = s.make();
+    await t.connect();
+    await until(() => t.currentState === "needs-enroll");
+    await t.enroll("7K3M-9QXR-2ABP");
+    expect((s.session()!.caps as { confirm?: boolean }).confirm).toBe(false);
+    await t.send({ t: "control", enabled: true });
+    s.host.setSurface("uac");
+    await until(() => s.messages.some((m) => m.t === "surface" && m.kind === "uac"));
+    await t.send({ t: "input", e: { k: "pointer", x: 0.5, y: 0.5, button: "left", down: true } });
+    await t.send({ t: "sas" });
+    await until(() => s.messages.filter((m) => m.t === "blocked" && m.reason === "needs-direct").length >= 2);
+    expect(s.host.events.some((e) => e.kind === "input" || e.kind === "sas")).toBe(false);
+    const before = s.videos();
+    await until(() => s.videos() > before + 2);
   });
 
   test("the direct path never asks for a confirmation", async () => {
