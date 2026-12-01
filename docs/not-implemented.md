@@ -1,0 +1,18 @@
+# Valid-request coverage for HTTP 501
+
+This inventory was taken at `66502256`. Reference paths and line numbers refer to the pinned TypeScript commit `b22b8718`. A sweep that supplies an unknown ID does not establish the outcome for an existing object.
+
+| Rust location in ppm-server/src | Condition | Evidence or work remaining |
+| --- | --- | --- |
+| bootstrap/mod.rs:46 | Method other than GET on a bootstrap route | Open. Compare every active route's methods with the reference router. |
+| files/media.rs:191 | Transcode requested with no working H.264 encoder | Reference refusal confirmed. Missing ffmpeg or encoder throws at `src/services/media-transcode/transcode-stream.ts:99`. The HTTP handler returns 501 at `src/server/helpers/media-route-handlers.ts:73`. |
+| accounts.rs:20 | Account route served by the placeholder | Open pending P10 integration and valid account fixtures. |
+| chat/sessions.rs:52 | Session create with a provider other than Claude or Codex | Open. Test supported providers and the reference's unknown-provider response. |
+| chat/sessions.rs:68 | Session create with a non-null spec | Open. Exercise a valid spec and chat binding. |
+| assistant/settings_route.rs:85 | In-process settings call reaches its fallback | Open. Compare the allowlist against mounted pane handlers. |
+| basic/file_changes.rs:44 | A real edit requires a snapshot, Git comparison, undo journal or transcript | Open. The existing basic-file-changes fixture explicitly expects Rust-only 501s here. |
+| database/server_routes.rs:27 | Saved SQLite connection reaches the server-connection helper | Open. Exercise each caller with a saved SQLite file and compare the response. |
+| main.rs:275 | Unknown API path or an unmounted feature | Open. Distinguish a genuinely unknown path from an unmounted TypeScript route before changing the fallback. |
+| metrics.rs:125 | Full process metrics requested | Open. Compare a request with processes enabled and disposable fixture children. |
+
+The tab tools endpoint needs a valid chat capability fixture as well. Its guard-only checks cannot verify opening files and previews or calling memory, journal and session-turn tools.
