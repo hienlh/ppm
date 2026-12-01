@@ -135,10 +135,13 @@ async function drive(port, home, file, query) {
   note("created", made);
   note("get", await call("GET", "/schedules/" + id));
   note("get /schedules/999", (await call("GET", "/schedules/999"))[0]);
-  // Deviation (docs/deviations.md): the reference's id routes match digits only, so any other id falls
-  // through to the app shell (200 HTML); Rust answers its JSON 404.
-  const textual = await fetch("http://127.0.0.1:" + port + "/api/schedules/abc", {headers});
-  assert.equal(textual.status, port === 8303 ? 404 : 200);
+  // An id that is not all digits is no schedule route: a GET gets the app shell, anything else the plain 404.
+  for (const method of ["GET", "POST", "PATCH", "DELETE"]) {
+    for (const path of ["/schedules/abc", "/schedules/12x", "/schedules/abc/run-now", "/schedules/abc/runs", "/schedules/abc/dismiss", "/schedules/abc/owner"]) {
+      const response = await fetch("http://127.0.0.1:" + port + "/api" + path, {method, headers, body: method === "GET" ? undefined : "{}"});
+      note("non-numeric " + method + " " + path, [response.status, (response.headers.get("content-type") ?? "").toLowerCase(), (await response.text()).slice(0, 15).toLowerCase()]);
+    }
+  }
   note("session filter bad", await call("GET", "/schedules?session=x"));
   note("task filter bad", await call("GET", "/schedules?task=nope"));
   note("task filter empty", await call("GET", "/schedules?task=" + crypto.randomUUID()));
@@ -259,9 +262,11 @@ async function drive(port, home, file, query) {
   note("owner set", owned);
   const ownedView = (await call("GET", "/schedules"))[1].data.find(x => x.id === id);
     assert.equal(ownedView.created_by_session_id, chat);
-  // Deviation (docs/deviations.md): the reference names an owner only by an explicit rename
-  // (`session_titles`), so a chat that was only created reads null; Rust has one title per chat.
-  assert.equal(ownedView.owner_title, port === 8303 ? "Owner chat" : null);
+  // The reference names an owner only from `session_titles` (an explicit rename), so a chat that was
+  // only created reads null on both servers; one with a stored title reads it.
+  assert.equal(ownedView.owner_title, null);
+  db.query("INSERT INTO session_titles(session_id,title) VALUES(?,?)").run(chat, "Renamed owner");
+  note("owner view titled", (await call("GET", "/schedules"))[1].data.find(x => x.id === id).owner_title);
   assert.deepEqual((await call("GET", "/schedules?session=" + chat))[1].data.map(s => s.id), [id]);
   assert.deepEqual((await call("GET", "/schedules?session=" + stranger))[1].data.map(s => s.id), []);
   assert.deepEqual(await owner({sessionId: null}), [200, {ok: true, data: {id, created_by_session_id: null}}]);

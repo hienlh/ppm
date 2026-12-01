@@ -40,6 +40,21 @@ pub fn routes() -> Router<Server> {
         .route("/api/schedules/{id}/export", any(unavailable))
         .route("/api/schedules/{id}/logs", any(unavailable))
         .route("/api/schedules/{id}/state", any(unavailable))
+        .layer(axum::middleware::from_fn(numeric_ids))
+}
+
+/// The reference's id routes match digits only, so any other id is no schedule route at all: a GET
+/// falls to the app shell and every other method to the router's plain 404.
+async fn numeric_ids(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let first = req.uri().path().strip_prefix("/api/schedules/").and_then(|rest| rest.split('/').next()).unwrap_or("");
+    if first.is_empty() || matches!(first, "owners" | "import") || first.bytes().all(|b| b.is_ascii_digit()) {
+        return next.run(req).await;
+    }
+    if req.method() == axum::http::Method::GET {
+        return crate::app_shell(req.uri().clone(), req.headers().clone()).await;
+    }
+    (StatusCode::NOT_FOUND, "404 Not Found").into_response()
 }
 
 pub(super) fn answer(status: StatusCode, v: Value) -> Out {

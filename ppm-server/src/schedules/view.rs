@@ -111,7 +111,7 @@ pub fn overviews(db: &Connection, active: &HashSet<i64>, rows: Vec<Value>) -> ru
         titles
             .entry(id.to_owned())
             .or_insert_with(|| {
-                db.query_row("SELECT title FROM chat_sessions s LEFT JOIN codex_sessions c ON c.id=s.id WHERE s.id=?1 OR c.thread_id=?1", [id], |r| r.get(0)).optional().ok().flatten()
+                db.query_row("SELECT title FROM session_titles WHERE session_id=?", [id], |r| r.get(0)).optional().ok().flatten()
             })
             .clone()
     };

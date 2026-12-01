@@ -50,3 +50,11 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched ON schedule_runs(schedule_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_schedule_runs_status ON schedule_runs(status);
+
+-- A chat's explicit title (a rename, an inherited or task title), as the reference keeps it. The
+-- Schedules window names an owner or target chat from here only; a chat never titled reads null.
+CREATE TABLE IF NOT EXISTS session_titles (
+  session_id TEXT PRIMARY KEY,
+  title      TEXT NOT NULL,
+  updated_at TEXT DEFAULT (datetime('now'))
+);

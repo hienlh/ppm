@@ -22,9 +22,12 @@ Pinned reference: `b22b8718a85105537545ea20077409a2586a75a9`. Code: `ppm-server/
 
 ## Deviations
 
-See `docs/deviations.md`: non-numeric schedule id, owner chat title.
+None so far. Two behaviours that look like deviations are matched on purpose and compared in the paired record:
+
+- A schedule id that is not all digits is no route: a GET answers the app shell, any other method the plain 404 (`numeric_ids` in `mod.rs`, over `app_shell` in `main.rs`).
+- `owner_title` / `target_title` come from `session_titles` only (an explicit title), so a chat that was just created reads `null`. The table is created by `schedules/schema.sql` with the reference's definition; whatever later writes a chat's title (rename, inherited title) must write it there.
 
 ## Tests
 
 - `cargo test -p ppm-server schedules` (`TZ=UTC`): the cron oracle and the run helpers.
-- `tests/contracts/p8-schedules.mjs` through `tests/contracts/run-p1.sh p8-schedules`: both servers driven with the same requests (about 45 refusals, create/edit matrix, runs, a slow run, owners, deletion, events), then a real-minute tick and a restart of both servers.
+- `tests/contracts/p8-schedules.mjs` through `tests/contracts/run-p1.sh p8-schedules` (or beside another checkout's run: `PPM_RS_BINARY=<exact binary> tests/contracts/run-on-private-ports.sh p8-schedules`, ports 8333/8335): both servers driven with the same requests (about 45 refusals, create/edit matrix, runs, a slow run, owners, deletion, events), then a real-minute tick and a restart of both servers.
