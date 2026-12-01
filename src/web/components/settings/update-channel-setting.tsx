@@ -51,14 +51,18 @@ export function UpdateChannelSetting() {
 
   return (
     <section className="space-y-2" data-testid="update-channel-setting">
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <div className="min-w-0">
+      {/* The toggle must not move when the channel (and so the note's length) changes: the row
+          never wraps, the note takes the leftover width, and the toggle sits at the row's top so a
+          note running to a second line does not shift it down. */}
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0 flex-1">
           <h3 id="update-channel-label" className="text-sm font-medium">Update channel</h3>
           <p className="text-xs text-muted-foreground">{shown ? NOTE[shown] : "Loading…"}</p>
         </div>
         <div
           role="radiogroup"
           aria-labelledby="update-channel-label"
+          data-testid="update-channel-toggle"
           className="flex shrink-0 items-center gap-0.5 rounded-full bg-surface-elevated p-0.5"
         >
           {OPTIONS.map(({ id, label }) => {

@@ -2,7 +2,9 @@
  * Update channel — real browser end to end, against an isolated server whose only fake is the npm
  * registry's dist-tags answer (`latest` = the running version, `next` = the next minor's beta.1).
  *
- * Checks, at 1440x900 and at 390x844:
+ * Checks, at 1440x900, in a 660px split Settings window, and at 390x844:
+ *   - the Stable/Beta toggle keeps its place (and its 28px / 26px height) when the channel, and
+ *     with it the note beside the toggle, changes;
  *   - Settings → General shows the channel as Stable on a fresh install, and the status-bar chip
  *     offers nothing (a stable machine is never offered the beta on `next`);
  *   - switching to Beta stores `update_channel` = "beta" in the database the supervisor and the
@@ -57,8 +59,11 @@ try {
   check("API: stable is not offered the beta on next", api0.availableVersion === null, String(api0.availableVersion));
 
   for (const device of [
-    { name: "desktop", viewport: { width: 1440, height: 900 }, phone: false },
-    { name: "phone", viewport: { width: 390, height: 844 }, phone: true },
+    { name: "desktop", viewport: { width: 1440, height: 900 }, phone: false, chip: true },
+    // The narrowest split Settings: the window just past the 640px split breakpoint, so the pane
+    // beside the category rail is at its tightest.
+    { name: "narrow", viewport: { width: 1440, height: 900 }, phone: false, chip: false, windowWidth: 660 },
+    { name: "phone", viewport: { width: 390, height: 844 }, phone: true, chip: false },
   ]) {
     const context = await harness.browser.newContext({
       viewport: device.viewport,
@@ -79,15 +84,46 @@ try {
     const showPane = () => pane.evaluate((el) => el.scrollIntoView({ block: "center" }));
     // A click on the popover's full-page backdrop closes it, the way a person dismisses it.
     const closePopover = () => page.locator("div.fixed.inset-0.z-40").first().click({ position: { x: 10, y: 10 } });
+    if (device.windowWidth) {
+      await page.evaluate(async (w) => {
+        const { useWindowStore } = await import("/components/floating-window/window-store.ts");
+        const s = useWindowStore.getState();
+        const win = Object.values(s.windows).find((x) => x.kind === "settings");
+        if (!win) throw new Error("no Settings window");
+        s.resize(win.id, { ...win.rect, x: 360, w });
+      }, device.windowWidth);
+      // The window animates to its new size; measure only once it has got there.
+      const shellBox = () => page.locator('[data-testid="settings-window"]').first().boundingBox();
+      await until("the Settings window to narrow", async () => ((await shellBox())?.width ?? 9999) <= device.windowWidth, { timeout: 10000 })
+        .catch(() => {});
+      await page.waitForTimeout(400); // settle: no transition still running when the toggle is measured
+      const shell = await shellBox();
+      check(`${device.name}: Settings window is split at ~${device.windowWidth}px`,
+        !!shell && shell.width >= 640 && shell.width <= device.windowWidth, JSON.stringify(shell));
+    }
+    // Where the toggle sits inside the section, so scrolling the pane does not count as a move.
+    const toggleBox = () => pane.evaluate((el) => {
+      const t = el.querySelector('[data-testid="update-channel-toggle"]').getBoundingClientRect();
+      const p = el.getBoundingClientRect();
+      const b = el.querySelector('[role="radio"]').getBoundingClientRect();
+      return { x: Math.round(t.left - p.left), y: Math.round(t.top - p.top), w: Math.round(t.width), h: Math.round(t.height), button: Math.round(b.height) };
+    });
+    const same = (a, b) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
     await until("the channel to load", async () => (await radio("Stable").getAttribute("aria-checked")) === "true", { timeout: 15000 });
     await showPane();
     check(`${device.name}: Stable is selected on a fresh install`, (await radio("Stable").getAttribute("aria-checked")) === "true");
+    const atStable = await toggleBox();
+    const wantButton = device.phone ? 26 : 28; // design-guidelines §3: text buttons 28px, 26px on a phone
+    check(`${device.name}: toggle buttons are ${wantButton}px tall`, atStable.button === wantButton, JSON.stringify(atStable));
+    check(`${device.name}: toggle sits on the title's row, right-aligned`, atStable.y === 0 && atStable.x > 0, JSON.stringify(atStable));
     await page.screenshot({ path: join(SHOTS, `${device.name}-stable.png`) });
 
     // Switch to beta.
     await radio("Beta").click();
     await until("the beta to be offered in the pane", async () => (await pane.innerText()).includes(`v${beta} is available`), { timeout: 15000 });
     check(`${device.name}: Beta is selected after the click`, (await radio("Beta").getAttribute("aria-checked")) === "true");
+    const atBeta = await toggleBox();
+    check(`${device.name}: toggle does not move switching Stable → Beta`, same(atStable, atBeta), `${JSON.stringify(atStable)} → ${JSON.stringify(atBeta)}`);
     const stored = (await state()).stored;
     check(`${device.name}: update_channel stored as "beta" in the database`, stored === JSON.stringify("beta"), String(stored));
     const api1 = await upgradeStatus();
@@ -95,7 +131,7 @@ try {
     await showPane();
     await page.screenshot({ path: join(SHOTS, `${device.name}-beta.png`) });
 
-    if (!device.phone) {
+    if (device.chip) {
       // The status-bar chip re-checks on the switch: it now offers the beta.
       const chip = page.locator('button[title^="Update available"]').first();
       await chip.waitFor({ timeout: 15000 });
@@ -117,10 +153,12 @@ try {
     }
     await radio("Stable").click();
     await until("the stable answer in the pane", async () => (await pane.innerText()).includes("newest stable version"), { timeout: 15000 });
+    const backAtStable = await toggleBox();
+    check(`${device.name}: toggle does not move switching Beta → Stable`, same(atStable, backAtStable), `${JSON.stringify(atStable)} → ${JSON.stringify(backAtStable)}`);
     const api2 = await upgradeStatus();
     check(`${device.name}: back on stable, nothing is offered`, api2.channel === "stable" && api2.availableVersion === null, JSON.stringify(api2));
     check(`${device.name}: update_channel stored as "stable"`, (await state()).stored === JSON.stringify("stable"));
-    if (!device.phone) {
+    if (device.chip) {
       await until("the chip to drop the beta", async () => (await page.locator('button[title^="Update available"]').count()) === 0, { timeout: 15000 });
       check("desktop: the chip no longer offers the beta", true);
       // A stable machine's popover shows the stable notes and never the beta's line.
