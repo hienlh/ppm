@@ -905,7 +905,7 @@ impl Turn {
         let mut live_tasks = std::collections::HashSet::<String>::new();
         let mut ended = false;
 
-        loop {
+        'frames: loop {
             tokio::select! {
                 _=async {match retry_at{Some(at)=>tokio::time::sleep_until(at).await,None=>std::future::pending().await}}=>{
                     retry_at=None;
@@ -988,7 +988,7 @@ impl Turn {
                                         if !refreshed{
                                             refreshed=true;
                                             if let Ok((token,event))=retry::renew(self.server.clone(),id.clone(),login.token.as_deref().unwrap_or("")).await{
-                                                login.token=Some(token);self.emit(event);retry_at=Some(tokio::time::Instant::now());continue;
+                                                login.token=Some(token);self.emit(event);retry_at=Some(tokio::time::Instant::now());continue 'frames;
                                             }
                                         }
                                         retry::auth_failed(self.server.clone(),id.clone()).await.map_err(|e|io::Error::other(e.1))?;
@@ -1005,7 +1005,7 @@ impl Turn {
                                         }
                                         if let Some(delay)=[15,30,60].get(retries){
                                             retries+=1;self.emit(json!({"type":"status_update","phase":"retrying","message":format!("Đang thử lại ({retries}/3)...")}));
-                                            retry_at=Some(tokio::time::Instant::now()+std::time::Duration::from_secs(*delay));continue;
+                                            retry_at=Some(tokio::time::Instant::now()+std::time::Duration::from_secs(*delay));continue 'frames;
                                         }
                                         if matches!(failure,Failure::Overloaded){"Anthropic API server error. Retried 3 times without success."}
                                         else if f["type"]=="result"{"All accounts are rate limited right now. Add another account in Settings → Accounts, or wait for the limit to reset."}
@@ -1013,7 +1013,7 @@ impl Turn {
                                     }
                                 };
                                 self.last_error=Some(message.clone());self.emit(json!({"type":"error","message":message}));
-                                if matches!(failure, Failure::Overloaded) && f["type"]=="assistant" { continue; }
+                                if matches!(failure, Failure::Overloaded) && f["type"]=="assistant" { continue 'frames; }
                                 let mut done=json!({"type":"done","sessionId":self.id});
                                 if !(matches!(failure,Failure::Transient) && f["type"]=="result") {done["resultSubtype"]=json!("error_during_execution");}
                                 self.claude_done(done);return Ok(()) }
@@ -1129,6 +1129,9 @@ impl Turn {
                                 other=>format!("Agent stopped: {other}")
                             };
                             for error in f["errors"].as_array().into_iter().flatten().filter_map(Value::as_str){message.push('\n');message.push_str(error);}
+                            if matches!(crate::accounts::retry::classify(&f),Some(crate::accounts::retry::Failure::Auth)){
+                                message.push_str("\n\nHint: Authentication failed. Try re-adding your account in Settings → Accounts.");
+                            }
                             let at=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
                             let stop=json!({"message":message,"subtype":subtype,"at":at});
                             let id=self.id.clone();let raw=stop.to_string();
