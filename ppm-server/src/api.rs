@@ -191,7 +191,103 @@ pub async fn setting(State(s): State<Server>, Path(key): Path<String>) -> Reply 
     })
     .await
 }
-pub async fn prefs(State(s): State<Server>, Json(v): Json<Value>) -> Reply {
+fn valid_ui_pref(key: &str, v: &Value) -> Option<bool> {
+    let valid = match key {
+        "wordWrap"
+        | "inlineBlame"
+        | "gutterChanges"
+        | "diffSideBySide"
+        | "designWindows"
+        | "tabWrap"
+        | "sidebarCollapsed"
+        | "remoteDesktopStatsVisible"
+        | "remoteDesktopWarningDismissed"
+        | "keepScreenAwake"
+        | "jiraEnabled" => v.is_boolean(),
+        "mcpSignInDismissed" => v.as_array().is_some_and(|a| {
+            a.len() <= 200
+                && a.iter()
+                    .all(|s| s.as_str().is_some_and(|t| t.encode_utf16().count() <= 200))
+        }),
+        "sidebarWidth" => v
+            .as_f64()
+            .is_some_and(|n| n.is_finite() && (200.0..=600.0).contains(&n)),
+        "gitStatusViewMode" | "chatHistoryViewMode" => {
+            matches!(v.as_str(), Some("flat" | "tree"))
+        }
+        "editorTabStyle" => matches!(v.as_str(), Some("default" | "boxed" | "pill")),
+        "sidebarActiveTab" => v.is_string(),
+        "sidebarTabOrder" => v
+            .as_array()
+            .is_some_and(|a| a.len() <= 50 && a.iter().all(Value::is_string)),
+        "explorerSkin" => matches!(v.as_str(), Some("auto" | "windows" | "macos")),
+        "projectSortMode" => matches!(v.as_str(), Some("recent" | "priority" | "name")),
+        "recentOpen" => v.as_object().is_some_and(|m| {
+            m.values()
+                .all(|t| t.as_f64().is_some_and(f64::is_finite))
+        }),
+        "dbExplorer" => {
+            let is_id = |x: &Value| {
+                x.as_f64()
+                    .is_some_and(|n| n.is_finite() && n.fract() == 0.0 && n > 0.0)
+            };
+            let is_text = |x: &Value| {
+                x.as_str()
+                    .is_some_and(|s| !s.is_empty() && s.encode_utf16().count() <= 300)
+            };
+            let is_kind = |x: &Value| {
+                matches!(
+                    x.as_str(),
+                    Some("table" | "view" | "matview" | "function" | "procedure" | "trigger" | "sequence")
+                )
+            };
+            let within = |raw: Option<&Value>, keep: &dyn Fn(&Value) -> bool, cap: usize| {
+                raw.and_then(Value::as_array)
+                    .is_some_and(|a| a.len() <= cap && a.iter().all(keep))
+            };
+            v.as_object().is_some_and(|m| {
+                within(m.get("opened"), &is_id, 200)
+                    && within(m.get("expandedConns"), &is_id, 200)
+                    && within(m.get("collapsedFolders"), &is_text, 200)
+                    && within(m.get("emptyFolders"), &is_text, 200)
+                    && within(m.get("openGroups"), &is_kind, 7)
+                    && within(m.get("expandedObjects"), &is_text, 500)
+            })
+        }
+        "dbLookupDescriptions" => v.as_object().is_some_and(|m| {
+            m.len() <= 500
+                && m.iter().all(|(k, val)| {
+                    !k.is_empty()
+                        && k.encode_utf16().count() <= 1000
+                        && val
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && s.encode_utf16().count() <= 300)
+                })
+        }),
+        "unlinkedSessions" => v.as_object().is_some_and(|m| {
+            m.len() <= 300
+                && m.values().all(|c| {
+                    c.as_object().is_some_and(|cm| {
+                        cm.len() <= 200
+                            && cm
+                                .values()
+                                .all(|t| t.as_f64().is_some_and(f64::is_finite))
+                    })
+                })
+        }),
+        _ => return None,
+    };
+    Some(valid)
+}
+
+pub async fn prefs(State(s): State<Server>, body: axum::body::Bytes) -> Reply {
+    let parsed: Value = serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
+    let Some(map) = parsed.as_object() else {
+        return Err(bad("Body must be a JSON object"));
+    };
+    let entries: Vec<(String, Value)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let has_feature_pref = map.contains_key("gutterChanges");
+    let events = s.events.clone();
     db(s, move |c| {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let raw: Option<String> = tx
@@ -200,16 +296,40 @@ pub async fn prefs(State(s): State<Server>, Json(v): Json<Value>) -> Reply {
             })
             .optional()?;
         let mut current: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
-        let filtered = crate::import::config("ui_prefs", v);
-        for (k, val) in filtered.as_object().unwrap() {
+        if !current.is_object() {
+            current = json!({});
+        }
+        for (k, val) in entries {
+            let Some(is_valid) = valid_ui_pref(&k, &val) else {
+                continue;
+            };
+            if !is_valid {
+                return Err(bad(format!("Invalid value for \"{k}\"")));
+            }
             if k == "recentOpen" {
-                for (name, at) in val.as_object().unwrap() {
-                    if at.as_f64() > current[k][name].as_f64() {
-                        current[k][name] = at.clone();
+                let mut merged = serde_json::Map::new();
+                if let Some(stored) = current.get("recentOpen").and_then(Value::as_object) {
+                    for (name, at) in stored {
+                        if at.is_number() {
+                            merged.insert(name.clone(), at.clone());
+                        }
                     }
                 }
+                if let Some(incoming) = val.as_object() {
+                    for (name, at) in incoming {
+                        let prev = merged
+                            .get(name)
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        let next = at.as_f64().unwrap_or(0.0);
+                        if next > prev || !merged.contains_key(name) {
+                            merged.insert(name.clone(), if next >= prev { at.clone() } else { json!(prev) });
+                        }
+                    }
+                }
+                current["recentOpen"] = Value::Object(merged);
             } else {
-                current[k] = val.clone();
+                current[k] = val;
             }
         }
         tx.execute(
@@ -217,6 +337,9 @@ pub async fn prefs(State(s): State<Server>, Json(v): Json<Value>) -> Reply {
             [current.to_string()],
         )?;
         tx.commit()?;
+        if has_feature_pref && crate::bootstrap::choices::settle_decided_in_settings(c)? {
+            let _ = events.send(json!({"type":"feature-intros:changed","change":"settings"}).to_string());
+        }
         Ok(ok(current))
     })
     .await

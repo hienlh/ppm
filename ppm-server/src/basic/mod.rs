@@ -14,6 +14,7 @@ pub mod chat_search;
 pub mod chat_send;
 pub mod chat_status;
 pub mod cors;
+pub mod design_skill;
 pub mod file_changes;
 pub mod json_error;
 pub mod mcp_auth;

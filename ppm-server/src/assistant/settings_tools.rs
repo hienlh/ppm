@@ -300,11 +300,36 @@ pub fn plan_set(db: &Connection, args: &Value) -> Result<SetPlan, String> {
             Lookup::Setting(entry) => entry,
         };
         let value = check_value(&entry, item.get("value").unwrap_or(&Value::Null)).map_err(|e| format!("{e}. Nothing was changed."))?;
-        let before = (entry.read)(db);
-        if same_value(&before, &value) {
-            continue;
+        let parts: Vec<(String, Value)> = match entry.expand {
+            Some(expand) => expand(&value),
+            None => vec![(key.to_owned(), value)],
+        };
+        for (part_key, part_val) in parts {
+            let target = if part_key == key {
+                match lookup(db, key) {
+                    Lookup::Setting(e) => e,
+                    _ => return Err(format!("\"{key}\" cannot be changed right now. Nothing was changed.")),
+                }
+            } else {
+                match lookup(db, &part_key) {
+                    Lookup::Setting(e) => e,
+                    _ => return Err(format!("\"{key}\" cannot be changed right now. Nothing was changed.")),
+                }
+            };
+            if (part_key != key && seen.iter().any(|k| k == &part_key)) || planned.iter().any(|p| p.key == part_key) {
+                return Err(format!("\"{key}\" and \"{part_key}\" change the same setting; name one of them. Nothing was changed."));
+            }
+            let before = (target.read)(db);
+            if same_value(&before, &part_val) {
+                continue;
+            }
+            if let Some(ref validate) = target.validate {
+                if let Some(refused) = validate(db, &part_val, &before) {
+                    return Err(format!("{}: {refused} Nothing was changed.", target.label));
+                }
+            }
+            planned.push(Planned { key: part_key, before, after: part_val });
         }
-        planned.push(Planned { key: key.to_owned(), before, after: value });
     }
     if planned.is_empty() {
         return Ok(SetPlan::Unchanged);

@@ -4,7 +4,7 @@ use crate::{api, Server};
 use axum::extract::State;
 use axum::{
     routing::{get, post},
-    Json, Router,
+    Router,
 };
 use serde_json::{json, Value};
 mod backup;
@@ -22,6 +22,30 @@ fn valid_strategy(value: &Value) -> bool {
     )
 }
 
+fn normalize_max_retry(v: Option<Value>) -> Value {
+    match v {
+        Some(Value::Number(n)) => {
+            if let Some(f) = n.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0) {
+                if f == 0.0 {
+                    json!(0)
+                } else if f < 9_007_199_254_740_992.0 {
+                    json!(f as i64)
+                } else {
+                    json!(f)
+                }
+            } else {
+                Value::Number(n)
+            }
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim_start();
+            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<i64>().map(|n| json!(n)).unwrap_or(json!(0))
+        }
+        _ => json!(0),
+    }
+}
+
 fn rotation_settings(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
     let cooldown = settings_store::get(db, "account_cooldown_enabled")?.unwrap_or(json!(false));
     let now = chrono::Utc::now().timestamp();
@@ -35,7 +59,7 @@ fn rotation_settings(db: &rusqlite::Connection) -> Result<Value, api::Failure> {
         .count();
     Ok(json!({
         "strategy": settings_store::get(db, "account_strategy")?.unwrap_or(json!("round-robin")),
-        "maxRetry": settings_store::get(db, "account_max_retry")?.unwrap_or(json!(0)),
+        "maxRetry": normalize_max_retry(settings_store::get(db, "account_max_retry")?),
         "cooldownEnabled": cooldown,
         "activeCount": active
     }))
@@ -45,7 +69,14 @@ async fn settings(State(s): State<Server>) -> api::Reply {
     api::db(s, |db| Ok(api::ok(rotation_settings(db)?))).await
 }
 
-async fn update_settings(State(s): State<Server>, Json(body): Json<Value>) -> api::Reply {
+async fn update_settings(State(s): State<Server>, body: axum::body::Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response();
+    };
+    if body.is_null() {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response();
+    }
     api::db(s, move |db| {
         if let Some(v) = body.get("strategy") {
             if !valid_strategy(v) {
@@ -56,10 +87,17 @@ async fn update_settings(State(s): State<Server>, Json(body): Json<Value>) -> ap
             settings_store::put(db, "account_strategy", v)?;
         }
         if let Some(v) = body.get("maxRetry") {
-            if !v.as_f64().is_some_and(|n| n >= 0.0 && n.fract() == 0.0) {
+            let Some(n) = v.as_f64().filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0) else {
                 return Err(api::bad("maxRetry must be a non-negative integer"));
-            }
-            settings_store::put(db, "account_max_retry", v)?;
+            };
+            let normalized = if n == 0.0 {
+                json!(0)
+            } else if n < 9_007_199_254_740_992.0 {
+                json!(n as i64)
+            } else {
+                json!(n)
+            };
+            settings_store::put(db, "account_max_retry", &normalized)?;
         }
         if let Some(v) = body.get("cooldownEnabled") {
             if !v.is_boolean() {
@@ -70,6 +108,7 @@ async fn update_settings(State(s): State<Server>, Json(body): Json<Value>) -> ap
         Ok(api::ok(rotation_settings(db)?))
     })
     .await
+    .into_response()
 }
 
 async fn codex_list(State(s): State<Server>) -> api::Reply {

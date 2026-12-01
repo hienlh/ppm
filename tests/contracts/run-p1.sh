@@ -14,7 +14,7 @@ for port in "$rust_port" "$ts_port"; do
     if ss -Hltn "sport = :$port" | rg -q .; then echo "Port $port is occupied" >&2; exit 1; fi
 done
 suite=${1:-p1}
-case "$suite" in p8-assistant-persona|p8-assistant-task-restart|p10-remote-desktop|p10-speech|p10-android|p8-vault-redaction|p10-jira|p10-web-browser|p10-cloud|p10-tailscale|p8-tab-tools|p10-proxy|p10-preview|p10-tunnels|p10-tunnel|p10-share-host|p10-cursor-chat|p10-cli|p10-debug|p10-upgrade|p10-system|p10-antigravity-chat|p10-vault|p10-account-switch|p10-logs-live|p10-logs-issues|p10-logs|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
+case "$suite" in p10-settings|p8-assistant-persona|p8-assistant-task-restart|p10-remote-desktop|p10-speech|p10-android|p8-vault-redaction|p10-jira|p10-web-browser|p10-cloud|p10-tailscale|p8-tab-tools|p10-proxy|p10-preview|p10-tunnels|p10-tunnel|p10-share-host|p10-cursor-chat|p10-cli|p10-debug|p10-upgrade|p10-system|p10-antigravity-chat|p10-vault|p10-account-switch|p10-logs-live|p10-logs-issues|p10-logs|p10-trace|p10-loopback|p8-startup|p8-assistant-tools-*|basic-*|p1-p7-route-coverage|p8-route-coverage|p8-settings-mcp|p8-assistant-settings|p8-assistant|p8-telegram|p8-schedules|p8-org|p8-spec-mcp|p8-specs|p8-resources|p8-card-files|p8-memory|p8-group|p8-tasks|p8-notify-manager|p8-teams|p8-journal|p7-http|p7-lsp|p7-extensions|p1-ui-new|p1|p2-files|p3-terminal|p4-git|p5-accounts|p5-voice-settings|p5-message|p5-bookmarks|p5-chat|p5-approval|p5-mcp|p5-stop|p5-recovery|p5-missing|p6-chat|p6-controls|basic-projects|p9-guest|p9-db-file|p9-db-query|p9-preview|p9-shots|p9-comments|p9-db-mcp|p9-design-mcp|p9-design-crud|p9-db-import|p9-route-coverage|p9-impexp|p9-design-edit|p9-design-tweaks|p9-design-export) ;; *) exit 2;; esac
 dist=${PPM_WEB_DIST:-"$repo/dist/web"}
 test -f "$dist/index.html"
 test -x "$binary"
@@ -101,6 +101,10 @@ if [ "$suite" = p10-proxy ]; then
     set -- "$@" --ro-bind "$scratch/proxy-bin/codex" /tools/codex --ro-bind "$scratch/proxy-bin" /oracle/node_modules/.bin --setenv CODEX_HOME /scratch/codex
     set -- "$@" --ro-bind "$repo/tests/contracts/account-fixture-hosts" /etc/hosts
 fi
+if [ "$suite" = p10-settings ]; then
+    printf '127.0.0.1 localhost registry.npmjs.org\n' > "$scratch/settings-hosts"
+    set -- "$@" --ro-bind "$scratch/settings-hosts" /etc/hosts
+fi
 if [ "$suite" = p10-speech ]; then
     mkdir -p "$scratch/speech-bin"
     printf '127.0.0.1 localhost github.com huggingface.co\n' > "$scratch/speech-hosts"
@@ -167,7 +171,7 @@ fi
       trap "kill $codex_fake 2>/dev/null || true" EXIT
       for i in $(seq 1 100); do [ -s /scratch/codex/config.toml ] && break; sleep .05; done
     fi
-    if [ "$PPM_CONTRACT" = p10-vault ] || [ "$PPM_CONTRACT" = p6-controls ] || [ "$PPM_CONTRACT" = p8-vault-redaction ] || [ "$PPM_CONTRACT" = p8-assistant-persona ] || [ "$PPM_CONTRACT" = p8-tab-tools ] || [ "$PPM_CONTRACT" = p8-settings-mcp ] || [ "$PPM_CONTRACT" = p8-assistant ] || [ "$PPM_CONTRACT" = p8-telegram ] || [ "$PPM_CONTRACT" = p8-spec-mcp ] || [ "$PPM_CONTRACT" = p8-specs ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-group ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-notify-manager ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p1-ui-new ] || [ "$PPM_CONTRACT" = p5-missing ] || [ "$PPM_CONTRACT" = p5-recovery ] || [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-approval ] || [ "$PPM_CONTRACT" = p5-mcp ] || [ "$PPM_CONTRACT" = p5-stop ] || case "$PPM_CONTRACT" in basic-sessions|basic-chat*|basic-probe*|basic-mcp-auth|p8-assistant-tools-*) true;; *) false;; esac || [ "$PPM_CONTRACT" = p9-db-mcp ] || [ "$PPM_CONTRACT" = p9-design-mcp ]; then
+    if [ "$PPM_CONTRACT" = p10-settings ] || [ "$PPM_CONTRACT" = p10-vault ] || [ "$PPM_CONTRACT" = p6-controls ] || [ "$PPM_CONTRACT" = p8-vault-redaction ] || [ "$PPM_CONTRACT" = p8-assistant-persona ] || [ "$PPM_CONTRACT" = p8-tab-tools ] || [ "$PPM_CONTRACT" = p8-settings-mcp ] || [ "$PPM_CONTRACT" = p8-assistant ] || [ "$PPM_CONTRACT" = p8-telegram ] || [ "$PPM_CONTRACT" = p8-spec-mcp ] || [ "$PPM_CONTRACT" = p8-specs ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-group ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-notify-manager ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p7-http ] || [ "$PPM_CONTRACT" = p1-ui-new ] || [ "$PPM_CONTRACT" = p5-missing ] || [ "$PPM_CONTRACT" = p5-recovery ] || [ "$PPM_CONTRACT" = p5-message ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-approval ] || [ "$PPM_CONTRACT" = p5-mcp ] || [ "$PPM_CONTRACT" = p5-stop ] || case "$PPM_CONTRACT" in basic-sessions|basic-chat*|basic-probe*|basic-mcp-auth|p8-assistant-tools-*) true;; *) false;; esac || [ "$PPM_CONTRACT" = p9-db-mcp ] || [ "$PPM_CONTRACT" = p9-design-mcp ]; then
       bun /fixtures/start-chat-fixture.ts &
       fake=$!
       trap "kill $fake 2>/dev/null || true" EXIT
@@ -258,6 +262,14 @@ fi
       chmod +x /scratch/bin/go
       export PATH=/scratch/bin:$PATH
     fi
+    if [ "$PPM_CONTRACT" = p10-settings ]; then
+      openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=registry.npmjs.org -addext subjectAltName=DNS:registry.npmjs.org -keyout /scratch/settings-peer.key -out /scratch/settings-peer.pem 2>/dev/null
+      export CURL_CA_BUNDLE=/scratch/settings-peer.pem NODE_EXTRA_CA_CERTS=/scratch/settings-peer.pem
+      export HTTPS_PROXY=http://127.0.0.1:18474 https_proxy=http://127.0.0.1:18474 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+      bun /contracts/settings-fake-peer.mjs &
+      peer_fake=$!
+      for i in $(seq 1 100); do curl -fs https://registry.npmjs.org/health >/dev/null && break; sleep .05; done
+    fi
     if [ "$PPM_CONTRACT" = p10-speech ]; then
       openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=huggingface.co -addext subjectAltName=DNS:huggingface.co,DNS:github.com -keyout /scratch/speech-peer.key -out /scratch/speech-peer.pem 2>/dev/null
       export CURL_CA_BUNDLE=/scratch/speech-peer.pem NODE_EXTRA_CA_CERTS=/scratch/speech-peer.pem
@@ -320,7 +332,7 @@ fi
 TUNNEL_ORIGIN_CERT=/scratch/rust/origin-cert.pem FAKE_TS_STATE=/scratch/fake-ts-rs ppm-server >/scratch/rust.log 2>&1 &
     fi
     new=$!
-    trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
+    trap "kill $old $new ${fake:-} ${peer_fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
     for i in $(seq 1 100); do
       if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
       sleep 0.1
@@ -353,7 +365,7 @@ TUNNEL_ORIGIN_CERT=/scratch/rust/origin-cert.pem FAKE_TS_STATE=/scratch/fake-ts-
       old=$!
       ppm-server --minimal >>/scratch/rust.log 2>&1 &
       new=$!
-      trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
+      trap "kill $old $new ${fake:-} ${peer_fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
       for i in $(seq 1 100); do
         if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
         sleep .1
@@ -485,7 +497,7 @@ TUNNEL_ORIGIN_CERT=/scratch/rust/origin-cert.pem FAKE_TS_STATE=/scratch/fake-ts-
       restart_both KILL
       RESTARTED=2 bun "/contracts/$PPM_CONTRACT.mjs"
     fi
-    if [ "$PPM_CONTRACT" = basic-antigravity-accounts ] || [ "$PPM_CONTRACT" = p10-cursor-chat ] || [ "$PPM_CONTRACT" = p8-card-files ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
+    if [ "$PPM_CONTRACT" = p10-settings ] || [ "$PPM_CONTRACT" = basic-antigravity-accounts ] || [ "$PPM_CONTRACT" = p10-cursor-chat ] || [ "$PPM_CONTRACT" = p8-card-files ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
       kill "$old" "$new"
       wait "$old" || true
       wait "$new" || true
@@ -499,7 +511,7 @@ TUNNEL_ORIGIN_CERT=/scratch/rust/origin-cert.pem FAKE_TS_STATE=/scratch/fake-ts-
       old=$!
       ppm-server >>/scratch/rust.log 2>&1 &
       new=$!
-      trap "kill $old $new ${fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
+      trap "kill $old $new ${fake:-} ${peer_fake:-} ${codex_fake:-} 2>/dev/null || true" EXIT
       for i in $(seq 1 100); do
         if curl -fs http://127.0.0.1:$PPM_TS_PORT/api/health >/dev/null && curl -fs http://127.0.0.1:$PPM_RS_PORT/api/health >/dev/null; then break; fi
         sleep .1

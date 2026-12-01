@@ -9,14 +9,19 @@ use axum::{
     body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode},
-    routing::put,
+    routing::{get, put},
     Router,
 };
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 pub fn routes() -> Router<Server> {
-    Router::new().route("/api/settings/session-trace", put(session_trace)).route("/api/settings/config-key", put(config_key))
+    Router::new()
+        .route("/api/settings/storage", get(storage))
+        .route("/api/settings/session-trace", put(session_trace))
+        .route("/api/settings/config-key", put(config_key))
 }
 
 /// A JavaScript number as JSON: whole values print without a fraction.
@@ -43,14 +48,219 @@ fn merged(c: &Connection, key: &str, defaults: Value) -> Result<Value, Failure> 
     Ok(out)
 }
 
-// ---- session trace
+// ---- storage & session trace
+
+fn file_size_with_wal(path: &Path) -> u64 {
+    let wal = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+    let a = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let b = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    a.saturating_add(b)
+}
+
+fn backups_dir(home: &Path) -> PathBuf {
+    let user_home = std::env::var_os("HOME").map(PathBuf::from);
+    let is_isolated = match user_home.as_ref() {
+        Some(h) => home != h.join(".ppm") && home != h.join(".ppm-rs"),
+        None => true,
+    };
+    if is_isolated {
+        home.join("backups")
+    } else {
+        user_home.unwrap().join(".ppm-backups")
+    }
+}
+
+fn parse_backup_name(name: &str) -> Option<(String, i64)> {
+    let stem_all = name.strip_suffix(".db")?;
+    let (before_reason, reason) = stem_all.rsplit_once('-')?;
+    if !matches!(reason, "hourly" | "premigrate" | "start" | "manual") {
+        return None;
+    }
+    let (db_stem, stamp) = before_reason.rsplit_once('-')?;
+    if db_stem.is_empty() || stamp.len() != 16 {
+        return None;
+    }
+    let b = stamp.as_bytes();
+    if b[8] != b'T' || b[15] != b'Z' {
+        return None;
+    }
+    if !b[0..8].iter().all(u8::is_ascii_digit) || !b[9..15].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let iso = format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &stamp[0..4],
+        &stamp[4..6],
+        &stamp[6..8],
+        &stamp[9..11],
+        &stamp[11..13],
+        &stamp[13..15]
+    );
+    let ts: jiff::Timestamp = iso.parse().ok()?;
+    Some((db_stem.to_string(), ts.as_millisecond()))
+}
+
+fn backups_storage(home: &Path) -> Value {
+    let dir = backups_dir(home);
+    let db_stem = "ppm-rs";
+    let mut count = 0u64;
+    let mut total_bytes = 0u64;
+    let mut newest: Option<(String, f64)> = None;
+    let mut others: HashMap<String, (u64, u64)> = HashMap::new();
+
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((stem, _)) = parse_backup_name(&name) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
+            let bytes = meta.len();
+            if stem != db_stem {
+                let row = others.entry(stem).or_insert((0, 0));
+                row.0 += 1;
+                row.1 = row.1.saturating_add(bytes);
+                continue;
+            }
+            count += 1;
+            total_bytes = total_bytes.saturating_add(bytes);
+            if let Ok(mtime) = meta.modified() {
+                let mtime_ms = mtime
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                if newest.as_ref().is_none_or(|(_, best)| mtime_ms > *best) {
+                    newest = Some((name, mtime_ms));
+                }
+            }
+        }
+    }
+
+    let mut other_list: Vec<(String, u64, u64)> = others
+        .into_iter()
+        .map(|(s, (c, b))| (s, c, b))
+        .collect();
+    other_list.sort_by(|a, b| b.2.cmp(&a.2));
+
+    json!({
+        "dir": dir.to_string_lossy(),
+        "dbStem": db_stem,
+        "count": count,
+        "totalBytes": total_bytes,
+        "newest": newest.map(|(name, mtime_ms)| json!({ "name": name, "mtimeMs": mtime_ms })),
+        "others": other_list.into_iter().map(|(s, c, b)| json!({ "dbStem": s, "count": c, "totalBytes": b })).collect::<Vec<_>>(),
+    })
+}
+
+fn trace_db_size_bytes(db: &Connection) -> u64 {
+    let page_count: i64 = db
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    let page_size: i64 = db
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .unwrap_or(0);
+    (page_count.max(0) as u64).saturating_mul(page_size.max(0) as u64)
+}
+
+fn session_trace_storage(home: &Path, retention_days: Value, max_size_mb: Value) -> Value {
+    let path = home.join("session-trace.db");
+    if !path.exists() {
+        return json!({
+            "path": path.to_string_lossy(),
+            "retention_days": retention_days,
+            "max_size_mb": max_size_mb,
+            "sizeBytes": 0,
+            "oldestTs": Value::Null,
+        });
+    }
+    let (size_bytes, oldest_ts) = match crate::session_trace::open(home) {
+        Ok(db) => {
+            let oldest: Option<i64> = db
+                .query_row("SELECT MIN(ts) FROM session_events", [], |r| r.get(0))
+                .ok()
+                .flatten();
+            (trace_db_size_bytes(&db), oldest)
+        }
+        Err(_) => (0, None),
+    };
+    json!({
+        "path": path.to_string_lossy(),
+        "retention_days": retention_days,
+        "max_size_mb": max_size_mb,
+        "sizeBytes": size_bytes,
+        "oldestTs": oldest_ts,
+    })
+}
+
+fn cleanup_session_trace(home: &Path, retention_days: f64, max_size_mb: f64) {
+    let Ok(db) = crate::session_trace::open(home) else {
+        return;
+    };
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let days = (retention_days.floor() as i64).max(1);
+    let cutoff = now_ms.saturating_sub(days.saturating_mul(86_400_000));
+    let _ = db.execute("DELETE FROM session_events WHERE ts < ?1", [cutoff]);
+    let _ = db.execute_batch("PRAGMA incremental_vacuum");
+
+    let max_bytes = ((max_size_mb.max(1.0)) as u64).saturating_mul(1024 * 1024);
+    for _ in 0..40 {
+        let current_bytes = trace_db_size_bytes(&db);
+        if current_bytes <= max_bytes {
+            break;
+        }
+        let row_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM session_events", [], |r| r.get(0))
+            .unwrap_or(0);
+        if row_count <= 0 {
+            break;
+        }
+        let avg = ((current_bytes as f64) / (row_count as f64)).max(1.0);
+        let needed = (((current_bytes - max_bytes) as f64) / avg).ceil() as i64 + 1;
+        let batch = needed.clamp(1, 2_000.min(row_count));
+        let removed = db
+            .execute(
+                "DELETE FROM session_events WHERE rowid IN (SELECT rowid FROM session_events ORDER BY ts ASC LIMIT ?1)",
+                [batch],
+            )
+            .unwrap_or(0);
+        if removed == 0 {
+            break;
+        }
+        let _ = db.execute_batch("PRAGMA incremental_vacuum");
+    }
+    let _ = db.execute(
+        "DELETE FROM trace_aliases WHERE NOT EXISTS (SELECT 1 FROM session_events e WHERE e.trace_id = trace_aliases.trace_id)",
+        [],
+    );
+}
+
+async fn storage(State(s): State<Server>) -> Reply {
+    let home = s.home.clone();
+    let limits = db(s, |c| merged(c, "session_trace", json!({"retention_days":30,"max_size_mb":500}))).await?;
+    let data = tokio::task::spawn_blocking(move || {
+        let db_path = home.join("ppm-rs.db");
+        json!({
+            "appDb": {
+                "path": db_path.to_string_lossy(),
+                "sizeBytes": file_size_with_wal(&db_path),
+            },
+            "backups": backups_storage(&home),
+            "sessionTrace": session_trace_storage(&home, limits["retention_days"].clone(), limits["max_size_mb"].clone()),
+        })
+    })
+    .await
+    .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(ok(data))
+}
 
 async fn session_trace(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Reply {
     let body = json_body(&body)?;
     let Some(body) = body.as_object().cloned() else { return Err(bad("Body must be an object")) };
-    let path = s.home.join("session-trace.db");
+    let home = s.home.clone();
     let events = s.clone();
-    let reply = db(s, move |c| {
+    let (retention, size) = db(s, move |c| {
         let current = merged(c, "session_trace", json!({"retention_days":30,"max_size_mb":500}))?;
         // A field left out keeps its value; one sent as null or anything else non-integer is refused.
         let pick = |name: &str| body.get(name).cloned().unwrap_or_else(|| current[name].clone());
@@ -58,12 +268,19 @@ async fn session_trace(State(s): State<Server>, headers: HeaderMap, body: Bytes)
         let retention = is_integer(&retention).filter(|n| *n >= 1.0).ok_or_else(|| bad("retention_days must be a whole number of at least 1"))?;
         let size = is_integer(&size).filter(|n| *n >= 50.0).ok_or_else(|| bad("max_size_mb must be a whole number of at least 50"))?;
         store::put(c, "session_trace", &json!({"retention_days": num(retention), "max_size_mb": num(size)}))?;
-        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Ok(ok(json!({"path": path.to_string_lossy(), "retention_days": num(retention), "max_size_mb": num(size), "sizeBytes": bytes, "oldestTs": null})))
+        Ok((retention, size))
     })
     .await?;
+    let trace = tokio::task::spawn_blocking(move || {
+        if home.join("session-trace.db").exists() {
+            cleanup_session_trace(&home, retention, size);
+        }
+        session_trace_storage(&home, num(retention), num(size))
+    })
+    .await
+    .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     store::announce(&events, &headers, "session-trace");
-    Ok(reply)
+    Ok(ok(trace))
 }
 
 // ---- which keys may be written, and by whom

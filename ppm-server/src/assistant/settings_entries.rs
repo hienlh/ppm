@@ -89,7 +89,7 @@ impl Base {
     fn with(self, read: impl Fn(&Connection) -> Value + Send + Sync + 'static, write: impl Fn(&Connection, &Value) -> WriteCall + Send + Sync + 'static) -> Entry {
         Entry {
             key: self.key, category: self.category, label: self.label, tier: self.tier, card_reason: None, card_when: None, card_when_text: None, spec: self.spec,
-            read: Box::new(read), write: Box::new(write), warn: None, note: None,
+            read: Box::new(read), write: Box::new(write), expand: None, validate: None, warn: None, note: None,
         }
     }
 }
@@ -109,6 +109,14 @@ impl Entry {
     fn when(mut self, f: fn(&Value, &Value) -> bool, text: &'static str) -> Self {
         self.card_when = Some(f);
         self.card_when_text = Some(text);
+        self
+    }
+    fn expands(mut self, f: fn(&Value) -> Vec<(String, Value)>) -> Self {
+        self.expand = Some(f);
+        self
+    }
+    fn validates(mut self, f: impl Fn(&Connection, &Value, &Value) -> Option<String> + Send + Sync + 'static) -> Self {
+        self.validate = Some(Box::new(f));
         self
     }
 }
@@ -168,6 +176,21 @@ fn core() -> Vec<Entry> {
             |db| crate::voice_settings::read_config(db)["review_before_send"].clone(),
             |_, v| put("/api/speech/voice-settings", json!({"reviewBeforeSend":v})),
         ),
+        Base::direct("voice.cleanup_enabled", "voice", "Voice Input → Haiku clean-up (chat box and Telegram)", BOOL())
+            .with(
+                |db| {
+                    let cfg = crate::voice_settings::read_config(db);
+                    json!(["composer", "telegram"].iter().all(|s| cfg["transcript_fix"][*s] == "haiku"))
+                },
+                |_, v| put("/api/speech/voice-settings", json!({"cleanupEnabled":v})),
+            )
+            .expands(|v| {
+                let mode = if v == &json!(true) { "haiku" } else { "hints" };
+                vec![
+                    ("voice.transcript_fix.composer".into(), json!(mode)),
+                    ("voice.transcript_fix.telegram".into(), json!(mode)),
+                ]
+            }),
     ];
     for (surface, label) in [("composer", "Chat box"), ("telegram", "Telegram")] {
         out.push(
@@ -413,6 +436,236 @@ fn provider_rows(db: &Connection) -> Vec<Entry> {
     out
 }
 
+const ASSISTANT_PROJECT: &str = "__assistant__";
+const VOICE_LEARNED_NOTE: &str = "Items read \"heard → meant\". Taking one out is the pane's Undo: the word is no longer used and is never learned again until put back. Put one back only by restoring an earlier list (settings_undo).";
+const VOICE_LEARNING_NOTE: &str = "Pairs still being counted, \"heard → meant\". Taking one out is the pane's \"Don't learn\": it stops being counted and is never learned until put back.";
+
+fn voice_pair_item(from: &str, word: &str) -> String {
+    format!("{from} → {word}")
+}
+
+fn unique_strings(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn voice_projects(db: &Connection) -> Vec<String> {
+    let mut out = vec![ASSISTANT_PROJECT.to_string()];
+    if let Ok(mut stmt) = db.prepare("SELECT name FROM projects ORDER BY sort_order, rowid") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for name in rows.flatten() {
+                if name != ASSISTANT_PROJECT && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn learned_items(cfg: &Value, project: &str) -> Vec<(String, String)> {
+    let now = jiff::Timestamp::now().as_millisecond();
+    let own = crate::voice_settings::project_words(cfg, project);
+    own["learned"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| !crate::voice_settings::is_faded(l, now))
+        .filter_map(|l| {
+            let from = l["from"].as_str()?;
+            let word = l["word"].as_str()?;
+            Some((voice_pair_item(from, word), word.to_string()))
+        })
+        .collect()
+}
+
+fn learning_items(cfg: &Value, project: &str) -> Vec<(String, String)> {
+    let own = crate::voice_settings::project_words(cfg, project);
+    own["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let from = c["from"].as_str()?;
+            let to = c["to"].as_str()?;
+            Some((voice_pair_item(from, to), to.to_string()))
+        })
+        .collect()
+}
+
+fn restorable_items(cfg: &Value, project: &str, learning: bool) -> Vec<(String, String)> {
+    let own = crate::voice_settings::project_words(cfg, project);
+    let mut out = Vec::new();
+    for b in own["blocked"].as_array().into_iter().flatten() {
+        let Some(word) = b["word"].as_str() else { continue };
+        let cands = b["learning"].as_array().filter(|a| !a.is_empty());
+        if learning {
+            if let Some(arr) = cands {
+                for c in arr {
+                    if let (Some(from), Some(to)) = (c["from"].as_str(), c["to"].as_str()) {
+                        out.push((voice_pair_item(from, to), word.to_string()));
+                    }
+                }
+            }
+        } else if cands.is_none() {
+            if let Some(from) = b["from"].as_str() {
+                out.push((voice_pair_item(from, word), word.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn value_string_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn voice_list_diff(before: &[String], after: &[String]) -> (Vec<String>, Vec<String>) {
+    let removed = before.iter().filter(|i| !after.contains(i)).cloned().collect();
+    let added = after.iter().filter(|i| !before.contains(i)).cloned().collect();
+    (removed, added)
+}
+
+fn voice_list_refusal(db: &Connection, project: &str, learning: bool, before: &Value, after: &Value) -> Option<String> {
+    let cfg = crate::voice_settings::read_config(db);
+    let current = if learning { learning_items(&cfg, project) } else { learned_items(&cfg, project) };
+    let back = restorable_items(&cfg, project, learning);
+    let b = value_string_list(before);
+    let a = value_string_list(after);
+    let (removed, added) = voice_list_diff(&b, &a);
+    for item in &removed {
+        let Some((_, word)) = current.iter().find(|(it, _)| it == item) else {
+            return Some(format!("\"{item}\" is not in the list."));
+        };
+        let wl = word.to_lowercase();
+        if let Some((sib_item, _)) = current.iter().find(|(it, w)| it != item && w.to_lowercase() == wl && a.contains(it)) {
+            return Some(format!("\"{item}\" and \"{sib_item}\" both teach \"{word}\"; take out both or neither."));
+        }
+    }
+    for item in &added {
+        if !back.iter().any(|(it, _)| it == item) {
+            return Some(format!(
+                "\"{item}\" was not taken out of this list before, so it cannot be put back; a word to listen for goes in voice.words."
+            ));
+        }
+    }
+    None
+}
+
+fn voice_word_rows(db: &Connection) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for project in voice_projects(db) {
+        let label = if project == ASSISTANT_PROJECT { "PPM Assistant".to_string() } else { project.clone() };
+        let spec = || Spec::StringList { max_items: 300, max_length: 130 };
+
+        let p_read = project.clone();
+        let p_val = project.clone();
+        let p_write = project.clone();
+        out.push(
+            Base::direct(format!("voice.learned.{project}"), "voice", format!("Voice Input → Learned words · {label}"), spec())
+                .with(
+                    move |db| {
+                        let cfg = crate::voice_settings::read_config(db);
+                        json!(unique_strings(learned_items(&cfg, &p_read).into_iter().map(|(it, _)| it).collect()))
+                    },
+                    move |db, v| {
+                        let cfg = crate::voice_settings::read_config(db);
+                        let cur = learned_items(&cfg, &p_write);
+                        let cur_list = unique_strings(cur.iter().map(|(it, _)| it.clone()).collect());
+                        let next_list = value_string_list(v);
+                        let (removed, added) = voice_list_diff(&cur_list, &next_list);
+                        let mut words: std::collections::HashMap<String, String> = cur.into_iter().collect();
+                        for (it, w) in restorable_items(&cfg, &p_write, false) {
+                            words.insert(it, w);
+                        }
+                        let rm: Vec<String> = removed.iter().filter_map(|i| words.get(i).cloned()).collect();
+                        let add: Vec<String> = added.iter().filter_map(|i| words.get(i).cloned()).collect();
+                        put("/api/speech/voice-settings", json!({"project": p_write, "removeLearned": rm, "restoreBlocked": add}))
+                    },
+                )
+                .validates(move |db, value, before| voice_list_refusal(db, &p_val, false, before, value))
+                .noted(VOICE_LEARNED_NOTE),
+        );
+
+        let p_read = project.clone();
+        let p_val = project.clone();
+        let p_write = project.clone();
+        out.push(
+            Base::direct(format!("voice.learning.{project}"), "voice", format!("Voice Input → Words being learned · {label}"), spec())
+                .with(
+                    move |db| {
+                        let cfg = crate::voice_settings::read_config(db);
+                        json!(unique_strings(learning_items(&cfg, &p_read).into_iter().map(|(it, _)| it).collect()))
+                    },
+                    move |db, v| {
+                        let cfg = crate::voice_settings::read_config(db);
+                        let cur = learning_items(&cfg, &p_write);
+                        let cur_list = unique_strings(cur.iter().map(|(it, _)| it.clone()).collect());
+                        let next_list = value_string_list(v);
+                        let (removed, added) = voice_list_diff(&cur_list, &next_list);
+                        let mut words: std::collections::HashMap<String, String> = cur.into_iter().collect();
+                        for (it, w) in restorable_items(&cfg, &p_write, true) {
+                            words.insert(it, w);
+                        }
+                        let skip: Vec<String> = removed.iter().filter_map(|i| words.get(i).cloned()).collect();
+                        let add: Vec<String> = added.iter().filter_map(|i| words.get(i).cloned()).collect();
+                        put("/api/speech/voice-settings", json!({"project": p_write, "skipLearning": skip, "restoreBlocked": add}))
+                    },
+                )
+                .validates(move |db, value, before| voice_list_refusal(db, &p_val, true, before, value))
+                .noted(VOICE_LEARNING_NOTE),
+        );
+    }
+    out
+}
+
+fn ppm_tool_names() -> &'static [String] {
+    static TOOLS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(|| serde_json::from_str(include_str!("../chat/tool-names.json")).unwrap_or_default())
+}
+
+fn intro_tool_groups() -> &'static [Vec<String>] {
+    static GROUPS: std::sync::OnceLock<Vec<Vec<String>>> = std::sync::OnceLock::new();
+    GROUPS.get_or_init(|| {
+        let intros: Vec<Value> = serde_json::from_str(include_str!("../bootstrap/intros.json")).unwrap_or_default();
+        intros
+            .into_iter()
+            .filter_map(|row| {
+                let list: Vec<String> = row["tools"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                (!list.is_empty()).then_some(list)
+            })
+            .collect()
+    })
+}
+
+pub(crate) fn ppm_tool_on(ai: &Value, tool: &str) -> bool {
+    if let Some(b) = ai["ppm_tools"][tool].as_bool() {
+        return b;
+    }
+    if let Some(group) = intro_tool_groups().iter().find(|g| g.iter().any(|t| t == tool)) {
+        return group.iter().any(|t| ai["ppm_tools"][t] == true);
+    }
+    if matches!(tool, "vault_list" | "vault_read" | "vault_propose") {
+        return false;
+    }
+    if matches!(tool, "open_file" | "open_preview") {
+        return ai["tab_tools"] == true;
+    }
+    true
+}
+
 fn ai_rows(db: &Connection) -> Vec<Entry> {
     let providers: Vec<String> = ai(db)["providers"].as_object().map(|p| p.keys().cloned().collect()).unwrap_or_default();
     let mut out = vec![
@@ -425,6 +678,18 @@ fn ai_rows(db: &Connection) -> Vec<Entry> {
             |_, v| put("/api/settings/ai", json!({"share_provider_context":v})),
         ),
     ];
+    for tool in ppm_tool_names() {
+        let t_read = tool.clone();
+        let t_write = tool.clone();
+        out.push(
+            Base::card(format!("ai.ppm_tools.{tool}"), "tools", format!("Tools → {tool}"), BOOL())
+                .with(
+                    move |db| json!(ppm_tool_on(&ai(db), &t_read)),
+                    move |_, v| put("/api/settings/ai", json!({"ppm_tools":{t_write.clone():v}})),
+                )
+                .reason(PERMISSIONS),
+        );
+    }
     out.push(
         Base::card(
             "accounts.strategy",
@@ -444,7 +709,7 @@ fn ai_rows(db: &Connection) -> Vec<Entry> {
     out.extend(assistant_rows());
     out.extend(telegram_rows());
     out.push(
-        Base::card("design.instructions", "design", "Design → Instructions for design chats", Spec::Text { max_length: 8192, multiline: true })
+        Base::card("design.instructions", "design", "Design → Instructions for design chats", Spec::Text { max_length: 16_000, multiline: true })
             .with(
                 |db| row(db, "design.instructions").as_str().map(|s| json!(s)).unwrap_or(json!("")),
                 |_, v| put("/api/settings/design", json!({"instructions":v})),
@@ -459,6 +724,7 @@ fn ai_rows(db: &Connection) -> Vec<Entry> {
 /// Every changeable setting, provider rows built from the providers configured now.
 pub fn all_settings(db: &Connection) -> Vec<Entry> {
     let mut out = core();
+    out.extend(voice_word_rows(db));
     out.extend(ai_rows(db));
     out
 }
@@ -627,5 +893,85 @@ mod tests {
         assert_eq!(e.tier, Tier::Card);
         assert_eq!((e.write)(&db, &json!("plan")).body, json!({"providers":{"mine":{"permission_mode":"plan"}}}));
         assert!(matches!(entry(&db, "ai.default_provider").spec, Spec::Enum { ref values, .. } if values.contains(&"mine".to_owned())));
+    }
+
+    #[test]
+    fn voice_cleanup_expansion_voice_words_validation_and_ppm_tools_match_reference() {
+        let db = scratch();
+        db.execute_batch("CREATE TABLE projects(name TEXT PRIMARY KEY, path TEXT NOT NULL, sort_order INTEGER NOT NULL);").unwrap();
+        db.execute("INSERT INTO projects VALUES('demo', '/tmp/demo', 0)", []).unwrap();
+
+        // voice.cleanup_enabled expands to both surfaces
+        let clean = entry(&db, "voice.cleanup_enabled");
+        assert_eq!((clean.read)(&db), json!(false));
+        let expanded = (clean.expand.unwrap())(&json!(true));
+        assert_eq!(
+            expanded,
+            vec![
+                ("voice.transcript_fix.composer".into(), json!("haiku")),
+                ("voice.transcript_fix.telegram".into(), json!("haiku")),
+            ]
+        );
+
+        // voice.learned.<project> & voice.learning.<project>
+        store(&db, "voice_message", json!({
+            "projects": {
+                "demo": {
+                    "words": [],
+                    "learned": [
+                        {"word": "Hono", "from": "hồ nô", "at": "2099-01-01T00:00:00.000Z", "source": "edit"},
+                        {"word": "PPM", "from": "BPM", "at": "2099-01-01T00:00:00.000Z", "source": "edit"}
+                    ],
+                    "candidates": [
+                        {"from": "clot", "to": "Claude", "hits": 1, "at": "2099-01-01T00:00:00.000Z"},
+                        {"from": "clod", "to": "Claude", "hits": 1, "at": "2099-01-01T00:00:00.000Z"}
+                    ],
+                    "blocked": [
+                        {"word": "Rust", "from": "rớt", "at": "2099-01-01T00:00:00.000Z"}
+                    ]
+                }
+            }
+        }));
+        let learned = entry(&db, "voice.learned.demo");
+        let cur = (learned.read)(&db);
+        assert_eq!(cur, json!(["hồ nô → Hono", "BPM → PPM"]));
+        let validate = learned.validate.as_ref().unwrap();
+        // Adding a brand new pair not in blocked is refused
+        let add_err = validate(&db, &json!(["hồ nô → Hono", "BPM → PPM", "foo → Bar"]), &cur).unwrap();
+        assert!(add_err.contains("was not taken out of this list before"), "unexpected: {add_err}");
+        // Removing "BPM → PPM" and restoring blocked "rớt → Rust" is allowed
+        let next = json!(["hồ nô → Hono", "rớt → Rust"]);
+        assert!(validate(&db, &next, &cur).is_none());
+        let w = (learned.write)(&db, &next);
+        assert_eq!(w.path, "/api/speech/voice-settings");
+        assert_eq!(w.body, json!({"project": "demo", "removeLearned": ["PPM"], "restoreBlocked": ["Rust"]}));
+
+        // voice.learning.<project>: removing only one sibling teaching "Claude" is refused
+        let learning = entry(&db, "voice.learning.demo");
+        let cur_l = (learning.read)(&db);
+        assert_eq!(cur_l, json!(["clot → Claude", "clod → Claude"]));
+        let l_val = learning.validate.as_ref().unwrap();
+        let sib_err = l_val(&db, &json!(["clod → Claude"]), &cur_l).unwrap();
+        assert!(sib_err.contains("both teach \"Claude\""), "unexpected: {sib_err}");
+        assert!(l_val(&db, &json!([]), &cur_l).is_none());
+        assert_eq!(
+            (learning.write)(&db, &json!([])).body,
+            json!({"project": "demo", "skipLearning": ["Claude", "Claude"], "restoreBlocked": []})
+        );
+
+        // ai.ppm_tools.* defaults and writes
+        assert_eq!((entry(&db, "ai.ppm_tools.open_file").read)(&db), json!(false));
+        assert_eq!((entry(&db, "ai.ppm_tools.vault_list").read)(&db), json!(false));
+        assert_eq!((entry(&db, "ai.ppm_tools.memory_search").read)(&db), json!(false));
+        assert_eq!((entry(&db, "ai.ppm_tools.db_query").read)(&db), json!(true));
+        assert_eq!(entry(&db, "ai.ppm_tools.db_query").tier, Tier::Card);
+        assert_eq!(
+            (entry(&db, "ai.ppm_tools.db_query").write)(&db, &json!(false)),
+            WriteCall { method: "PUT", path: "/api/settings/ai".into(), body: json!({"ppm_tools": {"db_query": false}}) }
+        );
+        // Feature intro sibling propagation: turning on one memory tool makes unset siblings read true
+        store(&db, "ai", json!({"tab_tools": true, "ppm_tools": {"memory_search": true}}));
+        assert_eq!((entry(&db, "ai.ppm_tools.open_file").read)(&db), json!(true));
+        assert_eq!((entry(&db, "ai.ppm_tools.memory_read").read)(&db), json!(true));
     }
 }
