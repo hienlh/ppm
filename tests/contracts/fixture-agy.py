@@ -29,6 +29,20 @@ if sys.argv[1:] == ["acp", "--login"]:
     sys.exit(0)
 if sys.argv[1:] == ["-p", "/usage", "--output-format", "json"]:
     assert os.environ["PPM_AI_CHAT"] == "1"
+    if Path("/scratch/agy-usage-offline").is_file():
+        sys.exit("fixture agy usage offline")
+    delay_file = Path("/scratch/agy-usage-delay-ms")
+    if delay_file.is_file():
+        try:
+            ms = int(delay_file.read_text().strip())
+            if ms > 0:
+                time.sleep(ms / 1000.0)
+        except Exception:
+            pass
+    log_file = Path("/scratch/agy-usage-calls.log")
+    if log_file.parent.is_dir():
+        with log_file.open("a") as f:
+            f.write(f"{os.environ['HOME']}\n")
     print(
         json.dumps(
             {

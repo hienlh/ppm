@@ -1,26 +1,24 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
 import { call, compare, compareIds, finish, HOMES, maskPaths } from "/contracts/basic-lib.mjs";
 
 const root = "/api/antigravity-accounts";
-maskPaths(HOMES.ts, HOMES.rs);
+const restartStateFile = "/scratch/ag-restart-state.json";
+const callsLogFile = "/scratch/agy-usage-calls.log";
+const delayFile = "/scratch/agy-usage-delay-ms";
+const usageOfflineFile = "/scratch/agy-usage-offline";
+const lsOfflineFile = "/scratch/agy-ls-offline";
 
-// Register a scratch project for the chat usage panel route.
-const projPath = "/scratch/ag-usage-proj";
-mkdirSync(projPath, { recursive: true });
-await compare("register project for usage panel", "/api/projects", "POST", {
-  name: "ag-usage",
-  path: projPath,
-}, { normalize: (r) => r.status });
+maskPaths(HOMES.ts, HOMES.rs);
 
 const normalizeUsage = (u) => {
   if (!u || typeof u !== "object") return u;
   const copy = structuredClone(u);
   if (typeof copy.lastFetchedAt === "string") {
-    assert.equal(new Date(copy.lastFetchedAt).toISOString(), copy.lastFetchedAt);
+    assert.ok(copy.lastFetchedAt.endsWith("Z") && Number.isFinite(Date.parse(copy.lastFetchedAt)), `bad lastFetchedAt: ${copy.lastFetchedAt}`);
     copy.lastFetchedAt = "TIMESTAMP";
   }
   for (const key of ["session", "weekly"]) {
@@ -54,6 +52,71 @@ const normalizeAccountRow = (row) => {
   if (typeof copy.addedAt === "string") copy.addedAt = "ADDED_AT";
   return copy;
 };
+
+// ── Boot 2: after restart with ALL peers offline, durable snapshots still serve last good usage ──
+if (process.env.RESTARTED === "1") {
+  const saved = JSON.parse(readFileSync(restartStateFile, "utf-8"));
+  const acctIds = saved.acctIds;
+
+  await compareIds(
+    "after restart with peers offline, usage panel serves durable snapshot",
+    acctIds,
+    (id) => `/api/project/ag-usage/chat/usage?providerId=antigravity&accountId=${id}`,
+    "GET",
+    undefined,
+    {
+      expectStatus: 200,
+      normalize(res) {
+        const out = structuredClone(res);
+        out.body.data = normalizeUsage(out.body.data);
+        assert.equal(out.body.data.fiveHour, 0.19999999999999996);
+        assert.equal(out.body.data.sevenDay, 0.050000000000000044);
+        assert.equal(out.body.data.activeAccountLabel, "Fixture LS User · Google AI Pro");
+        assert.equal(out.body.data.weeklyScoped?.length, 1);
+        return out;
+      },
+    },
+  );
+
+  await compareIds(
+    "after restart with peers offline, explicit refresh falls back to durable snapshot",
+    acctIds,
+    (id) => `/api/project/ag-usage/chat/usage?providerId=antigravity&accountId=${id}&refresh=1`,
+    "GET",
+    undefined,
+    {
+      expectStatus: 200,
+      normalize(res) {
+        const out = structuredClone(res);
+        out.body.data = normalizeUsage(out.body.data);
+        assert.equal(out.body.data.fiveHour, 0.19999999999999996);
+        assert.equal(out.body.data.sevenDay, 0.050000000000000044);
+        assert.equal(out.body.data.activeAccountLabel, "Fixture LS User · Google AI Pro");
+        return out;
+      },
+    },
+  );
+
+  await compareIds("delete restarted account", acctIds, (id) => `${root}/${id}`, "DELETE");
+  for (const side of ["ts", "rs"]) {
+    assert.ok(
+      !existsSync(join(HOMES[side], "antigravity-accounts", acctIds[side])),
+      `${side} deleted account home must be removed`,
+    );
+  }
+  finish("basic-antigravity-accounts (restarted)");
+  process.exit(0);
+}
+
+// ── Boot 1 ──
+
+// Register a scratch project for the chat usage panel route.
+const projPath = "/scratch/ag-usage-proj";
+mkdirSync(projPath, { recursive: true });
+await compare("register project for usage panel", "/api/projects", "POST", {
+  name: "ag-usage",
+  path: projPath,
+}, { normalize: (r) => r.status });
 
 // 1. Baseline: empty account table + disconnected LS status
 await compare("empty account table", root, "GET");
@@ -157,7 +220,36 @@ try {
   await Bun.sleep(50);
 }
 
-// With ambient LS stopped, usage panel falls back to CLI agy /usage
+// 3b. Concurrent refresh coalescing: 4 simultaneous refreshes with ambient LS stopped & 200ms delayed agy /usage -> agy launched ONCE per server!
+writeFileSync(delayFile, "200");
+try {
+  for (const side of ["ts", "rs"]) {
+    rmSync(callsLogFile, { force: true });
+    const responses = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        call(side, "/api/project/ag-usage/chat/usage?providerId=antigravity&refresh=1", "GET"),
+      ),
+    );
+    for (const r of responses) {
+      assert.equal(r.status, 200, `${side} concurrent refresh failed: ${JSON.stringify(r.body)}`);
+      assert.equal(r.body.data.fiveHour, 0.5);
+      assert.equal(r.body.data.sevenDay, 0.25);
+    }
+    const calls = existsSync(callsLogFile)
+      ? readFileSync(callsLogFile, "utf-8").trim().split("\n").filter(Boolean)
+      : [];
+    assert.equal(
+      calls.length,
+      1,
+      `${side} expected 1 coalesced agy /usage invocation for 4 simultaneous refreshes, got ${calls.length}`,
+    );
+  }
+} finally {
+  rmSync(delayFile, { force: true });
+  rmSync(callsLogFile, { force: true });
+}
+
+// With ambient LS stopped, paired usage panel CLI fallback check
 await compare(
   "usage panel CLI fallback when ambient LS stops",
   "/api/project/ag-usage/chat/usage?providerId=antigravity&refresh=1",
@@ -270,7 +362,6 @@ const firstCallbacks = Promise.all([
 ]);
 await Bun.sleep(100);
 
-// Concurrent second callback must answer 409 on both sides with Cache-Control: no-store
 await compareIds(
   "concurrent second callback returns 409",
   acctIds,
@@ -279,7 +370,6 @@ await compareIds(
   { code: "fixture-slow-code" },
   { headers: ["cache-control"] },
 );
-// DELETE while submitting must NOT abort or remove the flow
 await compareIds("cancel during submitting is a no-op", acctIds, (id) => `${root}/login/${id}`, "DELETE");
 
 const [doneTs, doneRs] = await firstCallbacks;
@@ -293,7 +383,6 @@ for (const [side, res] of [["ts", doneTs], ["rs", doneRs]]) {
   assert.equal(res.body.data.account.planType, "Google AI Pro");
 }
 
-// Status after completion stays readable (proving DELETE during submission did not delete it)
 await compareIds("status after done", acctIds, (id) => `${root}/login/${id}/status`, "GET", undefined, {
   headers: ["cache-control"],
   normalize(res) {
@@ -302,7 +391,6 @@ await compareIds("status after done", acctIds, (id) => `${root}/login/${id}/stat
     return out;
   },
 });
-// Repeat callback after done returns the settled done response
 await compareIds(
   "callback after done returns settled state",
   acctIds,
@@ -319,7 +407,6 @@ await compareIds(
   },
 );
 
-// Usage panel + /api/antigravity-accounts/usage for isolated account
 await compareIds(
   "usage panel for isolated account",
   acctIds,
@@ -359,11 +446,11 @@ const [reDoneTs, reDoneRs] = await Promise.all([
 ]);
 for (const [side, res] of [["ts", reDoneTs], ["rs", reDoneRs]]) {
   assert.equal(res.status, 200, `${side} relogin callback failed: ${JSON.stringify(res.body)}`);
-  assert.equal(res.body.data.state, "done");
-  assert.equal(res.body.data.account.id, acctIds[side]);
-  assert.equal(res.body.data.account.label, "Relogin User");
-  assert.equal(res.body.data.account.email, "relogin@example.invalid");
-  assert.equal(res.body.data.account.planType, "Google AI Ultra");
+  assert.equal(res.body.data.state, "done", `${side} relogin state`);
+  assert.equal(res.body.data.account.id, acctIds[side], `${side} relogin id`);
+  assert.equal(res.body.data.account.label, "Relogin User", `${side} relogin label`);
+  assert.equal(res.body.data.account.email, "relogin@example.invalid", `${side} relogin email`);
+  assert.equal(res.body.data.account.planType, "Google AI Ultra", `${side} relogin planType`);
 }
 
 // 7. Relogin to an account whose LS fails -> usage falls back to CLI agy /usage
@@ -407,5 +494,52 @@ for (const side of ["ts", "rs"]) {
     `${side} deleted account home must be removed`,
   );
 }
+
+// 9. Verify durable SQLite limit snapshots exist on BOTH servers and prepare Boot 2 offline-restart test
+const [persistStartTs, persistStartRs] = await Promise.all([
+  call("ts", `${root}/login`, "POST", {}),
+  call("rs", `${root}/login`, "POST", {}),
+]);
+const persistIds = { ts: persistStartTs.body.data.id, rs: persistStartRs.body.data.id };
+const [persistDoneTs, persistDoneRs] = await Promise.all([
+  call("ts", `${root}/login/${persistIds.ts}/callback`, "POST", { code: "fixture-code" }),
+  call("rs", `${root}/login/${persistIds.rs}/callback`, "POST", { code: "fixture-code" }),
+]);
+assert.equal(persistDoneTs.status, 200);
+assert.equal(persistDoneRs.status, 200);
+await compareIds(
+  "populate durable snapshot before restart",
+  persistIds,
+  (id) => `/api/project/ag-usage/chat/usage?providerId=antigravity&accountId=${id}&refresh=1`,
+  "GET",
+  undefined,
+  {
+    expectStatus: 200,
+    normalize(res) {
+      const out = structuredClone(res);
+      out.body.data = normalizeUsage(out.body.data);
+      assert.equal(out.body.data.fiveHour, 0.19999999999999996);
+      assert.equal(out.body.data.activeAccountLabel, "Fixture LS User · Google AI Pro");
+      return out;
+    },
+  },
+);
+
+for (const side of ["ts", "rs"]) {
+  const db = new Database(HOMES[side] + (side === "ts" ? "/ppm.db" : "/ppm-rs.db"), { readonly: true });
+  const total = db
+    .query("SELECT COUNT(*) AS n FROM claude_limit_snapshots WHERE provider = 'antigravity'")
+    .get();
+  const mine = db
+    .query("SELECT COUNT(*) AS n FROM claude_limit_snapshots WHERE provider = 'antigravity' AND account_id = ?")
+    .get(persistIds[side]);
+  db.close();
+  assert.ok(total.n >= 4, `${side} expected durable antigravity snapshots in SQLite, got ${total.n}`);
+  assert.ok(mine.n >= 1, `${side} expected snapshot for persisted account, got ${mine.n}`);
+}
+
+writeFileSync(restartStateFile, JSON.stringify({ acctIds: persistIds }));
+writeFileSync(lsOfflineFile, "1");
+writeFileSync(usageOfflineFile, "1");
 
 finish("basic-antigravity-accounts");

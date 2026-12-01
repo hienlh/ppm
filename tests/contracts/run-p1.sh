@@ -202,7 +202,7 @@ fi
       restart_both KILL
       RESTARTED=2 bun "/contracts/$PPM_CONTRACT.mjs"
     fi
-    if [ "$PPM_CONTRACT" = p8-card-files ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
+    if [ "$PPM_CONTRACT" = basic-antigravity-accounts ] || [ "$PPM_CONTRACT" = p8-card-files ] || [ "$PPM_CONTRACT" = p8-schedules ] || [ "$PPM_CONTRACT" = p8-tasks ] || [ "$PPM_CONTRACT" = p8-journal ] || [ "$PPM_CONTRACT" = p6-chat ] || [ "$PPM_CONTRACT" = p5-chat ] || [ "$PPM_CONTRACT" = p5-missing ]; then
       kill "$old" "$new"
       wait "$old" || true
       wait "$new" || true

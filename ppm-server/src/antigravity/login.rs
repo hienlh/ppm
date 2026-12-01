@@ -1,6 +1,6 @@
 use super::{
     accounts, clear_auth_failure,
-    connection::{agy_command, stop_managed_language_server},
+    connection::{agy_command, stop_managed_language_server_wait},
     get_account, update_account_meta, usage,
 };
 use crate::{api, Server};
@@ -382,7 +382,7 @@ async fn start_inner(s: Server, data: Value) -> api::Reply {
                         && home.join(".gemini/jetski-standalone-oauth-token").is_file() =>
                 {
                     if is_relogin {
-                        stop_managed_language_server(&home);
+                        stop_managed_language_server_wait(&home).await;
                     }
                     let info = usage::fetch_account_status(Some(&home)).await;
                     let resolved_label = label

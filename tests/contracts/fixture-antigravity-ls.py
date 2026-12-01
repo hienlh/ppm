@@ -28,7 +28,7 @@ assert csrf_token, "csrf_token is required"
 token_file = home / ".gemini" / "jetski-standalone-oauth-token"
 token_kind = token_file.read_text().strip() if token_file.is_file() else "ambient"
 
-if token_kind == "fixture-ls-down":
+if token_kind == "fixture-ls-down" or Path("/scratch/agy-ls-offline").is_file():
     sys.exit(1)
 
 if token_kind == "fixture-relogin":

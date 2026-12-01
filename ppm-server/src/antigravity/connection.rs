@@ -303,6 +303,7 @@ pub fn discover_language_server_connection(
 struct ManagedDaemon {
     touch: Arc<Notify>,
     stop: Option<oneshot::Sender<()>>,
+    done: Option<tokio::sync::watch::Receiver<bool>>,
     pid: Option<u32>,
 }
 
@@ -334,6 +335,26 @@ pub fn stop_managed_language_server(custom_home: &Path) {
         if let Some(stop) = entry.stop.take() {
             let _ = stop.send(());
         }
+    }
+}
+
+pub async fn stop_managed_language_server_wait(custom_home: &Path) {
+    let done = {
+        let mut map = MANAGED_DAEMONS.lock().unwrap();
+        if let Some(mut entry) = map.remove(custom_home) {
+            if let Some(pid) = entry.pid.and_then(|p| i32::try_from(p).ok()).and_then(Pid::from_raw) {
+                let _ = kill_process(pid, Signal::TERM);
+            }
+            if let Some(stop) = entry.stop.take() {
+                let _ = stop.send(());
+            }
+            entry.done.take()
+        } else {
+            None
+        }
+    };
+    if let Some(mut rx) = done {
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|&v| v)).await;
     }
 }
 
@@ -409,6 +430,7 @@ pub async fn ensure_language_server_connection(
 
     let touch = Arc::new(Notify::new());
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
     let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exited_bg = exited.clone();
     let touch_bg = touch.clone();
@@ -420,6 +442,7 @@ pub async fn ensure_language_server_connection(
         ManagedDaemon {
             touch,
             stop: Some(stop_tx),
+            done: Some(done_rx),
             pid,
         },
     );
@@ -459,6 +482,7 @@ pub async fn ensure_language_server_connection(
         if map.get(&home_bg).is_some_and(|e| e.pid == pid) {
             map.remove(&home_bg);
         }
+        let _ = done_tx.send(true);
     });
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
