@@ -2,6 +2,6 @@
   "engine": "postgres",
   "suite": "exports",
   "image": "postgres:17-alpine",
-  "steps": 76,
+  "steps": 78,
   "pending": []
 }

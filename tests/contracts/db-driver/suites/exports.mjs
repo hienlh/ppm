@@ -46,6 +46,8 @@ export default async function (ctx) {
   await step("export on an unknown connection", "GET", "/api/db/connections/99999/export?table=books", undefined, { expect: 404 });
   if (engine === "postgres") {
     await step("export from a named schema", "GET", base + "/export?table=notes&schema=extra&format=csv", undefined, { expect: 200 });
+    await ctx.dbCheck("seed nested JSON export", `CREATE VIEW extra.json_key_order AS SELECT '{"z":0,"a":{"b":1,"a":2},"10":3,"2":4}'::json AS document;`);
+    await step("export nested JSON in JavaScript property order", "GET", base + "/export?table=json_key_order&schema=extra&format=json", undefined, { expect: 200 });
   }
 
   const columns = ["id", "title", "price", "published", "in_print", "cover", "big", "rating"];

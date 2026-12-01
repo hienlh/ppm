@@ -6246,6 +6246,39 @@
       }
     },
     {
+      "label": "seed nested JSON export",
+      "request": {
+        "dbCheck": "CREATE VIEW extra.json_key_order AS SELECT '{\"z\":0,\"a\":{\"b\":1,\"a\":2},\"10\":3,\"2\":4}'::json AS document;"
+      },
+      "response": []
+    },
+    {
+      "label": "export nested JSON in JavaScript property order",
+      "request": {
+        "method": "GET",
+        "path": "/api/db/connections/{main}/export?table=json_key_order&schema=extra&format=json"
+      },
+      "response": {
+        "status": 200,
+        "type": "application/json",
+        "disposition": "attachment; filename=\"json_key_order.json\"",
+        "sha256": "4e3cb49f75b3d94d3641597f36fb13c07f4e02871ffb2b0331b301ec38124d64",
+        "body": [
+          {
+            "document": {
+              "2": 4,
+              "10": 3,
+              "a": {
+                "a": 2,
+                "b": 1
+              },
+              "z": 0
+            }
+          }
+        ]
+      }
+    },
+    {
       "label": "grid export json",
       "request": {
         "method": "POST",

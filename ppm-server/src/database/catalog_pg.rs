@@ -384,16 +384,16 @@ pub(crate) async fn table_schema(c: &Client, table: &str, schema: &str) -> R<Val
 
 /// The paged read behind `/data`: no `toJsonValue`, so a `bytea` is a Buffer's JSON and a `bigint` text.
 pub(crate) async fn table_data(c: &Client, table: &str, schema: &str, page: i64, limit: i64, order_by: Option<&str>, desc: bool) -> R<Value> {
-    table_page(c, table, schema, page, limit, order_by, desc).await.map(|(page, _)| page)
+    table_page(c, table, schema, page, limit, order_by, desc, super::rows::pg_scalar).await.map(|(page, _)| page)
 }
 
-pub(crate) async fn table_page(c: &Client, table: &str, schema: &str, page: i64, limit: i64, order_by: Option<&str>, desc: bool) -> R<(Value, Vec<super::rows::Col>)> {
+pub(crate) async fn table_page(c: &Client, table: &str, schema: &str, page: i64, limit: i64, order_by: Option<&str>, desc: bool, decode: fn(&tokio_postgres::types::Type, &str) -> Value) -> R<(Value, Vec<super::rows::Col>)> {
     let offset = (page - 1) * limit;
     let full = pg_ident_path(&format!("{schema}.{table}"));
     let count = pg_read(c, &format!("SELECT COUNT(*)::int as cnt FROM {full}")).await?;
     let total = count.rows.first().and_then(|r| r[0].as_i64()).unwrap_or(0);
     let order = order_by.map(|o| format!(" ORDER BY {} {}", pg_ident_path(o), if desc { "DESC" } else { "ASC" })).unwrap_or_default();
-    let data: Table = pg_read(c, &format!("SELECT * FROM {full}{order} LIMIT {limit} OFFSET {offset}")).await?;
+    let data: Table = super::rows::pg_read_with(c, &format!("SELECT * FROM {full}{order} LIMIT {limit} OFFSET {offset}"), decode).await?;
     // postgres.js reads the column names from the first row: with none there are none.
     let columns: Vec<Value> = if data.rows.is_empty() { vec![] } else { unique_keys(&data) };
     let rows: Vec<Value> = data.objects().into_iter().map(Value::Object).collect();

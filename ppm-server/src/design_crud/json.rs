@@ -287,7 +287,7 @@ pub fn stringify(v: &J) -> String {
     write(v, 0, &mut out);
     out
 }
-fn write(v: &J, depth: usize, out: &mut String) {
+pub(crate) fn write(v: &J, depth: usize, out: &mut String) {
     let pad = |n: usize| "  ".repeat(n);
     match v {
         J::Null => out.push_str("null"),

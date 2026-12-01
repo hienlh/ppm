@@ -698,6 +698,14 @@ fn pretty(v: &Value, depth: usize, out: &mut String) {
     }
 }
 
+// Keep the database's JSON text until it can be written in JavaScript property order.
+fn pg_legacy_json(ty: &tokio_postgres::types::Type, text: &str) -> Value {
+    match ty.oid() {
+        114 | 3802 => Value::String(text.into()),
+        _ => super::rows::pg_scalar(ty, text),
+    }
+}
+
 fn pretty_rows(columns: &[String], rows: &[Value], pg_cols: &[super::rows::Col]) -> String {
     if rows.is_empty() {
         return "[]".into();
@@ -708,7 +716,15 @@ fn pretty_rows(columns: &[String], rows: &[Value], pg_cols: &[super::rows::Col])
         for (j, c) in columns.iter().enumerate() {
             out.push_str(&format!("    {}: ", Value::String(c.clone())));
             let value = row.get(c).unwrap_or(&Value::Null);
-            if pg_cols.iter().any(|col| col.name == *c && col.type_name == "bytea") && value.is_object() {
+            let ty = pg_cols.iter().find(|col| col.name == *c).map(|col| col.type_name.as_str());
+            let document = if matches!(ty, Some("json" | "jsonb")) {
+                value.as_str().and_then(crate::design_crud::json::parse)
+            } else {
+                None
+            };
+            if let Some(document) = document {
+                crate::design_crud::json::write(&document, 2, &mut out);
+            } else if ty == Some("bytea") && value.is_object() {
                 out.push_str("{\n      \"type\": \"Buffer\",\n      \"data\": ");
                 pretty(&value["data"], 3, &mut out);
                 out.push_str("\n    }");
@@ -736,7 +752,7 @@ pub(super) async fn legacy(State(s): State<Server>, Param(id): Param<String>, Qu
     let as_json = q.get("format").is_some_and(|f| f == "json");
     let limit = q.get("limit").map_or(LEGACY_LIMIT, |l| l.trim().split(|c: char| !(c.is_ascii_digit() || c == '-')).next().and_then(|n| n.parse::<i64>().ok()).unwrap_or(LEGACY_LIMIT)).min(LEGACY_LIMIT);
     let data = match driver_session(&r).await {
-        Ok(Session::Pg(c)) => super::catalog_pg::table_page(&c, &table, schema.as_deref().unwrap_or("public"), 1, limit, None, false).await.map_err(|e| driver::pg_error(&e, "").message),
+        Ok(Session::Pg(c)) => super::catalog_pg::table_page(&c, &table, schema.as_deref().unwrap_or("public"), 1, limit, None, false, if as_json { pg_legacy_json } else { super::rows::pg_scalar }).await.map_err(|e| driver::pg_error(&e, "").message),
         Ok(Session::My(mut c)) => {
             let out = super::catalog_my::table_data(&mut c, &table, schema.as_deref(), 1, limit, None, false).await.map_err(|e| driver::my_error(&e, "").message);
             let _ = c.disconnect().await;

@@ -215,6 +215,10 @@ pub(crate) fn pg_type_name(ty: &Type) -> String {
 /// Runs one statement on the simple protocol and converts every value by its column's type.
 /// The statement is prepared first only to learn the column types, so the same errors come back either way.
 pub(crate) async fn pg_read(client: &tokio_postgres::Client, sql: &str) -> Result<Table, tokio_postgres::Error> {
+    pg_read_with(client, sql, pg_scalar).await
+}
+
+pub(super) async fn pg_read_with(client: &tokio_postgres::Client, sql: &str, decode: fn(&Type, &str) -> Value) -> Result<Table, tokio_postgres::Error> {
     use tokio_postgres::SimpleQueryMessage;
     let statement = client.prepare(sql).await?;
     let types: Vec<Type> = statement.columns().iter().map(|c| c.type_().clone()).collect();
@@ -222,7 +226,7 @@ pub(crate) async fn pg_read(client: &tokio_postgres::Client, sql: &str) -> Resul
     let mut rows = Vec::new();
     for message in client.simple_query(sql).await? {
         if let SimpleQueryMessage::Row(row) = message {
-            rows.push(types.iter().enumerate().map(|(i, ty)| row.get(i).map(|t| pg_scalar(ty, t)).unwrap_or(Value::Null)).collect());
+            rows.push(types.iter().enumerate().map(|(i, ty)| row.get(i).map(|t| decode(ty, t)).unwrap_or(Value::Null)).collect());
         }
     }
     Ok(Table { cols, rows })
