@@ -174,7 +174,7 @@ async fn run() -> storage::Result<()> {
     let minimal_mode = std::env::args().any(|a| a == "--minimal");
     let m=std::fs::metadata(home.join("ppm-rs.db"))?;
     let root = std::sync::Arc::new_cyclic(|weak| Server {
-        network:Default::default(),
+        network:network::NetworkState::with_port(port),
         schedules:Default::default(),
         group_runs:Default::default(),
         memory_install:Default::default(),

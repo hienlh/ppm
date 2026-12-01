@@ -20,10 +20,10 @@ use std::collections::HashMap;
 
 pub fn routes() -> Router<Server> {
     Router::new()
-        .route("/api/tunnels", get(list_all).post(start_forward))
-        .route("/api/tunnels/transports", get(transports))
-        .route("/api/tunnels/frame-ancestors", post(frame_ancestors))
-        .route("/api/tunnels/{pid}", delete(stop_by_pid))
+        .route("/", get(list_all).post(start_forward))
+        .route("/transports", get(transports))
+        .route("/frame-ancestors", post(frame_ancestors))
+        .route("/{pid}", delete(stop_by_pid))
 }
 
 async fn server_port_from_db(s: &Server) -> Option<u16> {
