@@ -23,6 +23,7 @@ mod bootstrap;
 mod terminal;
 mod api;
 mod basic;
+mod session_trace;
 mod files;
 mod metrics;
 mod voice_settings;
@@ -217,6 +218,7 @@ async fn run() -> storage::Result<()> {
     let protected = Router::new()
         .merge(bootstrap::routes())
         .merge(basic::routes())
+        .merge(session_trace::routes())
         .merge(database::routes())
         .merge(design_comments::owner::routes())
         .merge(design_crud::routes())
