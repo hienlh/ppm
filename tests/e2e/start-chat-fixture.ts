@@ -6,6 +6,8 @@ await Bun.write("/scratch/fixture-url", target.url);
 // Expose only a boolean about the synthetic marker, never the staged prompt.
 Bun.serve({hostname:"127.0.0.1", port:8295, fetch:() => Response.json({
   decisionTurns:api.prompts.filter(p=>p.includes('Decision on new-project/1 "Choose": B — blue')).length,
+  // The text of each "tell the manager now" wake the synthetic API received, from its header to the end of the message.
+  wakes:api.prompts.filter(p=>p.includes("PPM Tasks — You asked PPM to tell you now")).map(p=>p.slice(p.indexOf("PPM Tasks — You asked PPM to tell you now"))),
   redacted:api.prompts.some(p=>p.includes("api_key=[REDACTED]")),
   leaked:api.prompts.some(p=>p.includes("fixture-secret-marker"))
 })});

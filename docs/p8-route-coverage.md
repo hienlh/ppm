@@ -192,7 +192,7 @@ Run `PPM_RS_BINARY=<verified fixture binary> tests/contracts/run-p1.sh p8-route-
 | `/api/tasks/:id{[0-9a-fA-F-]+}/start-chat` | POST | 400 | p8-route-coverage |
 | `/api/tasks/history/:historyId{[0-9]+}/undo` | POST | 404 | p8-route-coverage |
 | `/api/tasks/link-states` | GET | 200 | p8-route-coverage |
-| `/api/tasks/notify-manager` | POST | 405 | p8-route-coverage |
+| `/api/tasks/notify-manager` | POST | 404 `project_not_found` for an empty body (200 with a project) | p8-notify-manager |
 | `/api/tasks/projects` | GET | 200 | p8-route-coverage |
 | `/api/tasks/projects/:name/settings` | GET | 404 | p8-route-coverage |
 | `/api/tasks/projects/:name/settings` | PUT | 404 | p8-route-coverage |
