@@ -1,0 +1,173 @@
+/**
+ * What the console host viewer shows before a session: connecting, the fingerprint scan, device
+ * enrolment with a one-time code, a service whose key changed, and a closed connection.
+ *
+ * The scan button names the page this viewer is running inside, because a page that embeds the
+ * viewer could try to talk someone into scanning for it; the name is the browser's own record of
+ * the embedding origin, not anything a page can set.
+ */
+import { useState } from "react";
+import { KeyRound, Loader2, MonitorX, RotateCw, ShieldAlert, ShieldCheck as Fingerprint } from "@/lib/icons";
+import { Button } from "@/components/ui/button";
+import { TEXT_BUTTON } from "@/lib/control-size";
+import { cn } from "@/lib/utils";
+import type { TransportState } from "../transport/service-transport";
+import type { Path } from "../transport/sealed-channel-format";
+
+const BYE_TEXT: Record<string, string> = {
+  closed: "The connection closed.",
+  replaced: "Remote Desktop was opened on another device, which took over this session.",
+  expired: "The session reached its eight-hour limit. Scan again to continue.",
+  off: "The console host was turned off at the machine.",
+  "service-stopping": "The console host is restarting. Try again in a moment.",
+  protocol: "The connection broke off. Try again.",
+  "auth-failed": "The machine did not accept that. Scan or enrol again.",
+  "locked-out": "Too many failed attempts on this path. It is locked for now; the other path still works.",
+  busy: "The machine is busy with other connection attempts. Try again in a moment.",
+  version: "This viewer and the machine's console host are different versions.",
+  timeout: "The connection took too long to sign in.",
+  "relay-disabled": "Remote Desktop through PPM is turned off on this machine. Use Tailscale.",
+  "wrong-user": "This PPM runs as a different user than the one signed in at the machine.",
+};
+
+export function byeText(reason: string | null): string {
+  return (reason && BYE_TEXT[reason]) || reason || "The connection closed.";
+}
+
+/** The origin this viewer is embedded in, or its own when it is the top-level page. */
+export function embeddingOrigin(): string {
+  try {
+    const ancestors = (location as Location & { ancestorOrigins?: DOMStringList }).ancestorOrigins;
+    if (ancestors && ancestors.length > 0) return ancestors[0]!;
+    if (window.top !== window && document.referrer) return new URL(document.referrer).origin;
+  } catch { /* fall back to our own */ }
+  return location.origin;
+}
+
+function hostLabel(origin: string): string {
+  try { return new URL(origin).host; } catch { return origin; }
+}
+
+export interface ConsoleHostGateProps {
+  state: TransportState;
+  detail: string | null;
+  path: Path;
+  onScan: () => Promise<void>;
+  onEnroll: (code: string, deviceName?: string) => Promise<void>;
+  onReconnect: () => void;
+}
+
+export function ConsoleHostGate({ state, detail, path, onScan, onEnroll, onReconnect }: ConsoleHostGateProps) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try { await fn(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  };
+
+  return (
+    <div className="flex h-full w-full items-center justify-center overflow-y-auto bg-background p-4 text-foreground" data-testid="console-host-gate" data-gate-state={state}>
+      <div className="flex w-full max-w-sm flex-col gap-3 text-sm leading-relaxed">
+        {state === "connecting" && (
+          <Status icon={<Loader2 className="size-5 animate-spin" />} title="Connecting to the machine…" />
+        )}
+        {state === "authenticating" && (
+          <Status icon={<Fingerprint className="size-5" />} title="Waiting for your fingerprint or face…" />
+        )}
+        {state === "ready-to-scan" && (
+          <>
+            <Status icon={<Fingerprint className="size-5" />} title="Scan your fingerprint to open Remote Desktop" />
+            <p className="text-muted-foreground" data-testid="console-host-embedder">
+              Opened inside <span className="font-medium text-foreground">{hostLabel(embeddingOrigin())}</span>.
+              Only scan if you opened Remote Desktop yourself.
+            </p>
+            <Button className={cn(TEXT_BUTTON, "self-start")} disabled={busy} onClick={() => void run(onScan)} data-testid="console-host-scan">
+              <Fingerprint className="size-3.5" /> Scan fingerprint
+            </Button>
+          </>
+        )}
+        {state === "key-changed" && (
+          <>
+            <Status icon={<ShieldAlert className="size-5 text-amber-500" />} title="This machine's key has changed" />
+            <p className="text-muted-foreground">
+              That happens after the console host is reinstalled — or when something sits between you and the machine.
+              If you did not reinstall it, stop here. Otherwise enrol this device again with a new code.
+            </p>
+            <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
+          </>
+        )}
+        {state === "needs-enroll" && (
+          <>
+            <Status icon={<KeyRound className="size-5" />} title="Enrol this device" />
+            <p className="text-muted-foreground">
+              {path === "direct"
+                ? "Enter the one-time code the installer showed at the machine, or run the console host's enroll-code command as an administrator."
+                : "Enter a one-time code for Remote Desktop through PPM. Get one from a Remote Desktop session over Tailscale, or from the installer."}
+            </p>
+            <EnrollForm path={path} busy={busy} onSubmit={(code, name) => void run(() => onEnroll(code, name))} />
+          </>
+        )}
+        {state === "closed" && (
+          <>
+            <Status icon={<MonitorX className="size-5" />} title={byeText(detail)} />
+            <Button variant="secondary" className={cn(TEXT_BUTTON, "self-start")} onClick={onReconnect} data-testid="console-host-reconnect">
+              <RotateCw className="size-3.5" /> Try again
+            </Button>
+          </>
+        )}
+        {(error || (state === "ready-to-scan" && detail)) && (
+          <p className="text-destructive" role="alert" data-testid="console-host-gate-error">{error ?? detail}</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Status({ icon, title }: { icon: React.ReactNode; title: string }) {
+  return (
+    <div className="flex items-center gap-2 font-medium">
+      {icon}
+      <span>{title}</span>
+    </div>
+  );
+}
+
+function EnrollForm({ path, busy, onSubmit }: { path: Path; busy: boolean; onSubmit: (code: string, name?: string) => void }) {
+  const [code, setCode] = useState("");
+  const [name, setName] = useState("");
+  return (
+    <form
+      className="flex flex-col gap-2"
+      onSubmit={(e) => { e.preventDefault(); onSubmit(code, name.trim() || undefined); }}
+      data-testid="console-host-enroll-form"
+    >
+      <label className="flex flex-col gap-1">
+        <span className="text-xs text-muted-foreground">One-time code ({path === "direct" ? "Tailscale" : "through PPM"})</span>
+        <input
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          placeholder="XXXX-XXXX-XXXX"
+          autoComplete="one-time-code"
+          autoCapitalize="characters"
+          spellCheck={false}
+          className="rounded-md border border-border bg-background px-2 py-1.5 font-mono text-base tracking-wider md:text-sm"
+          data-testid="console-host-enroll-code"
+        />
+      </label>
+      <label className="flex flex-col gap-1">
+        <span className="text-xs text-muted-foreground">Name for this device (optional)</span>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value.slice(0, 64))}
+          placeholder="My phone"
+          className="rounded-md border border-border bg-background px-2 py-1.5 text-base md:text-sm"
+          data-testid="console-host-enroll-name"
+        />
+      </label>
+      <Button type="submit" className={cn(TEXT_BUTTON, "self-start")} disabled={busy || code.trim().length < 12} data-testid="console-host-enroll-submit">
+        <Fingerprint className="size-3.5" /> Enrol and scan
+      </Button>
+    </form>
+  );
+}
