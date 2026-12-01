@@ -2,6 +2,7 @@
 //! `assistant-sql-reach-*.ts`): first from the text of the query (`safety`), then from what the database's catalog says the
 //! query reaches (`reach`). Lives inside `database` because it reads through the SQL lexer and the read-only check, which
 //! are private to it.
+pub(crate) mod connections;
 pub(crate) mod names;
 pub(crate) mod reach;
 pub(crate) mod safety;

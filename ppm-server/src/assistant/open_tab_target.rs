@@ -19,15 +19,7 @@ pub(crate) const ASSISTANT_TAB_KINDS: [&str; 6] = ["chat", "terminal", "database
 const MAX_NAME_UNITS: usize = 200;
 const MAX_LINE: f64 = 10_000_000.0;
 
-/// What the Assistant knows about a saved connection it may open.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AiConnection {
-    pub id: i64,
-    pub name: String,
-    /// `sqlite`, `postgres`, `mysql` or `mariadb`.
-    pub kind: String,
-    pub color: Option<String>,
-}
+pub(crate) use crate::database::assistant_proof::connections::AiConnection;
 
 /// What PPM recorded about a chat session.
 #[derive(Clone, Debug, PartialEq)]
