@@ -101,6 +101,43 @@ try {
     const c = document.querySelector('[data-testid="remote-desktop-canvas"]');
     return !!c && c.width > 0;
   }), 15_000);
+  const root = (attr) => page.locator('[data-testid="console-host-viewer"]').getAttribute(attr);
+  /** A small digest of the picture: two that differ prove frames keep being decoded. */
+  const digest = () => page.evaluate(() => {
+    const c = document.querySelector('[data-testid="remote-desktop-canvas"]');
+    if (!c || !c.width) return "";
+    const p = document.createElement("canvas");
+    p.width = 32; p.height = 18;
+    const ctx = p.getContext("2d");
+    ctx.drawImage(c, 0, 0, 32, 18);
+    const d = ctx.getImageData(0, 0, 32, 18).data;
+    let h = 0;
+    for (let i = 0; i < d.length; i += 4) h = (h * 31 + d[i] + d[i + 1] * 7 + d[i + 2] * 13) >>> 0;
+    const colours = new Set();
+    for (let i = 0; i < d.length; i += 4) colours.add(`${d[i] >> 4},${d[i + 1] >> 4},${d[i + 2] >> 4}`);
+    return `${h}:${colours.size}`;
+  });
+  /** H.264 from the service, decoded by WebCodecs, still moving; the encoder named; then a quality change mid-stream. */
+  async function h264Checks(label) {
+    check(`${label}: the service streams H.264`, (await until(async () => (await root("data-video-codec")) === "h264", 15_000)) === true);
+    check(`${label}: the first picture is a key frame`, (await root("data-first-key")) === "true");
+    check(`${label}: WebCodecs decodes it`, (await until(async () => (await root("data-decoder")) === "ready", 10_000)) === true, `decoder ${await root("data-decoder")}`);
+    const a = await until(async () => { const d = await digest(); return d && Number(d.split(":")[1]) > 3 ? d : null; }, 10_000);
+    const b = await until(async () => { const d = await digest(); return d && d !== a ? d : null; }, 5_000);
+    check(`${label}: decoded pictures keep changing`, !!a && !!b, `${a} -> ${b}`);
+    const encoder = await until(() => root("data-encoder"), 8_000);
+    check(`${label}: the service's stats name its encoder`, !!encoder, encoder ?? "");
+    await page.locator('[data-testid="remote-desktop-settings-trigger"]').click();
+    await page.locator('[data-testid="remote-desktop-quality-submenu"]').hover();
+    // A click event on the item itself: where the submenu opens depends on the page around it, and
+    // a pointer path through the parent menu can land on the page behind the portal.
+    await page.locator('[data-testid="remote-desktop-quality-best"]').dispatchEvent("click");
+    check(`${label}: a quality change mid-stream is confirmed by the service`, (await until(async () => (await root("data-quality")) === "best", 8_000)) === true, `quality ${await root("data-quality")}`);
+    await page.keyboard.press("Escape").catch(() => {});
+    const c = await digest();
+    const d2 = await until(async () => { const d = await digest(); return d && d !== c ? d : null; }, 8_000);
+    check(`${label}: pictures keep coming after the quality change`, !!d2 && (await root("data-decoder")) === "ready");
+  }
 
   // ---- direct path ----
   log("\n=== direct path (the page the binary serves)");
@@ -108,7 +145,8 @@ try {
   check("direct: asked for an enrolment code", !!(await gate("needs-enroll")));
   check("direct: enrolment with the printed code opens the session", !!(await enrol(ready.directCode)));
   check("direct: a picture arrives", !!(await painted()));
-  await shot("direct-session");
+  await h264Checks("direct");
+  await shot("direct-h264");
   const before = inputs();
   await canvas().click();
   await sleep(500);
@@ -132,6 +170,8 @@ try {
   check("relay: asked for a relay code", !!(await gate("needs-enroll")));
   check("relay: enrolment with the printed relay code opens the session", !!(await enrol(ready.relayCode)));
   check("relay: a picture arrives", !!(await painted()));
+  await h264Checks("relay");
+  await shot("relay-h264");
   check("relay: Control turns on", !!(await control()));
   const relayDesktop = inputs("desktop");
   await canvas().click();

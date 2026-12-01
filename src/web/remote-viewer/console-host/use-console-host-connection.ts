@@ -50,6 +50,10 @@ export interface ConsoleHostState {
   sas: () => void;
   reconnect: () => void;
   display: RemoteViewerDisplayChoice;
+  /** The codec of the pictures arriving, and whether the first one was a key frame. */
+  video: { codec: "h264" | "jpeg"; firstKey: boolean } | null;
+  /** The service's own `stats`: its encoder, frame rate and bitrate. */
+  stats: { encoder: string; fps: number; kbps: number } | null;
   /** Per-action fingerprint confirmation (relay): the service asks for it with `caps.confirm`. */
   confirm: ConsoleConfirmState;
   requestConfirm: (kind: ConsoleActionKind) => void;
@@ -80,6 +84,9 @@ export function useConsoleHostConnection(
   const [privacyOn, setPrivacyOnState] = useState(false);
   const [pendingHostClipboard, setPendingHostClipboard] = useState<string | null>(null);
   const [displayIndex, setDisplayIndex] = useState(0);
+  const [videoInfo, setVideoInfo] = useState<{ codec: "h264" | "jpeg"; firstKey: boolean } | null>(null);
+  const videoCodecRef = useRef<string | null>(null);
+  const [serviceStats, setServiceStats] = useState<{ encoder: string; fps: number; kbps: number } | null>(null);
   const [confirmState, setConfirmState] = useState<ConsoleConfirmState>({ needed: null, open: null, challenge: null });
   const challengeRef = useRef<ConfirmChallengeMsg | null>(null);
   const lastActionKind = useRef<ConsoleActionKind>("click");
@@ -117,6 +124,12 @@ export function useConsoleHostConnection(
 
   const onVideo = useCallback((h: VideoHeader, data: Bytes) => {
     totalBytes.current += data.length;
+    const codec = h.codec === VideoCodec.h264 ? "h264" : "jpeg";
+    // Once per codec: the first picture of a stream must be a key frame or nothing decodes.
+    if (videoCodecRef.current !== codec) {
+      videoCodecRef.current = codec;
+      setVideoInfo({ codec, firstKey: isKeyFrame(h) });
+    }
     if (h.codec === VideoCodec.jpeg) {
       lastCodec.current = VideoCodec.jpeg;
       void drawJpeg(data).catch(() => { /* one bad picture; the next replaces it */ });
@@ -162,6 +175,7 @@ export function useConsoleHostConnection(
         if (msg.on) void audioRef.current.configure(2, 48_000); else audioRef.current.reset();
         return;
       case "privacy": setPrivacyOnState(msg.on); return;
+      case "stats": setServiceStats({ encoder: msg.encoder, fps: msg.fps, kbps: msg.kbps }); return;
       case "displays": setSession((s) => (s ? { ...s, displays: msg.displays, display: msg.display } : s)); setDisplayIndex(msg.display); return;
       case "clipboard": {
         if (!optsRef.current.clipboardSync) return;
@@ -342,6 +356,8 @@ export function useConsoleHostConnection(
     },
     reconnect: () => setGeneration((g) => g + 1),
     display,
+    video: videoInfo,
+    stats: serviceStats,
   };
 
   return { connection, console: consoleState };

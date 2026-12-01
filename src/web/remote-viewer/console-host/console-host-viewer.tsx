@@ -151,7 +151,18 @@ export function ConsoleHostViewer({
   );
 
   return (
-    <div ref={rootRef} className="h-full w-full" data-testid="console-host-viewer" data-path={path}>
+    <div
+      ref={rootRef}
+      className="h-full w-full"
+      data-testid="console-host-viewer"
+      data-path={path}
+      // What is on the wire, for diagnostics and the end-to-end tests.
+      data-video-codec={ch.video?.codec}
+      data-first-key={ch.video ? String(ch.video.firstKey) : undefined}
+      data-decoder={connection.decoderStatus}
+      data-encoder={ch.stats?.encoder}
+      data-quality={connection.quality.preset}
+    >
       {mobile ? (
         <RemoteViewerMobile
           canvasRef={canvasRef}
