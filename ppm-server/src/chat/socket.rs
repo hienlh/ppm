@@ -26,7 +26,11 @@ fn assistant_tool_allowed(name: &Value) -> bool {
         | "mcp__ppm-assistant__ui_get_state" | "mcp__ppm-assistant__ui_open_tab" | "mcp__ppm-assistant__ui_focus_tab"
         | "mcp__ppm-assistant__ui_switch_project" | "mcp__ppm-assistant__ui_move_tab"
         | "mcp__ppm-assistant__schedules_list" | "mcp__ppm-assistant__schedule_get" | "mcp__ppm-assistant__schedule_save"
-        | "mcp__ppm-assistant__schedule_delete" | "mcp__ppm-assistant__schedule_run_now"))
+        | "mcp__ppm-assistant__schedule_delete" | "mcp__ppm-assistant__schedule_run_now"
+        | "mcp__ppm-assistant__git_status" | "mcp__ppm-assistant__git_log" | "mcp__ppm-assistant__git_diff"
+        | "mcp__ppm-assistant__git_branches" | "mcp__ppm-assistant__git_stage" | "mcp__ppm-assistant__git_discard"
+        | "mcp__ppm-assistant__git_undo" | "mcp__ppm-assistant__git_commit" | "mcp__ppm-assistant__git_sync"
+        | "mcp__ppm-assistant__git_branch" | "mcp__ppm-assistant__git_stash" | "mcp__ppm-assistant__git_history"))
 }
 
 #[derive(Clone, Default)]

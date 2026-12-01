@@ -19,11 +19,11 @@ export function toolText(output){
   return text.split("\n\nThis tool's input schema was not in your prompt")[0];
 }
 
-export function makeKit(label,port,token,ppmDir,extraNorm=v=>v){
+export function makeKit(label,port,token,ppmDir,extraNorm=v=>v,scrub=s=>s){
   const log=[];
   const base="http://127.0.0.1:"+port;
   const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
-  const norm=value=>extraNorm(JSON.parse(JSON.stringify(value)
+  const norm=value=>extraNorm(JSON.parse(scrub(JSON.stringify(value))
     .replaceAll(ppmDir,"<PPMDIR>")
     .replace(/"(at|undoneAt|createdAt|updatedAt|lastRunAt|nextFireAt|next_fire_at|last_run_at|created_at|updated_at)":\d+/g,'"$1":"T"')
     .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g,"ISO")
@@ -87,14 +87,15 @@ export function makeKit(label,port,token,ppmDir,extraNorm=v=>v){
 // A turn that asked nobody must not have shown, nor resolved, a card.
 export function assertNoCard(out,what){assert.deepEqual([out.cards,out.resolved],[[],[]],what+": a card was shown: "+JSON.stringify(out.cards));}
 
-export async function runPaired(name,scenario){
+// `opts.scrub(jsonText,label)` rewrites each server's log text before it is normalised (its own scratch folders, commit ids).
+export async function runPaired(name,scenario,opts={}){
   const logs=[];
   for(const [label,port,home,file,query] of servers){
     assert.ok(home&&home.startsWith("/scratch/"),"scratch home required");
     const db=new Database(home+"/"+file,{readonly:true});
     const {token}=db.query(query).get();
     db.close();
-    const log=await scenario(makeKit(label,port,token,home));
+    const log=await scenario(makeKit(label,port,token,home,v=>v,opts.scrub?s=>opts.scrub(s,label):undefined));
     console.log("RAN",name,"scenario",label,port,log.length,"steps");
     logs.push([label,log]);
   }

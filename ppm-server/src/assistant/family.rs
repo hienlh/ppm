@@ -64,6 +64,36 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
     format!("{}… [{} more characters cut]", String::from_utf16_lossy(&units[..max]), units.len() - max)
 }
 
+/// `text` cut to its first `max` UTF-16 units, with no marker (`String.prototype.slice(0, max)`).
+pub(crate) fn slice16(text: &str, max: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    String::from_utf16_lossy(&units[..max.min(units.len())])
+}
+
+/// `JSON.stringify(value, null, 1)`.
+pub(crate) fn pretty1(value: &Value) -> String {
+    use serde::Serialize;
+    let mut buf = Vec::new();
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
+    value.serialize(&mut serde_json::Serializer::with_formatter(&mut buf, fmt)).expect("serializing JSON into a vector");
+    String::from_utf8(buf).expect("JSON is UTF-8")
+}
+
+/// `URLSearchParams.toString()` for one component: a space is `+`, everything but letters, digits and `*-._` is `%XX`.
+pub(crate) fn form_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"*-._".contains(&b) {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// A whole number argument within bounds, its default when absent; None when it is malformed.
 pub(crate) fn int_arg(value: Option<&Value>, fallback: i64, min: i64, max: i64) -> Option<i64> {
     match value {
@@ -103,6 +133,17 @@ mod tests {
         assert_eq!(clip("abcdef", 3), "abc… [3 more characters cut]");
         assert_eq!(clip("é😀x", 2), "é\u{fffd}… [2 more characters cut]");
         assert_eq!(utf16_len("a😀"), 3);
+    }
+
+    #[test]
+    fn javascript_text_helpers_match_their_originals() {
+        assert_eq!(slice16("abcdef", 3), "abc");
+        assert_eq!(slice16("ab", 10), "ab");
+        assert_eq!(slice16("é😀", 2), "é\u{fffd}", "cut by UTF-16 units, not characters");
+        assert_eq!(pretty1(&json!({"a":[1,2],"b":{"c":null},"d":[]})), "{\n \"a\": [\n  1,\n  2\n ],\n \"b\": {\n  \"c\": null\n },\n \"d\": []\n}");
+        assert_eq!(form_encode("a b/c~d*e-f_g.h"), "a+b%2Fc%7Ed*e-f_g.h");
+        assert_eq!(form_encode("é"), "%C3%A9");
+        assert_eq!(form_encode("/w/app/sub dir"), "%2Fw%2Fapp%2Fsub+dir");
     }
 
     #[test]

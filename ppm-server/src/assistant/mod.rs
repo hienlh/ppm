@@ -41,6 +41,11 @@ pub(crate) mod card_summary;
 pub(crate) mod project_tools;
 pub(crate) mod family;
 pub(crate) mod schedule_tools;
+pub(crate) mod git_support;
+pub(crate) mod git_cards;
+pub(crate) mod git_tools;
+pub(crate) mod git_remote_tools;
+pub(crate) mod git_history_tools;
 /// The reserved project the Assistant's own chats live in; never a target of a tool.
 pub(crate) const ASSISTANT_PROJECT: &str = "__assistant__";
 mod cards;

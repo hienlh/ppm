@@ -30,6 +30,16 @@ Batches (each verified before the next): **1 shared infrastructure + project fam
   - A pause always asks. The reference pauses without a card in a turn that has read nothing untrusted (`isCleanTurn`); this build has no untrusted-turn tracking.
   - The wording of a cron parser's complaint is the parser's (croner there, the `cron` crate here); both refuse before any card.
 
+## Git family (`assistant/git_tools.rs`, `git_remote_tools.rs`, `git_history_tools.rs`, `git_cards.rs`, `git_support.rs`)
+
+Twelve tools: reads `git_status`, `git_log`, `git_diff`, `git_branches`; writes `git_stage`, `git_discard`, `git_undo`, `git_commit`, `git_sync` (fetch/pull/push), `git_branch`, `git_stash`, `git_history` (merge, cherry-pick, revert, tag, abort, continue). Each answers from PPM's own git routes through a confined caller (`GIT_ROUTES`: 33 literal rules, `repo` the only query key a write may carry; no rebase, worktree, block-level staging, tag pushing, blame or commit-message routes), so a discard keeps its Undo journal, a commit its message draft, and `git:changed` goes out as for a click.
+
+- **Path confinement**: the repository is resolved only from `GET /git/repos` of the project folder: the folder itself when it is a repository (no `repo` query, same URLs as the UI), the one named by `repo` only if discovery lists it (sent as discovery's absolute path), the only one below the folder, never a guess among several. `../x`, an absolute path, another project's repository and an unregistered repository are refused with the listed ones. `files` must be paths `git_status` lists for that action; a path outside the list never reaches a route.
+- **Private data**: answers keep listed fields only (no author e-mail, no remote URL); every route error passes through `hide_remote_urls`, so a token in a remote URL never reaches the provider.
+- **Matching approvals**: a card names the exact state (branch, commit, files, staged index signature, push target, hooks that would run, commits a merge/pick/revert brings). After the answer the state is read again; a moved branch/commit/index/operation/push target or merge source → `stale`, nothing runs. Exactly one write route is called.
+- **Hard limits**: `git_sync push` asks even in Full mode (`always_ask`: a push sends commits off this machine); everything else follows Full mode and its cap. Unattended (`watch`) turns are refused any card by the broker, so no git write runs unattended.
+- **Deliberate differences**: none known; the pinned reference matched step for step on every scripted flow below.
+
 ## Verifying
 
 ```
