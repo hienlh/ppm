@@ -524,18 +524,13 @@ fn find_cascade_paths(all: &[Fk], table: &TableRef) -> Vec<Path> {
     paths
 }
 
-/// `localeCompare` for plain names: case-insensitively first, a lowercase letter before its capital on a tie.
-fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| b.cmp(a))
-}
-
 struct Group {
     target: TableRef,
     paths: Vec<Path>,
 }
 
 /// Group paths by the table they delete from, deepest first: a child's rows must go before its parent's.
-fn group_cascade_paths(paths: Vec<Path>) -> Vec<Group> {
+fn group_cascade_paths(paths: Vec<Path>) -> R<Vec<Group>> {
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Group> = HashMap::new();
     for p in paths {
@@ -549,13 +544,15 @@ fn group_cascade_paths(paths: Vec<Path>) -> Vec<Group> {
     }
     let mut out: Vec<Group> = order.into_iter().filter_map(|k| groups.remove(&k)).collect();
     let depth = |g: &Group| g.paths.iter().map(Vec::len).max().unwrap_or(0);
+    let collator = icu_collator::Collator::try_new(Default::default(), Default::default())
+        .map_err(|e| RequestError(e.to_string()))?;
     out.sort_by(|a, b| {
         depth(b)
             .cmp(&depth(a))
-            .then_with(|| locale_cmp(a.target.schema.as_deref().unwrap_or(""), b.target.schema.as_deref().unwrap_or("")))
-            .then_with(|| locale_cmp(&a.target.table, &b.target.table))
+            .then_with(|| collator.compare(a.target.schema.as_deref().unwrap_or(""), b.target.schema.as_deref().unwrap_or("")))
+            .then_with(|| collator.compare(&a.target.table, &b.target.table))
     });
-    out
+    Ok(out)
 }
 
 // ---- the whole changeset ---------------------------------------------------------------------------------------
@@ -608,7 +605,7 @@ fn unique_deletes(deletes: &[OMap]) -> Vec<&OMap> {
 pub(crate) fn build_changeset(d: Dialect, table: &CsTable, cs: &ValidChangeset, foreign_keys: &[Fk]) -> R<Built> {
     let b = Builder { d, table };
     let deletes = unique_deletes(&cs.deletes);
-    let groups = if deletes.is_empty() { vec![] } else { group_cascade_paths(find_cascade_paths(foreign_keys, &TableRef { schema: table.schema.clone(), table: table.name.clone() })) };
+    let groups = if deletes.is_empty() { vec![] } else { group_cascade_paths(find_cascade_paths(foreign_keys, &TableRef { schema: table.schema.clone(), table: table.name.clone() }))? };
     let cascade_statements = |g: &Group| -> R<Vec<Stmt>> {
         let mut out = Vec::new();
         for p in &g.paths {
@@ -668,6 +665,14 @@ pub(crate) fn operation(cs: &ValidChangeset) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equally_deep_cascade_tables_follow_locale_order() {
+        let paths = ["Zulu", "équipe", "Equipe", "equipe", "ábaco", "amber"]
+            .into_iter().map(|table| vec![Fk::from_json(&json!({"table": table}))]).collect();
+        let tables: Vec<_> = group_cascade_paths(paths).unwrap().into_iter().map(|g| g.target.table).collect();
+        assert_eq!(tables, ["ábaco", "amber", "equipe", "Equipe", "équipe", "Zulu"]);
+    }
 
     fn col(name: &str, ty: &str, kind: Kind) -> GridColumn {
         GridColumn { name: name.into(), ty: ty.into(), kind }
