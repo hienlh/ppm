@@ -142,16 +142,31 @@ pub fn get_machine_id(home: &Path) -> Result<String, String> {
     }
     fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let id = Uuid::new_v4().simple().to_string();
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&p)
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = p.with_file_name(format!("machine-id.tmp.{}.{seq}", std::process::id()));
+
+    // Stage the complete private file before publishing so no concurrent process
+    // or crash before publication can ever observe an empty or partial machine-id.
     {
-        Ok(mut f) => {
-            f.write_all(id.as_bytes()).map_err(|e| e.to_string())?;
-            Ok(id)
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(id.as_bytes()).and_then(|_| f.sync_data()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
         }
+    }
+
+    // Publish atomically without overwriting a winner via same-volume hard_link.
+    let link_res = fs::hard_link(&tmp, &p);
+    let _ = fs::remove_file(&tmp);
+
+    match link_res {
+        Ok(()) => Ok(id),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let raw = fs::read_to_string(&p).map_err(|e| e.to_string())?;
             let trimmed = raw.trim();
@@ -676,6 +691,77 @@ mod tests {
         remove_cloud_device(&dir);
         assert!(get_cloud_auth(&dir).is_none());
         assert!(get_cloud_device(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn machine_id_child_worker() {
+        let Ok(dir) = std::env::var("PPM_TEST_MACHINE_ID_DIR") else {
+            return;
+        };
+        let id = get_machine_id(Path::new(&dir)).unwrap();
+        println!("MACHINE_ID={id}");
+    }
+
+    #[test]
+    fn independent_processes_and_interrupted_staging_publish_single_machine_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "ppm-machine-id-procs-{}-{}",
+            std::process::id(),
+            NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Simulate an interrupted process that staged a temp file before publication:
+        // machine-id itself was never created, so future calls must succeed cleanly.
+        let orphan_tmp = dir.join("machine-id.tmp.999999.1");
+        fs::write(&orphan_tmp, "interrupted-partial").unwrap();
+        assert!(!machine_id_file(&dir).exists());
+
+        // Spawn 8 independent OS processes (no shared mutex) racing on get_machine_id(&dir).
+        let exe = std::env::current_exe().unwrap();
+        let mut children = Vec::new();
+        for _ in 0..8 {
+            children.push(
+                std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "network::cloud::tests::machine_id_child_worker",
+                        "--nocapture",
+                    ])
+                    .env("PPM_TEST_MACHINE_ID_DIR", &dir)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        let mut observed = Vec::new();
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "child failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let id = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("MACHINE_ID="))
+                .expect("missing MACHINE_ID line")
+                .trim()
+                .to_owned();
+            observed.push(id);
+        }
+        let persisted = fs::read_to_string(machine_id_file(&dir)).unwrap();
+        assert_eq!(persisted.len(), 32);
+        assert_ne!(persisted, "interrupted-partial");
+        for id in &observed {
+            assert_eq!(id, &persisted);
+        }
+        let mode = fs::metadata(machine_id_file(&dir)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 
