@@ -7,6 +7,7 @@ Each item stays open until the paired fixtures pass after rebasing on main. HEAD
 - [x] SQLite file query and edit auditing (saved-connection auditing travels with each driver)
 - [x] Database MCP tools and approval flow (SQLite plus fixture PostgreSQL/MySQL reads, query tabs, single-use approvals, refusal, audit and transactional rollback; MySQL implicit DDL commits checked against stored rows)
 - [ ] External database drivers (PostgreSQL, MySQL)
+- [ ] SSH tunnel driver: install, password and key authentication, PostgreSQL and MySQL connections, failure and disconnect cleanup against a disposable sshd
 - [x] Canvas preview and refresh
 - [x] Canvas token hard-cap rotation tested
 - [x] Print preview (page and slide HTML, CSP, refresh refusal)
