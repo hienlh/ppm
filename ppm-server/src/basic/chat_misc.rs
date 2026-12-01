@@ -1,0 +1,755 @@
+//! Chat routes that read or tidy one chat's files: models, prewarm, debug, account, cancel, side question,
+//! uploads and the transcript's images.
+use super::{not_found, parse_int_prefix};
+use crate::api::{bad, db, ok, project_path, Failure, Reply};
+use crate::Server;
+use axum::{
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    response::Response,
+    routing::{delete, get, post, put},
+    Json, Router,
+};
+use base64::Engine;
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::PathBuf,
+    sync::OnceLock,
+};
+
+pub fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/project/{name}/chat/slash-items/cache", delete(slash_cache))
+        .route("/api/project/{name}/chat/providers/{provider}/models", get(models))
+        .route("/api/project/{name}/chat/prewarm", post(prewarm))
+        .route("/api/project/{name}/chat/sessions/{id}/debug", get(debug))
+        .route("/api/project/{name}/chat/sessions/{id}/account", put(account))
+        .route("/api/project/{name}/chat/sessions/{id}/cancel", post(cancel))
+        .route("/api/project/{name}/chat/sessions/{id}/side-question", post(side_question))
+        .route("/api/project/{name}/chat/sessions/{id}/images", get(images))
+        .route("/api/project/{name}/chat/sessions/{id}/images/strip", post(strip))
+        .route("/api/project/{name}/chat/upload", post(upload).layer(DefaultBodyLimit::disable()))
+        .route("/api/project/{name}/chat/uploads/{filename}", get(upload_get).delete(upload_delete))
+}
+
+async fn project_exists(s: &Server, name: String) -> Result<String, Failure> {
+    db(s.clone(), move |c| project_path(c, &name)).await
+}
+
+async fn slash_cache(State(s): State<Server>, Path(name): Path<String>) -> Reply {
+    // Nothing is cached here: the slash list is read from disk on every request.
+    project_exists(&s, name).await?;
+    Ok(ok(json!({"invalidated":true})))
+}
+
+async fn models(State(s): State<Server>, Path((name, provider)): Path<(String, String)>) -> Reply {
+    project_exists(&s, name).await?;
+    let known = crate::chat::prepare::available();
+    if !known.as_array().is_some_and(|rows| rows.iter().any(|r| r["id"] == provider.as_str())) {
+        return Err(not_found(format!("Provider \"{provider}\" not found")));
+    }
+    if provider == "claude" {
+        return Ok(ok(serde_json::from_str(include_str!("claude-models.json")).unwrap_or(Value::Null)));
+    }
+    Ok(ok(json!([])))
+}
+
+async fn prewarm(State(s): State<Server>, Path(name): Path<String>) -> Result<(StatusCode, Json<Value>), Failure> {
+    // Accepted and ignored: a chat's process is started by its first message.
+    project_exists(&s, name).await?;
+    Ok((StatusCode::ACCEPTED, ok(json!({"accepted":true}))))
+}
+
+// ---- finding a chat
+
+struct Known {
+    project: String,
+    project_path: String,
+    codex: bool,
+    thread: Option<String>,
+}
+
+/// The chat as PPM stores it: its project, that project's folder, whether Codex runs it, and its thread id.
+fn known(c: &Connection, id: &str) -> rusqlite::Result<Option<Known>> {
+    c.query_row(
+        "SELECT s.project, p.path, x.id IS NOT NULL, x.thread_id FROM chat_sessions s JOIN projects p ON p.name=s.project LEFT JOIN codex_sessions x ON x.id=s.id WHERE s.id=?1 OR x.thread_id=?1 LIMIT 1",
+        [id],
+        |r| Ok(Known { project: r.get(0)?, project_path: r.get(1)?, codex: r.get(2)?, thread: r.get(3)? }),
+    )
+    .optional()
+}
+
+fn claude_root() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))
+        .map(|d| d.join("projects"))
+}
+
+struct Transcript {
+    file: Option<PathBuf>,
+    dir: String,
+    exists: bool,
+}
+
+/// `resolveSessionJsonlPath`: the folder named by the stored project path, else any project folder holding `<id>.jsonl`.
+fn locate(stored: &str, id: &str) -> Transcript {
+    let Some(root) = claude_root() else { return Transcript { file: None, dir: String::new(), exists: false } };
+    let encoded: String = stored.chars().map(|c| if matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect();
+    let mut dir = if encoded.is_empty() { String::new() } else { root.join(&encoded).to_string_lossy().into_owned() };
+    let mut file = if dir.is_empty() { None } else { Some(PathBuf::from(&dir).join(format!("{id}.jsonl"))) };
+    let mut exists = file.as_ref().is_some_and(|f| f.exists());
+    if !exists {
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            let mut names: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+            names.sort_by_key(|e| e.file_name());
+            for e in names {
+                let candidate = e.path().join(format!("{id}.jsonl"));
+                if candidate.exists() {
+                    dir = e.path().to_string_lossy().into_owned();
+                    file = Some(candidate);
+                    exists = true;
+                    break;
+                }
+            }
+        }
+    }
+    Transcript { file, dir, exists }
+}
+
+/// The transcript of a chat by its id, Claude's by folder and Codex's by rollout.
+fn transcript_of(c: &Connection, id: &str) -> rusqlite::Result<(Transcript, String, bool)> {
+    let k = known(c, id)?;
+    let stored = k.as_ref().map(|k| k.project_path.clone()).unwrap_or_default();
+    if k.as_ref().is_some_and(|k| k.codex) {
+        let thread = k.as_ref().and_then(|k| k.thread.clone()).unwrap_or_else(|| id.to_owned());
+        let found = crate::chat::rollout::find(&thread).or_else(|| crate::chat::rollout::find(id));
+        let dir = found.as_ref().and_then(|f| f.parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        return Ok((Transcript { exists: found.is_some(), file: found, dir }, stored, true));
+    }
+    Ok((locate(&stored, id), stored, false))
+}
+
+async fn debug(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+    let session = id.clone();
+    let (t, stored, codex) = db(s, move |c| {
+        project_path(c, &name)?;
+        Ok(transcript_of(c, &id)?)
+    })
+    .await?;
+    let (mut size, mut lines) = (Value::Null, Value::Null);
+    if let (true, Some(file)) = (t.exists, t.file.as_ref()) {
+        if let Ok(meta) = std::fs::metadata(file) {
+            size = json!(meta.len());
+            if meta.len() <= 64 * 1024 * 1024 {
+                if let Ok(bytes) = std::fs::read(file) {
+                    let mut n = bytes.iter().filter(|b| **b == b'\n').count();
+                    if bytes.last().is_some_and(|b| *b != b'\n') {
+                        n += 1;
+                    }
+                    lines = json!(n);
+                }
+            }
+        }
+    }
+    let path = if t.exists { t.file.as_ref().map(|f| json!(f.to_string_lossy())).unwrap_or(Value::Null) } else { Value::Null };
+    Ok(ok(json!({
+        "ppmSessionId": session, "sdkSessionId": session, "providerId": if codex { "codex" } else { "claude" }, "sessionId": session,
+        "jsonlPath": path, "jsonlDir": t.dir, "projectPath": stored, "jsonlSizeBytes": size, "jsonlLines": lines,
+    })))
+}
+
+/// What `c.req.json().catch(() => ({}))` gives: the parsed body, or an empty object when it does not parse.
+fn lenient(body: &Bytes) -> Value {
+    serde_json::from_slice(body).unwrap_or_else(|_| json!({}))
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Value::String(t) => !t.is_empty(),
+        _ => true,
+    }
+}
+
+async fn account(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
+    let body = lenient(&body);
+    if body.is_null() {
+        return Err(Failure(StatusCode::INTERNAL_SERVER_ERROR, "null is not an object (evaluating 'body.accountId')".into()));
+    }
+    db(s, move |c| {
+        project_path(c, &name)?;
+        if !truthy(&body["accountId"]) {
+            return Err(bad("accountId is required"));
+        }
+        // No account is signed in here (credentials are not managed yet), so no account can take a chat.
+        let _ = known(c, &id)?;
+        Err(bad("That account no longer exists."))
+    })
+    .await
+}
+
+async fn cancel(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+    let chats = s.chats.clone();
+    let events = s.clone();
+    let _ = events;
+    let row = db(s, move |c| {
+        let path = project_path(c, &name)?;
+        let k = known(c, &id)?.ok_or_else(|| not_found("Session not found"))?;
+        if k.project_path != path {
+            return Err(bad("Session belongs to a different project"));
+        }
+        Ok((k.project, id))
+    })
+    .await?;
+    chats.cancel(&row.0, &row.1).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(ok(json!({"cancelled":true})))
+}
+
+async fn side_question(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
+    let body = lenient(&body);
+    let question = body.get("question").and_then(Value::as_str).map(|q| q.trim().to_owned()).unwrap_or_default();
+    if question.is_empty() || question.encode_utf16().count() > 8_000 {
+        return Err(bad("question must be 1\u{2013}8000 characters"));
+    }
+    let codex = db(s, move |c| {
+        project_path(c, &name)?;
+        Ok(known(c, &id)?.is_some_and(|k| k.codex))
+    })
+    .await?;
+    if codex {
+        return Err(bad("Side questions (/btw) need a Claude chat"));
+    }
+    // A side question is answered by the chat's live Claude process, which is not kept between turns here.
+    Err(Failure(StatusCode::CONFLICT, "This chat's Claude process is not running. Send a message first, then ask with /btw.".into()))
+}
+
+// ---- images in a transcript
+
+const IMAGE_LIMIT: u32 = 2000;
+
+#[derive(Default, Clone)]
+struct Audit {
+    total: u64,
+    oversized: u64,
+    bytes: u64,
+    oversized_bytes: u64,
+    largest: u32,
+    attachments: u64,
+    oversized_attachments: u64,
+}
+
+impl Audit {
+    fn json(&self) -> Value {
+        json!({"total":self.total,"oversized":self.oversized,"bytes":self.bytes,"oversizedBytes":self.oversized_bytes,"largestSide":self.largest,"attachments":self.attachments,"oversizedAttachments":self.oversized_attachments,"limit":IMAGE_LIMIT})
+    }
+}
+
+/// Node's lenient `Buffer.from(text, "base64")`: either alphabet, blanks ignored, stops at the first `=`.
+fn base64_lenient(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for ch in text.chars() {
+        let v = match ch {
+            'A'..='Z' => ch as u32 - 'A' as u32,
+            'a'..='z' => ch as u32 - 'a' as u32 + 26,
+            '0'..='9' => ch as u32 - '0' as u32 + 52,
+            '+' | '-' => 62,
+            '/' | '_' => 63,
+            '=' => break,
+            _ => continue,
+        };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
+    let be32 = |o: usize| u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let le16 = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as u32;
+    let be16 = |o: usize| u16::from_be_bytes([b[o], b[o + 1]]) as u32;
+    let le24 = |o: usize| b[o] as u32 | (b[o + 1] as u32) << 8 | (b[o + 2] as u32) << 16;
+    if b.len() >= 24 && b[..4] == [0x89, 0x50, 0x4e, 0x47] {
+        return Some((be32(16), be32(20)));
+    }
+    if b.len() >= 10 && &b[..3] == b"GIF" {
+        return Some((le16(6), le16(8)));
+    }
+    if b.len() >= 30 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        match &b[12..16] {
+            b"VP8X" => return Some((le24(24) + 1, le24(27) + 1)),
+            b"VP8 " => return Some((le16(26) & 0x3fff, le16(28) & 0x3fff)),
+            b"VP8L" => {
+                let bits = u32::from_le_bytes([b[21], b[22], b[23], b[24]]);
+                return Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1));
+            }
+            _ => {}
+        }
+    }
+    if b.len() >= 4 && b[0] == 0xff && b[1] == 0xd8 {
+        let mut o = 2usize;
+        while o + 9 <= b.len() {
+            if b[o] != 0xff {
+                o += 1;
+                continue;
+            }
+            let m = b[o + 1];
+            if (0xc0..=0xcf).contains(&m) && ![0xc4, 0xc8, 0xcc].contains(&m) {
+                return Some((be16(o + 7), be16(o + 5)));
+            }
+            let len = be16(o + 2) as usize;
+            if len < 2 {
+                return None;
+            }
+            o += 2 + len;
+        }
+    }
+    None
+}
+
+fn longest_side(data: &str) -> u32 {
+    if data.is_empty() {
+        return 0;
+    }
+    let head: String = data.chars().take(4096).collect();
+    let n = head.chars().count();
+    let whole: String = head.chars().take(n - n % 4).collect();
+    dimensions(&base64_lenient(&whole)).map(|(w, h)| w.max(h)).unwrap_or(0)
+}
+
+fn base64_len(data: &str) -> u64 {
+    let n = data.encode_utf16().count() as u64;
+    let padding = if data.ends_with("==") { 2 } else if data.ends_with('=') { 1 } else { 0 };
+    (n * 3 / 4).saturating_sub(padding)
+}
+
+fn placeholder(bytes: u64) -> String {
+    if bytes == 0 {
+        return "[image]".into();
+    }
+    if bytes >= 1024 * 1024 {
+        format!("[image \u{b7} {:.1}MB]", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("[image \u{b7} {}KB]", (bytes as f64 / 1024.0).round() as u64)
+    } else {
+        format!("[image \u{b7} {bytes}B]")
+    }
+}
+
+fn is_image(v: &Value) -> bool {
+    v["type"] == "image"
+}
+
+/// An image offered to `visit`, which may answer with the block that replaces it.
+fn visit_images(node: &mut Value, visit: &mut dyn FnMut(&Value) -> Option<Value>) {
+    match node {
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                if is_image(item) {
+                    if let Some(next) = visit(item) {
+                        *item = next;
+                    }
+                } else {
+                    visit_images(item, visit);
+                }
+            }
+        }
+        Value::Object(map) => {
+            for value in map.values_mut() {
+                visit_images(value, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Images in a record's `message.content`: those inside a tool result, then the user's own attachments.
+fn visit_record(record: &mut Value, visit: &mut dyn FnMut(&Value, bool) -> Option<Value>) {
+    let Some(content) = record.get_mut("message").and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut) else { return };
+    for block in content.iter_mut() {
+        if block["type"] == "tool_result" {
+            if let Some(inner) = block.get_mut("content") {
+                visit_images(inner, &mut |img| visit(img, false));
+            }
+        } else if is_image(block) {
+            if let Some(next) = visit(block, true) {
+                *block = next;
+            }
+        }
+    }
+}
+
+fn image_data(image: &Value) -> &str {
+    image["source"]["data"].as_str().unwrap_or("")
+}
+
+fn audit_line(audit: &mut Audit, line: &str) {
+    if line.is_empty() {
+        return;
+    }
+    let Ok(mut record) = serde_json::from_str::<Value>(line) else { return };
+    visit_record(&mut record, &mut |image, attachment| {
+        let data = image_data(image);
+        let bytes = base64_len(data);
+        let side = longest_side(data);
+        audit.total += 1;
+        audit.bytes += bytes;
+        if attachment {
+            audit.attachments += 1;
+        }
+        audit.largest = audit.largest.max(side);
+        if side >= IMAGE_LIMIT {
+            audit.oversized += 1;
+            audit.oversized_bytes += bytes;
+            if attachment {
+                audit.oversized_attachments += 1;
+            }
+        }
+        None
+    });
+}
+
+/// The record with its in-scope images replaced by their placeholder, and how much that freed.
+fn strip_line(line: &str, all: bool, attachments: bool) -> (Option<String>, u64, u64) {
+    if line.is_empty() {
+        return (None, 0, 0);
+    }
+    let Ok(mut record) = serde_json::from_str::<Value>(line) else { return (None, 0, 0) };
+    let (mut removed, mut freed) = (0u64, 0u64);
+    visit_record(&mut record, &mut |image, attachment| {
+        if attachment && !attachments {
+            return None;
+        }
+        let data = image_data(image);
+        if !all && longest_side(data) < IMAGE_LIMIT {
+            return None;
+        }
+        let bytes = base64_len(data);
+        removed += 1;
+        freed += bytes;
+        Some(json!({"type":"text","text":placeholder(bytes)}))
+    });
+    if removed == 0 {
+        return (None, 0, 0);
+    }
+    (serde_json::to_string(&record).ok(), removed, freed)
+}
+
+/// Walks a file one record at a time, with whether each ended in a newline.
+fn for_each_line(path: &std::path::Path, mut f: impl FnMut(&[u8], bool) -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            return Ok(());
+        }
+        let terminated = buf.last() == Some(&b'\n');
+        if terminated {
+            buf.pop();
+        }
+        f(&buf, terminated)?;
+    }
+}
+
+const SESSION_ID_RULE: &str = "Invalid session id";
+
+fn valid_session_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The conversation file an image route works on, or the refusal it answers with.
+async fn conversation(s: &Server, name: String, id: String) -> Result<PathBuf, Failure> {
+    let id2 = id.clone();
+    let (t, _, _) = db(s.clone(), move |c| {
+        project_path(c, &name)?;
+        if !valid_session_id(&id2) {
+            return Err(bad(SESSION_ID_RULE));
+        }
+        Ok(transcript_of(c, &id2)?)
+    })
+    .await?;
+    match (t.exists, t.file) {
+        (true, Some(file)) => Ok(file),
+        _ => Err(not_found("Transcript not found for this session")),
+    }
+}
+
+async fn images(State(s): State<Server>, Path((name, id)): Path<(String, String)>) -> Reply {
+    let file = conversation(&s, name, id).await?;
+    let audit = tokio::task::spawn_blocking(move || {
+        let mut audit = Audit::default();
+        for_each_line(&file, |line, _| {
+            audit_line(&mut audit, &String::from_utf8_lossy(line));
+            Ok(())
+        })
+        .map(|_| audit)
+    })
+    .await
+    .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(ok(audit.json()))
+}
+
+async fn strip(State(s): State<Server>, Path((name, id)): Path<(String, String)>, body: Bytes) -> Reply {
+    let body = lenient(&body);
+    let all = body["mode"] == "all";
+    let attachments = body["includeAttachments"] == true;
+    let running = s.chats.running(None).iter().any(|r| r["sessionId"] == id.as_str());
+    if running {
+        return Err(Failure(StatusCode::CONFLICT, "Session is running \u{2014} wait for the turn to finish".into()));
+    }
+    let file = conversation(&s, name, id).await?;
+    let result = tokio::task::spawn_blocking(move || strip_file(&file, all, attachments))
+        .await
+        .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(ok(json!({"removed":result.0,"bytesFreed":result.1,"remaining":result.2.json()})))
+}
+
+/// Rewrites a transcript with its images replaced, in the same inode, and says nothing changed when nothing did.
+fn strip_file(path: &std::path::Path, all: bool, attachments: bool) -> std::io::Result<(u64, u64, Audit)> {
+    let tmp = path.with_extension(format!("jsonl.strip-{}", std::process::id()));
+    let before = std::fs::metadata(path)?;
+    let (mut removed, mut freed) = (0u64, 0u64);
+    let mut remaining = Audit::default();
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    let walked = for_each_line(path, |line, terminated| {
+        let text = String::from_utf8_lossy(line);
+        let (changed, r, f) = strip_line(&text, all, attachments);
+        removed += r;
+        freed += f;
+        match changed {
+            Some(next) => {
+                audit_line(&mut remaining, &next);
+                out.write_all(next.as_bytes())?;
+            }
+            None => {
+                audit_line(&mut remaining, &text);
+                out.write_all(line)?;
+            }
+        }
+        if terminated {
+            out.write_all(b"\n")?;
+        }
+        Ok(())
+    });
+    let finish = (|| -> std::io::Result<()> {
+        walked?;
+        out.flush()?;
+        drop(out);
+        if removed == 0 {
+            return Ok(());
+        }
+        let size = std::fs::metadata(&tmp)?.len();
+        if size == 0 && before.len() > 0 {
+            return Err(std::io::Error::other("Refusing to replace transcript with an empty rewrite"));
+        }
+        let after = std::fs::metadata(path)?;
+        if after.len() != before.len() || after.modified()? != before.modified()? {
+            return Err(std::io::Error::other(
+                "Transcript changed while it was being rewritten \u{2014} the session is still running. Nothing was modified; stop the session and try again.",
+            ));
+        }
+        let mut from = std::fs::File::open(&tmp)?;
+        let mut to = std::fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+        std::io::copy(&mut from, &mut to)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    finish?;
+    Ok((removed, freed, remaining))
+}
+
+// ---- uploads
+
+static RECEIPT_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    block[..key.len()].copy_from_slice(key);
+    let (mut inner, mut outer) = (Sha256::new(), Sha256::new());
+    inner.update(block.map(|b| b ^ 0x36));
+    inner.update(message);
+    outer.update(block.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// The receipt for a recording just stored at `path`: `<issued ms>.<hmac>`, good only for this run of the server.
+fn voice_receipt(path: &str) -> String {
+    let key = RECEIPT_KEY.get_or_init(|| {
+        let mut k = [0u8; 32];
+        k[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        k[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        k
+    });
+    let issued = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let mac = hmac_sha256(key, format!("ppm-voice-upload-v1\n{path}\n{issued}").as_bytes());
+    format!("{issued}.{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac))
+}
+
+/// A recording PPM stored: directly inside an `uploads` folder, a plain name with an audio extension.
+fn stored_voice_path(path: &str) -> bool {
+    let Some(i) = path.rfind("/uploads/") else { return false };
+    let name = &path[i + 9..];
+    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
+    !name.contains('/')
+        && !name.starts_with('.')
+        && !stem.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && ["webm", "ogg", "oga", "opus", "m4a", "mp4", "wav", "mp3"].contains(&ext.to_ascii_lowercase().as_str())
+}
+
+async fn upload(State(s): State<Server>, Path(name): Path<String>, req: Request) -> Result<(StatusCode, Json<Value>), Failure> {
+    project_exists(&s, name).await?;
+    let kind = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let mut entries: Vec<Option<(String, Vec<u8>)>> = Vec::new();
+    if kind.starts_with("multipart/form-data") {
+        let mut form = axum::extract::Multipart::from_request(req, &())
+            .await
+            .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        while let Some(mut field) = form.next_field().await.map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+            if field.name() != Some("files") {
+                continue;
+            }
+            let file_name = field.file_name().map(str::to_owned);
+                        let mut data = Vec::new();
+            while let Some(chunk) = field.chunk().await.map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))? {
+                data.extend_from_slice(&chunk);
+            }
+            entries.push(file_name.map(|n| (n, data)));
+        }
+    } else if kind.starts_with("application/x-www-form-urlencoded") {
+        let body = axum::body::to_bytes(req.into_body(), usize::MAX).await.map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        for (key, _) in url::form_urlencoded::parse(&body) {
+            if key == "files" {
+                entries.push(None);
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Err(bad("No files provided"));
+    }
+    let dir = s.home.join("uploads");
+    std::fs::create_dir_all(&dir).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut results = Vec::new();
+    for (original, data) in entries.into_iter().flatten() {
+        let id = &uuid::Uuid::new_v4().to_string()[..8];
+        let safe: String = original.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
+        let dest = dir.join(format!("{id}-{safe}"));
+        std::fs::write(&dest, &data).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let shown = dest.to_string_lossy().into_owned();
+        // The type is the name's own, whatever the part said; a name Bun does not know has none.
+        let mut row = json!({"name":original,"path":shown,"type":mime_lookup(&original).unwrap_or_default(),"size":data.len()});
+        if safe.starts_with("voice-") && stored_voice_path(&shown) {
+            row["voiceReceipt"] = json!(voice_receipt(&shown));
+        }
+        results.push(row);
+    }
+    Ok((StatusCode::CREATED, ok(json!(results))))
+}
+
+fn bad_filename(name: &str) -> bool {
+    name.is_empty() || name.contains('/') || name.contains("..")
+}
+
+/// The stored upload: the durable folder first, then the temporary folder older builds wrote to.
+fn upload_path(s: &Server, filename: &str) -> Option<PathBuf> {
+    let current = s.home.join("uploads").join(filename);
+    if current.exists() {
+        return Some(current);
+    }
+    let legacy = std::env::temp_dir().join("ppm-uploads").join(filename);
+    legacy.exists().then_some(legacy)
+}
+
+async fn upload_delete(State(s): State<Server>, Path((name, filename)): Path<(String, String)>) -> Reply {
+    project_exists(&s, name).await?;
+    if bad_filename(&filename) {
+        return Err(bad("Invalid filename"));
+    }
+    if let Some(path) = upload_path(&s, &filename) {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(ok(json!({"deleted":true})))
+}
+
+async fn upload_get(State(s): State<Server>, Path((name, filename)): Path<(String, String)>, headers: HeaderMap) -> Result<Response, Failure> {
+    project_exists(&s, name).await?;
+    if bad_filename(&filename) {
+        return Err(bad("Invalid filename"));
+    }
+    let path = upload_path(&s, &filename).ok_or_else(|| not_found("Not found"))?;
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let etag = format!("\"{filename}-{size}\"");
+    if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+        return Ok(Response::builder().status(StatusCode::NOT_MODIFIED).header(header::ETAG, etag).header(header::CONTENT_LENGTH, "0").body(Body::empty()).unwrap_or_default());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, mime_of(&filename))
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::ETAG, etag)
+        .body(Body::from(bytes))
+        .unwrap_or_default())
+}
+
+/// `Bun.file(path).type` for a name, None when its extension is unknown to Bun (it is case-sensitive).
+fn mime_lookup(filename: &str) -> Option<String> {
+    let ext = filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    if ext.is_empty() || ext != ext.to_ascii_lowercase() {
+        return None;
+    }
+    let essence = match ext {
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "wav" => "audio/x-wav",
+        "xml" => "application/xml",
+        "js" | "mjs" | "ts" | "tsx" => "text/javascript",
+        "yaml" | "yml" => "text/yaml",
+        "bmp" => "image/x-ms-bmp",
+        "flac" => "audio/x-flac",
+        "m4a" => "audio/x-m4a",
+        "woff" => "font/woff",
+        "rtf" => "text/rtf",
+        "py" => return None,
+        "rs" => "application/rls-services+xml",
+        "toml" => "application/toml",
+        "map" => "application/json",
+        _ => match mime_guess::from_ext(ext).first() {
+            Some(m) => return Some(with_charset(m.essence_str())),
+            None => return None,
+        },
+    };
+    Some(with_charset(essence))
+}
+
+fn with_charset(essence: &str) -> String {
+    if matches!(essence, "text/plain" | "text/html" | "text/css" | "text/javascript" | "application/json") {
+        format!("{essence};charset=utf-8")
+    } else {
+        essence.to_owned()
+    }
+}
+
+fn mime_of(filename: &str) -> String {
+    mime_lookup(filename).unwrap_or_else(|| "application/octet-stream".into())
+}
+
+#[allow(unused)]
+fn _keep(_: &dyn Read) {
+    let _ = parse_int_prefix;
+}

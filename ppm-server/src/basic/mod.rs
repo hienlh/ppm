@@ -5,13 +5,14 @@ use axum::{body::Bytes, http::StatusCode};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
+pub mod chat_misc;
 pub mod projects;
 pub mod schema;
 pub mod sessions;
 pub mod tags;
 
 pub fn routes() -> axum::Router<crate::Server> {
-    axum::Router::new().merge(projects::routes()).merge(tags::routes()).merge(sessions::routes())
+    axum::Router::new().merge(projects::routes()).merge(tags::routes()).merge(sessions::routes()).merge(chat_misc::routes())
 }
 
 /// What Hono's `c.req.json()` gives: any body parses, the content type is not looked at, a failure is a 400.

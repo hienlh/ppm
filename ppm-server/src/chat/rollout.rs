@@ -19,6 +19,10 @@ fn sessions_root() -> Option<PathBuf> {
         .ok()?;
     (!root.components().any(|v| v.as_os_str() == ".ppm")).then_some(root)
 }
+/// The rollout file of a Codex thread, or None.
+pub(crate) fn find(id: &str) -> Option<PathBuf> {
+    locate(&sessions_root()?, id)
+}
 fn locate(root: &Path, id: &str) -> Option<PathBuf> {
     uuid::Uuid::parse_str(id).ok()?;
     let suffix = format!("-{id}.jsonl");

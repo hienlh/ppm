@@ -2,7 +2,7 @@ pub mod headless;
 pub mod prepare;
 mod codex_usage;
 mod codex_events;
-mod rollout;
+pub(crate) mod rollout;
 pub mod codex_catalog;
 mod recovery;
 pub(crate) mod definitions;
