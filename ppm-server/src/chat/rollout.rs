@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn sessions_root() -> Option<PathBuf> {
+pub(crate) fn sessions_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let configured = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)

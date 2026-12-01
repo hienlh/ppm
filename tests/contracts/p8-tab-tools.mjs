@@ -9,7 +9,7 @@
 //    itself is not obtainable over HTTP, so that half is the unit tests' — here the deleted chat's calls are not asked of
 //    the first chat's device).
 import assert from "node:assert/strict";
-import {mkdirSync,writeFileSync,appendFileSync,statSync,utimesSync,openSync,writeSync,closeSync} from "node:fs";
+import {mkdirSync,writeFileSync,appendFileSync,statSync,utimesSync,openSync,writeSync,closeSync,existsSync,readdirSync} from "node:fs";
 import {Database} from "bun:sqlite";
 import {runPaired,toolText} from "./p8-assistant-tools-lib.mjs";
 
@@ -413,6 +413,100 @@ await runPaired("AI tab tools",async kit=>{
   }
   const bigReader=await session();
   await sessHist("a turn longer than the read budget",bigReader,[["read_session_turns",{session_id:HUGE,from_turn:1,to_turn:1}],["list_session_turns",{session_id:HUGE}]]);
+  // ---- Codex rollouts, hand-written (the fake CLI writes none worth reading). The pinned build looks in ~/.codex/sessions and ppm-rs in
+  // $CODEX_HOME/sessions, so each file is put in both; every rollout names this project as its cwd.
+  const codexRoots=[H+"/.codex/sessions",process.env.CODEX_HOME+"/sessions"];
+  const rolloutFile=(root0,id)=>root0+"/2026/12/01/rollout-2026-12-01T10-00-00-"+id+".jsonl";
+  const putRollout=(id,text)=>{for(const r of codexRoots){mkdirSync(r+"/2026/12/01",{recursive:true});writeFileSync(rolloutFile(r,id),text);}};
+  const ro=(type,payload)=>JSON.stringify({timestamp:"2026-12-01T10:00:00.000Z",type,payload})+"\n";
+  const ev=p=>ro("event_msg",p);
+  const item=it=>ev({type:"item_completed",item:it});
+  const cmeta=id=>ro("session_meta",{id,cwd:root+"/app",timestamp:"2026-12-01T10:00:00.000Z"});
+  const started=id=>ev({type:"task_started",turn_id:id}),finished=id=>ev({type:"task_complete",turn_id:id});
+  const said=t=>ev({type:"user_message",message:t}),answered=t=>ev({type:"agent_message",message:t});
+  const CX="c0dec0de-0000-4000-8000-00000000000";
+  const TA="turn-aaaaaaa1",TB="turn-bbbbbbb2",TC="turn-ccccccc3",TD="turn-ddddddd4",TE="turn-eeeeeee5",TF="turn-fffffff6";
+  putRollout(CX+"1",
+    cmeta(CX+"1")+started(TA)+said("First question\nsecond line")+said("steered words")+answered("First answer")+
+    item({type:"CommandExecution",id:"cmd1",command:["bash","-lc","ls -la"],parsed_cmd:[{cmd:"ls -la"}],exit_code:1,cwd:"/tmp/x"})+
+    item({type:"FileChange",id:"fc1",changes:{"src/new.txt":{type:"add",content:"x"},"src/old.txt":{type:"update",unified_diff:"@@\n-a\n+b"}},status:"completed",stdout:"ok"})+finished(TA)+
+    started(TB)+item({type:"UserMessage",content:[{type:"input_text",text:"Second via item"}]})+item({type:"Reasoning",content:"private"})+
+    item({type:"CommandExecution",id:"cmd2",command:"pwsh -c Get-Date",exit_code:0,status:"declined"})+
+    item({type:"ImageView",id:"iv1",path:"file:///tmp/a%20b.png"})+
+    item({type:"Extension",id:"ex1",kind:"image_gen_x",savedPath:"/tmp/g.png",revisedPrompt:"a cat",result:"BASE64"})+
+    item({type:"WebSearch",id:"ws1",query:"rust"})+item({type:"AgentMessage",id:"am1",content:[{text:"Second answer"}]})+
+    item({type:"AgentMessage",id:"am2",questions:[{question:"Which one?",options:["a","b"]}]})+
+    item({type:"SubAgentActivity",kind:"started",agent_thread_id:"thread-agent-1",agent_path:"/root/helper"})+
+    item({type:"SubAgentActivity",kind:"completed",agent_thread_id:"thread-agent-1",agent_path:"/root/helper"})+finished(TB)+
+    started(TC)+said("Third via raw calls")+
+    ro("response_item",{type:"function_call",name:"shell_command",arguments:JSON.stringify({command:"echo hi",workdir:"/w"}),call_id:"r1"})+
+    ro("response_item",{type:"function_call_output",call_id:"r1",output:"Exit code: 3\nboom"})+
+    ro("response_item",{type:"custom_tool_call",name:"apply_patch",input:"*** Begin Patch\n*** Update File: a.txt\n@@\n-x\n+y\n*** End Patch",call_id:"r2"})+
+    ro("response_item",{type:"custom_tool_call_output",call_id:"r2",output:"ok"})+
+    ro("response_item",{type:"web_search_call",action:{query:"q"},call_id:"r3"})+answered("Third answer")+finished(TC)+
+    started(TD)+ro("compacted",{message:"summary"})+finished(TD)+
+    started(TE)+said("Fifth, to be rolled back")+answered("a5")+finished(TE)+
+    ev({type:"thread_rolled_back",num_turns:1})+
+    started(TF)+said("<ppm-shared-context>\nrules\n</ppm-shared-context>\n\nAfter the rollback")+answered("last answer"));
+  const CXO=CX+"2";
+  putRollout(CXO,cmeta(CXO)+said("Old one")+answered("old answer")+said("Old two")+answered("old answer two")+ro("compacted",{message:"s"})+said("Old three")+
+    ro("response_item",{type:"function_call",name:"exec",arguments:"{}",call_id:"o1"})+answered("old answer three"));
+  const cxReader=await session();
+  await sessHist("a Codex rollout, listed",cxReader,[["list_session_turns",{session_id:CX+"1"}],["list_session_turns",{session_id:CX+"1",limit:2}],["list_session_turns",{session_id:CXO}]]);
+  const cxReader2=await session();
+  await sessHist("a Codex rollout, read",cxReader2,[
+    ["read_session_turns",{session_id:CX+"1",turn_ids:[TA,TB]}],["read_session_turns",{session_id:CX+"1",turn_ids:[TC,TD]}],["read_session_turns",{session_id:CX+"1",turn_ids:[TE,TF]}],
+    ["read_session_turns",{session_id:CX+"1",from_turn:1,to_turn:4}],["read_session_turns",{session_id:CX+"1",turn_ids:[TA,"turn-zzzzzzz9"]}],
+  ]);
+  const cxReader3=await session();
+  await sessHist("a Codex rollout without turn ids",cxReader3,[
+    ["read_session_turns",{session_id:CXO,from_turn:1,to_turn:3}],["read_session_turns",{session_id:CXO,turn_ids:["u:L0000000"]}],
+  ]);
+  // The chat created above was renamed to its thread: asked for by either id, it is the same session, and its rollout is found.
+  const thread=first.migrated;
+  const fake=codexRoots[1]+"/2026/01/01/rollout-2026-01-01T00-00-00-"+thread+".jsonl";
+  const migrated=cmeta(thread)+started("turn-mmmmmmm1")+said("A question asked in the renamed chat")+answered("and its answer")+finished("turn-mmmmmmm1");
+  writeFileSync(rolloutFile(codexRoots[0],thread),migrated);
+  mkdirSync(codexRoots[0]+"/2026/12/01",{recursive:true});
+  if(existsSync(fake))writeFileSync(fake,migrated);else writeFileSync(rolloutFile(codexRoots[1],thread),migrated);
+  const cxReader4=await session();
+  await sessHist("a renamed Codex chat, by either id",cxReader4,[
+    ["list_session_turns",{session_id:codexChat}],["list_session_turns",{session_id:thread}],["read_session_turns",{session_id:codexChat,from_turn:1,to_turn:1}],
+  ]);
+  // A rollout of another project is not this project's.
+  const OTHER=CX+"3";
+  for(const r of codexRoots){mkdirSync(r+"/2026/12/01",{recursive:true});writeFileSync(rolloutFile(r,OTHER),ro("session_meta",{id:OTHER,cwd:root+"/other",timestamp:"2026-12-01T10:00:00.000Z"})+said("elsewhere")+answered("x"));}
+  const cxReader5=await session();
+  await sessHist("a Codex rollout of another project",cxReader5,[["list_session_turns",{session_id:OTHER}],["read_session_turns",{session_id:OTHER,from_turn:1,to_turn:1}]]);
+  // A rollout that moves under the reader: a same-size rewrite of a named turn and of an implicit one, then an append.
+  const CXM=CX+"4";
+  const cxMoving=(tid,prompt,answer="first answer")=>cmeta(CXM)+started(tid)+said(prompt)+answered(answer)+finished(tid)+said("tail prompt")+answered("tail answer");
+  putRollout(CXM,cxMoving("turn-mover001","alpha one"));
+  const cxMover=await session();
+  await sessHist("a Codex rollout read as it is",cxMover,[["read_session_turns",{session_id:CXM,from_turn:1,to_turn:2}],["list_session_turns",{session_id:CXM}]]);
+  putRollout(CXM,cxMoving("turn-mover001","omega one"));
+  await sessHist("a Codex rollout after a same-size rewrite",cxMover,[["read_session_turns",{session_id:CXM,from_turn:1,to_turn:2}]]);
+  putRollout(CXM,cxMoving("turn-mover002","omega one"));
+  await sessHist("a Codex rollout whose turn id changed",cxMover,[["read_session_turns",{session_id:CXM,turn_ids:["turn-mover001"]}],["list_session_turns",{session_id:CXM}]]);
+  putRollout(CXM,cxMoving("turn-mover002","omega one","a much longer first answer than before"));
+  await sessHist("a Codex rollout after a rewrite that moves records",cxMover,[["read_session_turns",{session_id:CXM,from_turn:1,to_turn:2}]]);
+  for(const r of codexRoots)appendFileSync(rolloutFile(r,CXM),said("appended prompt")+answered("appended answer"));
+  await sessHist("a Codex rollout after an append",cxMover,[["read_session_turns",{session_id:CXM,from_turn:2,to_turn:3}],["list_session_turns",{session_id:CXM}]]);
+  // A turn longer than the read budget: its last answer lies beyond 64 MiB.
+  const CXH=CX+"5";
+  {
+    const big=ro("response_item",{type:"function_call_output",call_id:"big",output:"x".repeat(1024*1024)});
+    for(const r of codexRoots){
+      mkdirSync(r+"/2026/12/01",{recursive:true});
+      const fd=openSync(rolloutFile(r,CXH),"w");
+      writeSync(fd,cmeta(CXH)+started("turn-huge0001")+said("a very long Codex turn")+answered("early answer"));
+      for(let n=0;n<70;n++)writeSync(fd,big);
+      writeSync(fd,answered("FINAL-ANSWER-BEYOND-THE-BUDGET")+finished("turn-huge0001"));
+      closeSync(fd);
+    }
+  }
+  const cxBig=await session();
+  await sessHist("a Codex turn longer than the read budget",cxBig,[["read_session_turns",{session_id:CXH,from_turn:1,to_turn:1}],["list_session_turns",{session_id:CXH}]]);
   // The rate window: 20 calls a minute for one chat, the rest refused until it moves.
   const spammer=await session();
   const spam=await turn(spammer,Array.from({length:23},()=>["list_session_turns",{session_id:subject}]),()=>({opened:true}));

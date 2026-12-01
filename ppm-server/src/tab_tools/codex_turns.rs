@@ -9,7 +9,7 @@
 use super::turn_view::{Boundary, View, ViewTurn};
 use crate::basic::{
     appearance::js_trim,
-    turns::{self, first_line, fingerprint_at, prompt_text_of, strip_shared_context, Stamp},
+    turns::{first_line, fingerprint_at, prompt_text_of, strip_shared_context, Stamp},
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -793,10 +793,9 @@ pub(crate) fn owned_rollout(ppm_home: &Path, default_root: Option<PathBuf>, proj
     None
 }
 
-/// The thread's turns as a reader sees them, read from the start (convenience for tests and the tools).
-pub(crate) fn scan_rollout(path: &Path) -> std::io::Result<View> {
-    let _ = turns::MAX_TURN_READ_BYTES;
-    scan(path)
+/// The default sessions folder: `$CODEX_HOME/sessions` or `~/.codex/sessions`, never one inside PPM's own folder.
+pub(crate) fn default_sessions_root() -> Option<PathBuf> {
+    crate::chat::rollout::sessions_root()
 }
 
 #[cfg(test)]

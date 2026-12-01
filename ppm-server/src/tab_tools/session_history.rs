@@ -2,18 +2,24 @@
 //! `session-history-rate-limit.ts`, `turn-access.ts`, `turn-render.ts` of the pinned reference): `list_session_turns` outlines one
 //! session's turns and `read_session_turns` reads chosen ones. Read-only. The caller is always the chat's canonical session, every call
 //! goes through one rate limit per caller, and every word a session wrote comes back inside a fence.
-use super::{open::project_of, turn_refs};
+use super::{
+    codex_turns,
+    open::project_of,
+    turn_refs,
+    turn_view::{bound_ranges, Boundary, View},
+};
 use crate::{
-    api::Failure,
+    api::{self, Failure},
     assistant::project_scope::Listed,
     basic::{
         appearance::js_trim,
-        turns::{self, one_line, prompt_text_of, short_tool_arg, Scan},
+        turns::{self, one_line, prompt_text_of, short_tool_arg},
     },
     design_mcp::neutralize_fences,
     mcp_http::text_result,
     Server,
 };
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -104,22 +110,51 @@ impl Caller {
 /// A session the caller may read, pinned to the project it was proven in.
 struct Target {
     provider: &'static str,
+    /// The id that owns the transcript, after any Codex rename.
     session_id: String,
+    /// Every id the chat is known by, for asking whether a turn of it is running.
+    aliases: Vec<String>,
     project_name: String,
     path: PathBuf,
 }
 
-/// The session in the caller's own project. Claude chats only until the Codex index lands: a Codex rollout answers `session_missing`.
-fn resolve_own(caller: &Caller, session_id: &str) -> Result<Target, Refusal> {
+/// The session in the caller's own project: Claude's transcript under the project's folder first, then a Codex rollout whose
+/// `session_meta` names that folder. A Codex chat is asked for by the id it was created with or by its thread's.
+async fn resolve_own(s: &Server, caller: &Caller, session_id: &str) -> Result<Target, Refusal> {
     let Some(project) = &caller.project else { return Err(Refusal("session_missing", "This chat has no project".into())) };
     if !turn_refs::session_id_ok(session_id) {
         return Err(Refusal("invalid", "Invalid session id".into()));
     }
-    let path = turns::session_file(&project.path, session_id).map_err(|_| Refusal("session_missing", "Session not found in this project".into()))?;
-    if !path.is_file() {
-        return Err(Refusal("session_missing", "Session not found in this project".into()));
+    let missing = || Refusal("session_missing", "Session not found in this project".into());
+    let asked = session_id.to_owned();
+    let (canonical, aliases) = api::db(s.clone(), move |db| {
+        let thread: Option<String> = db.query_row("SELECT thread_id FROM codex_sessions WHERE id=?1", [&asked], |r| r.get(0)).optional()?.flatten();
+        let canonical = thread.unwrap_or_else(|| asked.clone());
+        let mut aliases = vec![canonical.clone()];
+        let mut q = db.prepare("SELECT id FROM codex_sessions WHERE thread_id=?1")?;
+        for id in q.query_map([&canonical], |r| r.get::<_, String>(0))?.flatten() {
+            if !aliases.contains(&id) {
+                aliases.push(id);
+            }
+        }
+        Ok((canonical, aliases))
+    })
+    .await
+    .map_err(|_| missing())?;
+    if let Ok(path) = turns::session_file(&project.path, &canonical) {
+        if path.is_file() {
+            return Ok(Target { provider: "claude", session_id: canonical, aliases, project_name: project.name.clone(), path });
+        }
     }
-    Ok(Target { provider: "claude", session_id: session_id.to_owned(), project_name: project.name.clone(), path })
+    let (home, project_path, thread) = (s.home.clone(), project.path.clone(), canonical.clone());
+    let rollout = tokio::task::spawn_blocking(move || codex_turns::owned_rollout(&home, codex_turns::default_sessions_root(), &project_path, &thread))
+        .await
+        .ok()
+        .flatten();
+    match rollout {
+        Some(path) => Ok(Target { provider: "codex", session_id: canonical, aliases, project_name: project.name.clone(), path }),
+        None => Err(missing()),
+    }
 }
 
 fn int_arg(args: &Value, key: &str, min: i64, max: i64, fallback: i64) -> Result<i64, String> {
@@ -149,12 +184,12 @@ struct Summary {
     running: bool,
 }
 
-fn summaries(scan: &Scan, running: bool) -> Vec<Summary> {
-    let last = scan.turns.len().wrapping_sub(1);
-    scan.turns
+fn summaries(view: &View, running: bool) -> Vec<Summary> {
+    let last = view.turns.len().wrapping_sub(1);
+    view.turns
         .iter()
         .enumerate()
-        .map(|(i, t)| Summary { turn_id: t.id.clone(), n: i + 1, started_at: t.started_at.clone(), prompt: t.prompt.clone(), message_count: t.messages, running: i == last && running })
+        .map(|(i, t)| Summary { turn_id: t.id.clone(), n: i + 1, started_at: t.started_at.clone(), prompt: t.prompt.clone(), message_count: t.messages, running: i == last && running && !t.closed })
         .collect()
 }
 
@@ -164,6 +199,11 @@ fn scan_error(e: std::io::Error) -> Refusal {
     } else {
         Refusal("invalid", "Could not read the session's turns".into())
     }
+}
+
+/// The transcript's turns as it is now, by the rules of the provider that wrote it.
+fn scan_view(provider: &str, path: &std::path::Path) -> std::io::Result<View> {
+    if provider == "codex" { codex_turns::scan(path) } else { turns::scan(path).map(View::from_claude) }
 }
 
 enum Selection {
@@ -188,60 +228,65 @@ fn line_at(file: &mut std::fs::File, offset: u64) -> Option<String> {
     line.ends_with('\n').then(|| line.trim_end_matches('\n').to_owned())
 }
 
-/// Whether `line` is the prompt record the index saw open the turn anchored at `anchor` with this label: the id alone is not enough,
-/// the CLI can reuse a `promptId` on a later prompt.
-fn opens(line: Option<&str>, anchor: &str, label: &str) -> bool {
-    line.and_then(|l| serde_json::from_str::<Value>(l).ok())
-        .is_some_and(|r| (r["promptId"] == anchor || r["uuid"] == anchor) && turns::real_prompt(&r) && turns::prompt_label(&r) == label)
+/// Whether `line` is the record the index saw begin at this boundary. Claude: the prompt record that opened the turn, by its id AND its
+/// label (the CLI can reuse a `promptId` on a later prompt). Codex: `codex_turns::opens`.
+fn opens(provider: &str, line: Option<&str>, boundary: Option<Boundary>) -> bool {
+    let (Some(line), Some(boundary)) = (line, boundary) else { return false };
+    if provider == "codex" {
+        return codex_turns::opens(line, Some(boundary));
+    }
+    let Boundary::Turn { anchor, prompt: Some(label) } = boundary else { return false };
+    serde_json::from_str::<Value>(line).is_ok_and(|r| (r["promptId"] == anchor || r["uuid"] == anchor) && turns::real_prompt(&r) && turns::prompt_label(&r) == label)
 }
 
-/// One attempt at reading the turns against `scan`: the lines checked at each end are the lines parsed, one open per turn; `None` when
-/// the transcript disagrees with the scan, now or after the read.
-fn read_against(path: &std::path::Path, scan: &Scan, running: bool, ids: &[String]) -> Result<Option<Outcome>, Refusal> {
-    read_against_capped(path, scan, running, ids, turns::MAX_TURN_READ_BYTES)
+/// What an attempt to read found: the turns, or `None` when the transcript disagrees with the scan.
+fn read_against(path: &std::path::Path, view: &View, running: bool, ids: &[String]) -> Result<Option<Outcome>, Refusal> {
+    read_against_capped(path, view, running, ids, turns::MAX_TURN_READ_BYTES)
 }
 
-fn read_against_capped(path: &std::path::Path, scan: &Scan, running: bool, ids: &[String], cap: u64) -> Result<Option<Outcome>, Refusal> {
-    let all = summaries(scan, running);
+/// One attempt at reading the turns against `view`: the lines checked at each end of a range are the lines parsed, one open per range;
+/// `None` when the transcript disagrees with the scan, now or after the read.
+fn read_against_capped(path: &std::path::Path, view: &View, running: bool, ids: &[String], cap: u64) -> Result<Option<Outcome>, Refusal> {
+    let all = summaries(view, running);
     let mut out = Outcome { turns: vec![], errors: vec![], empty_range: None };
     for id in ids {
-        let Some(index) = scan.turns.iter().position(|t| &t.id == id) else {
-            out.errors.push((id.clone(), "not_found"));
+        let Some(index) = view.turns.iter().position(|t| &t.id == id) else {
+            out.errors.push((id.clone(), if view.rolled_back.contains(id) { "rolled_back" } else { "not_found" }));
             continue;
         };
-        let turn = &scan.turns[index];
-        let to = turn.end.unwrap_or(scan.indexed_to);
-        let recorded_end = turn.end.filter(|e| to.min(turn.start.saturating_add(cap)) == *e);
-        let mut file = std::fs::File::open(path).map_err(scan_error)?;
-        let lines = turns::read_lines(&mut file, turn.start, to.min(turn.start.saturating_add(cap))).map_err(scan_error)?;
-        if !opens(lines.first().map(String::as_str), &turn.anchor, &turn.prompt) {
-            return Ok(None);
-        }
-        if let (Some(end), Some(next)) = (recorded_end, scan.turns.get(index + 1)) {
-            if !opens(line_at(&mut file, end).as_deref(), &next.anchor, &next.prompt) {
+        let mut lines: Vec<String> = vec![];
+        for range in bound_ranges(&view.turns[index].ranges, view.indexed_to, cap) {
+            let mut file = std::fs::File::open(path).map_err(scan_error)?;
+            let part = turns::read_lines(&mut file, range.from, range.to).map_err(scan_error)?;
+            if !opens(view.provider, part.first().map(String::as_str), view.boundary_at(range.from)) {
                 return Ok(None);
             }
+            if range.end_recorded && !opens(view.provider, line_at(&mut file, range.to).as_deref(), view.boundary_at(range.to)) {
+                return Ok(None);
+            }
+            lines.extend(part);
         }
-        out.turns.push((all[index].clone(), turns::parse_turn(&lines, &scan.summaries)));
+        let messages = if view.provider == "codex" { codex_turns::rollout_messages(&lines) } else { turns::parse_turn(&lines, &view.summaries) };
+        out.turns.push((all[index].clone(), messages));
     }
-    Ok(turns::unchanged(path, scan).then_some(out))
+    Ok(view.unchanged(path).then_some(out))
 }
 
 /// The turns chosen, read from just their byte ranges; a transcript that moves under the read is scanned again once.
-fn read_selected(path: PathBuf, running: bool, selection: Selection) -> Result<Outcome, Refusal> {
+fn read_selected(provider: &str, path: PathBuf, running: bool, selection: Selection) -> Result<Outcome, Refusal> {
     for _ in 0..2 {
-        let scan = turns::scan(&path).map_err(scan_error)?;
+        let view = scan_view(provider, &path).map_err(scan_error)?;
         let ids = match &selection {
             Selection::Ids(ids) => ids.clone(),
             Selection::Range(from, to) => {
-                let ids: Vec<String> = scan.turns.iter().enumerate().filter(|(i, _)| (*i as i64 + 1) >= *from && (*i as i64 + 1) <= *to).map(|(_, t)| t.id.clone()).collect();
+                let ids: Vec<String> = view.turns.iter().enumerate().filter(|(i, _)| (*i as i64 + 1) >= *from && (*i as i64 + 1) <= *to).map(|(_, t)| t.id.clone()).collect();
                 if ids.is_empty() {
-                    return Ok(Outcome { turns: vec![], errors: vec![], empty_range: Some(scan.turns.len()) });
+                    return Ok(Outcome { turns: vec![], errors: vec![], empty_range: Some(view.turns.len()) });
                 }
                 ids
             }
         };
-        if let Some(outcome) = read_against(&path, &scan, running, &ids)? {
+        if let Some(outcome) = read_against(&path, &view, running, &ids)? {
             return Ok(outcome);
         }
     }
@@ -453,16 +498,16 @@ async fn list(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failur
         Ok(n) => n as usize,
         Err(m) => return Ok(text_result(&m, true)),
     };
-    let target = match resolve_own(caller, session_id) {
+    let target = match resolve_own(s, caller, session_id).await {
         Ok(t) => t,
         Err(Refusal("session_missing", _)) => {
             return Ok(text_result("session_missing: list_session_turns reads this project's sessions only. For a turn the user linked from another project, use read_session_turns with its turn id.", true))
         }
         Err(r) => return Ok(failure(r)),
     };
-    let running = s.chats.live(&target.project_name, &target.session_id).is_some_and(|l| l.running);
-    let path = target.path.clone();
-    let scanned = tokio::task::spawn_blocking(move || turns::scan(&path).map(|scan| summaries(&scan, running))).await.map_err(|e| api_failure(e.to_string()))?;
+    let running = running_now(s, &target);
+    let (path, provider) = (target.path.clone(), target.provider);
+    let scanned = tokio::task::spawn_blocking(move || scan_view(provider, &path).map(|view| summaries(&view, running))).await.map_err(|e| api_failure(e.to_string()))?;
     let all = match scanned {
         Ok(all) => all,
         Err(e) => return Ok(failure(scan_error(e))),
@@ -487,6 +532,11 @@ async fn list(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failur
         .join("\n");
     let older = if shown.first().is_some_and(|f| f.n > 1) { format!("\nOlder turns: call again with offset {}.", offset + shown.len()) } else { String::new() };
     Ok(text_result(&format!("{head}\n{}{older}", fenced(&body)), false))
+}
+
+/// Whether a turn of the session is in flight, under any id the chat is known by.
+fn running_now(s: &Server, target: &Target) -> bool {
+    target.aliases.iter().any(|id| s.chats.live(&target.project_name, id).is_some_and(|l| l.running))
 }
 
 fn api_failure(message: String) -> Failure {
@@ -547,7 +597,7 @@ async fn read(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failur
     }
     let own = project.as_deref().is_none_or(|p| p == caller.project_name());
     let target = if own {
-        match resolve_own(caller, session_id) {
+        match resolve_own(s, caller, session_id).await {
             Ok(t) => t,
             Err(r) => return Ok(failure(r)),
         }
@@ -556,13 +606,13 @@ async fn read(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failur
     } else {
         return Ok(text_result("not_permitted: Those turns are in another project and the user has not sent links to them in this chat.", true));
     };
-    let running = s.chats.live(&target.project_name, &target.session_id).is_some_and(|l| l.running);
+    let running = running_now(s, &target);
     let selection = match (range, turn_ids) {
         (Some((from, to)), _) => Selection::Range(from, to),
         (None, ids) => Selection::Ids(ids.unwrap_or_default()),
     };
-    let path = target.path.clone();
-    let outcome = tokio::task::spawn_blocking(move || read_selected(path, running, selection)).await.map_err(|e| api_failure(e.to_string()))?;
+    let (path, provider) = (target.path.clone(), target.provider);
+    let outcome = tokio::task::spawn_blocking(move || read_selected(provider, path, running, selection)).await.map_err(|e| api_failure(e.to_string()))?;
     let outcome = match outcome {
         Ok(o) => o,
         Err(r) => return Ok(failure(r)),
@@ -674,14 +724,14 @@ mod tests {
     }
 
     fn read_ids(path: &std::path::Path, ids: &[&str]) -> Result<Option<Outcome>, Refusal> {
-        let scan = turns::scan(path).map_err(scan_error)?;
+        let scan = turns::scan(path).map(View::from_claude).map_err(scan_error)?;
         read_against(path, &scan, false, &ids.iter().map(|i| i.to_string()).collect::<Vec<_>>())
     }
 
     #[test]
     fn a_same_size_rewrite_between_scan_and_read_is_stale_not_mixed() {
         let path = transcript("rewrite", &two_turns("alpha"));
-        let scan = turns::scan(&path).unwrap();
+        let scan = View::from_claude(turns::scan(&path).unwrap());
         // The same bytes in length, another prompt: the first turn's label no longer matches what the scan saw.
         std::fs::write(&path, two_turns("omega").iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
         assert!(read_against(&path, &scan, false, &["prompt-00000001".into()]).unwrap().is_none());
@@ -692,7 +742,7 @@ mod tests {
     #[test]
     fn a_rewrite_that_keeps_the_mtime_still_fails_the_label_check() {
         let path = transcript("mtime", &two_turns("alpha"));
-        let scan = turns::scan(&path).unwrap();
+        let scan = View::from_claude(turns::scan(&path).unwrap());
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::write(&path, two_turns("omega").iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
@@ -702,7 +752,7 @@ mod tests {
     #[test]
     fn appending_to_the_transcript_does_not_make_a_read_stale() {
         let path = transcript("append", &two_turns("alpha"));
-        let scan = turns::scan(&path).unwrap();
+        let scan = View::from_claude(turns::scan(&path).unwrap());
         let mut more = std::fs::read_to_string(&path).unwrap();
         more.push_str(&format!("{}\n", answer("a0000003", "later")));
         std::fs::write(&path, more).unwrap();
@@ -713,7 +763,7 @@ mod tests {
     #[test]
     fn a_turn_longer_than_the_budget_is_read_from_its_start_only() {
         let path = transcript("cap", &[user("u0000001", "prompt-00000001", "big"), answer("a0000001", &"x".repeat(2000)), answer("a0000002", "short final answer")]);
-        let scan = turns::scan(&path).unwrap();
+        let scan = View::from_claude(turns::scan(&path).unwrap());
         let out = read_against_capped(&path, &scan, false, &["prompt-00000001".into()], 1500).unwrap().unwrap();
         let text = serde_json::to_string(&out.turns[0].1).unwrap();
         assert!(!text.contains("short final answer"), "{text}");
