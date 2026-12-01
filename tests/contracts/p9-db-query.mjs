@@ -126,6 +126,27 @@ const savedResults=await Promise.all(listeners.map(async ([port,home,file,lookup
   audit.close();
   const history = await fetch(base+"/"+saved.id+"/history?search=42",{headers}).then(r=>r.json());
   assert.deepEqual(history.data.items.map(r=>[r.sql,r.byAgent,r.durationMs]),[["SELECT 42",true,2]]);
+  const settingsUrl = new URL("/api/settings/query-audit", base);
+  const settings = async (method, body) => {
+    const response = await fetch(settingsUrl, {method,headers,body:JSON.stringify(body)});
+    return [response.status,await response.json()];
+  };
+  const [initialStatus,initial] = await settings("GET");
+  assert.equal(initialStatus,200);
+  assert.equal(initial.data.retention_days,30);
+  assert.equal(initial.data.max_size_mb,500);
+  assert(initial.data.entry_count > 0 && initial.data.size_bytes > 0);
+  for(const [key,value,min] of [["retention_days",0,1],["max_size_mb",9,10]]) {
+    assert.deepEqual(await settings("PUT",{[key]:value}),[400,{ok:false,error:key+" must be a whole number of at least "+min}]);
+  }
+  const [,updated] = await settings("PUT",{retention_days:7,max_size_mb:20});
+  assert.equal(updated.data.entry_count,initial.data.entry_count);
+  const configured = await fetch(base+"/"+saved.id+"/history",{headers}).then(r=>r.json());
+  assert.equal(configured.data.retentionDays,7);
+  assert.equal(configured.data.maxSizeMb,20);
+  const cleared = await fetch(settingsUrl+"/logs",{method:"DELETE",headers}).then(r=>r.json());
+  assert.equal(cleared.data.deleted,initial.data.entry_count);
+  assert.equal((await settings("GET"))[1].data.entry_count,0);
   const removed=await fetch(base+"/"+saved.id,{headers,method:"DELETE"}).then(r=>r.json());
   assert.deepEqual(removed,{ok:true,data:{deleted:true}});
   assert.equal((await fetch(base+"/"+saved.id,{headers})).status,404);

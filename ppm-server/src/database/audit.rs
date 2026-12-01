@@ -47,7 +47,7 @@ pub(super) struct Entry<'a> {
     pub duration: u128,
     pub result: Option<&'a Value>,
 }
-fn open(home: &Path) -> Result<Connection, Failure> {
+pub(super) fn open(home: &Path) -> Result<Connection, Failure> {
     for suffix in ["", "-shm", "-wal", "-journal"] {
         match fs::symlink_metadata(home.join(format!("query-audit.db{suffix}"))) {
             Ok(m) if !m.is_file() || m.nlink() != 1 => {
@@ -163,8 +163,9 @@ pub(super) fn record(home: &Path, subject: &Subject, headers: &HeaderMap, e: Ent
 
 pub(super) async fn history(State(s): State<Server>, Query(q): Query<Params>) -> Reply {
     let home = s.home.clone();
+    let limits = api::db(s.clone(), |db| audit_retention::limits(db)).await?;
     with_connection(s,q,OpenFlags::SQLITE_OPEN_READ_ONLY,move|conn,q|{
-        history_page(&home, q, None, conn.path())
+        history_page(&home, q, None, conn.path(), limits)
     }).await
 }
 
@@ -180,17 +181,17 @@ pub(super) async fn saved_history(
             Some(server) => Some(server.id),
             None => saved::one(db, &id)?["id"].as_i64(),
         };
-        history_page(&home, &q, connection_id, None)
+        history_page(&home, &q, connection_id, None, audit_retention::limits(db)?)
     }).await
 }
 
-fn history_page(home: &Path, q: &Params, id: Option<i64>, path: Option<&str>) -> Reply {
+fn history_page(home: &Path, q: &Params, id: Option<i64>, path: Option<&str>, limits: audit_retention::Limits) -> Reply {
         let db=open(home)?;
         let find=q.get("search").map(|s|s.trim()).unwrap_or("");
         let offset=q.get("offset").and_then(|s|s.parse::<i64>().ok()).unwrap_or(0).max(0);
         let mut stmt=db.prepare("SELECT id,sql,status,error,row_count,duration_ms,replace(created_at,' ','T')||'Z',actor FROM query_log WHERE connection_id IS ? AND (? IS NULL OR connection_name=?) AND source IN ('editor','ai') AND sql LIKE ? ORDER BY created_at DESC,id DESC LIMIT 50 OFFSET ?")?;
         let items=stmt.query_map(params![id,path,path,format!("%{find}%"),offset],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"sql":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?,"error":r.get::<_,Option<String>>(3)?,"rowCount":r.get::<_,Option<i64>>(4)?,"durationMs":r.get::<_,Option<i64>>(5)?,"ranAt":r.get::<_,String>(6)?,"byAgent":r.get::<_,String>(7)?=="agent"})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(api::ok(json!({"items":items,"retentionDays":30,"maxSizeMb":500})))
+        Ok(api::ok(json!({"items":items,"retentionDays":limits.days,"maxSizeMb":limits.mb})))
 }
 
 pub(super) fn record_saved(home:&Path,id:i64,name:&str,e:Entry)->Result<(),Failure>{

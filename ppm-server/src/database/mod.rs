@@ -20,6 +20,7 @@ mod query_routes;
 mod grid;
 mod grid_routes;
 mod audit;
+pub(crate) mod audit_retention;
 mod changeset;
 mod export;
 mod query;
@@ -44,6 +45,8 @@ type Params = HashMap<String, String>;
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/settings/query-audit", get(audit_retention::get).put(audit_retention::update))
+        .route("/api/settings/query-audit/logs", axum::routing::delete(audit_retention::clear))
         .route("/api/db/ai-approvals/{id}",axum::routing::post(mcp::answer))
         .route("/api/db/connections", get(saved::list).post(saved::create))
         .route("/api/db/connections/{id}", get(saved::get).delete(saved::remove).put(saved::update))
