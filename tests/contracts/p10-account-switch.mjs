@@ -113,7 +113,10 @@ async function scenario(name, first, content, check) {
     const rejected = await turn(c, made.data.id, content, provider);
     const after = await stored(c, provider);
     const next = check.next ? await turn(c, rejected.session, "ordinary next turn", provider) : null;
-    return { rejected: { events: rejected.events, answer: rejected.answer }, after, next: next && { answer: next.answer, events: next.events } };
+    // TS names a Codex turn from the `turn/start` reply only when that reply beats the turn's
+    // error notification, so a turn refused at once may or may not be named there.
+    const events = check.unnamedTurns ? rejected.events.filter((e) => e[0] !== "turn_started") : rejected.events;
+    return { rejected: { events, answer: rejected.answer }, after, next: next && { answer: next.answer, events: next.events } };
   }));
   console.log("switch transcript", name, JSON.stringify(settled.map((r) => r.value ?? String(r.reason))));
   const runs = settled.map((r) => { if (r.status === "rejected") throw r.reason; return r.value; });
@@ -126,6 +129,14 @@ async function scenario(name, first, content, check) {
 await scenario("429 then success on account 2", "alice", "fixture-switch-429", Object.assign((t) => {
   assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry"), [["account_retry", "Rate limited — switching account", "bob"]]);
   assert.equal(t.rejected.answer, "bob");
+  assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
+  assert.equal(t.next.answer, "bob");
+}, { next: true }));
+
+// Refused after text was shown: the turn moves to bob and asks it to continue, not to start over.
+await scenario("429 mid-turn then continue on account 2", "alice", "fixture-switch-mid", Object.assign((t) => {
+  assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry"), [["account_retry", "Rate limited — switching account", "bob"]]);
+  assert.equal(t.rejected.answer, "partial bob-continued");
   assert.deepEqual(t.rejected.events.at(-1), ["done", "success"]);
   assert.equal(t.next.answer, "bob");
 }, { next: true }));
@@ -168,7 +179,7 @@ await scenario("Codex signed out then success on account 2", "codex", "fixture-c
   assert.equal(t.rejected.answer, "next");
   assert.equal(t.next.answer, "next");
 }, { next: true }));
-await scenario("Codex every account at its usage limit", "codex", "fixture-codex-limit", (t) => {
+await scenario("Codex every account at its usage limit", "codex", "fixture-codex-limit", Object.assign((t) => {
   assert.deepEqual(t.rejected.events.filter((e) => e[0] === "account_retry").map((e) => e[2]), ["next"]);
   assert(t.rejected.events.some((e) => e[0] === "error"));
-});
+}, { unnamedTurns: true }));

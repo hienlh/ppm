@@ -9,7 +9,7 @@ import time
 assert os.environ["HOME"] == "/scratch/home"
 key = os.environ.get("ANTHROPIC_API_KEY", "")
 labels = {"fixture-alice": "alice", "fixture-bob": "bob"}
-label = labels.get(key, "unbound")
+account_label = labels.get(key, "unbound")
 args = sys.argv[1:]
 session = next((args[args.index(k)+1] for k in ("--session-id", "--resume") if k in args), str(uuid.uuid4()))
 def send(frame):
@@ -26,6 +26,7 @@ for line in sys.stdin:
                 time.sleep(.02)
             else: raise TimeoutError("fixture never released the turn")
         session = frame.get("session_id") or session
+        label = account_label
         message = {"role":"assistant","model":"fixture","type":"message","id":str(uuid.uuid4()),"content":[{"type":"text","text":label}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}
         answer={"type":"assistant","session_id":session,"message":message,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None}
         base=pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR","/scratch/home/.claude"))
@@ -43,9 +44,20 @@ for line in sys.stdin:
             seen.touch()
             send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":[retry_once]})
             break
+        # A retry after the turn has produced output sends the reference's continuation nudge.
+        if "Continue from where you left off." in prompt:
+            label=account_label+"-continued"
+            message["content"][0]["text"]=label
         # Only bob's key gets through: every other credential is refused the same way each time.
-        switch=next((kind for kind in ("429","401","limit") if "fixture-switch-"+kind in prompt),None)
+        switch=next((kind for kind in ("429","401","limit","mid") if "fixture-switch-"+kind in prompt),None)
         if switch and key!="fixture-bob":
+            if switch=="mid":
+                # Refused after the turn has already shown text: the retry must not repeat the prompt.
+                send({"type":"stream_event","session_id":session,"uuid":str(uuid.uuid4()),"parent_tool_use_id":None,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial "}}})
+                message["content"][0]["text"]="partial "
+                send(answer)
+                send({"type":"result","subtype":"error_during_execution","session_id":session,"uuid":str(uuid.uuid4()),"is_error":True,"num_turns":1,"errors":["API Error: 429 rate limited"]})
+                break
             if switch=="limit":
                 message["content"][0]["text"]="You've hit your session limit · resets at 10:10am"
                 send(answer)
