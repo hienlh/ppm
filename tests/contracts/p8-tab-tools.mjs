@@ -9,7 +9,7 @@
 //    itself is not obtainable over HTTP, so that half is the unit tests' — here the deleted chat's calls are not asked of
 //    the first chat's device).
 import assert from "node:assert/strict";
-import {mkdirSync,writeFileSync} from "node:fs";
+import {mkdirSync,writeFileSync,appendFileSync,statSync,utimesSync,openSync,writeSync,closeSync} from "node:fs";
 import {Database} from "bun:sqlite";
 import {runPaired,toolText} from "./p8-assistant-tools-lib.mjs";
 
@@ -373,6 +373,46 @@ await runPaired("AI tab tools",async kit=>{
     ["read_session_turns",{session_id:foreign,turn_ids:[tf]}],["read_session_turns",{session_id:foreign,turn_ids:[tf],project:"other"}],["read_session_turns",{session_id:foreign,from_turn:1,to_turn:1,project:"other"}],
     ["read_session_turns",{session_id:foreign,project:"other"}],["read_session_turns",{session_id:foreign,turn_ids:[tf],project:"nowhere"}],["list_session_turns",{session_id:foreign}],
   ]);
+  // ---- a transcript that moves under the reader. Hand-written Claude transcripts in the shared HOME (both servers read the same file):
+  // a same-size rewrite, one that keeps the mtime, one that shifts every later record, and an append — each read must answer the file
+  // as it is now, never a mix of two versions. Then a turn longer than the 64 MiB read budget, whose last answer lies beyond it.
+  const slug=(root+"/app").replace(/[^a-zA-Z0-9]/g,"-");
+  mkdirSync(H+"/.claude/projects/"+slug,{recursive:true});
+  const tpath=id=>H+"/.claude/projects/"+slug+"/"+id+".jsonl";
+  const rec1=(o)=>JSON.stringify({isSidechain:false,sessionId:"",version:"2.1.0",cwd:root+"/app",...o})+"\n";
+  const ask=(uuid,pid,text,at)=>rec1({type:"user",uuid,promptId:pid,timestamp:at,message:{role:"user",content:text}});
+  const reply=(uuid,text,at,extra=[])=>rec1({type:"assistant",uuid,timestamp:at,message:{id:"msg_"+uuid.slice(0,8),role:"assistant",model:"claude-sonnet-5-5",content:[{type:"text",text},...extra]}});
+  const MV="aaaaaaaa-0000-4000-8000-00000000000";
+  const PV="bbbbbbbb-0000-4000-8000-00000000000";
+  const moving=(first,answer1="first answer")=>ask(MV+"1",PV+"1",first,"2026-12-01T10:00:00.000Z")+reply(MV+"2",answer1,"2026-12-01T10:00:01.000Z")+ask(MV+"3",PV+"3","second turn","2026-12-01T10:00:02.000Z")+reply(MV+"4","second answer","2026-12-01T10:00:03.000Z");
+  const MOVING="cccccccc-0000-4000-8000-000000000001";
+  writeFileSync(tpath(MOVING),moving("alpha one"));
+  const mover=await session();
+  const m1=PV+"1",m2=PV+"3";
+  await sessHist("a transcript read as it is",mover,[["read_session_turns",{session_id:MOVING,turn_ids:[m1,m2]}],["list_session_turns",{session_id:MOVING}]]);
+  writeFileSync(tpath(MOVING),moving("omega one"));
+  await sessHist("after a rewrite of the same size",mover,[["read_session_turns",{session_id:MOVING,turn_ids:[m1,m2]}],["list_session_turns",{session_id:MOVING}]]);
+  const keep=statSync(tpath(MOVING));
+  writeFileSync(tpath(MOVING),moving("alpha one"));
+  utimesSync(tpath(MOVING),keep.atime,keep.mtime);
+  await sessHist("after a rewrite that keeps the size and the time",mover,[["read_session_turns",{session_id:MOVING,turn_ids:[m1]}]]);
+  writeFileSync(tpath(MOVING),moving("alpha one","first answer, now a good deal longer than it was"));
+  await sessHist("after a rewrite that moves every later record",mover,[["read_session_turns",{session_id:MOVING,turn_ids:[m2,m1]}],["list_session_turns",{session_id:MOVING}]]);
+  appendFileSync(tpath(MOVING),ask(MV+"5",PV+"5","third turn","2026-12-01T10:00:04.000Z")+reply(MV+"6","third answer","2026-12-01T10:00:05.000Z"));
+  await sessHist("after an append",mover,[["read_session_turns",{session_id:MOVING,from_turn:2,to_turn:3}],["list_session_turns",{session_id:MOVING}]]);
+  const HUGE="dddddddd-0000-4000-8000-000000000001";
+  {
+    const fd=openSync(tpath(HUGE),"w");
+    const put=t=>writeSync(fd,t);
+    put(ask("eeeeeeee-0000-4000-8000-000000000001","ffffffff-0000-4000-8000-000000000001","a very long turn","2026-12-01T11:00:00.000Z"));
+    put(reply("eeeeeeee-0000-4000-8000-000000000002","early answer","2026-12-01T11:00:01.000Z",[{type:"tool_use",id:"toolu_big",name:"Bash",input:{command:"big"}}]));
+    const bulk=rec1({type:"user",uuid:"eeeeeeee-0000-4000-8000-0000000000aa",timestamp:"2026-12-01T11:00:02.000Z",message:{role:"user",content:[{type:"tool_result",tool_use_id:"toolu_big",content:"x".repeat(1024*1024)}]}});
+    for(let n=0;n<70;n++)put(bulk);
+    put(reply("eeeeeeee-0000-4000-8000-000000000003","FINAL-ANSWER-BEYOND-THE-BUDGET","2026-12-01T11:00:03.000Z"));
+    closeSync(fd);
+  }
+  const bigReader=await session();
+  await sessHist("a turn longer than the read budget",bigReader,[["read_session_turns",{session_id:HUGE,from_turn:1,to_turn:1}],["list_session_turns",{session_id:HUGE}]]);
   // The rate window: 20 calls a minute for one chat, the rest refused until it moves.
   const spammer=await session();
   const spam=await turn(spammer,Array.from({length:23},()=>["list_session_turns",{session_id:subject}]),()=>({opened:true}));

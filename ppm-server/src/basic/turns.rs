@@ -266,7 +266,7 @@ pub(crate) fn prompt_text_of(content: &str) -> Option<String> {
     Some(format!("{} attached file{}", parsed.files, if parsed.files == 1 { "" } else { "s" }))
 }
 
-fn first_line(prompt: &str, max: usize) -> String {
+pub(crate) fn first_line(prompt: &str, max: usize) -> String {
     let line = js_trim(prompt.trim().split('\n').next().unwrap_or("")).to_string();
     let units: Vec<u16> = line.encode_utf16().collect();
     if units.len() > max {
@@ -305,6 +305,11 @@ pub(crate) fn flagged(record: &Value) -> bool {
         || record["origin"]["kind"] == "task-notification"
 }
 
+/// The one-line label of a prompt record, as the index stores it on the turn.
+pub(crate) fn prompt_label(record: &Value) -> String {
+    first_line(&prompt_text_of(&record_text(&record["message"]).unwrap_or_default()).unwrap_or_default(), 200)
+}
+
 pub(crate) fn real_prompt(record: &Value) -> bool {
     record["type"] == "user" && !flagged(record) && record_text(&record["message"]).is_some_and(|t| prompt_text_of(&t).is_some())
 }
@@ -331,6 +336,38 @@ pub(crate) struct Scan {
     pub summaries: HashSet<String>,
     /// Where the complete lines end: the last turn is read up to here.
     pub indexed_to: u64,
+    /// The file as the scan found it, so a reader can tell whether it is still that file.
+    pub file: Stamp,
+}
+
+/// What a scan knew of its file: the stat taken before it read, and a hash of the bytes just before where it stopped.
+pub(crate) struct Stamp {
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub fingerprint: String,
+}
+
+const FINGERPRINT_BYTES: u64 = 4096;
+
+/// A hash of the bytes just before `offset` and the offset itself: what must not change for an appended file to count as the same one.
+pub(crate) fn fingerprint_at(path: &std::path::Path, offset: u64) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    let from = offset.saturating_sub(FINGERPRINT_BYTES);
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::new();
+    file.take(offset - from).read_to_end(&mut bytes)?;
+    Ok(format!("{:x}", Sha256::new().chain_update(&bytes).chain_update(offset.to_string()).finalize()))
+}
+
+/// Whether the transcript is still the one the scan read: unchanged, or only appended to.
+pub(crate) fn unchanged(path: &std::path::Path, scan: &Scan) -> bool {
+    let Ok(now) = std::fs::metadata(path) else { return false };
+    if now.len() == scan.file.size && now.modified().ok() == scan.file.modified {
+        return true;
+    }
+    now.len() >= scan.indexed_to && fingerprint_at(path, scan.indexed_to).is_ok_and(|f| f == scan.file.fingerprint)
 }
 
 fn turn_id_ok(id: &str) -> bool {
@@ -339,8 +376,11 @@ fn turn_id_ok(id: &str) -> bool {
 }
 
 pub(crate) fn scan(path: &std::path::Path) -> std::io::Result<Scan> {
-    let mut reader = BufReader::new(File::open(path)?);
-    let mut scan = Scan { turns: vec![], of_uuid: HashMap::new(), failed: HashMap::new(), summaries: HashSet::new(), indexed_to: 0 };
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let stamp = Stamp { size: meta.len(), modified: meta.modified().ok(), fingerprint: String::new() };
+    let mut reader = BufReader::new(file);
+    let mut scan = Scan { turns: vec![], of_uuid: HashMap::new(), failed: HashMap::new(), summaries: HashSet::new(), indexed_to: 0, file: stamp };
     let mut used: HashSet<String> = HashSet::new();
     let mut last_reply: Option<String> = None;
     let mut offset = 0u64;
@@ -392,7 +432,7 @@ pub(crate) fn scan(path: &std::path::Path) -> std::io::Result<Scan> {
             if let Some(previous) = scan.turns.last_mut() {
                 previous.end = Some(start);
             }
-            let label = first_line(&prompt_text_of(&record_text(&record["message"]).unwrap_or_default()).unwrap_or_default(), 200);
+            let label = prompt_label(&record);
             scan.turns.push(Turn { id, anchor, started_at: record["timestamp"].as_str().unwrap_or("").to_string(), prompt: label, messages: 1, start, end: None });
             last_reply = None;
             scan.of_uuid.insert(uuid.to_string(), scan.turns.len() - 1);
@@ -406,6 +446,7 @@ pub(crate) fn scan(path: &std::path::Path) -> std::io::Result<Scan> {
         attach(&mut scan, uuid, !tool_result_only && record["isMeta"] != true);
     }
     let _ = scan.turns.iter().map(|t| &t.anchor).count();
+    scan.file.fingerprint = fingerprint_at(path, scan.indexed_to).unwrap_or_default();
     Ok(scan)
 }
 
@@ -811,15 +852,30 @@ fn window_range(counts: &[usize], index: usize, which: &Which) -> (usize, usize)
     }
 }
 
-/// One turn's messages: its byte range parsed on its own, each compaction shown as one marker.
-pub(crate) fn read_turn(path: &std::path::Path, from: u64, to: u64, summaries: &HashSet<String>) -> std::io::Result<Vec<Value>> {
+/// Most bytes one turn is read from; a longer turn is read from its start up to this.
+pub(crate) const MAX_TURN_READ_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The complete lines of `[from, to)` of an open file: a line the range ends in the middle of is left out.
+pub(crate) fn read_lines(file: &mut File, from: u64, to: u64) -> std::io::Result<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(from))?;
-    let mut bytes = Vec::new();
-    file.take(to.saturating_sub(from)).read_to_end(&mut bytes)?;
-    let lines: Vec<String> = bytes.split(|&b| b == b'\n').map(|l| String::from_utf8_lossy(l).into_owned()).collect();
-    let parsed = super::jsonl_parse::parse(&lines, &super::jsonl_parse::Options { before_uuid: None, one_segment: false });
+    let mut reader = BufReader::new(file.take(to.saturating_sub(from)));
+    let mut lines = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+        line.pop();
+        lines.push(String::from_utf8_lossy(&line).into_owned());
+    }
+    Ok(lines)
+}
+
+/// One turn's messages from its lines, each compaction shown as one marker.
+pub(crate) fn parse_turn(lines: &[String], summaries: &HashSet<String>) -> Vec<Value> {
+    let parsed = super::jsonl_parse::parse(lines, &super::jsonl_parse::Options { before_uuid: None, one_segment: false });
     let mut out: Vec<Value> = Vec::new();
     for msg in parsed {
         if msg.compaction.is_none() && !summaries.contains(&msg.id) {
@@ -837,7 +893,17 @@ pub(crate) fn read_turn(path: &std::path::Path, from: u64, to: u64, summaries: &
         marker.insert("synthetic".into(), json!(true));
         out.push(Value::Object(marker));
     }
-    Ok(out)
+    out
+}
+
+/// One turn's messages: its byte range, at most `MAX_TURN_READ_BYTES` of it, parsed on its own.
+fn read_turn(path: &std::path::Path, from: u64, to: u64, summaries: &HashSet<String>) -> std::io::Result<Vec<Value>> {
+    read_turn_capped(path, from, to, summaries, MAX_TURN_READ_BYTES)
+}
+
+fn read_turn_capped(path: &std::path::Path, from: u64, to: u64, summaries: &HashSet<String>, cap: u64) -> std::io::Result<Vec<Value>> {
+    let mut file = File::open(path)?;
+    Ok(parse_turn(&read_lines(&mut file, from, to.min(from.saturating_add(cap)))?, summaries))
 }
 
 async fn window(State(s): State<Server>, Path((name, id)): Path<(String, String)>, RawQuery(raw): RawQuery) -> Result<Json<Value>, TurnError> {

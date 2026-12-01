@@ -8,7 +8,7 @@ use crate::{
     assistant::project_scope::Listed,
     basic::{
         appearance::js_trim,
-        turns::{self, one_line, prompt_text_of, read_turn, short_tool_arg, Scan},
+        turns::{self, one_line, prompt_text_of, short_tool_arg, Scan},
     },
     design_mcp::neutralize_fences,
     mcp_http::text_result,
@@ -87,6 +87,7 @@ fn acquire(key: &str) -> Result<Slot, String> {
 // ---- who is asking, and what they may read
 
 /// What a refusal says: `<code>: <message>`.
+#[derive(Debug)]
 struct Refusal(&'static str, String);
 
 struct Caller {
@@ -179,22 +180,28 @@ struct Outcome {
 }
 
 /// The line starting at `offset`, if it is a whole one.
-fn line_at(path: &std::path::Path, offset: u64) -> Option<String> {
+fn line_at(file: &mut std::fs::File, offset: u64) -> Option<String> {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut line = String::new();
     BufReader::new(file).read_line(&mut line).ok()?;
-    line.ends_with('\n').then_some(line)
+    line.ends_with('\n').then(|| line.trim_end_matches('\n').to_owned())
 }
 
-/// Whether `line` is the record the index saw open the turn anchored at `anchor`.
-fn opens(line: Option<String>, anchor: &str) -> bool {
-    line.and_then(|l| serde_json::from_str::<Value>(&l).ok()).is_some_and(|r| r["type"] == "user" && (r["uuid"] == anchor || r["promptId"] == anchor))
+/// Whether `line` is the prompt record the index saw open the turn anchored at `anchor` with this label: the id alone is not enough,
+/// the CLI can reuse a `promptId` on a later prompt.
+fn opens(line: Option<&str>, anchor: &str, label: &str) -> bool {
+    line.and_then(|l| serde_json::from_str::<Value>(l).ok())
+        .is_some_and(|r| (r["promptId"] == anchor || r["uuid"] == anchor) && turns::real_prompt(&r) && turns::prompt_label(&r) == label)
 }
 
-/// One attempt at reading the turns against `scan`; `None` when the transcript disagrees with it.
+/// One attempt at reading the turns against `scan`: the lines checked at each end are the lines parsed, one open per turn; `None` when
+/// the transcript disagrees with the scan, now or after the read.
 fn read_against(path: &std::path::Path, scan: &Scan, running: bool, ids: &[String]) -> Result<Option<Outcome>, Refusal> {
+    read_against_capped(path, scan, running, ids, turns::MAX_TURN_READ_BYTES)
+}
+
+fn read_against_capped(path: &std::path::Path, scan: &Scan, running: bool, ids: &[String], cap: u64) -> Result<Option<Outcome>, Refusal> {
     let all = summaries(scan, running);
     let mut out = Outcome { turns: vec![], errors: vec![], empty_range: None };
     for id in ids {
@@ -203,19 +210,21 @@ fn read_against(path: &std::path::Path, scan: &Scan, running: bool, ids: &[Strin
             continue;
         };
         let turn = &scan.turns[index];
-        if !opens(line_at(path, turn.start), &turn.anchor) {
+        let to = turn.end.unwrap_or(scan.indexed_to);
+        let recorded_end = turn.end.filter(|e| to.min(turn.start.saturating_add(cap)) == *e);
+        let mut file = std::fs::File::open(path).map_err(scan_error)?;
+        let lines = turns::read_lines(&mut file, turn.start, to.min(turn.start.saturating_add(cap))).map_err(scan_error)?;
+        if !opens(lines.first().map(String::as_str), &turn.anchor, &turn.prompt) {
             return Ok(None);
         }
-        if let (Some(end), Some(next)) = (turn.end, scan.turns.get(index + 1)) {
-            if !opens(line_at(path, end), &next.anchor) {
+        if let (Some(end), Some(next)) = (recorded_end, scan.turns.get(index + 1)) {
+            if !opens(line_at(&mut file, end).as_deref(), &next.anchor, &next.prompt) {
                 return Ok(None);
             }
         }
-        let messages = read_turn(path, turn.start, turn.end.unwrap_or(scan.indexed_to), &scan.summaries).map_err(scan_error)?;
-        out.turns.push((all[index].clone(), messages));
+        out.turns.push((all[index].clone(), turns::parse_turn(&lines, &scan.summaries)));
     }
-    let grew = std::fs::metadata(path).map(|m| m.len() >= scan.indexed_to).unwrap_or(false);
-    Ok(grew.then_some(out))
+    Ok(turns::unchanged(path, scan).then_some(out))
 }
 
 /// The turns chosen, read from just their byte ranges; a transcript that moves under the read is scanned again once.
@@ -642,6 +651,74 @@ mod tests {
         let out = render_turns(&session, &many);
         assert!(js_len(&out) <= MAX_TOOL_OUTPUT_CHARS + 600, "{}", js_len(&out));
         assert!(out.contains("Not shown, to stay under 60000 characters: turn "));
+    }
+
+    fn user(uuid: &str, prompt_id: &str, text: &str) -> String {
+        json!({"type":"user","uuid":uuid,"promptId":prompt_id,"timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"user","content":text}}).to_string()
+    }
+
+    fn answer(uuid: &str, text: &str) -> String {
+        json!({"type":"assistant","uuid":uuid,"timestamp":"2026-12-01T10:00:01.000Z","message":{"id":uuid,"role":"assistant","content":[{"type":"text","text":text}]}}).to_string()
+    }
+
+    fn transcript(name: &str, lines: &[String]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tt-history-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        std::fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        path
+    }
+
+    fn two_turns(first: &str) -> Vec<String> {
+        vec![user("u0000001", "prompt-00000001", first), answer("a0000001", "first answer"), user("u0000002", "prompt-00000002", "second"), answer("a0000002", "second answer")]
+    }
+
+    fn read_ids(path: &std::path::Path, ids: &[&str]) -> Result<Option<Outcome>, Refusal> {
+        let scan = turns::scan(path).map_err(scan_error)?;
+        read_against(path, &scan, false, &ids.iter().map(|i| i.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_same_size_rewrite_between_scan_and_read_is_stale_not_mixed() {
+        let path = transcript("rewrite", &two_turns("alpha"));
+        let scan = turns::scan(&path).unwrap();
+        // The same bytes in length, another prompt: the first turn's label no longer matches what the scan saw.
+        std::fs::write(&path, two_turns("omega").iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        assert!(read_against(&path, &scan, false, &["prompt-00000001".into()]).unwrap().is_none());
+        // A rescan sees the new file and reads it.
+        assert!(read_ids(&path, &["prompt-00000001"]).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_rewrite_that_keeps_the_mtime_still_fails_the_label_check() {
+        let path = transcript("mtime", &two_turns("alpha"));
+        let scan = turns::scan(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, two_turns("omega").iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        assert!(read_against(&path, &scan, false, &["prompt-00000001".into()]).unwrap().is_none());
+    }
+
+    #[test]
+    fn appending_to_the_transcript_does_not_make_a_read_stale() {
+        let path = transcript("append", &two_turns("alpha"));
+        let scan = turns::scan(&path).unwrap();
+        let mut more = std::fs::read_to_string(&path).unwrap();
+        more.push_str(&format!("{}\n", answer("a0000003", "later")));
+        std::fs::write(&path, more).unwrap();
+        let out = read_against(&path, &scan, false, &["prompt-00000001".into(), "prompt-00000002".into()]).unwrap().unwrap();
+        assert_eq!(out.turns.len(), 2);
+    }
+
+    #[test]
+    fn a_turn_longer_than_the_budget_is_read_from_its_start_only() {
+        let path = transcript("cap", &[user("u0000001", "prompt-00000001", "big"), answer("a0000001", &"x".repeat(2000)), answer("a0000002", "short final answer")]);
+        let scan = turns::scan(&path).unwrap();
+        let out = read_against_capped(&path, &scan, false, &["prompt-00000001".into()], 1500).unwrap().unwrap();
+        let text = serde_json::to_string(&out.turns[0].1).unwrap();
+        assert!(!text.contains("short final answer"), "{text}");
+        let whole = read_against(&path, &scan, false, &["prompt-00000001".into()]).unwrap().unwrap();
+        assert!(serde_json::to_string(&whole.turns[0].1).unwrap().contains("short final answer"));
     }
 
     #[test]
