@@ -8,7 +8,7 @@ Each item stays open until the paired fixtures pass after rebasing on main. HEAD
 - [ ] Database MCP tools and approval flow
 - [ ] External database drivers (PostgreSQL, MySQL)
 - [ ] Canvas preview and refresh
-- [ ] Print preview
+- [x] Print preview (page and slide HTML, CSP, refresh refusal)
 - [ ] Design system aliases
 - [ ] Project design CRUD and listing
 - [ ] Valid share links and guest scope

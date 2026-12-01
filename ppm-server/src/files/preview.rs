@@ -174,19 +174,7 @@ fn bridged(mut f: &File, name: &str, nonce: &str) -> Result<Option<String>, Fail
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     let script = include_str!("../../assets/html-preview-bridge.js");
-    let at = [
-        r#"(?is)<head(?:\s+(?:"[^"]*"|'[^']*'|[^'">])*)?>"#,
-        r#"(?is)<html(?:\s+(?:"[^"]*"|'[^']*'|[^'">])*)?>"#,
-        r"(?is)^\s*<!doctype[^>]*>",
-    ]
-    .iter()
-    .skip(if text.encode_utf16().count() > 5 * 1024 * 1024 {
-        2
-    } else {
-        0
-    })
-    .find_map(|r| regex::Regex::new(r).unwrap().find(&text).map(|m| m.end()))
-    .unwrap_or(0);
+    let at = head_offset(&text);
     Ok(Some(format!("{}<script data-ppm-bridge=\"1\" data-nonce=\"{nonce}\" data-gen=\"{}\" data-css-gens=\"{{}}\" data-file=\"{escaped}\" data-instrumented=\"0\">{script}</script>{}", &text[..at],&gen[..16],&text[at..])))
 }
 pub(crate) async fn content(
@@ -276,4 +264,20 @@ pub(crate) async fn content(
             .insert(key, value.parse().map_err(|_| denied())?);
     }
     Ok(response)
+}
+
+pub(crate) fn head_offset(text:&str)->usize {
+    [
+        r#"(?is)<head(?:\s+(?:"[^"]*"|'[^']*'|[^'">])*)?>"#,
+        r#"(?is)<html(?:\s+(?:"[^"]*"|'[^']*'|[^'">])*)?>"#,
+        r"(?is)^\s*<!doctype[^>]*>",
+    ]
+    .iter()
+    .skip(if text.encode_utf16().count() > 5 * 1024 * 1024 {
+        2
+    } else {
+        0
+    })
+    .find_map(|r| regex::Regex::new(r).unwrap().find(text).map(|m| m.end()))
+    .unwrap_or(0)
 }

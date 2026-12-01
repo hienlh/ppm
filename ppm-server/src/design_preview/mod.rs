@@ -28,6 +28,7 @@ struct Cap {
     dir: PathBuf,
     slug: String,
     expires: u64,
+    print: bool,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Tokens(Arc<Mutex<VecDeque<Cap>>>);
@@ -89,9 +90,9 @@ pub(crate) async fn mint(State(s): State<Server>, Json(body): Json<Value>) -> Re
         if selected!=entry && !(safe_entry(selected) && manifest["variants"].as_array().is_some_and(|vs|vs.iter().any(|v|v["file"]==selected)) && project.file(selected).is_ok()){
             return Err(missing("That page is not a variant of this design"));
         }
-        if body["purpose"]!="standalone"{return Err(Failure(StatusCode::NOT_IMPLEMENTED,"This preview purpose is unavailable".into()));}
+        if body["purpose"]=="canvas"{return Err(Failure(StatusCode::NOT_IMPLEMENTED,"This preview purpose is unavailable".into()));}
         if body.get("token").is_some(){return Err(bad("Only a canvas preview can be refreshed"));}
-        let cap=Cap{token:uuid::Uuid::new_v4().to_string(),dir,slug:slug.into(),expires:now()+600000};
+        let cap=Cap{token:uuid::Uuid::new_v4().to_string(),dir,slug:slug.into(),expires:now()+600000,print:body["purpose"]=="print"};
         let data=json!({"url":format!("/api/design-preview/content/{}/{slug}/{selected}",cap.token),"token":cap.token,"expiresAt":cap.expires,"rotated":false});
         let mut tokens=state.design_previews.0.lock().unwrap();
         tokens.retain(|c|c.expires>now());
@@ -116,10 +117,11 @@ fn expired(asset: &str, nonce: Option<&String>) -> Response {
     );
     (StatusCode::NOT_FOUND,[("content-security-policy","sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"),("cache-control","no-store"),("referrer-policy","no-referrer"),("x-content-type-options","nosniff")],Html(html)).into_response()
 }
-fn policy(source: &str) -> String {
+fn policy(source: &str, print: bool) -> String {
     let own = format!("https://{source} http://{source}");
     let cdns="https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com https://fonts.googleapis.com https://fonts.gstatic.com";
-    format!("sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' {own} {cdns}; style-src 'unsafe-inline' {own} {cdns}; font-src {own} data: {cdns}; img-src {own} data: blob: {cdns}; media-src {own} blob:; connect-src {own}; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'")
+    let modals = if print { " allow-modals" } else { "" };
+    format!("sandbox allow-scripts{modals}; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' {own} {cdns}; style-src 'unsafe-inline' {own} {cdns}; font-src {own} data: {cdns}; img-src {own} data: blob: {cdns}; media-src {own} blob:; connect-src {own}; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'")
 }
 pub(crate) async fn content(
     State(s): State<Server>,
@@ -158,7 +160,10 @@ async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Respo
                 .is_match(h)
         })
         .unwrap_or("localhost");
-    let csp = policy(&format!("{host}/api/design-preview/content/{}/", cap.token));
+    let csp = policy(
+        &format!("{host}/api/design-preview/content/{}/", cap.token),
+        cap.print,
+    );
     let rel = asset
         .strip_prefix(&format!("{}/", cap.slug))
         .ok_or_else(denied)?;
@@ -169,19 +174,26 @@ async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Respo
         return Err(denied());
     }
     let name = rel.to_owned();
-    let (file, ext) = tokio::task::spawn_blocking(move || {
+    let (file, ext, slides) = tokio::task::spawn_blocking(move || {
         let root = Project::open(cap.dir.clone(), &s.home, &cap.slug, s.protected)?.confined();
         let file = root.file(&name)?;
         let real = std::fs::read_link(descriptor_path(&file)).map_err(|_| denied())?;
         if !files::preview::allowed(real.strip_prefix(&cap.dir).map_err(|_| denied())?) {
             return Err(denied());
         }
+        let slides = cap.print
+            && root
+                .file("design.json")
+                .ok()
+                .and_then(|file| serde_json::from_reader::<_, Value>(file.take(256 * 1024)).ok())
+                .is_some_and(|m| m["kind"] == "slides");
         Ok((
             file,
             real.extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase(),
+            slides,
         ))
     })
     .await
@@ -214,7 +226,15 @@ async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Respo
         let mut r = if ext == "css" {
             ([("content-type", "text/css; charset=utf-8")], bytes).into_response()
         } else {
-            ([("x-ppm-instrumented", "0")], Html(text.into_owned())).into_response()
+            (
+                [("x-ppm-instrumented", "0")],
+                Html(if cap.print {
+                    print_page(text.into_owned(), slides)
+                } else {
+                    text.into_owned()
+                }),
+            )
+                .into_response()
         };
         r.headers_mut()
             .insert("x-ppm-gen", HeaderValue::from_str(&gen[..16]).unwrap());
@@ -232,4 +252,20 @@ async fn serve(s: Server, cap: Cap, asset: String, req: Request) -> Result<Respo
             .insert(k, HeaderValue::from_str(v).map_err(|_| denied())?);
     }
     Ok(res)
+}
+
+fn print_page(mut html: String, slides: bool) -> String {
+    let layout = if slides {
+        include_str!("print-slides.css")
+    } else {
+        "@page{margin:12mm}"
+    };
+    let injection = format!(
+        r#"<style data-ppm-print="1">{layout}{}</style><script data-ppm-print="1">{}</script>"#,
+        include_str!("print.css"),
+        include_str!("print.js")
+    );
+    let at = crate::files::preview::head_offset(&html);
+    html.insert_str(at, &injection);
+    html
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {mkdirSync,writeFileSync} from "node:fs";
 import {Database} from "bun:sqlite";
 const clients=[];
+const printers=[];
 for(const [port,home,file,lookup] of [
   [process.env.PPM_TS_PORT,process.env.PPM_HOME,"ppm.db","SELECT json_extract(value,'$.token') token FROM config WHERE key='auth'"],
   [process.env.PPM_RS_PORT,process.env.PPM_RS_HOME,"ppm-rs.db","SELECT token FROM auth"],
@@ -23,6 +24,19 @@ for(const [port,home,file,lookup] of [
   assert.match(data.token,/^[a-f0-9-]{36}$/);
   assert.equal(data.rotated,false);
   assert.equal(data.url,"/api/design-preview/content/"+data.token+"/sample/index.html");
+  printers.push(async(kind)=>{
+    writeFileSync(path+"/designs/sample/design.json",JSON.stringify({kind,title:"Sample",entry:"index.html"}));
+    const mint=await post("/api/design-preview",{projectName:"studio",slug:"sample",purpose:"print"});
+    assert.equal(mint.status,200);
+    const cap=(await mint.json()).data;
+    const res=await fetch(base+cap.url);
+    const html=await res.text();
+    const csp=res.headers.get("content-security-policy");
+    assert(csp.startsWith("sandbox allow-scripts allow-modals;"));
+    assert(html.includes('data-ppm-print="1"'));
+    const refresh=await post("/api/design-preview",{projectName:"studio",slug:"sample",purpose:"print",token:cap.token});
+    return [res.status,html,csp.replaceAll(cap.token,"TOKEN").replaceAll(":"+port,"PORT"),refresh.status,await refresh.json()];
+  });
   clients.push(async tail=>{
     const route=tail.replace("TOKEN",data.token);
     const res=await fetch(base+"/api/design-preview/content/"+route);
@@ -36,4 +50,10 @@ for(const [tail,status] of [["TOKEN/sample/index.html",200],["TOKEN/sample/page.
   assert.equal(ts[0],status);
   assert.deepEqual(rs,ts,tail);
   console.log("PASS",tail);
+}
+
+for(const kind of ["page","slides"]){
+  const [ts,rs]=await Promise.all(printers.map(run=>run(kind)));
+  assert.deepEqual(rs,ts,kind);
+  console.log("PASS print",kind);
 }
