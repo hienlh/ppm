@@ -2,6 +2,7 @@ mod settings;
 pub(crate) mod sessions;
 mod managers;
 pub(crate) mod telegram;
+pub mod digest;
 pub mod restart_news;
 pub mod wake;
 pub mod watch;

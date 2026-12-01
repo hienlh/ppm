@@ -1,0 +1,27 @@
+{
+ "start": "2026-11-30T17:30:00Z",
+ "steps": [
+  {"op": "cfg", "time": "08:00", "zone": "Asia/Ho_Chi_Minh"},
+  {"op": "managers", "managers": [
+   {"key": "a", "name": "A", "session": "m-a", "digest": false}
+  ]},
+  {"op": "start"},
+  {"op": "advance", "ms": 27000000},
+  {"op": "managers", "managers": [
+   {"key": "a", "name": "A", "session": "m-a"}
+  ]},
+  {"op": "main", "value": null},
+  {"op": "advance", "ms": 86400000},
+  {"op": "main", "value": "main"},
+  {"op": "cfg", "enabled": false, "time": "08:00", "zone": "Asia/Ho_Chi_Minh"},
+  {"op": "rearm"},
+  {"op": "advance", "ms": 86400000},
+  {"op": "cfg", "time": "21:15", "zone": "Asia/Ho_Chi_Minh"},
+  {"op": "rearm"},
+  {"op": "advance", "ms": 43200000},
+  {"op": "cfg", "time": "21:15", "zone": "Not/AZone"},
+  {"op": "rearm"},
+  {"op": "stop"},
+  {"op": "advance", "ms": 172800000}
+ ]
+}

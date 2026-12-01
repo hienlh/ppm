@@ -1,0 +1,146 @@
+[
+ {
+  "step": 0,
+  "op": "cfg",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 1,
+  "op": "managers",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 2,
+  "op": "start",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 3,
+  "op": "advance",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 4,
+  "op": "managers",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 5,
+  "op": "main",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 6,
+  "op": "advance",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 7,
+  "op": "main",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 8,
+  "op": "cfg",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 9,
+  "op": "rearm",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 10,
+  "op": "advance",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 11,
+  "op": "cfg",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 12,
+  "op": "rearm",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 13,
+  "op": "advance",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 14,
+  "op": "cfg",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 15,
+  "op": "rearm",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 16,
+  "op": "stop",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 17,
+  "op": "advance",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ }
+]

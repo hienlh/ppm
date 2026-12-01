@@ -1,0 +1,20 @@
+{
+ "start": "2026-11-30T17:30:00Z",
+ "steps": [
+  {"op": "cfg", "time": "08:00", "zone": "Asia/Ho_Chi_Minh"},
+  {"op": "managers", "managers": [
+   {"key": "a", "name": "A", "session": "m-a"},
+   {"op": "x", "key": "b", "name": "B", "session": "m-b"}
+  ]},
+  {"op": "askMode", "value": "queued"},
+  {"op": "start"},
+  {"op": "advance", "ms": 27000000},
+  {"op": "answer", "session": "m-a", "items": ["only a"]},
+  {"op": "advance", "ms": 3540000},
+  {"op": "answer", "session": "m-b", "items": ["just in time"]},
+  {"op": "advance", "ms": 60000},
+  {"op": "answer", "session": "m-b", "items": ["too late"]},
+  {"op": "askMode", "value": "error"},
+  {"op": "advance", "ms": 82800000}
+ ]
+}

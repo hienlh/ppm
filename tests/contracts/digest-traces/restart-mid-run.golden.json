@@ -1,0 +1,630 @@
+[
+ {
+  "step": 0,
+  "op": "cfg",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 1,
+  "op": "managers",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 2,
+  "op": "askMode",
+  "events": [],
+  "state": null,
+  "timers": 0,
+  "cards": []
+ },
+ {
+  "step": 3,
+  "op": "start",
+  "events": [],
+  "state": null,
+  "timers": 1,
+  "cards": []
+ },
+ {
+  "step": 4,
+  "op": "advance",
+  "events": [
+   {
+    "e": "ask",
+    "project": "a",
+    "session": "m-a",
+    "from": "main"
+   },
+   {
+    "e": "ask",
+    "project": "b",
+    "session": "m-b",
+    "from": "main"
+   },
+   {
+    "e": "ask",
+    "project": "c",
+    "session": "m-c",
+    "from": "main"
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {},
+   "redelivered": {},
+   "answers": {}
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 5,
+  "op": "bound",
+  "events": [],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "a": true
+   },
+   "redelivered": {},
+   "answers": {}
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 6,
+  "op": "answer",
+  "events": [
+   {
+    "e": "answer",
+    "session": "m-b",
+    "ok": true
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "a": true,
+    "b": true
+   },
+   "redelivered": {},
+   "answers": {
+    "b": [
+     "b answered"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 7,
+  "op": "advance",
+  "events": [],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-3",
+     "at": 1796086800000
+    }
+   },
+   "taken": {
+    "a": true,
+    "b": true
+   },
+   "redelivered": {},
+   "answers": {
+    "b": [
+     "b answered"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 8,
+  "op": "restart",
+  "events": [
+   {
+    "e": "ask",
+    "project": "c",
+    "session": "m-c",
+    "from": "main"
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-4",
+     "at": 1796087400000
+    }
+   },
+   "taken": {
+    "a": true,
+    "b": true
+   },
+   "redelivered": {
+    "c": true
+   },
+   "answers": {
+    "b": [
+     "b answered"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 9,
+  "op": "bound",
+  "events": [],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-4",
+     "at": 1796087400000
+    }
+   },
+   "taken": {
+    "a": true,
+    "b": true,
+    "c": true
+   },
+   "redelivered": {
+    "c": true
+   },
+   "answers": {
+    "b": [
+     "b answered"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 10,
+  "op": "managers",
+  "events": [],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-4",
+     "at": 1796087400000
+    }
+   },
+   "taken": {
+    "a": true,
+    "b": true,
+    "c": true
+   },
+   "redelivered": {
+    "c": true
+   },
+   "answers": {
+    "b": [
+     "b answered"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 11,
+  "op": "restart",
+  "events": [],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-4",
+     "at": 1796087400000
+    }
+   },
+   "taken": {
+    "a": true,
+    "b": true,
+    "c": true
+   },
+   "redelivered": {
+    "c": true
+   },
+   "answers": {
+    "b": [
+     "b answered"
+    ]
+   }
+  },
+  "timers": 2,
+  "cards": []
+ },
+ {
+  "step": 12,
+  "op": "advance",
+  "events": [
+   {
+    "e": "card",
+    "id": "card-1",
+    "card": {
+     "kind": "digest",
+     "projectName": null,
+     "projectPath": null,
+     "sessionId": null,
+     "title": "Morning digest · 3 projects, 1 item",
+     "payload": {
+      "date": "2026-12-01",
+      "projects": [
+       {
+        "name": "A",
+        "state": "no_answer",
+        "items": []
+       },
+       {
+        "name": "B",
+        "state": "answered",
+        "items": [
+         "b answered"
+        ]
+       },
+       {
+        "name": "C",
+        "state": "no_answer",
+        "items": []
+       }
+      ],
+      "resurfaced": [
+       {
+        "ref": "ppm/9",
+        "title": "back"
+       }
+      ]
+     },
+     "wake": true
+    }
+   }
+  ],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-4",
+     "at": 1796087400000
+    }
+   },
+   "taken": {
+    "a": true,
+    "b": true,
+    "c": true
+   },
+   "redelivered": {
+    "c": true
+   },
+   "answers": {
+    "b": [
+     "b answered"
+    ]
+   },
+   "cardId": "card-1"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1"
+  ]
+ },
+ {
+  "step": 13,
+  "op": "advance",
+  "events": [],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-4",
+     "at": 1796087400000
+    }
+   },
+   "taken": {
+    "a": true,
+    "b": true,
+    "c": true
+   },
+   "redelivered": {
+    "c": true
+   },
+   "answers": {
+    "b": [
+     "b answered"
+    ]
+   },
+   "cardId": "card-1"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1"
+  ]
+ },
+ {
+  "step": 14,
+  "op": "bound",
+  "events": [],
+  "state": {
+   "date": "2026-12-01",
+   "startedAt": 1796086800000,
+   "deadline": 1796090400000,
+   "asked": {
+    "a": "m-a",
+    "b": "m-b",
+    "c": "m-c"
+   },
+   "names": {
+    "a": "A",
+    "b": "B",
+    "c": "C"
+   },
+   "delivered": {
+    "a": {
+     "clientMessageId": "cm-1",
+     "at": 1796086800000
+    },
+    "b": {
+     "clientMessageId": "cm-2",
+     "at": 1796086800000
+    },
+    "c": {
+     "clientMessageId": "cm-4",
+     "at": 1796087400000
+    }
+   },
+   "taken": {
+    "a": true,
+    "b": true,
+    "c": true
+   },
+   "redelivered": {
+    "c": true
+   },
+   "answers": {
+    "b": [
+     "b answered"
+    ]
+   },
+   "cardId": "card-1"
+  },
+  "timers": 1,
+  "cards": [
+   "card-1"
+  ]
+ }
+]
