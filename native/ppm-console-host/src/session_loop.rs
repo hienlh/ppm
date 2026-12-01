@@ -5,7 +5,7 @@
 use crate::frame_link::FrameLink;
 use crate::gatekeeper::{Clock, Gatekeeper, Grant};
 use crate::handshake::Path;
-use crate::handshake_checks::b64;
+use crate::handshake_checks::{b64, unb64};
 use crate::limits::InputLimiter;
 use crate::media_header::{VideoCodec, VideoHeader, VIDEO_FLAG_KEY, VIDEO_FLAG_RESET};
 use crate::protocol;
@@ -99,10 +99,10 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         control: gate.control(g),
         displays: displays(&view),
         display: 0,
-        caps: Caps { codecs: vec!["jpeg"], audio: false, clipboard: false, privacy: false, sas: true, enroll_code: path == Path::Direct },
+        caps: Caps { codecs: vec!["jpeg"], audio: false, clipboard: false, privacy: false, sas: true, enroll_code: path == Path::Direct, confirm: path == Path::Relay },
         quality: QualityState { tier: None, percent: None, fps: view.surface.max_fps() },
         expires_at: gate.expires_at_ms(g),
-        core_version: gate.identity.core_version.clone(),
+        core_version: gate.core_version(),
         ui_version: None,
     };
     let ticket = ServiceMsg::ResumeTicket { ticket_id: g.ticket.id.clone(), secret: b64(&g.ticket.secret), expires_in_ms: 60_000 };
@@ -113,7 +113,9 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
     screen.streaming(true);
     let mut limiter = InputLimiter::new();
     let (mut seen_surface, mut seen_frame, mut video_seq) = (u64::MAX, 0u64, 0u32);
-    let mut last_blocked: Option<(BlockedReason, u64)> = None;
+    // The same reason on the same surface is not repeated within BLOCKED_EVERY_MS; a new surface always is.
+    let mut last_blocked: Option<(BlockedReason, SurfaceKind, u64)> = None;
+    let mut last_kind = view.surface;
     loop {
         let now = clock();
         if stopping() {
@@ -125,6 +127,10 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             return reason;
         }
         let v = screen.view();
+        if v.surface != last_kind {
+            last_kind = v.surface;
+            gate.note_surface(out.g, v.surface);
+        }
         let mut reset = false;
         if v.surface_version != seen_surface {
             seen_surface = v.surface_version;
@@ -162,14 +168,14 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
         // message: the surface can change while the loop sits in `recv`.
         let surface = screen.view().surface;
         let mut blocked = |out: &mut Out, reason: BlockedReason| {
-            let repeat = last_blocked.is_some_and(|(r, t)| r == reason && now.saturating_sub(t) < BLOCKED_EVERY_MS);
+            let repeat = last_blocked.is_some_and(|(r, k, t)| r == reason && k == surface && now.saturating_sub(t) < BLOCKED_EVERY_MS);
             if !repeat {
-                last_blocked = Some((reason, now));
+                last_blocked = Some((reason, surface, now));
                 out.msg(&ServiceMsg::Blocked { reason, surface: surface.to_wire() });
             }
         };
         match &msg {
-            ViewerMsg::Input { .. } | ViewerMsg::Sas {} => match gate.decide(out.g, &msg, surface) {
+            ViewerMsg::Input { .. } | ViewerMsg::Sas {} => match gate.decide(out.g, &msg, surface, now) {
                 Decision::Drop(Some(reason)) => blocked(&mut out, reason),
                 Decision::Drop(None) => {}
                 Decision::Pass => {
@@ -217,6 +223,29 @@ fn serve(link: &mut dyn FrameLink, g: &mut Grant, gate: &Gatekeeper, screen: &dy
             // Not built yet in this core: answered honestly rather than pretended.
             ViewerMsg::Quality { .. } | ViewerMsg::Display { .. } | ViewerMsg::Audio { .. } | ViewerMsg::Clipboard { .. } | ViewerMsg::ClipboardPull {} | ViewerMsg::Privacy { .. } => {
                 blocked(&mut out, BlockedReason::Unsupported)
+            }
+            ViewerMsg::ConfirmBegin {} => match gate.confirm_begin(out.g, surface, now) {
+                Ok((n, nonce)) => {
+                    out.msg(&ServiceMsg::ConfirmChallenge { n, nonce: b64(&nonce), surface: surface.to_wire(), window_ms: crate::session_policy::CONFIRM_WINDOW_MS as u32 });
+                }
+                Err(reason) => blocked(&mut out, reason),
+            },
+            ViewerMsg::Confirm { n, cred_id, authenticator_data, client_data_json, signature } => {
+                let checked = (|| {
+                    let (ad, cd, sig) = (unb64(authenticator_data)?, unb64(client_data_json)?, unb64(signature)?);
+                    gate.confirm_finish(out.g, *n, cred_id, &ad, &cd, &sig, now, log)
+                })();
+                match checked {
+                    Ok((kind, until_ms)) => {
+                        log(&format!("relay action on {} confirmed", kind.as_str()));
+                        out.msg(&ServiceMsg::Confirmed { n: *n, surface: kind.to_wire(), until_ms });
+                    }
+                    Err(e) => {
+                        log(&format!("closing the viewer: confirmation refused: {e}"));
+                        out.msg(&ServiceMsg::Bye { reason: ByeReason::AuthFailed });
+                        return ByeReason::AuthFailed;
+                    }
+                }
             }
             ViewerMsg::Ack { .. } | ViewerMsg::Keyframe {} => {}
             ViewerMsg::Hello { .. } | ViewerMsg::Auth { .. } | ViewerMsg::EnrollBegin { .. } | ViewerMsg::EnrollFinish { .. } | ViewerMsg::Resume { .. } => {

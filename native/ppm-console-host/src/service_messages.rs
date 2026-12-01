@@ -34,6 +34,8 @@ pub enum BlockedReason {
     NotDesktop,
     /// The service has no implementation of this on this machine.
     Unsupported,
+    /// Relay only: this surface needs a fresh passkey confirmation first (`confirm-begin`).
+    NeedsConfirm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -84,6 +86,8 @@ pub struct Caps {
     pub sas: bool,
     /// The session may ask for a relay enrollment code (direct path only).
     pub enroll_code: bool,
+    /// Actions on sensitive surfaces need a passkey confirmation each (the relay).
+    pub confirm: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -162,6 +166,12 @@ pub enum ServiceMsg {
     #[serde(rename_all = "camelCase")]
     EnrollCode { code: String, path: Path, expires_at: u64 },
     Pong { n: u32 },
+    /// The challenge for one confirmation: sign `confirm_challenge(th, sessionId, surface, n, nonce)`.
+    #[serde(rename_all = "camelCase")]
+    ConfirmChallenge { n: u32, nonce: String, surface: Surface, window_ms: u32 },
+    /// Input on `surface` is accepted until `untilMs` (Unix ms) or until the surface changes.
+    #[serde(rename_all = "camelCase")]
+    Confirmed { n: u32, surface: Surface, until_ms: u64 },
 }
 
 impl ServiceMsg {

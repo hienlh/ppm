@@ -1,4 +1,1 @@
 /target
-# The repository's root .gitignore drops every spike-* file, but the exe embeds this page.
-!/assets/spike-page.html
-!/assets/spike-page.js

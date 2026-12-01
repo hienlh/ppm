@@ -9,16 +9,18 @@ use super::hub::Hub;
 use super::log;
 use super::net::{self, NetConfig};
 use super::pipes::{self, SDDL_CONTROL};
-use super::viewer::ViewerContext;
+use super::relay_pipe;
 use super::worker_link;
-use crate::auth::AuthGate;
 use crate::config::{InstallPaths, SpikeConfig, CONTROL_PIPE, SERVICE_NAME};
-use crate::expiry::{run_deadline, unix_now};
+use crate::credential_store::{load_or_create_static_key, CredentialStore};
+use crate::expiry::{run_deadline, unix_now, unix_now_ms};
+use crate::gatekeeper::{Gatekeeper, StateFiles};
+use crate::handshake_server::ServiceIdentity;
 use crate::lifecycle::{run_until_stopped, StopReason, StopSignal};
 use crate::path_lockout::Lockouts;
 use crate::protocol::CaptureMethod;
 use std::ffi::OsString;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use windows_service::service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType};
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -78,8 +80,8 @@ pub fn run(signal: &StopSignal) -> StopReason {
             return stop(signal, StopReason::Fatal(refusal.to_string()));
         }
     };
-    let auth = match AuthGate::new(&cfg.code_sha256) {
-        Ok(a) => a,
+    let gate = match build_gatekeeper(&paths, cfg.relay) {
+        Ok(g) => Arc::new(g),
         Err(e) => return stop(signal, StopReason::Fatal(e)),
     };
     match deadline {
@@ -105,20 +107,24 @@ pub fn run(signal: &StopSignal) -> StopReason {
     let (h, s, e) = (hub.clone(), signal.clone(), exe.clone());
     let supervisor = std::thread::spawn(move || worker_link::supervise(e, h, s));
 
-    // 0 tells the viewer page there is no end; a real install has neither limit.
-    let expires_at = if deadline.is_some() { cfg.expires_at } else { 0 };
-    let lockout_file = paths.lockout_file();
-    let lockouts = Lockouts::load(&lockout_file);
-    let ctx = Arc::new(ViewerContext {
-        auth,
-        lockouts: Mutex::new(lockouts),
-        lockout_file,
-        run_ends_at: deadline.unwrap_or(0),
-        expires_at,
-    });
-    let (h, s) = (hub.clone(), signal.clone());
+    if cfg.relay {
+        let (g, h, s) = (gate.clone(), hub.clone(), signal.clone());
+        std::thread::spawn(move || {
+            relay_pipe::serve(g, Arc::new(h), Arc::new(unix_now_ms), Arc::new(move || s.is_stopped()), Arc::new(|l: &str| log::line(l)))
+        });
+    } else {
+        log::line("the relay through PPM is off in config.json");
+    }
+    let (h, s, g) = (hub.clone(), signal.clone(), gate.clone());
     let port = cfg.port;
-    std::thread::spawn(move || net::serve(NetConfig { port, ctx }, h, s));
+    std::thread::spawn(move || net::serve(NetConfig { port, gate: g }, h, s));
+    let (g, s) = (gate.clone(), signal.clone());
+    std::thread::spawn(move || {
+        // A dropped session waits a minute for its resume; after that it is forgotten.
+        while !s.wait(Duration::from_secs(10)) {
+            g.sweep(unix_now_ms());
+        }
+    });
 
     // Measured on the monotonic clock: a wall-clock step cannot lengthen the run.
     let run_for = deadline.map(|d| Duration::from_secs(d.saturating_sub(unix_now())));
@@ -129,6 +135,20 @@ pub fn run(signal: &StopSignal) -> StopReason {
     std::thread::sleep(Duration::from_millis(300));
     log::line("stopped");
     reason
+}
+
+/// Passkeys, lockouts and the static key from the state folder (SYSTEM and Administrators only).
+fn build_gatekeeper(paths: &InstallPaths, relay: bool) -> Result<Gatekeeper, String> {
+    let files = StateFiles { credentials: paths.state_file("credentials.json"), codes: paths.state_file("enroll-codes.json"), lockouts: paths.lockout_file() };
+    let credentials = CredentialStore::load(&files.credentials)?;
+    let lockouts = Lockouts::load(&files.lockouts);
+    let static_key = load_or_create_static_key(&paths.state_file("service-static.key"), |b| getrandom::getrandom(b).expect("system randomness"))?;
+    let machine_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "this PC".into());
+    // The direct name is filled in once Tailscale answers (net::serve); until then only the relay
+    // can open a session.
+    let identity = ServiceIdentity { static_key, direct_rp_id: String::new(), direct_origin: String::new(), machine_name, core_version: env!("CARGO_PKG_VERSION").into(), relay_enabled: relay };
+    let random = Box::new(|b: &mut [u8]| getrandom::getrandom(b).expect("system randomness"));
+    Ok(Gatekeeper::new(identity, credentials, lockouts, Some(files), random))
 }
 
 fn stop(signal: &StopSignal, reason: StopReason) -> StopReason {

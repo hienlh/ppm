@@ -48,7 +48,7 @@
       "t": "enrolled"
     },
     {
-      "capped": true,
+      "capped": false,
       "caps": {
         "audio": true,
         "clipboard": true,
@@ -56,9 +56,10 @@
           "h264",
           "jpeg"
         ],
+        "confirm": true,
         "enrollCode": false,
         "privacy": true,
-        "sas": false
+        "sas": true
       },
       "control": false,
       "coreVersion": "1.0.0",
@@ -155,6 +156,24 @@
     {
       "n": 7,
       "t": "pong"
+    },
+    {
+      "n": 1,
+      "nonce": "bm9uY2U",
+      "surface": "uac",
+      "t": "confirm-challenge",
+      "windowMs": 10000
+    },
+    {
+      "n": 1,
+      "surface": "uac",
+      "t": "confirmed",
+      "untilMs": 1764547810000
+    },
+    {
+      "reason": "needs-confirm",
+      "surface": "lock",
+      "t": "blocked"
     }
   ],
   "viewerInvalid": [
@@ -229,6 +248,14 @@
     {
       "json": "{\"t\":\"enroll-finish\",\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"alg\":-7,\"publicKey\":\"MFk\",\"name\":\"\"}",
       "why": "empty device name"
+    },
+    {
+      "json": "{\"t\":\"confirm\",\"n\":1,\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"ME+U\"}",
+      "why": "standard base64 in a confirm"
+    },
+    {
+      "json": "{\"t\":\"confirm-begin\",\"surface\":\"uac\"}",
+      "why": "the service picks the surface, not the viewer"
     }
   ],
   "viewerValid": [
@@ -257,6 +284,8 @@
     "{\"t\":\"ack\",\"seq\":42}",
     "{\"t\":\"keyframe\"}",
     "{\"t\":\"ping\",\"n\":7}",
-    "{\"t\":\"enroll-code-request\"}"
+    "{\"t\":\"enroll-code-request\"}",
+    "{\"t\":\"confirm-begin\"}",
+    "{\"t\":\"confirm\",\"n\":1,\"credId\":\"Y3JlZA\",\"authenticatorData\":\"YQ\",\"clientDataJSON\":\"e30\",\"signature\":\"MEU\"}"
   ]
 }

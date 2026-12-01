@@ -111,6 +111,18 @@ pub enum ViewerMsg {
     Keyframe {},
     Ping { n: u32 },
     EnrollCodeRequest {},
+    /// Relay only: ask for a confirmation challenge for the surface on screen now.
+    ConfirmBegin {},
+    /// Relay only: the passkey assertion over that challenge.
+    #[serde(rename_all = "camelCase")]
+    Confirm {
+        n: u32,
+        cred_id: String,
+        authenticator_data: String,
+        #[serde(rename = "clientDataJSON")]
+        client_data_json: String,
+        signature: String,
+    },
 }
 
 fn b64_ok(s: &str) -> bool {
@@ -175,6 +187,8 @@ fn validate(msg: &ViewerMsg) -> Result<(), String> {
             }
         }
         ViewerMsg::Resume { ticket_id, proof } if !all_b64(&[ticket_id, proof]) => Err("resume fields must be base64url".into()),
+        ViewerMsg::Confirm { cred_id, authenticator_data, client_data_json, signature, .. }
+            if !all_b64(&[cred_id, authenticator_data, client_data_json, signature]) => Err("confirm fields must be base64url".into()),
         ViewerMsg::Input { e } => check_input(e),
         ViewerMsg::Quality { tier, percent, fps } => {
             if tier.is_some() == percent.is_some() {

@@ -38,7 +38,14 @@ export const LABELS = {
   enrollClient: "ppm-console-host/1 enroll-client",
   enrollService: "ppm-console-host/1 enroll-service",
   resume: "ppm-console-host/1 resume",
+  confirm: "ppm-console-host/1 confirm",
+  userHandle: "ppm-console-host/1 user-handle",
 } as const;
+
+/** The byte a relay confirmation challenge carries for each surface (PROTOCOL.md section 3.1). */
+export const CONFIRM_SURFACE_BYTE = { desktop: 0, login: 1, lock: 2, uac: 3, cad: 4, elevated: 5, secure: 6, unknown: 7 } as const;
+/** Surfaces where the relay must confirm each action. */
+export const SENSITIVE_SURFACES = ["login", "lock", "uac", "secure", "elevated"] as const;
 
 export const PATH_BYTE = { direct: 0x01, relay: 0x02 } as const;
 
@@ -80,7 +87,9 @@ export type ViewerSessionMsg =
   | { t: "ack"; seq: number }
   | { t: "keyframe" }
   | { t: "ping"; n: number }
-  | { t: "enroll-code-request" };
+  | { t: "enroll-code-request" }
+  | { t: "confirm-begin" }
+  | { t: "confirm"; n: number; credId: B64u; authenticatorData: B64u; clientDataJSON: B64u; signature: B64u };
 
 export type ViewerMsg = HelloMsg | ViewerPreSessionMsg | ViewerSessionMsg;
 
@@ -91,7 +100,8 @@ export type ByeReason =
   | "locked-out" | "busy" | "version" | "timeout" | "relay-disabled" | "wrong-user";
 
 export type SurfaceKind = "desktop" | "login" | "lock" | "uac" | "cad" | "elevated" | "secure" | "unknown";
-export type BlockedReason = "needs-direct" | "view-only" | "rate-limited" | "not-desktop" | "unsupported";
+/** `needs-direct` is reserved and never sent. */
+export type BlockedReason = "needs-confirm" | "needs-direct" | "view-only" | "rate-limited" | "not-desktop" | "unsupported";
 
 export interface ConsoleDisplay {
   /** Windows device name (`\\.\DISPLAY1`), the same id PPM's own viewer uses. */
@@ -111,6 +121,8 @@ export interface ConsoleCaps {
   privacy: boolean;
   sas: boolean;
   enrollCode: boolean;
+  /** Sensitive surfaces need a passkey confirmation per action (the relay). */
+  confirm: boolean;
 }
 
 export interface QualityState { tier?: QualityTier; percent?: number; fps: number }
@@ -166,7 +178,9 @@ export type ServiceMsg =
   | { t: "stats"; fps: number; kbps: number; encoder: string; width: number; height: number; queueMs: number; dropped: number }
   | { t: "resume-ticket"; ticketId: B64u; secret: B64u; expiresInMs: number }
   | { t: "enroll-code"; code: string; path: Path; expiresAt: number }
-  | { t: "pong"; n: number };
+  | { t: "pong"; n: number }
+  | { t: "confirm-challenge"; n: number; nonce: B64u; surface: SurfaceKind; windowMs: number }
+  | { t: "confirmed"; n: number; surface: SurfaceKind; untilMs: number };
 
 // ---- Binary media headers (big-endian) -----------------------------------------------------
 

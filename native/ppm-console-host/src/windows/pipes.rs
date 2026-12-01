@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{LocalFree, ERROR_PIPE_CONNECTED, HLOCAL};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -49,10 +49,18 @@ pub enum Direction {
     Inbound,
     /// The server writes, the client reads.
     Outbound,
+    /// Both ways on one handle. Used only with polling reads (`PeekNamedPipe`), so a read never
+    /// sits blocked in `ReadFile` while another thread writes.
+    Duplex,
 }
 
 /// Create one instance of a byte-mode pipe protected by `sddl`. Does not wait for a client.
 pub fn create_server(name: &str, sddl: &str, dir: Direction, first_instance: bool, max_instances: u32) -> std::io::Result<File> {
+    create_server_sized(name, sddl, dir, first_instance, max_instances, BUFFER)
+}
+
+/// As [`create_server`], with the in/out buffer size chosen by the caller.
+pub fn create_server_sized(name: &str, sddl: &str, dir: Direction, first_instance: bool, max_instances: u32, buffer: u32) -> std::io::Result<File> {
     let wide_sddl = wide_null(sddl);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -67,12 +75,13 @@ pub fn create_server(name: &str, sddl: &str, dir: Direction, first_instance: boo
     let access = match dir {
         Direction::Inbound => PIPE_ACCESS_INBOUND,
         Direction::Outbound => PIPE_ACCESS_OUTBOUND,
+        Direction::Duplex => PIPE_ACCESS_DUPLEX,
     };
     let open_mode = FILE_FLAGS_AND_ATTRIBUTES(access.0 | if first_instance { FILE_FLAG_FIRST_PIPE_INSTANCE.0 } else { 0 });
     let pipe_mode = NAMED_PIPE_MODE(PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0);
     let wide_name = wide_null(name);
     let handle = unsafe {
-        CreateNamedPipeW(PCWSTR(wide_name.as_ptr()), open_mode, pipe_mode, max_instances, BUFFER, BUFFER, 0, Some(&attrs))
+        CreateNamedPipeW(PCWSTR(wide_name.as_ptr()), open_mode, pipe_mode, max_instances, buffer, buffer, 0, Some(&attrs))
     };
     unsafe {
         let _ = LocalFree(Some(HLOCAL(sd.0)));
@@ -101,6 +110,7 @@ pub fn open_client(name: &str, dir: Direction) -> std::io::Result<File> {
         // The server reads, so the client writes.
         Direction::Inbound => opts.write(true),
         Direction::Outbound => opts.read(true),
+        Direction::Duplex => opts.read(true).write(true),
     };
     opts.open(name)
 }

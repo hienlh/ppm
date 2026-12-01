@@ -53,6 +53,7 @@ fn handshake_case(path: Path, k: &Keys) -> Value {
         "keyClientToService": hex(&keys.client_to_service),
         "keyServiceToClient": hex(&keys.service_to_client),
         "helloFrame": hex(&plain_frame(&hello).unwrap()),
+        "userHandle": b64(&user_handle(&pub_of(&k.service_static))),
     })
 }
 
@@ -123,6 +124,24 @@ pub fn codes() -> Value {
         "serviceProof": b64(&code_service_proof(&ck, &th)),
         "resumeSecret": b64(&secret),
         "resumeProof": b64(&resume_proof(&secret, &th)),
+    })
+}
+
+pub fn confirm() -> Value {
+    let k = keys();
+    let th = th_for(Path::Relay, &k);
+    let session_id = [0x5au8; 16];
+    let nonce = fixed("confirm nonce");
+    let case = |surface: &str, byte: u8, n: u32| {
+        json!({"surface": surface, "surfaceByte": byte, "n": n, "challenge": b64(&confirm_challenge(&th, &session_id, byte, n, &nonce))})
+    };
+    json!({
+        "about": "Per-action confirmation on the relay: challenge = SHA-256(label || 0x00 || th || sessionId (16 bytes, base64url-decoded from session.sessionId) || surfaceByte || n (u32 BE) || nonce). th is the relay transcript of handshake.json.",
+        "transcriptHash": hex(&th),
+        "sessionId": b64(&session_id),
+        "nonce": b64(&nonce),
+        "surfaceBytes": {"desktop": 0, "login": 1, "lock": 2, "uac": 3, "cad": 4, "elevated": 5, "secure": 6, "unknown": 7},
+        "cases": [case("uac", 3, 1), case("lock", 2, 2), case("elevated", 5, 3), case("login", 1, 4)],
     })
 }
 

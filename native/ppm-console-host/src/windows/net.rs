@@ -1,13 +1,18 @@
 //! The network side: HTTPS on the machine's Tailscale address only, port 8444, with tailscaled's
 //! certificate for its MagicDNS name. Each connection is checked twice before TLS: by address
 //! (no loopback, no LAN, not this machine) and by `whois` (the owner's own account, another
-//! untagged device). Then: the page, its script, or the `/ws` upgrade, and nothing else.
+//! untagged device). Then the `/ws` upgrade, which carries the sealed protocol, and nothing else
+//! yet: the viewer pages are a separate, signed package served here once installed.
 
 use super::hub::Hub;
 use super::log;
 use super::tailscale_pipe;
-use super::viewer::{self, ViewerContext};
+use super::ws_link::WsLink;
+use crate::expiry::unix_now_ms;
+use crate::gatekeeper::Gatekeeper;
+use crate::handshake::Path;
 use crate::http::{self, RequestHead};
+use crate::session_loop;
 use crate::lifecycle::{StopReason, StopSignal};
 use crate::peer::{precheck, verdict, PeerVerdict};
 use crate::tailscale_api::SelfInfo;
@@ -16,12 +21,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const PAGE_HTML: &str = include_str!("../../assets/spike-page.html");
-const PAGE_JS: &str = include_str!("../../assets/spike-page.js");
 /// Connections handled at once; more are closed straight away (before any `whois` or TLS).
 const MAX_CONNECTIONS: usize = 8;
 
@@ -62,7 +65,7 @@ impl RetryBackoff {
     }
 }
 
-/// Frees a slot (connection count or the single viewer) however the thread holding it ends.
+/// Frees a connection slot however the thread holding it ends.
 struct Slot<'a>(&'a dyn Fn());
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
@@ -72,7 +75,7 @@ impl Drop for Slot<'_> {
 
 pub struct NetConfig {
     pub port: u16,
-    pub ctx: Arc<ViewerContext>,
+    pub gate: Arc<Gatekeeper>,
 }
 
 fn tls_config(me: &SelfInfo) -> Result<Arc<ServerConfig>, String> {
@@ -126,8 +129,8 @@ pub fn serve(cfg: NetConfig, hub: Hub, signal: StopSignal) {
     let _ = listener.set_nonblocking(true);
     let origin = format!("https://{}:{}", me.dns_name, cfg.port);
     log::line(&format!("listening on {addr} as {origin} for {}'s devices", me.owner_login));
+    cfg.gate.set_direct_name(&me.dns_name, &origin);
     let me = Arc::new(me);
-    let viewer_busy = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicUsize::new(0));
     while !signal.is_stopped() {
         match listener.accept() {
@@ -137,15 +140,14 @@ pub fn serve(cfg: NetConfig, hub: Hub, signal: StopSignal) {
                     log::throttled(&format!("refused {peer}: too many connections"));
                     continue;
                 }
-                let (me, tls, hub, signal, ctx, origin, busy, active) = (
-                    me.clone(), tls.clone(), hub.clone(), signal.clone(), cfg.ctx.clone(), origin.clone(), viewer_busy.clone(), active.clone(),
-                );
+                let (me, tls, hub, signal, gate, origin, active) =
+                    (me.clone(), tls.clone(), hub.clone(), signal.clone(), cfg.gate.clone(), origin.clone(), active.clone());
                 std::thread::spawn(move || {
                     let release = || {
                         active.fetch_sub(1, Ordering::SeqCst);
                     };
                     let _slot = Slot(&release);
-                    handle(stream, peer, &me, tls, hub, signal, ctx, &origin, busy);
+                    handle(stream, peer, &me, tls, hub, signal, gate, &origin);
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
@@ -159,7 +161,7 @@ pub fn serve(cfg: NetConfig, hub: Hub, signal: StopSignal) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle(stream: TcpStream, peer: SocketAddr, me: &SelfInfo, tls: Arc<ServerConfig>, hub: Hub, signal: StopSignal, ctx: Arc<ViewerContext>, origin: &str, busy: Arc<AtomicBool>) {
+fn handle(stream: TcpStream, peer: SocketAddr, me: &SelfInfo, tls: Arc<ServerConfig>, hub: Hub, signal: StopSignal, gate: Arc<Gatekeeper>, origin: &str) {
     if let PeerVerdict::Refuse(why) = precheck(&peer.ip(), me) {
         log::throttled(&format!("refused {peer}: {why}"));
         return;
@@ -187,11 +189,11 @@ fn handle(stream: TcpStream, peer: SocketAddr, me: &SelfInfo, tls: Arc<ServerCon
             return;
         }
     };
-    route(head, tls_stream, peer, &who.node_name, hub, signal, ctx, origin, busy);
+    route(head, tls_stream, peer, &who.node_name, &who.node_id, hub, signal, gate, origin);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn route(head: RequestHead, mut s: StreamOwned<ServerConnection, TcpStream>, peer: SocketAddr, device: &str, hub: Hub, signal: StopSignal, ctx: Arc<ViewerContext>, origin: &str, busy: Arc<AtomicBool>) {
+fn route(head: RequestHead, mut s: StreamOwned<ServerConnection, TcpStream>, peer: SocketAddr, device: &str, node_id: &str, hub: Hub, signal: StopSignal, gate: Arc<Gatekeeper>, origin: &str) {
     let reply = |s: &mut StreamOwned<ServerConnection, TcpStream>, body: Vec<u8>| {
         let _ = s.write_all(&body);
         let _ = s.flush();
@@ -199,24 +201,25 @@ fn route(head: RequestHead, mut s: StreamOwned<ServerConnection, TcpStream>, pee
         let _ = s.flush();
     };
     match (head.method.as_str(), head.path.as_str()) {
-        ("GET", "/") => reply(&mut s, http::response("200 OK", "text/html; charset=utf-8", PAGE_HTML.as_bytes())),
-        ("GET", "/spike.js") => reply(&mut s, http::response("200 OK", "text/javascript; charset=utf-8", PAGE_JS.as_bytes())),
         ("GET", "/ws") if head.is_websocket_upgrade() => {
             if !http::origin_allowed(&head, origin) {
                 log::line(&format!("{peer}: WebSocket refused, wrong Origin"));
                 return reply(&mut s, http::response("403 Forbidden", "text/plain", b"origin"));
             }
-            if busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                return reply(&mut s, http::response("409 Conflict", "text/plain", b"another viewer is connected"));
-            }
-            let free = || busy.store(false, Ordering::SeqCst);
-            let _slot = Slot(&free);
             let key = head.header("sec-websocket-key").unwrap_or("").to_string();
             let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
             if s.write_all(&http::switching_protocols(&accept)).and_then(|_| s.flush()).is_ok() {
                 log::line(&format!("viewer connected from {device} ({peer})"));
-                viewer::run(s, &ctx, &hub, &signal);
-                log::line(&format!("viewer from {device} left"));
+                let _ = s.sock.set_write_timeout(Some(Duration::from_secs(10)));
+                let mut link = WsLink::new(s);
+                let clock = unix_now_ms;
+                let log_line = |l: &str| log::line(l);
+                if let Some(grant) = gate.admit(&mut link, Path::Direct, Some(node_id), &clock, &log_line) {
+                    let stopping = || signal.is_stopped();
+                    let reason = session_loop::run(&mut link, grant, &gate, &hub, &clock, &stopping, &log_line);
+                    log::line(&format!("viewer from {device} left: {reason:?}"));
+                }
+                link.close();
             }
         }
         _ => reply(&mut s, http::response("404 Not Found", "text/plain", b"not found")),

@@ -125,6 +125,25 @@ impl SurfaceKind {
         }
     }
 
+    /// Surfaces where a relay session must confirm each action with a fresh passkey assertion:
+    /// everything above the signed-in user's own reach.
+    pub fn is_sensitive(self) -> bool {
+        matches!(self, SurfaceKind::Login | SurfaceKind::Lock | SurfaceKind::Uac | SurfaceKind::Secure | SurfaceKind::Elevated)
+    }
+
+    /// The byte a confirmation challenge carries for this surface (PROTOCOL.md section 3.1).
+    pub fn confirm_byte(self) -> u8 {
+        match self {
+            SurfaceKind::None => 0,
+            SurfaceKind::Login => 1,
+            SurfaceKind::Lock => 2,
+            SurfaceKind::Uac => 3,
+            SurfaceKind::Elevated => 5,
+            SurfaceKind::Secure => 6,
+            SurfaceKind::Unknown => 7,
+        }
+    }
+
     /// The name the viewer protocol uses.
     pub fn to_wire(self) -> crate::service_messages::Surface {
         use crate::service_messages::Surface;

@@ -5,14 +5,16 @@
 pub mod capture;
 pub mod desktop;
 pub mod hub;
+pub mod hub_screen;
 pub mod input;
 pub mod log;
 pub mod net;
 pub mod pipes;
+pub mod relay_pipe;
 pub mod sas;
 pub mod service;
 pub mod session;
 pub mod tailscale_pipe;
-pub mod viewer;
 pub mod worker;
 pub mod worker_link;
+pub mod ws_link;

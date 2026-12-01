@@ -17,8 +17,12 @@ pub const CONTROL_PIPE: &str = r"\\.\pipe\ProtectedPrefix\Administrators\ppm-con
 #[serde(rename_all = "camelCase")]
 pub struct SpikeConfig {
     pub version: u32,
-    /// SHA-256 of the 256-bit access code, lower-case hex. The code itself is never stored.
-    pub code_sha256: String,
+    /// Left over from the access-code test build; passkeys replaced it and nothing reads it.
+    #[serde(default)]
+    pub code_sha256: Option<String>,
+    /// The relay through PPM (`-Relay on|off` in the installer). On unless the installer says off.
+    #[serde(default = "default_relay")]
+    pub relay: bool,
     #[serde(default = "default_port")]
     pub port: u16,
     /// Unix seconds when `install.ps1` ran.
@@ -48,6 +52,10 @@ pub enum Mode {
     Real,
 }
 
+fn default_relay() -> bool {
+    true
+}
+
 fn default_port() -> u16 {
     DEFAULT_PORT
 }
@@ -71,10 +79,6 @@ impl SpikeConfig {
     fn validate(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err(format!("config.json: unsupported version {}", self.version));
-        }
-        let hex_ok = self.code_sha256.len() == 64 && self.code_sha256.bytes().all(|b| b.is_ascii_hexdigit());
-        if !hex_ok {
-            return Err("config.json: codeSha256 must be 64 hex characters".into());
         }
         if self.port == 0 {
             return Err("config.json: port 0".into());
@@ -106,7 +110,10 @@ impl InstallPaths {
     }
     /// State the service keeps between runs (lockouts). Same admin-only ACL as the folder.
     pub fn lockout_file(&self) -> PathBuf {
-        self.dir.join("state").join("lockout.json")
+        self.state_file("lockout.json")
+    }
+    pub fn state_file(&self, name: &str) -> PathBuf {
+        self.dir.join("state").join(name)
     }
 }
 
@@ -140,9 +147,15 @@ mod tests {
     }
 
     #[test]
-    fn refuses_bad_hash_and_capture() {
-        let bad_hash = r#"{"version":1,"codeSha256":"abc","installedAt":1,"expiresAt":2}"#;
-        assert!(SpikeConfig::parse(bad_hash).is_err());
+    fn the_relay_is_on_unless_the_installer_says_off() {
+        let on = format!(r#"{{"version":1,"installedAt":1,"expiresAt":2}}"#);
+        assert!(SpikeConfig::parse(&on).unwrap().relay);
+        let off = format!(r#"{{"version":1,"installedAt":1,"expiresAt":2,"relay":false}}"#);
+        assert!(!SpikeConfig::parse(&off).unwrap().relay);
+    }
+
+    #[test]
+    fn refuses_a_bad_capture() {
         let bad_capture = format!(
             r#"{{"version":1,"codeSha256":"{HASH}","installedAt":1,"expiresAt":2,"capture":"ffmpeg"}}"#
         );

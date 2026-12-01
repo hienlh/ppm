@@ -141,9 +141,14 @@ impl Authenticator {
     }
 
     pub fn assert(&mut self, th: &Hash, rp_id: &str, origin: &str) -> Value {
+        self.assert_challenge(&auth_challenge(th), rp_id, origin)
+    }
+
+    /// An assertion over any 32-byte challenge, as `auth` (callers retag it for `confirm`).
+    pub fn assert_challenge(&mut self, challenge: &Hash, rp_id: &str, origin: &str) -> Value {
         self.count += 1;
         let ad = self.auth_data(rp_id, 0x05, false);
-        let cd = Self::client_data("webauthn.get", &auth_challenge(th), origin);
+        let cd = Self::client_data("webauthn.get", challenge, origin);
         let sig: p256::ecdsa::Signature = self.key.sign(&[&ad[..], &Sha256::digest(&cd)[..]].concat());
         json!({"t":"auth","credId":b64(&self.id),"authenticatorData":b64(&ad),"clientDataJSON":b64(&cd),"signature":b64(sig.to_der().as_bytes())})
     }

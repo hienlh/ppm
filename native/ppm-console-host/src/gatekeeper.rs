@@ -5,9 +5,12 @@
 use crate::credential_store::CredentialStore;
 use crate::enroll_codes::{new_code, EnrollCode, EnrollCodes};
 use crate::frame_link::FrameLink;
-use crate::handshake::Path;
-use crate::handshake_checks::{b64, ResumeTicket};
-use crate::handshake_server::{Handshake, Opened, Outcome, ServiceIdentity, Stores};
+use crate::handshake::{confirm_challenge, Hash, Path};
+use crate::handshake_checks::{b64, unb64, ResumeTicket};
+use crate::handshake_server::{Handshake, Opened, Outcome, ServiceIdentity, Stores, NONCE_LIFETIME_MS};
+use crate::service_messages::BlockedReason;
+use crate::session_policy::CONFIRM_WINDOW_MS;
+use crate::webauthn_verify::verify_assertion;
 use crate::path_lockout::{Gate, Lockouts};
 use crate::sealed_frame::{plain_frame, Opener, Sealer, MAX_PRE_AUTH_FRAME};
 use crate::service_messages::{ByeReason, ServiceMsg};
@@ -16,14 +19,14 @@ use crate::surface::SurfaceKind;
 use crate::viewer_messages::ViewerMsg;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 /// Handshakes in flight per door; past this a newcomer gets `bye{busy}` at once.
 pub const MAX_PENDING_PER_PATH: usize = 4;
 
 pub type Random = Box<dyn FnMut(&mut [u8]) + Send>;
-pub type Clock = dyn Fn() -> u64 + Sync;
+pub type Clock = dyn Fn() -> u64 + Send + Sync;
 
 /// Where state is saved. `None` keeps everything in memory (tests).
 pub struct StateFiles {
@@ -38,6 +41,16 @@ struct Current {
     /// Which connection holds it; bumped on every take-over, so a replaced loop sees it is no
     /// longer the holder.
     holder: u64,
+    /// Counter and the outstanding challenge of per-action confirmations.
+    next_confirm: u32,
+    pending_confirm: Option<PendingConfirm>,
+}
+
+struct PendingConfirm {
+    n: u32,
+    nonce: [u8; 32],
+    surface: SurfaceKind,
+    at_ms: u64,
 }
 
 struct State {
@@ -50,7 +63,9 @@ struct State {
 }
 
 pub struct Gatekeeper {
-    pub identity: ServiceIdentity,
+    /// Behind a lock because the direct name is only known once Tailscale answers, while the relay
+    /// may already be serving.
+    identity: RwLock<ServiceIdentity>,
     state: Mutex<State>,
     files: Option<StateFiles>,
     random: Mutex<Random>,
@@ -66,12 +81,25 @@ pub struct Grant {
     pub ticket: ResumeTicket,
     pub sealer: Sealer,
     pub opener: Opener,
+    /// This connection's transcript hash: confirmations are bound to it.
+    pub th: Hash,
 }
 
 impl Gatekeeper {
     pub fn new(identity: ServiceIdentity, credentials: CredentialStore, lockouts: Lockouts, files: Option<StateFiles>, random: Random) -> Self {
         let state = State { credentials, codes: EnrollCodes::default(), tickets: vec![], lockouts, current: None, next_holder: 1 };
-        Self { identity, state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0)] }
+        Self { identity: RwLock::new(identity), state: Mutex::new(state), files, random: Mutex::new(random), pending: [AtomicUsize::new(0), AtomicUsize::new(0)] }
+    }
+
+    /// The MagicDNS name and `https://<name>:<port>` direct passkeys are enrolled under.
+    pub fn set_direct_name(&self, rp_id: &str, origin: &str) {
+        let mut id = self.identity.write().unwrap_or_else(|e| e.into_inner());
+        id.direct_rp_id = rp_id.to_string();
+        id.direct_origin = origin.to_string();
+    }
+
+    pub fn core_version(&self) -> String {
+        self.identity.read().unwrap_or_else(|e| e.into_inner()).core_version.clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -143,7 +171,8 @@ impl Gatekeeper {
                 let st = &mut *st;
                 let mut stores = Stores { credentials: &mut st.credentials, codes: &mut st.codes, tickets: &mut st.tickets, session_active: st.current.is_some() };
                 let mut random = self.random.lock().unwrap_or_else(|e| e.into_inner());
-                hs.on_frame(&frame, &self.identity, &mut stores, now, &mut *random)
+                let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+                hs.on_frame(&frame, &id, &mut stores, now, &mut *random)
             };
             for f in &out {
                 if link.send(f).is_err() {
@@ -205,7 +234,7 @@ impl Gatekeeper {
                 if st.current.is_some() {
                     log("a newer sign-in replaces the open session");
                 }
-                st.current = Some(Current { id: id.clone(), policy: SessionPolicy::open(path, &o.credential_id, node_id, now), holder });
+                st.current = Some(Current { id: id.clone(), policy: SessionPolicy::open(path, &o.credential_id, node_id, now), holder, next_confirm: 0, pending_confirm: None });
                 id
             }
         };
@@ -220,7 +249,7 @@ impl Gatekeeper {
         st.tickets.push(ticket.clone());
         self.save(&st, log);
         log(&format!("{path:?} session {} for passkey {}", if resumed { "resumed" } else { "opened" }, short(&o.credential_id)));
-        Some(Grant { session_id, holder, path, resumed, ticket, sealer: o.sealer, opener: o.opener })
+        Some(Grant { session_id, holder, path, resumed, ticket, sealer: o.sealer, opener: o.opener, th: o.th })
     }
 
     /// Why this connection must stop, if it must: replaced by a newer sign-in, or past eight hours.
@@ -234,12 +263,47 @@ impl Gatekeeper {
         }
     }
 
-    pub fn decide(&self, g: &Grant, msg: &ViewerMsg, surface: SurfaceKind) -> Decision {
+    pub fn decide(&self, g: &Grant, msg: &ViewerMsg, surface: SurfaceKind, now_ms: u64) -> Decision {
         let st = self.lock();
         match &st.current {
-            Some(c) if c.id == g.session_id && c.holder == g.holder => c.policy.decide(msg, surface),
+            Some(c) if c.id == g.session_id && c.holder == g.holder => c.policy.decide(msg, surface, now_ms),
             _ => Decision::Drop(None),
         }
+    }
+
+    /// The console now shows `surface`; a confirmation for another surface ends.
+    pub fn note_surface(&self, g: &Grant, surface: SurfaceKind) {
+        let mut st = self.lock();
+        if let Some(c) = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder) {
+            c.policy.note_surface(surface);
+        }
+    }
+
+    /// Issue a confirmation challenge for `surface` (relay sessions, sensitive surfaces only).
+    pub fn confirm_begin(&self, g: &Grant, surface: SurfaceKind, now_ms: u64) -> Result<(u32, [u8; 32]), BlockedReason> {
+        let mut nonce = [0u8; 32];
+        self.random(&mut nonce);
+        let mut st = self.lock();
+        let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or(BlockedReason::Unsupported)?;
+        if !c.policy.needs_confirm(surface) {
+            return Err(BlockedReason::Unsupported);
+        }
+        c.next_confirm += 1;
+        c.pending_confirm = Some(PendingConfirm { n: c.next_confirm, nonce, surface, at_ms: now_ms });
+        Ok((c.next_confirm, nonce))
+    }
+
+    /// Check a confirmation and open its window. A wrong one ends the session and counts as a
+    /// failed sign-in on the relay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_finish(&self, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64, log: &dyn Fn(&str)) -> Result<(SurfaceKind, u64), String> {
+        let mut st = self.lock();
+        let result = check_confirm(&mut st, g, n, cred_id, auth_data, client_data, signature, now_ms);
+        if result.is_err() {
+            st.lockouts.path(g.path).record_failure(now_ms / 1000);
+        }
+        self.save(&st, log);
+        result
     }
 
     pub fn set_control(&self, g: &Grant, enabled: bool) -> bool {
@@ -282,6 +346,30 @@ impl Gatekeeper {
     pub fn session_open(&self) -> bool {
         self.lock().current.is_some()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_confirm(st: &mut State, g: &Grant, n: u32, cred_id: &str, auth_data: &[u8], client_data: &[u8], signature: &[u8], now_ms: u64) -> Result<(SurfaceKind, u64), String> {
+    let c = st.current.as_mut().filter(|c| c.id == g.session_id && c.holder == g.holder).ok_or("the session is gone")?;
+    let p = c.pending_confirm.take().ok_or("no confirmation was asked for")?;
+    if p.n != n {
+        return Err(format!("confirmation {n}, expected {}", p.n));
+    }
+    if now_ms.saturating_sub(p.at_ms) > NONCE_LIFETIME_MS {
+        return Err("the confirmation challenge expired".into());
+    }
+    if cred_id != c.policy.credential_id() {
+        return Err("only the passkey that opened the session may confirm in it".into());
+    }
+    let cred = st.credentials.find(cred_id, g.path).ok_or("that passkey is no longer enrolled")?.clone();
+    let sid: [u8; 16] = unb64(&g.session_id)?.try_into().map_err(|_| "session id is not 16 bytes".to_string())?;
+    let challenge = confirm_challenge(&g.th, &sid, p.surface.confirm_byte(), n, &p.nonce);
+    let count = verify_assertion(&cred, g.path, &challenge, auth_data, client_data, signature)?;
+    st.credentials.set_sign_count(cred_id, count);
+    let until = now_ms + CONFIRM_WINDOW_MS;
+    let c = st.current.as_mut().expect("checked above");
+    c.policy.grant_confirm(p.surface, until);
+    Ok((p.surface, until))
 }
 
 fn short(id: &str) -> &str {

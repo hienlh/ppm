@@ -58,6 +58,8 @@ pub struct Opened {
     pub resumed: Option<ResumeTicket>,
     pub sealer: Sealer,
     pub opener: Opener,
+    /// This connection's transcript hash; per-action confirmations are bound to it.
+    pub th: Hash,
 }
 
 enum State {
@@ -116,7 +118,7 @@ impl Handshake {
                             Ok::<_, String>(())
                         })();
                         match checked {
-                            Ok(()) => (vec![], Outcome::Opened(Opened { credential_id: cred_id, enrolled: false, resumed: None, sealer, opener })),
+                            Ok(()) => (vec![], Outcome::Opened(Opened { credential_id: cred_id, enrolled: false, resumed: None, sealer, opener, th })),
                             Err(e) => (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, e)),
                         }
                     }
@@ -136,13 +138,11 @@ impl Handshake {
                         let Some(key) = unb64(&code_proof).ok().and_then(|p| st.codes.redeem(self.path, &p, &th, now_ms)) else {
                             return (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, "no live code matches"));
                         };
-                        let mut user_id = [0u8; 16];
-                        random(&mut user_id);
                         let options = ServiceMsg::EnrollOptions {
                             service_proof: b64(&code_service_proof(&key, &th)),
                             rp_id: rp_id.clone(),
                             rp_name: "PPM Console Host".into(),
-                            user_id: b64(&user_id),
+                            user_id: b64(&user_handle(&point_bytes(&id.static_key.verifying_key().into()))),
                             user_name: id.machine_name.clone(),
                             user_display_name: format!("PPM Console Host on {}", id.machine_name),
                             algs: vec![ALG_ES256, ALG_EDDSA],
@@ -158,7 +158,7 @@ impl Handshake {
                         match (pos, ok) {
                             (Some(i), true) => {
                                 let ticket = st.tickets.remove(i);
-                                (vec![], Outcome::Opened(Opened { credential_id: ticket.credential_id.clone(), enrolled: false, resumed: Some(ticket), sealer, opener }))
+                                (vec![], Outcome::Opened(Opened { credential_id: ticket.credential_id.clone(), enrolled: false, resumed: Some(ticket), sealer, opener, th }))
                             }
                             _ => (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, "unknown ticket or wrong proof")),
                         }
@@ -191,7 +191,7 @@ impl Handshake {
                 match result {
                     Ok(cred_id) => {
                         let out = vec![seal_json(&mut sealer, &ServiceMsg::Enrolled { cred_id: cred_id.clone() })];
-                        (out, Outcome::Opened(Opened { credential_id: cred_id, enrolled: true, resumed: None, sealer, opener }))
+                        (out, Outcome::Opened(Opened { credential_id: cred_id, enrolled: true, resumed: None, sealer, opener, th }))
                     }
                     Err(e) => (seal_bye(&mut sealer, ByeReason::AuthFailed), reject(ByeReason::AuthFailed, true, e)),
                 }
@@ -212,6 +212,9 @@ impl Handshake {
         }
         if path != self.path {
             return (vec![plain_bye(ByeReason::Protocol)], reject(ByeReason::Protocol, true, "hello names the other path"));
+        }
+        if path == Path::Direct && id.direct_rp_id.is_empty() {
+            return (vec![plain_bye(ByeReason::ServiceStopping)], reject(ByeReason::ServiceStopping, false, "the direct name is not known yet"));
         }
         if path == Path::Relay && !id.relay_enabled {
             return (vec![plain_bye(ByeReason::RelayDisabled)], reject(ByeReason::RelayDisabled, false, "relay is off"));

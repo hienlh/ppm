@@ -45,7 +45,10 @@ const FORBIDDEN_IN_RUNTIME: &[&str] = &[
 fn runtime_code_never_touches_sessions_displays_registry_or_other_programs() {
     let mut files = Vec::new();
     files_under(&crate_dir().join("src"), &["rs"], &mut files);
-    files_under(&crate_dir().join("assets"), &["html", "js"], &mut files);
+    // Pages the exe embeds, when there are any (the viewer is now a separate signed package).
+    if crate_dir().join("assets").is_dir() {
+        files_under(&crate_dir().join("assets"), &["html", "js"], &mut files);
+    }
     files.push(crate_dir().join("Cargo.toml"));
     assert!(files.len() > 20, "expected the whole crate, found {} files", files.len());
     let mut hits = Vec::new();

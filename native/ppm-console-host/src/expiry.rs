@@ -56,6 +56,11 @@ pub fn run_deadline(now: u64, cfg: &SpikeConfig) -> Result<Option<u64>, Refusal>
     Ok(Some((now + run).min(cfg.expires_at)))
 }
 
+/// Wall-clock milliseconds, for session and code lifetimes.
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -70,7 +75,8 @@ mod tests {
     fn cfg(installed_at: u64, expires_at: u64, max_run_secs: Option<u64>) -> SpikeConfig {
         SpikeConfig {
             version: 1,
-            code_sha256: "0".repeat(64),
+            code_sha256: None,
+            relay: true,
             port: 8444,
             installed_at,
             expires_at,

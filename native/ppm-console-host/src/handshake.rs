@@ -28,6 +28,8 @@ const CODE_KEY_INFO: &[u8] = b"ppm-console-host/1 enroll-code";
 const CODE_CLIENT_LABEL: &[u8] = b"ppm-console-host/1 enroll-client";
 const CODE_SERVICE_LABEL: &[u8] = b"ppm-console-host/1 enroll-service";
 const RESUME_LABEL: &[u8] = b"ppm-console-host/1 resume";
+const CONFIRM_LABEL: &[u8] = b"ppm-console-host/1 confirm";
+const USER_HANDLE_LABEL: &[u8] = b"ppm-console-host/1 user-handle";
 
 /// Length of an uncompressed SEC1 P-256 point (`0x04 || x || y`), the only encoding on the wire.
 pub const POINT_LEN: usize = 65;
@@ -187,6 +189,20 @@ pub fn code_service_proof(code_key: &Hash, th: &Hash) -> Hash {
 /// Proof of a resume ticket's secret, bound to the new connection's transcript.
 pub fn resume_proof(ticket_secret: &[u8; 32], th: &Hash) -> Hash {
     hmac(ticket_secret, &[RESUME_LABEL, &[0], th])
+}
+
+/// The 32 bytes a relay viewer hands to `navigator.credentials.get` to confirm one action on a
+/// sensitive surface: bound to this connection (`th`), this session, the surface it is for, and the
+/// service's counter and nonce for this confirmation, so it is good for exactly one window.
+pub fn confirm_challenge(th: &Hash, session_id: &[u8; 16], surface_byte: u8, n: u32, nonce: &[u8; NONCE_LEN]) -> Hash {
+    sha256_parts(&[CONFIRM_LABEL, &[0], th, session_id, &[surface_byte], &n.to_be_bytes(), nonce])
+}
+
+/// The WebAuthn `user.id` of every passkey enrolled with this service. Derived from the static key,
+/// so a viewer that has no pin yet (a frame inside PPM, a new browser profile) reads the pin back
+/// from the passkey's `userHandle` instead of enrolling again.
+pub fn user_handle(service_static: &[u8; POINT_LEN]) -> Hash {
+    sha256_parts(&[USER_HANDLE_LABEL, &[0], service_static])
 }
 
 /// Constant-time equality for proofs and hashes.

@@ -151,22 +151,78 @@ fn a_session_is_view_only_until_control_is_turned_on() {
     assert_eq!(w.screen.presses(), 2, "with control on, the press reaches the console");
 }
 
+/// Ask for a confirmation and sign it, as a relay viewer does before acting on a sensitive surface.
+fn confirm(link: &mut MemoryLink, v: &mut Viewer, auth: &mut Authenticator, session: &Value) -> Value {
+    link.send(&v.seal(&json!({"t":"confirm-begin"}))).unwrap();
+    let c = next(link, v, "confirm-challenge");
+    let byte = match c["surface"].as_str().unwrap() { "login" => 1, "lock" => 2, "uac" => 3, "elevated" => 5, "secure" => 6, other => panic!("{other}") };
+    let sid: [u8; 16] = unb64(session["sessionId"].as_str().unwrap()).try_into().unwrap();
+    let nonce: [u8; 32] = unb64(c["nonce"].as_str().unwrap()).try_into().unwrap();
+    let n = c["n"].as_u64().unwrap() as u32;
+    let mut a = auth.assert_challenge(&confirm_challenge(&v.th(), &sid, byte, n, &nonce), RELAY_RP, RELAY_ORIGIN);
+    a["t"] = json!("confirm");
+    a["n"] = json!(n);
+    link.send(&v.seal(&a)).unwrap();
+    next(link, v, "confirmed")
+}
+
 #[test]
-fn the_relay_clicks_uac_and_elevated_windows_once_control_is_on() {
+fn the_relay_clicks_uac_only_within_a_fresh_confirmation() {
     let w = World::new(SurfaceKind::Uac);
-    let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 2, &Authenticator::new(2));
-    assert_eq!(session["capped"], false);
-    assert_eq!(session["caps"]["sas"], true);
-    link.send(&v.seal(&press())).unwrap();
-    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "view-only", "view-only still comes first");
+    let mut auth = Authenticator::new(2);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Relay, None, 2, &auth);
+    assert_eq!((session["capped"].as_bool(), session["caps"]["confirm"].as_bool()), (Some(false), Some(true)));
     link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
     next(&mut link, &mut v, "control");
     link.send(&v.seal(&press())).unwrap();
-    *w.screen.surface.lock().unwrap() = SurfaceKind::Elevated;
+    assert_eq!(next(&mut link, &mut v, "blocked")["reason"], "needs-confirm");
+    assert_eq!(w.screen.presses(), 0);
+    let ok = confirm(&mut link, &mut v, &mut auth, &session);
+    assert_eq!(ok["surface"], "uac");
     link.send(&v.seal(&press())).unwrap();
     link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
     next(&mut link, &mut v, "pong");
-    assert_eq!(w.screen.presses(), 2, "both the UAC prompt and the elevated window were clicked");
+    assert_eq!(w.screen.presses(), 1, "inside the window the UAC prompt is clicked");
+    // The console moves on to an elevated window: that needs its own confirmation.
+    *w.screen.surface.lock().unwrap() = SurfaceKind::Elevated;
+    std::thread::sleep(Duration::from_millis(60));
+    link.send(&v.seal(&press())).unwrap();
+    let b = next(&mut link, &mut v, "blocked");
+    assert_eq!((b["reason"].as_str(), b["surface"].as_str()), (Some("needs-confirm"), Some("elevated")));
+    assert_eq!(confirm(&mut link, &mut v, &mut auth, &session)["surface"], "elevated");
+    link.send(&v.seal(&press())).unwrap();
+    link.send(&v.seal(&json!({"t":"ping","n":2}))).unwrap();
+    next(&mut link, &mut v, "pong");
+    assert_eq!(w.screen.presses(), 2);
+}
+
+#[test]
+fn a_forged_confirmation_ends_the_relay_session() {
+    let w = World::new(SurfaceKind::Lock);
+    let mut auth = Authenticator::new(10);
+    let (mut link, mut v, _session, svc) = enroll(&w, Path::Relay, None, 10, &auth);
+    link.send(&v.seal(&json!({"t":"confirm-begin"}))).unwrap();
+    let c = next(&mut link, &mut v, "confirm-challenge");
+    // Signed over the plain auth challenge instead of the confirmation challenge.
+    let mut a = auth.assert(&v.th(), RELAY_RP, RELAY_ORIGIN);
+    a["t"] = json!("confirm");
+    a["n"] = c["n"].clone();
+    link.send(&v.seal(&a)).unwrap();
+    assert_eq!(next(&mut link, &mut v, "bye")["reason"], "auth-failed");
+    assert_eq!(svc.join().unwrap(), Some(ByeReason::AuthFailed));
+}
+
+#[test]
+fn the_direct_port_needs_no_confirmation() {
+    let w = World::new(SurfaceKind::Uac);
+    let (mut link, mut v, session, _svc) = enroll(&w, Path::Direct, Some("nPHONE"), 11, &Authenticator::new(11));
+    assert_eq!(session["caps"]["confirm"], false);
+    link.send(&v.seal(&json!({"t":"control","enabled":true}))).unwrap();
+    next(&mut link, &mut v, "control");
+    link.send(&v.seal(&press())).unwrap();
+    link.send(&v.seal(&json!({"t":"ping","n":1}))).unwrap();
+    next(&mut link, &mut v, "pong");
+    assert_eq!(w.screen.presses(), 1);
 }
 
 #[test]

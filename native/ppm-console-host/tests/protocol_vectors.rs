@@ -21,6 +21,7 @@ fn all() -> Vec<(&'static str, Value)> {
         ("handshake.json", vectors::handshake_frames::handshake()),
         ("frames.json", vectors::handshake_frames::frames()),
         ("codes.json", vectors::handshake_frames::codes()),
+        ("confirm.json", vectors::handshake_frames::confirm()),
         ("media.json", vectors::handshake_frames::media()),
         ("relay.json", vectors::handshake_frames::relay()),
         ("passkeys.json", vectors::passkeys::passkeys()),

@@ -33,6 +33,8 @@ const VIEWER_VALID: &[&str] = &[
     r#"{"t":"keyframe"}"#,
     r#"{"t":"ping","n":7}"#,
     r#"{"t":"enroll-code-request"}"#,
+    r#"{"t":"confirm-begin"}"#,
+    r#"{"t":"confirm","n":1,"credId":"Y3JlZA","authenticatorData":"YQ","clientDataJSON":"e30","signature":"MEU"}"#,
 ];
 
 const VIEWER_INVALID: &[(&str, &str)] = &[
@@ -54,6 +56,8 @@ const VIEWER_INVALID: &[(&str, &str)] = &[
     (r#"{"t":"quality","tier":"ultra"}"#, "unknown tier"),
     (r#"{"t":"display","id":""}"#, "empty display id"),
     (r#"{"t":"enroll-finish","credId":"Y3JlZA","authenticatorData":"YQ","clientDataJSON":"e30","alg":-7,"publicKey":"MFk","name":""}"#, "empty device name"),
+    (r#"{"t":"confirm","n":1,"credId":"Y3JlZA","authenticatorData":"YQ","clientDataJSON":"e30","signature":"ME+U"}"#, "standard base64 in a confirm"),
+    (r#"{"t":"confirm-begin","surface":"uac"}"#, "the service picks the surface, not the viewer"),
 ];
 
 fn display() -> Display {
@@ -68,7 +72,7 @@ pub fn service_examples() -> Vec<ServiceMsg> {
         ServiceMsg::Bye { reason: ByeReason::Busy },
         ServiceMsg::EnrollOptions { service_proof: "cHJvb2Y".into(), rp_id: "ppm.example.com".into(), rp_name: "PPM Console Host".into(), user_id: "dXNlcg".into(), user_name: "hien-pc".into(), user_display_name: "PPM Console Host on HIEN-PC".into(), algs: vec![-7, -8], timeout_ms: 120_000 },
         ServiceMsg::Enrolled { cred_id: "Y3JlZA".into() },
-        ServiceMsg::Session { session_id: "c2Vzcw".into(), path: Path::Relay, capped: true, control: false, displays: vec![display()], display: 0, caps: Caps { codecs: vec!["h264", "jpeg"], audio: true, clipboard: true, privacy: true, sas: false, enroll_code: false }, quality: q.clone(), expires_at: 1_764_576_000_000, core_version: "1.0.0".into(), ui_version: Some("1.0.0".into()) },
+        ServiceMsg::Session { session_id: "c2Vzcw".into(), path: Path::Relay, capped: false, control: false, displays: vec![display()], display: 0, caps: Caps { codecs: vec!["h264", "jpeg"], audio: true, clipboard: true, privacy: true, sas: true, enroll_code: false, confirm: true }, quality: q.clone(), expires_at: 1_764_576_000_000, core_version: "1.0.0".into(), ui_version: Some("1.0.0".into()) },
         ServiceMsg::Displays { displays: vec![display()], display: 0 },
         ServiceMsg::Surface { kind: Surface::Uac, desktop: Some("Winlogon".into()) },
         ServiceMsg::Blocked { reason: BlockedReason::NeedsDirect, surface: Surface::Elevated },
@@ -81,6 +85,9 @@ pub fn service_examples() -> Vec<ServiceMsg> {
         ServiceMsg::ResumeTicket { ticket_id: "dGlk".into(), secret: "c2VjcmV0".into(), expires_in_ms: 60_000 },
         ServiceMsg::EnrollCode { code: "7K3M-9QXR-2ABP".into(), path: Path::Relay, expires_at: 1_764_547_800_000 },
         ServiceMsg::Pong { n: 7 },
+        ServiceMsg::ConfirmChallenge { n: 1, nonce: "bm9uY2U".into(), surface: Surface::Uac, window_ms: 10_000 },
+        ServiceMsg::Confirmed { n: 1, surface: Surface::Uac, until_ms: 1_764_547_810_000 },
+        ServiceMsg::Blocked { reason: BlockedReason::NeedsConfirm, surface: Surface::Lock },
     ]
 }
 

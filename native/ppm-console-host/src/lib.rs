@@ -11,7 +11,6 @@
 //! The modules here are platform-independent and unit-tested on a developer machine. Everything
 //! that needs Win32 lives under `windows/` and is only proven by running the installed service.
 
-pub mod auth;
 pub mod config;
 pub mod credential_store;
 pub mod enroll_codes;
