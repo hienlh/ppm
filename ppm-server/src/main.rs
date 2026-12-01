@@ -185,6 +185,7 @@ async fn run() -> storage::Result<()> {
         .route("/api/design-shots/{name}",get(design_shots::content))
         .route("/api/project/{name}/designs/{slug}/shares",axum::routing::post(design_share::links::create).get(design_share::links::list))
         .route("/api/project/{name}/designs/{slug}/shares/{id}",axum::routing::delete(design_share::links::delete).patch(design_share::links::update))
+        .route("/api/project/{name}/designs/{slug}/shares/{id}/changes",get(design_share::links::changes))
         .route("/api/design-preview",axum::routing::post(design_preview::mint))
         .merge(journal::routes())
         .merge(notifications::routes())

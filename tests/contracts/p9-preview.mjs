@@ -5,6 +5,7 @@ const clients=[];
 const printers=[];
 const guests=[];
 const owners=[];
+const snapshotChecks=[];
 const shells=[];
 const canvases=[];
 for(const [port,home,file,lookup] of [
@@ -59,6 +60,36 @@ for(const [port,home,file,lookup] of [
     assert.equal(head.status,200);
     assert.equal(await head.text(),"");
     return [html,...["content-security-policy","cache-control","x-robots-tag","referrer-policy","x-content-type-options"].map(k=>r.headers.get(k))];
+  });
+  snapshotChecks.push(async () => {
+    const url="/api/project/studio/designs/sample/shares";
+    const current=async()=>{
+      const r=await post(url,{version:"current",expiresAt:null});
+      assert.equal(r.status,201);
+      return (await r.json()).data.link;
+    };
+    const first=await current();
+    const same=await current();
+    assert.equal(first.snapshotId,same.snapshotId);
+    const css=p=>fetch(base+p+"/f/sample/page.css").then(r=>r.text());
+    const before=await css(first.path);
+    writeFileSync(path+"/designs/sample/page.css","h1{color:green}");
+    writeFileSync(path+"/designs/sample/banner.css","body{margin:0}");
+    assert.equal(await css(first.path),before);
+    const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
+    const preview=await fetch(base+url+"/"+first.id+"/changes",{headers});
+    assert.equal(preview.status,200);
+    const predicted=(await preview.json()).data.changedFiles;
+    const r=await fetch(base+url+"/"+first.id,{method:"PATCH",headers,body:JSON.stringify({repin:true})});
+    assert.equal(r.status,200);
+    const result=(await r.json()).data;
+    assert.deepEqual(result.changedFiles,predicted);
+    assert.notEqual(result.link.snapshotId,first.snapshotId);
+    assert.equal(result.link.path,first.path);
+    assert.equal(await css(first.path),"h1{color:green}");
+    assert.equal(await css(same.path),before);
+    const meta=JSON.parse(await Bun.file(path+"/designs/sample/.design/history/"+result.link.snapshotId+"/meta.json").text());
+    return [result.changedFiles,meta.treeHash,meta.bytes,meta.fileCount];
   });
   owners.push(async () => {
     const headers={Authorization:"Bearer "+token};
@@ -180,3 +211,8 @@ console.log("PASS scoped guest shell bytes and policy");
 const [ownerTs,ownerRs]=await Promise.all(owners.map(run=>run()));
 assert.deepEqual(ownerRs,ownerTs);
 console.log("PASS share listing, scoped deletion and guest invalidation");
+
+const [snapTs,snapRs]=await Promise.all(snapshotChecks.map(run=>run()));
+assert.deepEqual(snapRs,snapTs);
+assert.deepEqual(snapTs[0],{added:["banner.css"],changed:["page.css"],removed:[],truncated:false});
+console.log("PASS current snapshot, deduplication, digest and independent re-pin");

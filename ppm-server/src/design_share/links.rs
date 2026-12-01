@@ -155,13 +155,20 @@ pub(crate) async fn create(
         let time=now();
         let label=match label(&body["label"]){Ok(v)=>v,Err(msg)=>return fail(msg)};
         let exp=match expiry(body.get("expiresAt"),time){Ok(v)=>v,Err(msg)=>return fail(msg)};
-        let version=body["version"].as_str().unwrap_or("");
-        if !regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$").unwrap().is_match(version){return fail("version must be \"current\" or a snapshot id");}
-        let Some(pin)=pin(&state,&project,&slug,version)else{return Ok(refusal(StatusCode::NOT_FOUND,&format!("Snapshot not found: {version}"),"not-found"));};
         schema(db)?;
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let count:i64=tx.query_row("SELECT count(*) FROM design_share_links WHERE project_path=? AND slug=?",params![project,slug],|r|r.get(0))?;
         if count>=20{return Ok(refusal(StatusCode::CONFLICT,"This design already has 20 share links; delete one first","limit"));}
+        let version=body["version"].as_str().unwrap_or("");
+        let current;
+        let version=if version=="current" {
+            let root=super::snapshots::root(&state,&project,&slug)?;
+            let tree=super::snapshots::Tree::read(&root)?;
+            current=super::snapshots::take(&root,&tree,"manual",None)?;
+            &current
+        }else{version};
+        if !regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{4}$").unwrap().is_match(version){return fail("version must be \"current\" or a snapshot id");}
+        let Some(pin)=pin(&state,&project,&slug,version)else{return Ok(refusal(StatusCode::NOT_FOUND,&format!("Snapshot not found: {version}"),"not-found"));};
         let id=uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
         let token=code(&state,&id,1)?;
         tx.execute("INSERT INTO design_share_links VALUES(?,?,1,?,?,?,?,?,?,?,NULL)",params![id,hash(&token),project,slug,version,label,time,time,exp])?;
@@ -284,8 +291,8 @@ pub(crate) async fn update(
         let project=api::project_path(db,&name)?;
         schema(db)?;
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row=tx.query_row("SELECT code_version,revoked_at FROM design_share_links WHERE project_path=? AND slug=? AND id=?",params![project,slug,id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?))).optional()?;
-        let Some((version,revoked))=row else{return Ok(refusal(StatusCode::NOT_FOUND,"Share link not found","not-found"))};
+        let row=tx.query_row("SELECT code_version,revoked_at,snapshot_id FROM design_share_links WHERE project_path=? AND slug=? AND id=?",params![project,slug,id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?))).optional()?;
+        let Some((version,revoked,old_pin))=row else{return Ok(refusal(StatusCode::NOT_FOUND,"Share link not found","not-found"))};
         let invalid=|msg:&str|Ok(refusal(StatusCode::BAD_REQUEST,msg,"bad-input"));
         for flag in ["revoke","repin","newCode"] {
             if body.get(flag).is_some_and(|v| v!=true) {return invalid(&format!("{flag} must be true when given"));}
@@ -298,7 +305,18 @@ pub(crate) async fn update(
         let repin=body["repin"]==true;
         if !(revoke||rotate||repin||label.is_some()||expiry.is_some()){return invalid("Nothing to change");}
         if (repin||rotate)&&(revoke||revoked.is_some()){return Ok(refusal(StatusCode::CONFLICT,"A revoked link cannot be re-pinned or given a new code","revoked"));}
-        if repin {return Err(bad("Snapshot re-pin unavailable"));}
+        let mut changed=Value::Null;
+        if repin {
+            let root=super::snapshots::root(&state,&project,&slug)?;
+            let tree=super::snapshots::Tree::read(&root)?;
+            let previous=pin(&state,&project,&slug,&old_pin);
+            let snapshot=super::snapshots::take(&root,&tree,"manual",None)?;
+            if let Some(old)=previous {
+                let before=Project::open(old.files,&state.home,&slug,state.protected.clone())?.confined();
+                changed=super::snapshots::Tree::read(&before)?.diff(&tree);
+            }
+            tx.execute("UPDATE design_share_links SET snapshot_id=? WHERE id=?",params![snapshot,id])?;
+        }
         let new_hash=if rotate {Some(hash(&code(&state,&id,version+1)?))}else{None};
         tx.execute("UPDATE design_share_links SET label=coalesce(?,label),expires_at=CASE WHEN ? THEN ? ELSE expires_at END,revoked_at=coalesce(revoked_at,?),code_version=code_version+?,code_hash=coalesce(?,code_hash),updated_at=? WHERE id=?",params![label,expiry.is_some(),expiry.flatten(),revoke.then_some(time),rotate,new_hash,time,id])?;
         let link={
@@ -307,6 +325,28 @@ pub(crate) async fn update(
             view(&state,&project,&slug,rows.next()?.ok_or_else(||bad("Missing updated link"))?)?
         };
         tx.commit()?;
-        Ok(api::ok(json!({"link":link})).into_response())
+        let mut result=json!({"link":link}); if repin{result["changedFiles"]=changed;} Ok(api::ok(result).into_response())
+    }).await
+}
+
+pub(crate) async fn changes(State(s):State<Server>, Path((name,slug,id)):Path<(String,String,String)>)->Result<Response,Failure>{
+    let state=s.clone();
+    api::db(s,move |db|{
+        schema(db)?;
+        let project=api::project_path(db,&name)?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row=tx.query_row("SELECT snapshot_id,revoked_at FROM design_share_links WHERE id=? AND project_path=? AND slug=?",params![id,project,slug],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?))).optional()?;
+        let Some((version,revoked))=row else{return Ok(refusal(StatusCode::NOT_FOUND,"Share link not found","not-found"));};
+        if revoked.is_some(){return Ok(refusal(StatusCode::CONFLICT,"A revoked link cannot be re-pinned","revoked"));}
+        let changes=if let Some(pinned)=pin(&state,&project,&slug,&version){
+            let before=Project::open(pinned.files,&state.home,&slug,state.protected.clone())?.confined();
+            let live=super::snapshots::root(&state,&project,&slug)?;
+            let after=match super::snapshots::Tree::read(&live){
+                Err(Failure(StatusCode::CONFLICT,_))=>return Ok(refusal(StatusCode::CONFLICT,"The design is too large to snapshot, so it cannot be re-pinned","too-large")),
+                v=>v?,
+            };
+            super::snapshots::Tree::read(&before)?.diff(&after)
+        }else{Value::Null};
+        Ok(api::ok(json!({"changedFiles":changes})).into_response())
     }).await
 }

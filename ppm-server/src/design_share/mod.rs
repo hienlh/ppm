@@ -1,5 +1,6 @@
 mod assets;
 mod info;
+mod snapshots;
 pub(crate) mod links;
 use crate::Server;
 use axum::{
