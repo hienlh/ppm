@@ -15,30 +15,70 @@
      and stay that way for 10 s.
   5. If any step after the swap fails: stops it, keeps the failed build as .failed, puts .prev back
      and starts it again (exit code 1). Restart-after-failure is restored in every case.
-  A service that was stopped before the update is stopped again afterwards. Configuration,
-  passkeys and logs in C:\ProgramData\PPM Console Host are not touched.
+  A service that was stopped before the update is stopped again afterwards. Passkeys and logs in
+  C:\ProgramData\PPM Console Host are not touched; config.json only by -Codec.
 
+  -Codec h264|jpeg switches the codec, with a new build or (no -Sha256) on the installed one: jpeg
+  never opens an H.264 encoder, the way to a picture if the encoder misbehaves.
   -CheckOnly runs every read-only check (no administrator needed) and changes nothing.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Source .\dist -Sha256 <hash from the card>
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\update.ps1 -Codec jpeg
 #>
 [CmdletBinding()]
 param(
   [string]$Source,
-  [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256,
+  [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha256,
+  [ValidateSet('h264', 'jpeg')][string]$Codec,
   [ValidateRange(10, 600)][int]$WaitSeconds = 120,
   [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'console-host-common.ps1')
 if (-not $Source) { $Source = Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $Sha256 -and -not $Codec) { throw 'Give -Source and -Sha256 for a new build, -Codec h264|jpeg to switch the codec, or both.' }
 
 Assert-64Bit
 if (-not $CheckOnly) { Assert-Elevated }
+if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { throw "Service $ServiceName is not installed; use install.ps1." }
+$configFile = Join-Path $DataDir 'config.json'
+# Only an admin run writes anything here; a read-only check by a normal user cannot read the folder at all.
+if (-not $CheckOnly -and -not (Test-TrustedFolder $DataDir)) { throw "$DataDir was not made by the installer; nothing in it is used." }
+
+function Read-Config { Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json }
+function Write-ConfigCodec([string]$Value) {
+  $c = Read-Config
+  $c | Add-Member -NotePropertyName codec -NotePropertyValue $Value -Force
+  $c | ConvertTo-Json | Set-Content -LiteralPath $configFile -Encoding UTF8
+}
+$prevCodec = $(try { $c0 = Read-Config; if ($c0.codec) { [string]$c0.codec } else { 'h264' } } catch { 'h264' })
+
+# Codec only, on the installed build: write it, restart if running, check it comes back.
+if (-not $Sha256) {
+  $running = ((Get-Service -Name $ServiceName).Status -eq 'Running')
+  if ($CheckOnly) {
+    Write-Host 'Check only: nothing was changed.'
+    Write-Host ("  codec now: {0}; would set {1}; service running: {2} (would restart)" -f $prevCodec, $Codec, $running)
+    exit 0
+  }
+  if ($prevCodec -eq $Codec) { Write-Host "The codec is already $Codec. Nothing was changed."; exit 0 }
+  Write-ConfigCodec $Codec
+  if (Test-Path -LiteralPath $Record) {
+    try { $r = Get-Content -LiteralPath $Record -Raw | ConvertFrom-Json; $r | Add-Member -NotePropertyName codec -NotePropertyValue $Codec -Force; $r | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Record -Encoding UTF8 } catch { Write-Host "Could not update install-record.json: $($_.Exception.Message)" }
+  }
+  Write-Host ("Codec: {0} -> {1}." -f $prevCodec, $Codec)
+  if (-not $running) { Write-Host 'The service is stopped; the new codec applies at its next start.'; exit 0 }
+  [void](Stop-ConsoleHost)
+  try { Start-Service -Name $ServiceName } catch { Write-Host "Start failed: $($_.Exception.Message)" }
+  $requirePortNow = [bool](Get-TailscaleIPv4)
+  $h = Wait-Healthy -Seconds $WaitSeconds -RequirePort $requirePortNow
+  Write-Host ("Restarted: {0}." -f (Format-Health $h $requirePortNow))
+  if ($h.healthy) { exit 0 } else { exit 1 }
+}
 $newExe = Join-Path $Source $ExeName
 if (-not (Test-Path -LiteralPath $newExe)) { throw "Not found: $newExe" }
-if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { throw "Service $ServiceName is not installed; use install.ps1." }
 if (-not (Test-Path -LiteralPath $ExePath)) {
   $hasPrev = Test-Path -LiteralPath $PrevExePath
   if ($CheckOnly) {
@@ -59,7 +99,6 @@ $oldHash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash.ToLowerIn
 if ($newHash -eq $oldHash) { throw 'That build is already installed. Nothing was changed.' }
 
 # A test install past its expiry refuses to start whatever the build: every update would "fail".
-$configFile = Join-Path $DataDir 'config.json'
 if (Test-Path -LiteralPath $configFile) {
   try { $cfg = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json } catch { $cfg = $null }
   if ($cfg -and $cfg.mode -ne 'real' -and $cfg.expiresAt -and ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [int64]$cfg.expiresAt)) {
@@ -81,6 +120,7 @@ if ($CheckOnly) {
   Write-Host ("  new:       {0} (matches the card)" -f $newHash)
   Write-Host ("  service running now: {0}; port {1} answers now: {2}; will require the port after: {3}" -f $wasRunning, $Port, $portWasUp, $requirePort)
   Write-Host ("  restart-after-failure set: {0} (held off during the update)" -f $recovery)
+  if ($Codec) { Write-Host ("  codec: {0} -> {1}" -f $prevCodec, $Codec) }
   Write-Host ("  would keep the installed exe as {0} and wait up to {1} s for the new one" -f $PrevExePath, $WaitSeconds)
   exit 0
 }
@@ -112,6 +152,7 @@ $back = $null
 try {
   if ($recovery) { Suspend-ServiceRecovery }
   if (-not (Stop-ConsoleHost)) { throw 'the service would not stop and its process is still running' }
+  if ($Codec -and $Codec -ne $prevCodec) { Write-ConfigCodec $Codec }
   if (Test-Path -LiteralPath $PrevExePath) { Remove-Item -LiteralPath $PrevExePath -Force }
   Move-WithRetry $ExePath $PrevExePath
   $swapped = $true
@@ -125,6 +166,9 @@ try {
   $updated = $true
 } catch {
   Write-Host ("Update failed: {0}" -f $_.Exception.Message)
+  if ($Codec -and $Codec -ne $prevCodec) {
+    try { Write-ConfigCodec $prevCodec } catch { Write-Host "Could not put the codec back to ${prevCodec}: $($_.Exception.Message)" }
+  }
   if ($swapped) {
     Write-Host 'Putting the previous build back.'
     [void](Stop-ConsoleHost)
@@ -147,7 +191,7 @@ try {
 }
 
 if ($updated) {
-  Update-Record @{ exeSha256 = $newHash; updatedAt = (Get-Date).ToUniversalTime().ToString('o'); updatingTo = $null }
+  Update-Record @{ exeSha256 = $newHash; updatedAt = (Get-Date).ToUniversalTime().ToString('o'); updatingTo = $null; codec = $(if ($Codec) { $Codec } else { $prevCodec }) }
   Write-Host ("Updated. Running {0}, version {1}." -f $newHash, $health.version)
   Write-Host ("The previous build is kept as {0}." -f $PrevExePath)
   if (-not $wasRunning) {

@@ -11,6 +11,8 @@ $ProgramDir = Join-Path $env:ProgramFiles 'PPM Console Host'
 $DataDir = Join-Path $env:ProgramData 'PPM Console Host'
 $ExePath = Join-Path $ProgramDir $ExeName
 $PrevExePath = "$ExePath.prev"
+# The viewer page the service serves on its direct port (`ppm-console-ui`), next to the program.
+$UiDir = Join-Path $ProgramDir 'ui'
 $Record = Join-Path $DataDir 'install-record.json'
 $PolicyKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
 $SidSystem = 'S-1-5-18'
@@ -94,6 +96,52 @@ function Invoke-ConsoleHostExe([string[]]$Arguments) {
   [pscustomobject]@{ code = $code; lines = $lines }
 }
 
+# Checks a viewer package folder the way the service does before serving it: manifest.json names
+# ppm-console-ui, every listed file is a plain file (no link) with a flat name, the stated size and
+# SHA-256, index.html is among them, and the folder holds nothing the manifest does not list.
+function Test-UiPackage([string]$Dir) {
+  $problems = @()
+  $m = $null
+  $manifest = Join-Path $Dir 'manifest.json'
+  if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+    return [pscustomobject]@{ ok = $false; problems = @("no manifest.json in $Dir"); version = $null; manifestSha256 = $null }
+  }
+  try { $m = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json } catch { $problems += 'manifest.json is not readable JSON' }
+  $listed = @{}
+  if ($m) {
+    if ($m.name -ne 'ppm-console-ui') { $problems += "manifest names $($m.name), not ppm-console-ui" }
+    foreach ($f in @($m.files)) {
+      $name = [string]$f.path
+      if ($name -cnotmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$' -or $name.Contains('..') -or $name -ieq 'manifest.json') { $problems += "file name '$name' is not allowed"; continue }
+      if ($listed.ContainsKey($name)) { $problems += "$name is listed twice"; continue }
+      $listed[$name] = $true
+      $item = Get-Item -LiteralPath (Join-Path $Dir $name) -Force -ErrorAction SilentlyContinue
+      if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $problems += "$name is missing or not a plain file"; continue }
+      if ($item.Length -ne [int64]$f.size) { $problems += "$name is $($item.Length) bytes, the manifest says $($f.size)"; continue }
+      $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($hash -ne ([string]$f.sha256).ToLowerInvariant()) { $problems += "$name does not match its SHA-256 in the manifest" }
+    }
+    if (-not $listed.ContainsKey('index.html')) { $problems += 'no index.html' }
+    foreach ($c in Get-ChildItem -LiteralPath $Dir -Force) {
+      if ($c.Name -cne 'manifest.json' -and -not $listed.ContainsKey($c.Name)) { $problems += "$($c.Name) is in the folder but not in the manifest" }
+    }
+  }
+  [pscustomobject]@{
+    ok             = ($problems.Count -eq 0)
+    problems       = $problems
+    version        = $(if ($m) { [string]$m.version } else { $null })
+    manifestSha256 = (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+}
+
+# Copies exactly the manifest and the files it lists (nothing else in the source folder).
+function Copy-UiPackage([string]$From, [string]$To) {
+  $m = Get-Content -LiteralPath (Join-Path $From 'manifest.json') -Raw | ConvertFrom-Json
+  New-Item -ItemType Directory -Path $To -Force | Out-Null
+  Copy-Item -LiteralPath (Join-Path $From 'manifest.json') -Destination (Join-Path $To 'manifest.json')
+  foreach ($f in @($m.files)) { Copy-Item -LiteralPath (Join-Path $From ([string]$f.path)) -Destination (Join-Path $To ([string]$f.path)) }
+}
+
 function Get-SasPolicy {
   $props = Get-ItemProperty -Path $PolicyKey -ErrorAction SilentlyContinue
   $existed = ($null -ne $props) -and ($null -ne $props.SoftwareSASGeneration)
@@ -161,13 +209,13 @@ function Wait-Healthy([int]$Seconds = 120, [bool]$RequirePort = $true, [int]$Sta
   $until = (Get-Date).AddSeconds($Seconds)
   $healthySince = $null
   do {
-    $seen = [pscustomobject]@{ running = $false; control = $false; port = $false; version = $null; healthy = $false }
+    $seen = [pscustomobject]@{ running = $false; control = $false; port = $false; version = $null; uiVersion = $null; healthy = $false }
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     $seen.running = [bool]($svc -and $svc.Status -eq 'Running')
     if ($seen.running) {
       $hello = Get-ServiceHello
       $seen.control = [bool]$hello
-      if ($hello) { $seen.version = $hello.coreVersion }
+      if ($hello) { $seen.version = $hello.coreVersion; $seen.uiVersion = $hello.uiVersion }
       $seen.port = Test-Port (Get-TailscaleIPv4) $Port
     }
     if ($seen.running -and $seen.control -and ($seen.port -or -not $RequirePort)) {

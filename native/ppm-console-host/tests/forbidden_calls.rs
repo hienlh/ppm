@@ -3,7 +3,7 @@
 //! the registry or its own service configuration while running, never starts another program
 //! besides its own worker, and never logs off, locks or shuts down the machine.
 //!
-//! The scripts get the same treatment: registry writes only of `SoftwareSASGeneration` and only where it is
+//! The scripts get the same treatment: registry writes only of `SoftwareSASGeneration`, only in the scripts that set or restore it
 //! set or restored, start-mode changes only in the installers and `set-start-mode.ps1`, and service recovery
 //! actions only for the real install (`-Real`, an owner decision), in one shared helper.
 
@@ -98,7 +98,7 @@ fn script(name: &str) -> String {
 
 /// The spike scripts (the time-limited test build) and the real install's scripts.
 const SPIKE: &[&str] = &["windows/spike/install.ps1", "windows/spike/uninstall.ps1", "windows/spike/set-sas-policy.ps1", "windows/spike/set-start-mode.ps1"];
-const REAL: &[&str] = &["windows/install.ps1", "windows/update.ps1", "windows/uninstall.ps1", "windows/console-host-common.ps1"];
+const REAL: &[&str] = &["windows/install.ps1", "windows/update.ps1", "windows/uninstall.ps1", "windows/set-sas-policy.ps1", "windows/console-host-common.ps1"];
 
 #[test]
 fn every_script_is_one_of_the_known_ones() {
@@ -128,7 +128,8 @@ fn scripts_change_only_what_they_record() {
             }
         }
         // Registry writes: only SoftwareSASGeneration, only where it is set or restored.
-        let may_write_registry = matches!(name.as_str(), "windows/spike/set-sas-policy.ps1" | "windows/spike/uninstall.ps1" | "windows/uninstall.ps1" | "windows/install.ps1");
+        // The real installer never writes the registry: Ctrl+Alt+Del is a step (and a card) of its own.
+        let may_write_registry = matches!(name.as_str(), "windows/spike/set-sas-policy.ps1" | "windows/spike/uninstall.ps1" | "windows/uninstall.ps1" | "windows/set-sas-policy.ps1");
         for line in text.lines() {
             for word in registry_writes {
                 if line.contains(word) {
@@ -162,7 +163,7 @@ fn no_script_reads_its_own_folder_in_a_parameter_default() {
 
 #[test]
 fn installers_updaters_and_uninstallers_offer_a_check_only_mode() {
-    for name in ["windows/spike/install.ps1", "windows/spike/uninstall.ps1", "windows/install.ps1", "windows/update.ps1", "windows/uninstall.ps1"] {
+    for name in ["windows/spike/install.ps1", "windows/spike/uninstall.ps1", "windows/install.ps1", "windows/update.ps1", "windows/uninstall.ps1", "windows/set-sas-policy.ps1"] {
         let text = script(name);
         assert!(text.contains("[switch]$checkonly"), "{name} lacks -CheckOnly");
         let check = text.find("if ($checkonly) {").expect("a CheckOnly branch");
@@ -209,7 +210,9 @@ fn enrollment_codes_are_wiped_before_the_summary_people_screenshot() {
     let codes = install.find("show-enrollcodes").expect("the installer shows the codes");
     let summary = install.find("installed ppm console host").expect("summary");
     assert!(summary > codes, "the summary comes after the codes");
-    assert!(!install.contains("$code"), "the installer itself never handles a code");
+    // `$code` as a whole variable name (`$codec` is the picture codec, something else).
+    let names_code = install.match_indices("$code").any(|(i, _)| !install[i + 5..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+    assert!(!names_code, "the installer itself never handles a code");
 }
 
 #[test]
