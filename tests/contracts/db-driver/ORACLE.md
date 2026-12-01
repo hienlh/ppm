@@ -138,6 +138,18 @@ Kinds of difference, by what the port needs:
 5. **Audit**: the Rust audit log is SQLite-file only (`/connections/file/history`); the saved-connection history,
    its source filter and paging do not exist.
 
+## Where the exports suite compares less than bytes, and why
+
+- **`.xlsx` is compared by its unzipped files, not by its bytes.** The suite reads the zip's central directory and
+  compares each entry's name, method, size, CRC and text. The container's compressed bytes (and so its total size)
+  differ by a few bytes because the oracle runs under Bun, whose zlib deflates the same XML to different bytes than
+  every Rust deflate tried (system zlib, miniz_oxide and zlib-rs all give 493 bytes for the books sheet where Bun gives
+  488). Neither side's compressed bytes are reproducible by the other, and no consumer reads them; the decompressed
+  entries are identical, which is the stricter check of the two.
+- Every other export format (json, jsonl, sql, csv, csvSemicolon, csvExcel, tsv, xml) and Save cell to file (hex of
+  the bytes) is compared byte for byte.
+- A zip's time stamp (DOS date/time, now) is not compared either; it differs between any two runs of the oracle itself.
+
 ## What these fixtures do **not** cover (say so before relying on them)
 
 - MariaDB (`type: "mariadb"`): no MariaDB image was used.
