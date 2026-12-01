@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::{LazyLock, Mutex}};
 
-pub(crate) const TOOLS: [&str; 4] = ["journal_append", "journal_read", "journal_write_section", "work_stats"];
+pub(crate) const TOOLS: [&str; 3] = ["journal_append", "journal_read", "journal_write_section"];
 
 /// Lines one chat may add in an hour: a chat looping on the tool fills no page.
 const APPENDS_PER_HOUR: usize = 20;
@@ -318,7 +318,6 @@ pub(super) async fn call(s: &Server, session: &str, tool: &str, args: &Value) ->
             "journal_read" => read(db, &session, project.as_ref(), &args),
             "journal_append" => project.as_ref().ok_or_else(|| NO_PROJECT.to_owned()).and_then(|p| append(db, &server, &session, p, &args)),
             "journal_write_section" => project.as_ref().ok_or_else(|| NO_PROJECT.to_owned()).and_then(|p| write_section(db, &server, &session, p, &args)),
-            "work_stats" => super::work_stats::answer(&server, db, project.as_ref(), &args).map(|text| text_result(&text, false)),
             other => Ok(text_result(&format!("Unknown tool: {other}"), true)),
         })
     })
