@@ -1,7 +1,9 @@
 //! Seals saved-connection secrets (AES-256-GCM) under a random key kept in the protected `secrets/` folder.
 //!
-//! The key is published atomically: written whole to a private temp file, then hard-linked to its final name, so a
-//! concurrent reader sees either no key or a complete one, and two initialisers agree on a single winner.
+//! The key is published atomically: written whole to a private temp file, then moved to its final name with a single
+//! no-replace rename (Linux `renameat2(RENAME_NOREPLACE)`), so the live name never has two links, a concurrent reader
+//! sees either no key or a complete one, a crash leaves at most an unused private temp file, and two initialisers
+//! agree on a single winner.
 //! Every read re-checks the file: regular, not a symlink, owned by this user, no group/other bits, one link, 32 bytes.
 use crate::protected::Protected;
 use aes_gcm::{
@@ -75,6 +77,29 @@ fn read_key(path: &Path) -> io::Result<[u8; 32]> {
     Ok(key)
 }
 
+/// Gives `tmp` the name `path` only if nothing has it. An existing key is not an error: the first complete key wins.
+#[cfg(target_os = "linux")]
+fn publish(tmp: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    match renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(e) if e == rustix::io::Errno::EXIST => Ok(()),
+        Err(e) if e == rustix::io::Errno::INVAL || e == rustix::io::Errno::NOSYS || e == rustix::io::Errno::OPNOTSUPP => {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "This filesystem cannot publish the database key atomically (rename without replacing)"))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Other Unixes: a hard link also fails when the name exists, but the live name has two links until the temp one is removed.
+#[cfg(not(target_os = "linux"))]
+fn publish(tmp: &Path, path: &Path) -> io::Result<()> {
+    match fs::hard_link(tmp, path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
+}
+
 fn create_key(dir: &Path, path: &Path) -> io::Result<()> {
     let mut bytes = [0u8; 32];
     SystemRandom::new()
@@ -96,11 +121,8 @@ fn create_key(dir: &Path, path: &Path) -> io::Result<()> {
         .open(&tmp)?;
     let written = file.write_all(&bytes).and_then(|_| file.sync_all());
     drop(file);
-    // Publishing by hard link fails when the name exists, so the first complete key wins.
-    let published = written.and_then(|_| match fs::hard_link(&tmp, path) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        other => other,
-    });
+    let published = written.and_then(|_| publish(&tmp, path));
+    // On success the temp name is gone already (it was renamed); after a lost race or a failure it is removed here.
     let _ = fs::remove_file(&tmp);
     published?;
     File::open(dir).and_then(|d| d.sync_all())
@@ -192,6 +214,57 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
         assert_eq!(fs::metadata(data.join("secrets")).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn readers_never_see_a_half_published_key_and_the_live_name_has_one_link() {
+        let (_t, data, _home, guard) = setup();
+        let path = key_path(&data);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (p, stop) = (path.clone(), stop.clone());
+                thread::spawn(move || {
+                    let mut seen = 0u32;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        match read_key(&p) {
+                            Ok(_) => seen += 1,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                            Err(e) => panic!("a reader was refused during publication: {e}"),
+                        }
+                    }
+                    seen
+                })
+            })
+            .collect();
+        for round in 0..200 {
+            // Moved away, not deleted: a reader holding the old key open would otherwise see a link count of 0.
+            let _ = fs::rename(&path, data.join(format!("old-{round}")));
+            let writers: Vec<_> = (0..4)
+                .map(|_| {
+                    let (d, g) = (data.clone(), guard.clone());
+                    thread::spawn(move || load_key(&d, &g).unwrap())
+                })
+                .collect();
+            let keys: Vec<_> = writers.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(keys.iter().all(|k| *k == keys[0]), "round {round}");
+            assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(readers.into_iter().map(|h| h.join().unwrap()).sum::<u32>() > 0);
+    }
+
+    #[test]
+    fn a_leftover_temp_file_does_not_block_the_key() {
+        let (_t, data, _home, guard) = setup();
+        let dir = data.join("secrets");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join(".db-key-deadbeef.tmp"), [9u8; 32]).unwrap();
+        assert!(load_key(&data, &guard).is_ok());
+        assert_eq!(fs::metadata(key_path(&data)).unwrap().nlink(), 1);
     }
 
     #[test]
