@@ -1,3 +1,4 @@
+mod export;
 use crate::{
     api::{self, bad, Failure, Reply},
     files::{
@@ -22,13 +23,14 @@ pub fn routes() -> Router<Server> {
         .route("/api/db/connections/file/tables", get(tables))
         .route("/api/db/connections/file/data", get(data))
         .route("/api/db/connections/file/schema", get(schema))
+        .route("/api/db/connections/file/export", get(export::download))
 }
 
-async fn read_file(
+async fn with_connection<T: Send + 'static>(
     s: Server,
     q: Params,
-    action: fn(&Connection, &Params) -> Result<Value, Failure>,
-) -> Reply {
+    action: fn(&Connection, &Params) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     let private = s.home.clone();
     let guard = s.protected.clone();
     api::db(s, move |store| {
@@ -62,9 +64,17 @@ async fn read_file(
             };
         let db =
             Connection::open_with_flags(descriptor_path(&file), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(api::ok(action(&db, &q)?))
+        action(&db, &q)
     })
     .await
+}
+
+async fn read_file(
+    s: Server,
+    q: Params,
+    action: fn(&Connection, &Params) -> Result<Value, Failure>,
+) -> Reply {
+    with_connection(s, q, action).await.map(api::ok)
 }
 
 fn quote(name: &str) -> String {
