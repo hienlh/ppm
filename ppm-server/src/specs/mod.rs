@@ -24,6 +24,7 @@ use std::{
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/specs/{slug}/request-changes/{phase}", post(request_changes))
         .route("/api/project/{name}/specs/{slug}/checks", axum::routing::put(checks))
         .route("/api/project/{name}/specs/{slug}/stop", post(tasks::stop))
         .route("/api/project/{name}/specs/{slug}/tasks/{id}/reset", post(tasks::reset))
@@ -127,6 +128,46 @@ async fn create(
     })
     .await?;
     Ok((StatusCode::CREATED, api::ok(view)))
+}
+
+async fn request_changes(
+    State(s): State<Server>,
+    Path((name, slug, phase)): Path<(String, String, String)>,
+    raw: Bytes,
+) -> api::Reply {
+    if !matches!(phase.as_str(), "requirements" | "design" | "tasks" | "drawing") {
+        return Err(api::bad("Unknown phase"));
+    }
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let note: String = field(&body, "note").chars().take(4000).collect();
+    if note.is_empty() {
+        return Err(api::bad("Say what should change"));
+    }
+    let entry = json!({"phase":phase,"note":note,"at":format!("{:.3}", jiff::Timestamp::now())});
+    let view = tasks::update(s.clone(), name.clone(), slug, move |state| {
+        if !state["changeRequests"].is_array() {
+            state["changeRequests"] = json!([]);
+        }
+        let notes = state["changeRequests"].as_array_mut().unwrap();
+        notes.push(entry);
+        notes.drain(..notes.len().saturating_sub(20));
+        true
+    }).await?;
+    if body["continue"] == true {
+        if let Some(session) = view["sessionId"].as_str() {
+            let file = match phase.as_str() {
+                "drawing" => "the UI drawing".to_owned(),
+                "requirements" if view["kind"] == "bugfix" => "bugfix.md".to_owned(),
+                _ => format!("{phase}.md"),
+            };
+            let message = format!("Please change {file}: {note}\n\nSubmit it again when it is done.");
+            let session = session.to_owned();
+            tokio::spawn(async move {
+                let _ = crate::chat::socket::send_project_turn(s, name, session, message).await;
+            });
+        }
+    }
+    Ok(api::ok(view))
 }
 
 async fn checks(

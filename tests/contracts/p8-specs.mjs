@@ -107,6 +107,19 @@ for(const [port,home,file,sql] of [
         assert.deepEqual(await setChecks(value),result);
     }
     console.log("PASS change spec checks during review and preserve revision on retry",port);
+    const change=(phase,note)=>post("project/demo/specs/fixture-2/request-changes/"+phase,{note});
+    assert.deepEqual(await change("unknown","a"),[400,{ok:false,error:"Unknown phase"}]);
+    assert.deepEqual(await change("design"," "),[400,{ok:false,error:"Say what should change"}]);
+    for(let n=0;n<21;n++){
+        const [status,r]=await change("drawing","  Revision "+n+"  ");
+        assert.equal(status,200);
+        assert.equal(r.data.changeRequests.at(-1).note,"Revision "+n);
+    }
+    const changes=(await get("fixture-2"))[1].data.changeRequests;
+    assert.equal(changes.length,20);
+    assert.equal(changes[0].note,"Revision 1");
+    assert.equal(changes.at(-1).phase,"drawing");
+    console.log("PASS retain the latest twenty change requests",port);
     ws.close();
     console.log("PASS sequential spec names, complete create responses and events",port);
     if(port===8303){
