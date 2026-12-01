@@ -1,6 +1,7 @@
 pub(crate) mod mcp;
 mod read;
 mod tasks;
+pub(crate) mod testing;
 mod submit;
 use crate::{
     api::{self, Failure},
@@ -26,6 +27,7 @@ use std::{
 
 pub fn routes() -> Router<Server> {
     Router::new()
+        .route("/api/project/{name}/specs/{slug}/suite/check",post(testing::suite_route))
         .route("/api/project/{name}/specs/{slug}/approve/{phase}", post(submit::approve))
         .route("/api/project/{name}/specs/{slug}/submit/{phase}", post(submit::route))
         .route("/api/project/{name}/specs/{slug}/tasks/{id}/done", post(tasks::done))

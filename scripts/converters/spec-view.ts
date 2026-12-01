@@ -1,9 +1,10 @@
+import { judgeRun } from "./spec-test-judge.ts";
 import { setTaskChecked } from "../../src/shared/spec-format.ts";
 import { evaluateSpec, type GateDocs } from "./spec-gates.ts";
 import { phaseFileName, SPECS_DIR, type SpecPhase, type SpecState } from "../../src/shared/spec-types.ts";
 import type {SpecView} from "../../src/shared/spec-view.ts";
 
-function toView(state: SpecState, docs: GateDocs) {
+function toView(state: SpecState, docs: GateDocs, runs: string[] = []) {
   const ev = evaluateSpec(docs, state, { drawingHash: null });
   const waveOf = new Map<string, number>();
   ev.waves.waves.forEach((w, i) => w.forEach((id) => waveOf.set(id, i)));
@@ -40,8 +41,8 @@ function toView(state: SpecState, docs: GateDocs) {
     testCommand: ev.design?.testCommand ?? null,
     waves: ev.waves, tasks,
     approvals: state.approvals,
-    baseline: state.baseline ?? null, baselineRunning: false,
-    suite: state.suite ?? null, suiteRunning: false,
+    baseline: state.baseline ?? null, baselineRunning: runs.includes("baseline"),
+    suite: state.suite ?? null, suiteRunning: runs.includes("suite"),
     run: state.run ?? null,
     runLive: false,
     sessionId: state.sessionId ?? null,
@@ -145,12 +146,19 @@ function finishTask(state: SpecState,docs: GateDocs,id:string) {
   return {doc:task && !task.heading && docs.tasks !== null ? setTaskChecked(docs.tasks,task.line,true) : docs.tasks};
 }
 
+function runReport(input: {command:string,output:string,exitCode:number|null,timedOut:boolean,durationMs:number}){
+  const verdict=judgeRun({...input,code:input.exitCode});
+  const {outcome,failing,passed,failed,weak}=verdict;
+  const output=input.output.length>12000 ? input.output.slice(0,4000)+"\n…\n"+input.output.slice(-8000) : input.output;
+  return {verdict,record:{at:new Date().toISOString(),command:input.command,outcome,failing,passed,failed,weak,output,durationMs:input.durationMs}};
+}
 const input = await Bun.stdin.json();
 const result = Array.isArray(input)
   ? input.map(({state,docs})=>summary(toView(state,docs))).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))
+  : input.format === "judge" ? runReport(input)
   : input.format === "done" ? finishTask(input.state,input.docs,input.task)
   : input.format === "start" ? evaluateSpec(input.docs,input.state,{drawingHash:null}).canStartTask(input.task)
   : input.format === "approvalMessage" ? approvalMessage(input.view,input.phase)
   : ["submit","approve"].includes(input.format) ? submission(input.state,input.docs,input.phase,input.format === "approve")
-  : input.format === "status" ? formatSpecStatus(toView(input.state,input.docs) as SpecView) : toView(input.state,input.docs);
+  : input.format === "status" ? formatSpecStatus(toView(input.state,input.docs,input.runs) as SpecView) : toView(input.state,input.docs,input.runs);
 await Bun.write(Bun.stdout, JSON.stringify(result));

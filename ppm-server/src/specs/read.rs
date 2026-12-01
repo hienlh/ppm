@@ -93,7 +93,7 @@ pub(super) fn load(s: &Server, name: &str, path: &str, slug: &str) -> Result<Val
         };
         docs[phase] = json!(load_file(&dir, &format!("{base}.md"), s)?);
     }
-    Ok(json!({"state":state,"docs":docs}))
+    Ok(json!({"state":state,"docs":docs,"runs":s.spec_runs.active(name,slug)}))
 }
 pub(super) async fn view(input: Value) -> Result<Value, Failure> {
     let bytes = serde_json::to_vec(&input).map_err(internal)?;

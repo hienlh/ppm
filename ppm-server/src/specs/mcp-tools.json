@@ -132,5 +132,19 @@
       "readOnlyHint": false,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "suite_check",
+    "title": "Check the whole suite",
+    "description": "Thorough: run the whole test suite again after fixing failures it reported. New failures since the baseline hold every further task.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "openWorldHint": false
+    }
   }
 ]

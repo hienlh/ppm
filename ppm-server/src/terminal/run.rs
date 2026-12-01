@@ -160,12 +160,16 @@ pub(crate) async fn run(
         return Err(bad("Too long to run (over 16000 characters)"));
     }
     let cwd = api::db(s.clone(), move |db| api::project_path(db, &project)).await?;
+    let cmd=tokio::process::Command::new(std::env::var_os("SHELL").unwrap_or("/bin/sh".into()));
+    let output=run_command(&s,&cwd,cmd,"-lc",command,Duration::from_secs(120)).await?;
+    Ok(api::ok(output))
+}
+
+pub(crate) async fn run_command(s:&Server,cwd:&str,mut cmd:tokio::process::Command,option:&str,command:&str,timeout:Duration)->Result<Value,api::Failure>{
     let start = Instant::now();
     // A single pipe preserves the order in which the shell writes stdout and stderr.
     let (read, write) = std::io::pipe().map_err(|e| bad(e.to_string()))?;
-    let mut cmd =
-        tokio::process::Command::new(std::env::var_os("SHELL").unwrap_or("/bin/sh".into()));
-    cmd.args(["-lc", command])
+    cmd.args([option, command])
         .current_dir(cwd)
         .env_remove("PPM_AI_CHAT")
         .env("TERM", "dumb")
@@ -184,9 +188,9 @@ pub(crate) async fn run(
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
-            return Ok(api::ok(
+            return Ok(
                 json!({"output":e.to_string(),"exitCode":null,"timedOut":false,"stopped":false,"durationMs":start.elapsed().as_millis()}),
-            ))
+            )
         }
     };
     let pid = child.id().ok_or_else(|| bad("Shell PID unavailable"))?;
@@ -205,7 +209,7 @@ pub(crate) async fn run(
         dropped: 0,
     };
     let mut pipe = tokio::fs::File::from_std(std::fs::File::from(OwnedFd::from(read)));
-    let result = tokio::time::timeout(Duration::from_secs(120), async {
+    let result = tokio::time::timeout(timeout, async {
         let mut buf = [0; 8192];
         let mut pending = Vec::new();
         while let Ok(n) = pipe.read(&mut buf).await {
@@ -231,7 +235,7 @@ pub(crate) async fn run(
     } else {
         tree.handle.take();
     }
-    Ok(api::ok(
+    Ok(
         json!({"output":capture.finish(),"exitCode":result.ok().and_then(Result::ok).and_then(|s|s.code()),"timedOut":timeout,"stopped":false,"durationMs":start.elapsed().as_millis()}),
-    ))
+    )
 }

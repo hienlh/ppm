@@ -201,6 +201,23 @@ for(const [port,home,file,sql] of [
             assert.equal(approved.data.spec.phases.requirements.status,"approved");
             assert.equal(approved.data.spec.phases.design.text,readFileSync(project+"/specs/"+testSlug+"/design.md","utf8"));
             assert.deepEqual(approved.data.spec,(await get(testSlug))[1].data);
+            const design=project+"/specs/"+testSlug+"/design.md";
+            writeFileSync(design,readFileSync(design,"utf8").replace("suite: bun test","suite: printf fixture"));
+            const check=()=>post("project/demo/specs/"+testSlug+"/suite/check",{});
+            assert.equal((await check())[1].data.ok,false);
+            assert.equal((await post("project/demo/specs/"+testSlug+"/approve/design",{}))[0],200);
+            const [checked,suite]=await check();
+            assert.equal(checked,200);
+            assert.equal(suite.data.ok,true,JSON.stringify(suite.data));
+            assert.deepEqual(suite.data.spec.suite.newFailures,[]);
+            assert.equal(suite.data.spec.suite.output,"fixture");
+            if(port===8303){
+                writeFileSync(design,readFileSync(design,"utf8")+"\nChanged after review.\n");
+                const previous=suite.data.spec.suite;
+                const [,rejected]=await check();
+                assert.equal(rejected.data.ok,false);
+                assert.deepEqual(rejected.data.spec.suite,previous);
+            }
         }
     }
 }
