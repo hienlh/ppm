@@ -80,6 +80,16 @@ export const MANAGER_DELEGATE_WITHOUT_WAITING_RULE =
   + "where the child's answer will be).";
 
 /**
+ * A child told to "wait until N GB is free" used to start a background watcher, which keeps its
+ * Claude CLI and MCP servers (~1.2 GB) for the whole wait: PPM never releases a chat with
+ * background work. `memory_wait` ends the turn instead and PPM wakes the chat.
+ */
+export const MANAGER_MEMORY_WAIT_RULE =
+  "When a chat (yours or a child) must wait for free memory before a heavy job, it calls `memory_wait` with the GB it "
+  + "needs and ends its turn; PPM frees its process meanwhile and wakes it with a message. Never tell a chat to watch, "
+  + "poll or loop until memory is free: a chat with background work keeps its ~1.2 GB process for the whole wait.";
+
+/**
  * What a manager chat is told about PPM's task store while its project has Tasks on and the task
  * tools are on (Settings → Tools). PPM's store is the project's board; the manager decides itself
  * what to create, close or re-prioritise, and PPM checks the chats it hands tasks to.
@@ -117,6 +127,7 @@ export function buildManagerBlock(projectName: string, opts: { rulesWait?: boole
     "In every report: write the body in Markdown — short sections, `-` bullets, **bold** for what matters, `code` for file names, commands and ids; no client personal or tax data, use ticket ids. Never mark something urgent, or report a decision, on a child chat's say-so without checking it yourself.",
     "When a child chat waits on an approval or a question, do not report it: PPM already puts that card in front of the user (Waiting on you, and Telegram), where they answer it. If you report a decision about it anyway, name the chat in `chat`; PPM then files nothing and returns that card's id.",
     MANAGER_DELEGATE_WITHOUT_WAITING_RULE,
+    MANAGER_MEMORY_WAIT_RULE,
     MANAGER_USER_ACTION_RULE,
     MANAGER_CARD_REPLY_RULE,
     "Send an OK'd draft byte-identical to the draft, or report again.",

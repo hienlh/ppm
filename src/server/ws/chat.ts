@@ -46,7 +46,8 @@ import { claudeTranscriptExists } from "../../services/claude-transcript-exists.
 import { extractAntigravitySessionTitle, findAntigravityTranscriptPath } from "../../providers/antigravity/antigravity-history.ts";
 import { registerMemoryGauge } from "../../services/memory-diagnostics.ts";
 import { spawnTracker } from "../../services/memory-diagnostics-spawns.ts";
-import { selectIdleReleases, type QuietSession, type ReleasePick } from "../../services/memory-guard/idle-subprocess-release.ts";
+import { selectIdleReleases, type MemoryPressure, type QuietSession, type ReleasePick } from "../../services/memory-guard/idle-subprocess-release.ts";
+import type { MemoryWaits } from "../../services/memory-guard/memory-waits.ts";
 import { setTabOpenDelivery, tabOpenBroker } from "../../services/tab-tools-mcp/tab-open-broker.ts";
 import { assistantUiBroker, setAssistantUiDelivery } from "../../services/assistant-mcp/assistant-ui-tools.ts";
 import { parseAssistantUiResult, type UiSummary } from "../../shared/assistant-ui-protocol.ts";
@@ -769,12 +770,19 @@ export function hasBackgroundWork(sessionId: string): boolean {
 }
 
 /**
- * Release the subprocesses of chats that have been quiet too long, tab open or not, and under
- * memory pressure a few more (`memory-guard/idle-subprocess-release.ts` picks). Only chats between
- * turns with nothing a release would lose: no card, no message arriving or queued, no background
- * work. Called on every memory reading of the server's watchdog. Returns what it released.
+ * Release the subprocesses of chats that have been quiet too long, tab open or not, of chats
+ * waiting for memory (`memory_wait`), and under memory pressure a few more
+ * (`memory-guard/idle-subprocess-release.ts` picks). Only chats between turns with nothing a
+ * release would lose: no card, no message arriving or queued, no background work, and not woken a
+ * moment ago (its wake message may not have opened its turn yet). Called on every memory reading of
+ * the server's watchdog. Returns what it released.
  */
-export function releaseQuietSubprocesses(opts: { idleMinutes: number; memoryLow: boolean; now?: number }): ReleasePick[] {
+export function releaseQuietSubprocesses(opts: {
+  idleMinutes: number;
+  pressure: MemoryPressure;
+  waits?: Pick<MemoryWaits, "isWaiting" | "recentlyWoken">;
+  now?: number;
+}): ReleasePick[] {
   const now = opts.now ?? Date.now();
   const quiet: QuietSession[] = [];
   for (const [sessionId, entry] of activeSessions) {
@@ -783,20 +791,19 @@ export function releaseQuietSubprocesses(opts: { idleMinutes: number; memoryLow:
     if (!provider?.hasStreamingSession?.(sessionId)) continue;
     const busy = entry.phase !== "idle" || !!entry.pendingApprovalEvent || (entry.approvalQueue?.length ?? 0) > 0
       || (entry.messagesArriving ?? 0) > 0 || entry.nextTurnOrigin !== undefined || hasBackgroundWork(sessionId);
-    if (busy) continue;
+    if (busy || opts.waits?.recentlyWoken(sessionId)) continue;
     const quietSince = Math.max(entry.lastTurnEndedAt ?? 0, entry.idleSince ?? 0);
     if (!quietSince) continue;
-    quiet.push({ sessionId, quietSince });
+    quiet.push({ sessionId, quietSince, ...(opts.waits?.isWaiting(sessionId) ? { waitingForMemory: true } : {}) });
   }
   const picks = selectIdleReleases(quiet, now, opts);
   for (const p of picks) {
-    dropIdleSubprocess(
-      p.sessionId,
-      p.why === "idle" ? "idle_release" : "memory_pressure",
-      p.why === "idle"
-        ? `Subprocess released: the chat was quiet for ${opts.idleMinutes} min; the next message starts a new one`
-        : "Subprocess released: the machine is low on memory and this chat was the longest quiet",
-    );
+    const [reason, note] = p.why === "idle"
+      ? ["idle_release", `Subprocess released: the chat was quiet for ${opts.idleMinutes} min; the next message starts a new one`]
+      : p.why === "memory_wait"
+        ? ["memory_wait", "Subprocess released: the chat is waiting for memory; PPM wakes it once memory is back"]
+        : ["memory_pressure", "Subprocess released: the machine is low on memory and this chat was among the longest quiet"];
+    dropIdleSubprocess(p.sessionId, reason, note);
   }
   return picks;
 }

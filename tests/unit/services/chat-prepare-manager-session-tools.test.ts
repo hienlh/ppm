@@ -6,6 +6,7 @@
  * and `report_withdraw` (its own switch, on by default) for the manager alone.
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
+import { MEMORY_WAIT_TOOL } from "../../../src/shared/memory-wait-tool.ts";
 import "../../test-setup.ts";
 import { join } from "node:path";
 import { chatService } from "../../../src/services/chat.service.ts";
@@ -90,14 +91,15 @@ it("lists the tools by the switches for the manager as for any chat, plus the re
     });
     return ((await res.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
   };
-  expect((await list(manager)).sort()).toEqual([REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL].sort());
-  expect(await list(ordinary)).toEqual([]);
+  // `memory_wait` is on by default for every chat the server is attached to.
+  expect((await list(manager)).sort()).toEqual([REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL, MEMORY_WAIT_TOOL].sort());
+  expect(await list(ordinary)).toEqual([MEMORY_WAIT_TOOL]);
   configService.get("ai").ppm_tools = { ...configService.get("ai").ppm_tools, ...Object.fromEntries(SESSION_TOOLS.map((tool) => [tool, true])) };
-  expect((await list(manager)).sort()).toEqual([...SESSION_TOOLS, REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL].sort());
-  expect((await list(ordinary)).sort()).toEqual([...SESSION_TOOLS].sort());
+  expect((await list(manager)).sort()).toEqual([...SESSION_TOOLS, REPORT_TO_ASSISTANT_TOOL, REPORT_WITHDRAW_TOOL, MEMORY_WAIT_TOOL].sort());
+  expect((await list(ordinary)).sort()).toEqual([...SESSION_TOOLS, MEMORY_WAIT_TOOL].sort());
   // Unassigned, the chat loses the report and withdraw tools at its next listing.
   managerChats.unassign(project.name);
-  expect((await list(manager)).sort()).toEqual([...SESSION_TOOLS].sort());
+  expect((await list(manager)).sort()).toEqual([...SESSION_TOOLS, MEMORY_WAIT_TOOL].sort());
 });
 
 it("attaches the server to an ordinary chat once its project has Tasks on and a task tool is on", async () => {

@@ -17,7 +17,7 @@ describe("memory guard settings", () => {
     expect(memoryGuardSettings({ memory_warn_free_gb: 20, memory_block_free_gb: 0, idle_cli_release_minutes: 0 }))
       .toEqual({ warnFreeGB: 20, blockFreeGB: 0, idleCliReleaseMinutes: 0 });
     expect(memoryGuardSettings({ memory_warn_free_gb: -1, memory_block_free_gb: 2.3, idle_cli_release_minutes: 1.5 }))
-      .toEqual({ warnFreeGB: 15, blockFreeGB: 10, idleCliReleaseMinutes: 60 });
+      .toEqual({ warnFreeGB: 15, blockFreeGB: 10, idleCliReleaseMinutes: 10 });
     expect(memoryGuardFromRaw(JSON.stringify({ memory_block_free_gb: 8.5 })).blockFreeGB).toBe(8.5);
     expect(memoryGuardFromRaw("not json").blockFreeGB).toBe(10);
   });
