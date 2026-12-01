@@ -121,6 +121,7 @@ for(const [port,home,file] of listeners) {
     }
   } finally {db.close();}
 }
+await compare("/api/sessions-collab/approvals/expired-fixture","POST",{answer:"allow_once"});
 await compare(links("bad!"));
 await compare(links("unowned-session"));
 await compare(links(child));

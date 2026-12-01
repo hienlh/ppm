@@ -26,6 +26,21 @@ impl Chats {
         }
         Ok(())
     }
+    pub(crate) fn offer_card(&self,project:&str,id:&str,event:Value)->bool{
+        let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return false};
+        let mut state=h.state.lock().unwrap();
+        if !state["pendingApproval"].is_null() {return false}
+        state["pendingApproval"]=event.clone();
+        let _=h.events.send(event);
+        true
+    }
+    pub(crate) fn clear_card(&self,project:&str,id:&str,request:&str,answer:Option<&str>){
+        let Some(h)=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned() else{return};
+        let mut state=h.state.lock().unwrap();
+        if state["pendingApproval"]["requestId"]!=request{return}
+        state["pendingApproval"]=Value::Null;
+        let _=h.events.send(json!({"type":"approval_resolved","requestId":request,"approved":answer.is_some_and(|a|a!="deny"),"answers":answer.map(|a|json!({"answer":a}))}));
+    }
     pub(crate) fn collab_status(&self, project:&str,id:&str)->Value {
         let handle=self.0.lock().unwrap().get(&format!("{project}/{id}")).cloned();
         let Some(handle)=handle else{return json!({"phase":"idle"})};
