@@ -23,6 +23,8 @@ fn assistant_tool_allowed(name: &Value) -> bool {
         // The endpoint asks the user itself (`assistant/approval_broker.rs`), so the provider shows no second card.
         | "mcp__ppm-assistant__settings_set" | "mcp__ppm-assistant__settings_undo"
         | "mcp__ppm-assistant__project_add" | "mcp__ppm-assistant__project_update" | "mcp__ppm-assistant__project_remove"
+        | "mcp__ppm-assistant__ui_get_state" | "mcp__ppm-assistant__ui_open_tab" | "mcp__ppm-assistant__ui_focus_tab"
+        | "mcp__ppm-assistant__ui_switch_project" | "mcp__ppm-assistant__ui_move_tab"
         | "mcp__ppm-assistant__schedules_list" | "mcp__ppm-assistant__schedule_get" | "mcp__ppm-assistant__schedule_save"
         | "mcp__ppm-assistant__schedule_delete" | "mcp__ppm-assistant__schedule_run_now"))
 }
@@ -1056,7 +1058,11 @@ async fn run(
         if msg["type"] == "message" {
             turn.cancel_origin=None;
             turn.last_error=None;
-            turn.preview.lock().unwrap().origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
+            {
+                let mut preview=turn.preview.lock().unwrap();
+                preview.origin=Some(crate::assistant::full_mode::TurnOrigin::of_message(&msg));
+                preview.reset_answer();
+            }
             let delivery=msg["clientMessageId"].as_str().unwrap_or("").to_owned();
             turn.server.collab_unread.taken(&delivery);
             let owner=msg["_extension"].as_str().map(str::to_owned);
@@ -1069,7 +1075,6 @@ async fn run(
             }else{execute.await};
             turn.server.spawn_slots.finish(&turn.project,&turn.id);
             turn.server.collab_waits.turn_ended(&turn.id,&delivery);
-            turn.preview.lock().unwrap().origin=None;
             turn.server.assistant_approvals.withdraw_session(&turn.id,crate::assistant::approval_broker::TURN_ENDED);
             turn.server.full_mode.turn_ended(&turn.id);
             if let Err(e) = result {
@@ -1090,6 +1095,7 @@ async fn run(
                 let done=json!({"type":"done","sessionId":turn.id,"resultSubtype":"error"});
                 if codex {turn.emit(done);} else {turn.claude_done(done);}
             }
+            turn.preview.lock().unwrap().origin=None;
         }
     }
 }
