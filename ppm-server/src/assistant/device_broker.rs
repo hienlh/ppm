@@ -312,6 +312,46 @@ pub(crate) fn assistant_ui_broker_with(max_in_flight: usize, per_minute: usize) 
     DeviceBroker::new(cfg)
 }
 
+// ---- The AI's tab tools (`createTabOpenBroker`) ------------------------------------------------------------------------
+
+pub(crate) const MAX_PENDING_TAB_OPENS: usize = 64;
+pub(crate) const MAX_TAB_OPENS_IN_FLIGHT_PER_SESSION: usize = 4;
+pub(crate) const MAX_TAB_OPENS_PER_MINUTE: usize = 20;
+
+fn tab_open_config() -> Config {
+    Config {
+        messages: Messages {
+            no_device: "No PPM window has this chat open, so nothing was shown.",
+            busy: "Too many tabs are already being opened for this chat; wait for them, then call again.",
+            rate_limited: |per_minute| format!("Tabs were opened {per_minute} times in the last minute; wait before opening more."),
+            timeout: |seconds| format!("The user's device did not confirm within {seconds} s; the tab may or may not have opened."),
+            withdrawn: "The call was withdrawn.",
+        },
+        max_pending: MAX_PENDING_TAB_OPENS,
+        max_in_flight_per_session: MAX_TAB_OPENS_IN_FLIGHT_PER_SESSION,
+        per_minute: MAX_TAB_OPENS_PER_MINUTE,
+        build: |request_id, body| {
+            let mut request = json!({"type": "tab_open", "requestId": request_id});
+            if let (Some(out), Some(ask)) = (request.as_object_mut(), body.as_object()) {
+                out.extend(ask.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            request
+        },
+        log_tag: "tab-tools",
+    }
+}
+
+/// A broker of the tab tools' requests with the production limits.
+pub(crate) fn tab_open_broker_new() -> DeviceBroker {
+    DeviceBroker::new(tab_open_config())
+}
+
+/// The process's one tab-tools broker; the chat engine registers its delivery with `set_delivery`.
+pub(crate) fn tab_open_broker() -> &'static DeviceBroker {
+    static BROKER: LazyLock<DeviceBroker> = LazyLock::new(tab_open_broker_new);
+    &BROKER
+}
+
 /// A tool's error text (`errorResult`).
 pub(crate) fn error_result(message: &str) -> Value {
     text_result(message, true)
@@ -358,9 +398,10 @@ pub(crate) fn parse_assistant_ui_result(raw: &Value) -> Option<Value> {
     Some(json!({"type": "assistant_ui_result", "requestId": id, "ok": true, "data": data}))
 }
 
-/// Drops a session's rate window in the Assistant's screen broker, e.g. when the session is deleted.
+/// Drops a session's rate window in every broker (`forgetSessionInDeviceBrokers`), e.g. when the session is deleted.
 pub(crate) fn forget_session(session: &str) {
     assistant_ui_broker().forget(session);
+    tab_open_broker().forget(session);
 }
 
 #[cfg(test)]

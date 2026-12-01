@@ -566,4 +566,5 @@ pub struct LiveAcp {
     pub task_watch: Option<crate::antigravity::background_watch::BackgroundTaskWatch>,
     pub _spec_access: Option<crate::specs::mcp::Access>,
     pub _db_access: Option<crate::database::mcp::Access>,
+    pub _tab_access: Option<crate::tab_tools::Access>,
 }

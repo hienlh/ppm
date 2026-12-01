@@ -43,6 +43,7 @@ mod design_crud;
 mod design_edit;
 mod design_share;
 mod design_mcp;
+mod tab_tools;
 mod design_shots;
 mod design_preview;
 mod database;
@@ -74,6 +75,7 @@ pub struct Server {
     collab_slots:collab::Slots,
     collab_calls:collab::Calls,
     sessions_tokens:specs::mcp::Tokens,
+    tab_tokens:tab_tools::Tokens,
     assistant_tokens:assistant::mcp::Tokens,
     assistant_approvals:assistant::approval_broker::Broker,
     full_mode:assistant::full_mode::FullMode,
@@ -191,6 +193,7 @@ async fn run() -> storage::Result<()> {
         collab_slots:Default::default(),
         collab_calls:Default::default(),
         sessions_tokens:Default::default(),
+        tab_tokens:Default::default(),
         assistant_tokens:Default::default(),
         assistant_approvals:Default::default(),
         full_mode:Default::default(),
@@ -326,7 +329,7 @@ async fn run() -> storage::Result<()> {
         .route("/api/sessions-mcp",axum::routing::any(specs::mcp::sessions))
         .route("/api/design-mcp",axum::routing::any(design_mcp::handle))
         .route("/api/db-tools-mcp",axum::routing::any(database::mcp::handle))
-        .route("/api/tab-tools-mcp",axum::routing::any(basic::tab_tools::handle))
+        .route("/api/tab-tools-mcp",axum::routing::any(tab_tools::handle))
         .route("/api/mcp-auth/callback",get(basic::mcp_auth::callback))
         .route("/api/specs-mcp",axum::routing::any(specs::mcp::handle))
         .merge(design_share::routes())
@@ -364,6 +367,13 @@ async fn run() -> storage::Result<()> {
     assistant::device_broker::assistant_ui_broker().set_delivery(
         Some(std::sync::Arc::new(move |id,frame|devices.deliver(id,frame,true))),
         Some(std::sync::Arc::new(move |id|chats.assistant_canonical(id))),
+    );
+    // A tab tool only opens a tab: the sender's device when it is there, else every device showing the chat.
+    let devices=root.devices.clone();
+    let chats=root.chats.clone();
+    assistant::device_broker::tab_open_broker().set_delivery(
+        Some(std::sync::Arc::new(move |id,frame|devices.deliver(id,frame,false))),
+        Some(std::sync::Arc::new(move |id|chats.canonical_of(id))),
     );
     assistant::card_followup::start((*root).clone());
     assistant::startup::start((*root).clone());

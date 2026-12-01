@@ -126,6 +126,25 @@ fn is_credential_path(abs: &Path, places: &Places) -> bool {
     roots.iter().any(|root| is_inside(abs, root))
 }
 
+/// `isAssistantPrivatePath`: whether `path` (already resolved through links) lies in a private root, or in the home
+/// folder's application-state area while every registered project holding it is the home folder or one of its ancestors
+/// (a project registered inside `~/.config/nvim` holds its own tree as any project does).
+pub(crate) fn is_private_path(path: &Path, places: &Places, project_roots: &[PathBuf]) -> bool {
+    if private_roots(places).iter().any(|root| is_inside(path, root)) {
+        return true;
+    }
+    let homes = spellings([places.home.clone()]);
+    let roots = spellings(project_roots.iter().map(|r| resolve(r)));
+    for home in &homes {
+        if !first_segment_below(path, home).is_some_and(|f| is_home_state_entry(&f)) {
+            continue;
+        }
+        let holders: Vec<&PathBuf> = roots.iter().filter(|root| is_inside(path, root)).collect();
+        return !holders.is_empty() && holders.iter().all(|root| homes.iter().any(|h| is_inside(h, root)));
+    }
+    false
+}
+
 /// Why an AI must not register (or move a project to) the folder `abs`, or None when it may ask to. Stricter than the
 /// reference, which judges the spelling it was given: a link to `~/.ssh` is judged by where it points too, since the
 /// project would then hold that store and be read unasked.

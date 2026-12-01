@@ -109,6 +109,28 @@ fn relative(root: &Path, path: &Path) -> String {
 /// The file the tab opens: its path (relative to the project when inside it) and the project that owns it. `Err` is worded
 /// for the agent and names `` `path` ``.
 pub(crate) fn resolve_file(rules: &Rules, user_home: &Path, project: &Listed, input: &Value) -> Result<(String, Option<String>), String> {
+    resolve_target(rules, user_home, Some(project), input, None).map(|t| (t.file_path, t.project_name))
+}
+
+/// What a tab tool opens: `file_path` is what the device names the file by, `display` what the result names it back as.
+pub(crate) struct Target {
+    pub(crate) file_path: String,
+    pub(crate) project_name: Option<String>,
+    pub(crate) display: String,
+    pub(crate) html: bool,
+    /// A folder, which `open_file` opens in the file browser; `file_path` is then absolute.
+    pub(crate) folder: bool,
+}
+
+/// What a folder is held to: no store of logins or keys (the Assistant's `ui_open_file_browser` rule).
+pub(crate) struct FolderScope {
+    pub(crate) places: super::private_paths::Places,
+    pub(crate) project_roots: Vec<PathBuf>,
+}
+
+/// `resolveTabTarget`: `folders` is `Some` when a folder is a target too (`open_file`); otherwise one is refused. `project` is
+/// `None` for a chat with no project folder, which can only name absolute paths.
+pub(crate) fn resolve_target(rules: &Rules, user_home: &Path, project: Option<&Listed>, input: &Value, folders: Option<&FolderScope>) -> Result<Target, String> {
     let Some(text) = input.as_str().filter(|s| !crate::database::js_trim(s).is_empty()) else {
         return Err("`path` is required: the file to open.".into());
     };
@@ -116,7 +138,13 @@ pub(crate) fn resolve_file(rules: &Rules, user_home: &Path, project: &Listed, in
         return Err("`path` is not a valid file path.".into());
     }
     let raw = crate::database::js_trim(text);
-    let absolute = if raw.starts_with('/') || raw.starts_with('~') { resolve_path(raw, user_home) } else { normalise(Path::new(&project.path), raw) };
+    let absolute = if raw.starts_with('/') || raw.starts_with('~') {
+        resolve_path(raw, user_home)
+    } else if let Some(project) = project {
+        normalise(Path::new(&project.path), raw)
+    } else {
+        return Err("This chat has no project folder, so `path` must be absolute.".into());
+    };
     // As given first, before anything reaches the disk.
     if let Some(early) = rules.refusal(&absolute, &absolute) {
         return Err(early);
@@ -127,25 +155,43 @@ pub(crate) fn resolve_file(rules: &Rules, user_home: &Path, project: &Listed, in
     let Ok(meta) = std::fs::metadata(&real) else {
         return Err(format!("{} could not be read.", absolute.display()));
     };
-    if meta.is_dir() {
-        return Err(format!("{} is a folder, not a file.", absolute.display()));
-    }
-    if !meta.is_file() {
+    let folder = meta.is_dir();
+    if !folder && !meta.is_file() {
         return Err(format!("{} is not a file or a folder.", absolute.display()));
+    }
+    if folder && folders.is_none() {
+        return Err(format!("{} is a folder, not a file.", absolute.display()));
     }
     if let Some(late) = rules.refusal(&absolute, &real) {
         return Err(late);
+    }
+    let root = project.map(|p| normalise(Path::new("/"), &p.path));
+    if let (true, Some(scope)) = (folder, folders) {
+        use super::private_paths::is_private_path;
+        if is_private_path(&absolute, &scope.places, &scope.project_roots) || is_private_path(&real, &scope.places, &scope.project_roots) {
+            return Err(format!("{} is where logins or keys are kept; PPM does not open it from here. Open it yourself if you need it.", absolute.display()));
+        }
+        let display = match &root {
+            Some(root) if absolute.starts_with(root) && absolute != *root => relative(root, &absolute),
+            _ => absolute.to_string_lossy().into_owned(),
+        };
+        return Ok(Target { file_path: absolute.to_string_lossy().into_owned(), project_name: None, display, html: false, folder: true });
     }
     // A hard link to the credential database has an ordinary path; its identity is what gives it away.
     if rules.guard.as_ref().is_some_and(|g| g.refuses(&meta).unwrap_or(true)) {
         return Err(format!("PPM does not open {}: it is in a folder PPM keeps private.", absolute.display()));
     }
-    let root = normalise(Path::new("/"), &project.path);
-    let real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    if absolute.starts_with(&root) && real.starts_with(&real_root) && absolute != root {
-        return Ok((relative(&root, &absolute), Some(project.name.clone())));
+    let lowered = absolute.to_string_lossy().to_lowercase();
+    let html = lowered.ends_with(".html") || lowered.ends_with(".htm");
+    if let (Some(project), Some(root)) = (project, &root) {
+        let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if absolute.starts_with(root) && real.starts_with(&real_root) && absolute != *root {
+            let file_path = relative(root, &absolute);
+            return Ok(Target { display: file_path.clone(), file_path, project_name: Some(project.name.clone()), html, folder: false });
+        }
     }
-    Ok((absolute.to_string_lossy().into_owned(), None))
+    let file_path = absolute.to_string_lossy().into_owned();
+    Ok(Target { display: file_path.clone(), file_path, project_name: None, html, folder: false })
 }
 
 #[cfg(test)]

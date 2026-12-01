@@ -302,7 +302,7 @@ async fn running(State(s): State<Server>, Path(name): Path<String>) -> Reply {
 
 /// Every row PPM keeps about the chat, then its conversation file. The chat's own tables go with it by cascade.
 /// Returns every session ID (row id, mapped Codex thread id, and requested id) that was deleted.
-pub(crate) fn delete_session(c: &Connection, project: &str, path: &str, id: &str) -> Result<Vec<String>, Failure> {
+pub(crate) fn delete_session(c: &Connection, tabs: &crate::tab_tools::Tokens, project: &str, path: &str, id: &str) -> Result<Vec<String>, Failure> {
     let row = row_id(c, id)?;
     let mut rows: Vec<String> = row.iter().map(|(r, _, _)| r.clone()).chain(std::iter::once(id.to_owned())).collect();
     if let Some((r, true, _)) = &row {
@@ -319,6 +319,8 @@ pub(crate) fn delete_session(c: &Connection, project: &str, path: &str, id: &str
     }
     let transcript = super::transcript_of(path, id);
     for id in &rows {
+        // The chat's tab-tools token stops working with it, and its tab calls' rate window goes.
+        crate::tab_tools::forget_session(tabs, id);
         c.execute("DELETE FROM chat_sessions WHERE id=?1", [id])?;
         c.execute("DELETE FROM session_pins WHERE session_id=?1", [id])?;
         c.execute("DELETE FROM session_archive WHERE session_id=?1", [id])?;
@@ -354,6 +356,7 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
             return Err(Failure(StatusCode::CONFLICT, "The turn did not stop, so the chat was not deleted".into()));
         }
     }
+    let tabs = s.tab_tokens.clone();
     let (reply, deleted_ids) = db(s, move |c| {
         let path = project_path(c, &name).map_err(|e| Failure(StatusCode::NOT_FOUND, e.1))?;
         if let Some((_, _, owner)) = row_id(c, &id)? {
@@ -371,7 +374,7 @@ async fn remove(State(s): State<Server>, Path((name, id)): Path<(String, String)
                 return Err(Failure(StatusCode::CONFLICT, "This is the project's manager chat; delete it from PPM's session list, which ends that role".into()));
             }
         }
-        let ids = delete_session(c, &name, &path, &id)?;
+        let ids = delete_session(c, &tabs, &name, &path, &id)?;
         Ok((ok(json!({"deleted":id})), ids))
     })
     .await?;
@@ -390,6 +393,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
     let events = s.clone();
     let project = name.clone();
     let running: Vec<String> = s.chats.running(Some(&name)).into_iter().filter_map(|v| v["sessionId"].as_str().map(str::to_owned)).collect();
+    let tabs = s.tab_tokens.clone();
     let (reply, deleted_ids) = db(s, move |c| {
         let path = project_path(c, &name)?;
         let provider = q.get("providerId").map(String::as_str).unwrap_or("claude").to_owned();
@@ -423,7 +427,7 @@ async fn delete_old(State(s): State<Server>, Path(name): Path<String>, RawQuery(
         let mut deleted = 0;
         let mut ids = Vec::new();
         for (row, shown) in &old {
-            if let (Ok(a), Ok(b)) = (delete_session(c, &name, &path, shown), delete_session(c, &name, &path, row)) {
+            if let (Ok(a), Ok(b)) = (delete_session(c, &tabs, &name, &path, shown), delete_session(c, &tabs, &name, &path, row)) {
                 ids.extend(a);
                 ids.extend(b);
                 deleted += 1;

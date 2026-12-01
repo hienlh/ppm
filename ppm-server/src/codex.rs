@@ -46,15 +46,17 @@ pub(crate) struct Client {
 }
 impl Client {
     pub async fn open(cwd: &Path) -> io::Result<Self> {
-        Self::open_with_tools(cwd, None, None, None,None).await
+        Self::open_with_tools(cwd, None, None, None,None,None).await
     }
 
-    pub async fn open_with_tools(cwd: &Path, access: Option<&crate::specs::mcp::Access>, db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>) -> io::Result<Self> {
-        Self::open_scoped(cwd,None,access,db,design,assistant).await
+    pub async fn open_with_tools(cwd: &Path, access: Option<&crate::specs::mcp::Access>, db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>) -> io::Result<Self> {
+        Self::open_scoped(cwd,None,access,db,design,assistant,tabs).await
     }
-    pub(crate) async fn open_scoped(cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>) -> io::Result<Self> {
+    pub(crate) async fn open_scoped(cwd:&Path,home:Option<&Path>,access:Option<&crate::specs::mcp::Access>,db:Option<&crate::database::mcp::Access>,design:Option<&crate::design_mcp::Access>,assistant:Option<&crate::assistant::mcp::Access>,tabs:Option<&crate::tab_tools::Access>) -> io::Result<Self> {
         let mut cmd =
             Command::new(std::env::var_os("PPM_RS_CODEX_CLI").unwrap_or_else(|| "codex".into()));
+        cmd.env_remove(crate::tab_tools::CODEX_TOKEN_ENV);
+        if let Some(tabs)=tabs{tabs.configure_child(&mut cmd);}
         cmd.env_remove("PPM_DESIGN_MCP_TOKEN");
         if let Some(design)=design{design.configure_child(&mut cmd);}
         cmd.env_remove("PPM_DB_TOOLS_MCP_TOKEN");
