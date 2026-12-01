@@ -28,13 +28,16 @@ impl<'de> Deserialize<'de> for Fields<'de> {
     }
 }
 
-pub(super) fn preview(input: &str, opt: &Preview) -> Result<Rows, String> {
+pub(super) fn preview<R: std::io::Read>(
+    input: &mut super::text::Text<R>,
+    opt: &Preview,
+) -> Result<Rows, String> {
     let mut out = Rows::default();
     let mut sample = Vec::new();
     let mut keys = HashSet::new();
     let mut skipped = Vec::new();
     let mut count = 0;
-    let mut add = |place: usize, key: Option<String>, raw: &str| -> Result<(), String> {
+    let add = |place: usize, key: Option<String>, raw: &str| -> Result<(), String> {
         let obj = serde_json::from_str::<&RawValue>(raw)
             .map_err(|e| format!("Item {place} is not JSON: {e}"))?;
         if !obj.get().starts_with('{') {
@@ -49,6 +52,9 @@ pub(super) fn preview(input: &str, opt: &Preview) -> Result<Rows, String> {
         for (name, r) in fields {
             if keys.insert(name.clone()) {
                 out.columns.push(name.clone());
+            }
+            if sample.len() >= 100 {
+                continue;
             }
             let value = match r.get().as_bytes()[0] {
                 b'"' | b'n' | b'f' | b't' => {
@@ -75,117 +81,7 @@ pub(super) fn preview(input: &str, opt: &Preview) -> Result<Rows, String> {
         }
         Ok(())
     };
-    if opt.format == "jsonl" {
-        let mut objects = 0;
-        for (i, line) in input.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            add(i + 1, None, line)?;
-            if line.starts_with('{') {
-                objects += 1;
-                if objects == 1000 {
-                    break;
-                }
-            }
-        }
-    } else {
-        let mut source = input.trim();
-        if source.is_empty() {
-            return Err("The file is empty".into());
-        }
-        let label = if opt.root_field.is_empty() {
-            "The file".to_owned()
-        } else {
-            let root = opt.root_field;
-            if !source.starts_with('{') {
-                return Err(format!("The file is not a JSON object, so it has no \"{root}\" key: leave Root field empty"));
-            }
-            let Fields(fields) = serde_json::from_str(source).map_err(|e| e.to_string())?;
-            source = fields
-                .into_iter()
-                .find(|(k, _)| k == root)
-                .map(|(_, v)| v.get())
-                .ok_or_else(|| format!("The file has no \"{root}\" key at its top level"))?;
-            format!("\"{root}\"")
-        };
-        if opt.object {
-            if source.starts_with('[') {
-                return Err(format!(
-                    "{label} is a JSON array, not an object: choose Array style"
-                ));
-            }
-            if !source.starts_with('{') {
-                return Err(format!("{label} is not a JSON object"));
-            }
-            let Fields(fields) = serde_json::from_str(source).map_err(|e| e.to_string())?;
-            let mut objects = 0;
-            for (i, (k, r)) in fields.into_iter().enumerate() {
-                add(i + 1, Some(k), r.get())?;
-                if r.get().starts_with('{') {
-                    objects += 1;
-                    if objects == 1000 {
-                        break;
-                    }
-                }
-            }
-        } else {
-            if source.starts_with('{') {
-                return Err(format!(
-                    "{label} is a JSON object, not an array: choose Object style{}",
-                    if opt.root_field.is_empty() {
-                        ", or name the Root field the rows are under"
-                    } else {
-                        ""
-                    }
-                ));
-            }
-            if !source.starts_with('[') {
-                return Err(format!("{label} is not a JSON array"));
-            }
-            let mut text = source[1..].trim_start();
-            let mut objects = 0;
-            for i in 1.. {
-                if let Some(tail) = text.strip_prefix(']') {
-                    if i > 1 {
-                        return Err("Expected a value, found \"]\"".into());
-                    }
-                    if opt.root_field.is_empty() && !tail.trim().is_empty() {
-                        return Err(
-                            "The file goes on after its JSON array ends: is it JSON Lines?".into(),
-                        );
-                    }
-                    break;
-                }
-                let mut stream = serde_json::Deserializer::from_str(text).into_iter::<&RawValue>();
-                let raw = stream
-                    .next()
-                    .ok_or("The file ends in the middle of a value: is it cut short?")?
-                    .map_err(|e| e.to_string())?;
-                add(i, None, raw.get())?;
-                if raw.get().starts_with('{') {
-                    objects += 1;
-                    if objects == 1000 {
-                        break;
-                    }
-                }
-                text = text[stream.byte_offset()..].trim_start();
-                if let Some(tail) = text.strip_prefix(']') {
-                    if opt.root_field.is_empty() && !tail.trim().is_empty() {
-                        return Err(
-                            "The file goes on after its JSON array ends: is it JSON Lines?".into(),
-                        );
-                    }
-                    break;
-                }
-                text = text
-                    .strip_prefix(',')
-                    .ok_or_else(|| format!("Expected comma after item {i}"))?
-                    .trim_start();
-            }
-        }
-    }
+    super::json_scan::scan(input, opt, add)?;
     for mut row in sample {
         out.rows.push(
             out.columns

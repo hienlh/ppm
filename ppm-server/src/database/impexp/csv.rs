@@ -70,27 +70,71 @@ fn record<'a>(
     Ok((fields, "", next_line + 1))
 }
 
-pub(super) fn preview(mut input: &str, options: &Preview) -> Result<Rows, String> {
+// Keep only the active logical record, including any line breaks in quoted fields.
+fn logical_record<R: std::io::Read>(
+    input: &mut super::text::Text<R>,
+    delimiter: Option<char>,
+    line: usize,
+) -> Result<String, String> {
+    let mut text = String::new();
+    let (mut inside, mut start, mut units) = (false, true, 0);
+    while let Some(c) = input.next()? {
+        units += c.len_utf16();
+        if units > 32 << 20 {
+            return Err(format!(
+                "Line {line} starts a row longer than 32 MiB: does a quoted field never end?"
+            ));
+        }
+        text.push(c);
+        if inside {
+            if c == '"' {
+                if input.peek()? == Some('"') {
+                    input.next()?;
+                    text.push('"');
+                    units += 1;
+                } else {
+                    inside = false;
+                }
+            }
+        } else if matches!(c, '\r' | '\n') {
+            if c == '\r' && input.peek()? == Some('\n') {
+                input.next()?;
+                text.push('\n');
+            }
+            break;
+        } else if c == '"' && start {
+            inside = true;
+            start = false;
+        } else {
+            start = delimiter.map_or(matches!(c, ',' | ';' | '\t' | '|'), |d| d == c);
+        }
+    }
+    Ok(text)
+}
+pub(super) fn preview<R: std::io::Read>(
+    input: &mut super::text::Text<R>,
+    options: &Preview,
+) -> Result<Rows, String> {
     let mut line = 1;
-    let first = input.split(['\r', '\n']).next().unwrap_or("");
     let mut delimiter = options.delimiter.chars().next();
+    let mut first = logical_record(input, delimiter, line)?;
     if let Some(d) = first
+        .trim_end_matches(['\r', '\n'])
         .strip_prefix("sep=")
         .filter(|v| v.chars().count() == 1 && *v != "\"")
     {
         delimiter = delimiter.or_else(|| d.chars().next());
-        input = &input[first.len()..];
-        input = input
-            .strip_prefix("\r\n")
-            .or_else(|| input.strip_prefix(['\r', '\n']))
-            .unwrap_or(input);
         line += 1;
+        first = logical_record(input, delimiter, line)?;
+    }
+    while !first.is_empty() && first.trim_end_matches(['\r', '\n']).is_empty() {
+        line += 1;
+        first = logical_record(input, delimiter, line)?;
     }
     let delimiter = delimiter.unwrap_or_else(|| {
-        let sample = input.trim_start_matches(['\r', '\n']);
         let mut best = (',', 0);
         for d in [',', ';', '\t', '|'] {
-            if let Ok((fields, _, _)) = record(sample, d, line) {
+            if let Ok((fields, _, _)) = record(&first, d, line) {
                 if fields.len() > best.1 {
                     best = (d, fields.len());
                 }
@@ -98,13 +142,20 @@ pub(super) fn preview(mut input: &str, options: &Preview) -> Result<Rows, String
         }
         best.0
     });
+    let mut first = Some(first);
     let mut out = Rows::default();
     let mut skipped = Vec::new();
     let mut count = 0;
-    while !input.is_empty() && out.rows.len() < 100 {
+    while out.rows.len() < 100 {
+        let text = match first.take() {
+            Some(text) => text,
+            None => logical_record(input, Some(delimiter), line)?,
+        };
+        if text.is_empty() {
+            break;
+        }
         let place = line;
-        let (row, rest, next) = record(input, delimiter, line)?;
-        input = rest;
+        let (row, _, next) = record(&text, delimiter, line)?;
         line = next;
         let blank = row.len() == 1 && row[0].is_null();
         if out.columns.is_empty() {

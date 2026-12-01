@@ -51,6 +51,37 @@ for (const [port,home,file,lookup] of [
     assert.equal(gone[0],404);
     steps.push(gone);
   }
+  for(const [format,source] of [
+    ["json",JSON.stringify(Array.from({length:1100},(_,i)=>i===100?{n:i,late:true}:i===1000?{beyond:true}:{n:i}))],
+    ["jsonl",Array.from({length:1100},(_,i)=>JSON.stringify(i===100?{n:i,late:true}:i===1000?{beyond:true}:{n:i})).join("\n")],
+  ]){
+    const uploaded=await fetch(url+"?name=late",{method:"PUT",headers,body:source});
+    const {data:{id}}=await uploaded.json();
+    const [status,result]=await preview(id,{format});
+    assert.equal(status,200);
+    assert.deepEqual(result.data.columns,["n","late"]);
+    assert.equal(result.data.rows.length,100);
+    assert(result.data.rows.every(row=>row[1]===null));
+    steps.push(result);
+    await fetch(url+"/"+id,{method:"DELETE",headers});
+  }
+  for(const [source,request] of [
+    ['a,b\n"unfinished',{format:"csv"}],
+    ['[{"a":1}',{format:"json"}],
+    ['[{"a":"cut',{format:"json"}],
+    ['[{},]',{format:"json"}],
+    ['[]{}',{format:"json"}],
+    ['{"other":[1,2]}',{format:"json",options:{json:{rootField:"rows"}}}],
+    [Buffer.from([0xff,0x12,0x80]),{format:"csv"}],
+    [Buffer.from([0xff,0xfe,0x00,0xd8]),{format:"jsonl"}],
+  ]){
+    const uploaded=await fetch(url+"?name=malformed",{method:"PUT",headers,body:source});
+    const {data:{id}}=await uploaded.json();
+    const refused=await preview(id,request);
+    assert.equal(refused[0],400);
+    steps.push(refused);
+    await fetch(url+"/"+id,{method:"DELETE",headers});
+  }
   for(const request of [null,{}, {format:"xml"}, {format:"csv",options:{csv:{header:1}}}, {format:"json",columns:[{src:"v",dst:"v",skip:true}]}]){
     const refusal=await preview("gone",request);
     assert.equal(refusal[0],400);
