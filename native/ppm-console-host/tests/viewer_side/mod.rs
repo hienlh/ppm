@@ -91,6 +91,11 @@ impl Viewer {
         serde_json::from_slice(&pt).unwrap()
     }
 
+    /// Any sealed frame: `(kind, plaintext)`.
+    pub fn open_any(&mut self, frame: &[u8]) -> (u8, Vec<u8>) {
+        self.opener.as_mut().unwrap().open(frame).unwrap()
+    }
+
     pub fn th(&self) -> Hash {
         self.th.unwrap()
     }

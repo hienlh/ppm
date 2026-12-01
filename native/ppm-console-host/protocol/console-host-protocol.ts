@@ -135,6 +135,7 @@ export interface SessionMsg {
   t: "session";
   sessionId: B64u;
   path: Path;
+  /** Always false today: both paths reach every surface (PROTOCOL.md section 3). */
   capped: boolean;
   control: boolean;
   displays: ConsoleDisplay[];

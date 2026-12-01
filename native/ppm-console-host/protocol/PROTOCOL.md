@@ -132,18 +132,18 @@ Whole handshake budget: 120 s. At most 4 handshakes in flight per path; more →
 and answers `blocked{reason:"view-only"}` until the viewer sends `control{enabled:true}`. Releases
 (key-up, button-up, `release-all`) always pass, so nothing stays held down.
 
-**Relay limit (`capped: true`)**, applied by the service, not by PPM: input only goes through when the
-input desktop is `Default`, the foreground window **and** the window under the pointer run at Medium
-integrity or below, and neither is LockApp. Otherwise the input is dropped and the service sends
-`blocked{reason:"needs-direct", surface}`. No `sas`, no typing on sign-in, lock, UAC or elevated windows.
-Viewing every surface still works.
+**Both paths reach the same surfaces.** The relay clicks and types on sign-in, lock, UAC and elevated
+windows and sends `sas`, exactly like the direct path; `capped` is always `false` (the field stays so a
+later limit needs no new message). The owner chose this on 01/12/2026 knowing that whoever can change PPM
+can serve a fake relay viewer; see D18 in the security design. `needs-direct` stays in the protocol
+unused.
 
 ### Viewer → service (sealed control)
 
 | Message | Meaning / limits |
 |---|---|
 | `input{e}` | `e.k`: `pointer{x,y,button?,down?}` (x, y fractions 0..1 of the shown display; `button` ∈ left/right/middle, with `down`), `wheel{dy,dx?}` (\|v\| ≤ 12000), `key{code,down}` (`KeyboardEvent.code`, ASCII alnum ≤ 32), `text{text}` (1-256 chars, no control chars except `\n` `\t`), `release-all`. ≤ 120 events/s |
-| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, never on the relay |
+| `sas` | Ctrl+Alt+Del. Sign-in or lock screen only, once per 5 s, on either path |
 | `control{enabled}` | Turn input on or off |
 | `quality{tier}` or `quality{percent, fps?}` | `tier` ∈ best/balanced/low; `percent` 10-2000 (RustDesk custom quality), `fps` 5-120. Exactly one of `tier`/`percent` |
 | `display{id}` | Choose a display by `displays[].id` |

@@ -5,9 +5,10 @@
 //!   that was only meant to scroll must not click on the sign-in screen.
 //! - **Letting go always passes.** Key-up, button-up and release-all go through even with control
 //!   off, so turning control off mid-drag never leaves a button held on the console.
-//! - **The relay never acts above the user.** On the relay, input only reaches the normal desktop
-//!   and Ctrl+Alt+Del never goes; everything else answers `needs-direct`. (Which windows count as
-//!   above the user's integrity level is added on top of this by the relay port itself.)
+//! - **Both doors reach the same surfaces.** The relay through PPM clicks and types wherever the
+//!   direct port does, sign-in, lock, UAC and elevated windows included. The owner chose this
+//!   knowing that whoever can change PPM can serve a fake relay viewer and act through any session
+//!   the owner opens with it; the security design records the trade.
 //! - **Pinned to who opened it.** A session belongs to one passkey, one path and, on the direct
 //!   path, one Tailscale device; a resume from anywhere else is refused. It lasts at most eight
 //!   hours and can be resumed for 60 seconds after the connection drops.
@@ -45,11 +46,6 @@ impl SessionPolicy {
         Self { path, control: false, credential_id: credential_id.into(), node_id: node_id.map(str::to_string), started_ms: now_ms, dropped_at_ms: None }
     }
 
-    /// True on the relay: input above the user's own privileges is refused.
-    pub fn capped(&self) -> bool {
-        self.path == Path::Relay
-    }
-
     pub fn expires_at_ms(&self) -> u64 {
         self.started_ms + MAX_SESSION_MS
     }
@@ -73,9 +69,6 @@ impl SessionPolicy {
         }
         if !self.control {
             return Decision::Drop(Some(BlockedReason::ViewOnly));
-        }
-        if self.capped() && (is_sas || surface != SurfaceKind::None) {
-            return Decision::Drop(Some(BlockedReason::NeedsDirect));
         }
         if is_sas && !surface.accepts_sas() {
             return Decision::Drop(None);
@@ -112,6 +105,11 @@ impl SessionPolicy {
     /// The new connection took over.
     pub fn resumed(&mut self) {
         self.dropped_at_ms = None;
+    }
+
+    /// Nobody can resume it any more: dropped more than 60 seconds ago, or past eight hours.
+    pub fn abandoned(&self, now_ms: u64) -> bool {
+        self.expired(now_ms) || self.dropped_at_ms.is_some_and(|t| now_ms.saturating_sub(t) > RESUME_WINDOW_MS)
     }
 }
 
@@ -182,17 +180,18 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_only_acts_on_the_normal_desktop_and_never_sends_ctrl_alt_del() {
-        let mut s = SessionPolicy::open(Path::Relay, "cred", None, 0);
-        s.control = true;
-        assert!(s.capped());
-        assert_eq!(s.decide(&msg(PRESSES[1]), SurfaceKind::None), Decision::Pass);
-        for surface in [SurfaceKind::Login, SurfaceKind::Lock, SurfaceKind::Uac, SurfaceKind::Secure, SurfaceKind::Elevated] {
-            for m in PRESSES {
-                assert_eq!(s.decide(&msg(m), surface), Decision::Drop(Some(BlockedReason::NeedsDirect)), "{surface:?} {m}");
+    fn the_relay_reaches_every_surface_the_direct_port_does() {
+        let mut relay = SessionPolicy::open(Path::Relay, "cred", None, 0);
+        let mut direct = SessionPolicy::open(Path::Direct, "cred", Some("nPHONE"), 0);
+        relay.control = true;
+        direct.control = true;
+        for surface in ALL_SURFACES.iter().chain([SurfaceKind::Unknown].iter()) {
+            for m in PRESSES.iter().chain(RELEASES.iter()) {
+                assert_eq!(relay.decide(&msg(m), *surface), direct.decide(&msg(m), *surface), "{surface:?} {m}");
             }
         }
-        assert_eq!(s.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::None), Decision::Drop(Some(BlockedReason::NeedsDirect)));
+        assert_eq!(relay.decide(&msg(r#"{"t":"sas"}"#), SurfaceKind::Lock), Decision::Pass);
+        assert_eq!(relay.decide(&msg(PRESSES[1]), SurfaceKind::Uac), Decision::Pass);
     }
 
     #[test]
@@ -205,6 +204,15 @@ mod tests {
         assert!(s.may_resume(Path::Direct, "other", Some("nPHONE"), 20_000).is_err(), "another passkey");
         assert!(s.may_resume(Path::Relay, "cred", Some("nPHONE"), 20_000).is_err(), "the other path");
         assert!(s.may_resume(Path::Direct, "cred", Some("nPHONE"), 10_001 + RESUME_WINDOW_MS).is_err(), "past 60 s");
+    }
+
+    #[test]
+    fn a_dropped_session_is_abandoned_after_the_resume_window() {
+        let mut s = SessionPolicy::open(Path::Direct, "cred", Some("nPHONE"), 0);
+        assert!(!s.abandoned(1_000_000), "still connected");
+        s.connection_dropped(1_000);
+        assert!(!s.abandoned(1_000 + RESUME_WINDOW_MS));
+        assert!(s.abandoned(1_001 + RESUME_WINDOW_MS));
     }
 
     #[test]

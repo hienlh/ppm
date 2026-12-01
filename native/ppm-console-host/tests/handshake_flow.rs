@@ -1,6 +1,7 @@
 //! The handshake end to end: a test viewer and software passkey against the service's state
 //! machine, on both paths, through every refusal the design names.
 
+#[allow(dead_code)] // Shared helper: each test file uses part of it.
 mod viewer_side;
 
 use p256::ecdsa::SigningKey;
