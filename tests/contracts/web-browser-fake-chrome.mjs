@@ -1,0 +1,389 @@
+#!/usr/bin/env bun
+// Disposable fake Chromium binary for p10-web-browser paired contract tests.
+// Never launches real Chrome or touches any real user profile.
+import { createReadStream, createWriteStream, mkdirSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("Chromium 135.0.0.1 Fake");
+  process.exit(0);
+}
+
+const argVal = (prefix) => args.find((a) => a.startsWith(prefix))?.slice(prefix.length) ?? "";
+const profileDir = argVal("--user-data-dir=");
+const proxyArg = argVal("--proxy-server="); // socks5://127.0.0.1:<port>
+const proxyPort = Number(proxyArg.split(":").pop()) || 0;
+
+// Tiny valid 1x1 JPEG bytes.
+const TINY_JPEG_B64 =
+  "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
+
+const writer = createWriteStream("", { fd: 4 });
+const reader = createReadStream("", { fd: 3 });
+
+function send(obj) {
+  try {
+    writer.write(`${JSON.stringify(obj)}\0`);
+  } catch {}
+}
+
+let downloadPath = "";
+let nextTab = 1;
+const tabs = new Map(); // targetId -> { targetId, sessionId, url, title, history: [{id, url}], idx }
+const heldKeys = new Set();
+let heldButtons = 0;
+let keyUps = [];
+let mouseReleases = 0;
+let burstSession = null; // { sessionId, sent, acks, max }
+
+function createTabRecord(url = "about:blank", title = "New Tab") {
+  const n = nextTab++;
+  const targetId = `tab-${n}`;
+  const sessionId = `sess-${n}`;
+  const rec = { targetId, sessionId, url, title, history: [{ id: 1, url }], idx: 0 };
+  tabs.set(targetId, rec);
+  return rec;
+}
+
+function tabBySession(sessionId) {
+  for (const t of tabs.values()) if (t.sessionId === sessionId) return t;
+  return null;
+}
+
+function emitAttached(tab) {
+  send({
+    method: "Target.attachedToTarget",
+    params: {
+      sessionId: tab.sessionId,
+      waitingForDebugger: true,
+      targetInfo: {
+        targetId: tab.targetId,
+        type: "page",
+        url: tab.url,
+        title: tab.title,
+      },
+    },
+  });
+}
+
+function socks5Connect(host, port) {
+  if (!proxyPort) return Promise.resolve();
+  return new Promise((resolve) => {
+    const sock = net.connect(proxyPort, "127.0.0.1");
+    let step = 0;
+    const done = () => {
+      try { sock.destroy(); } catch {}
+      resolve();
+    };
+    const timer = setTimeout(done, 1500);
+    sock.on("error", () => { clearTimeout(timer); done(); });
+    sock.on("connect", () => {
+      sock.write(Buffer.from([0x05, 0x01, 0x00]));
+    });
+    sock.on("data", (chunk) => {
+      if (step === 0) {
+        step = 1;
+        const hostBuf = Buffer.from(host, "utf8");
+        const req = Buffer.alloc(7 + hostBuf.length);
+        req[0] = 0x05;
+        req[1] = 0x01;
+        req[2] = 0x00;
+        req[3] = 0x03;
+        req[4] = hostBuf.length;
+        hostBuf.copy(req, 5);
+        req.writeUInt16BE(port, 5 + hostBuf.length);
+        sock.write(req);
+      } else if (step === 1) {
+        step = 2;
+        if (chunk.length >= 2 && chunk[1] === 0x00) {
+          sock.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+        } else {
+          clearTimeout(timer);
+          done();
+        }
+      } else {
+        clearTimeout(timer);
+        done();
+      }
+    });
+  });
+}
+
+async function handleCommand(msg) {
+  const { id, method, params = {}, sessionId } = msg;
+  const reply = (result = {}) => send({ id, result });
+  switch (method) {
+    case "Target.setDiscoverTargets":
+      return reply({});
+    case "Target.setAutoAttach": {
+      reply({});
+      if (tabs.size === 0) {
+        const initial = createTabRecord("about:blank", "New Tab");
+        emitAttached(initial);
+      }
+      return;
+    }
+    case "Target.createTarget": {
+      const tab = createTabRecord(params.url || "about:blank", "New Tab");
+      emitAttached(tab);
+      return reply({ targetId: tab.targetId });
+    }
+    case "Target.closeTarget": {
+      const tab = tabs.get(params.targetId);
+      if (tab) {
+        tabs.delete(tab.targetId);
+        send({
+          method: "Target.detachedFromTarget",
+          params: { sessionId: tab.sessionId, targetId: tab.targetId },
+        });
+      }
+      return reply({ success: true });
+    }
+    case "Target.activateTarget":
+      return reply({});
+    case "Target.getTargetInfo": {
+      const tab = tabs.get(params.targetId);
+      return reply({
+        targetInfo: tab
+          ? { targetId: tab.targetId, type: "page", url: tab.url, title: tab.title }
+          : { targetId: params.targetId || "", type: "page", url: "about:blank", title: "" },
+      });
+    }
+    case "Browser.getVersion":
+      return reply({ product: "Chrome/135.0.0.1" });
+    case "Browser.setDownloadBehavior":
+      downloadPath = String(params.downloadPath || "");
+      return reply({});
+    case "Browser.close":
+      reply({});
+      setTimeout(() => process.exit(0), 20);
+      return;
+    case "Page.navigate": {
+      const tab = tabBySession(sessionId);
+      const url = String(params.url || "about:blank");
+      if (url.includes("ppm-egress-canary.invalid")) {
+        await socks5Connect("ppm-egress-canary.invalid", 80);
+      } else if (url.includes("169.254.169.254")) {
+        await socks5Connect("169.254.169.254", 80);
+      }
+      if (tab) {
+        tab.url = url;
+        tab.title = url === "about:blank" ? "New Tab" : `Page ${url}`;
+        tab.history = tab.history.slice(0, tab.idx + 1);
+        tab.history.push({ id: tab.history.length + 1, url });
+        tab.idx = tab.history.length - 1;
+        reply({ frameId: tab.targetId });
+        send({
+          sessionId: tab.sessionId,
+          method: "Page.frameNavigated",
+          params: { frame: { id: tab.targetId, url } },
+        });
+        send({
+          method: "Target.targetInfoChanged",
+          params: { targetInfo: { targetId: tab.targetId, type: "page", url: tab.url, title: tab.title } },
+        });
+        send({ sessionId: tab.sessionId, method: "Page.loadEventFired", params: { timestamp: Date.now() / 1000 } });
+        if (url === "http://example.test/download" && downloadPath) {
+          mkdirSync(downloadPath, { recursive: true });
+          const content = "fake-download-payload-bytes";
+          writeFileSync(join(downloadPath, "dl-fake-1"), content);
+          send({
+            method: "Browser.downloadWillBegin",
+            params: { guid: "dl-fake-1", suggestedFilename: "report.bin" },
+          });
+          send({
+            method: "Browser.downloadProgress",
+            params: { guid: "dl-fake-1", totalBytes: content.length, receivedBytes: content.length, state: "completed" },
+          });
+        } else if (url === "http://example.test/dialog") {
+          send({
+            sessionId: tab.sessionId,
+            method: "Page.javascriptDialogOpening",
+            params: { type: "prompt", message: "Enter code", defaultPrompt: "abc" },
+          });
+        } else if (url === "http://example.test/filechooser") {
+          send({
+            sessionId: tab.sessionId,
+            method: "Page.fileChooserOpened",
+            params: { mode: "selectSingle", backendNodeId: 42 },
+          });
+        } else if (url === "http://example.test/input-probe") {
+          heldKeys.clear();
+          heldButtons = 0;
+          keyUps = [];
+          mouseReleases = 0;
+        }
+        return;
+      }
+      return reply({ frameId: "" });
+    }
+    case "Page.getNavigationHistory": {
+      const tab = tabBySession(sessionId);
+      return reply(tab ? { currentIndex: tab.idx, entries: tab.history } : { currentIndex: 0, entries: [] });
+    }
+    case "Page.navigateToHistoryEntry": {
+      const tab = tabBySession(sessionId);
+      if (tab) {
+        const idx = tab.history.findIndex((e) => e.id === params.entryId);
+        if (idx >= 0) {
+          tab.idx = idx;
+          tab.url = tab.history[idx].url;
+          send({ sessionId: tab.sessionId, method: "Page.frameNavigated", params: { frame: { id: tab.targetId, url: tab.url } } });
+        }
+      }
+      return reply({});
+    }
+    case "Input.dispatchKeyEvent": {
+      const code = String(params.code || "");
+      if (params.type === "keyDown" || params.type === "rawKeyDown") {
+        if (code) heldKeys.add(code);
+      } else if (params.type === "keyUp") {
+        if (code) {
+          heldKeys.delete(code);
+          keyUps.push({ code, vk: Number(params.windowsVirtualKeyCode ?? 0) });
+        }
+      }
+      return reply({});
+    }
+    case "Input.dispatchMouseEvent": {
+      if (params.type === "mousePressed") {
+        heldButtons = Number(params.buttons ?? 1);
+      } else if (params.type === "mouseReleased") {
+        heldButtons = Number(params.buttons ?? 0);
+        mouseReleases++;
+      }
+      return reply({});
+    }
+    case "Page.startScreencast": {
+      reply({});
+      const tab = tabBySession(sessionId);
+      if (sessionId) {
+        if (tab?.url === "http://example.test/burst") {
+          burstSession = { sessionId, sent: 1, acks: 0, max: 5 };
+          setTimeout(() => {
+            if (!burstSession || burstSession.sessionId !== sessionId) return;
+            send({
+              sessionId,
+              method: "Page.screencastFrame",
+              params: {
+                data: TINY_JPEG_B64,
+                sessionId: 101,
+                metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
+              },
+            });
+          }, 10);
+        } else {
+          burstSession = null;
+          setTimeout(() => {
+            send({
+              sessionId,
+              method: "Page.screencastFrame",
+              params: {
+                data: TINY_JPEG_B64,
+                sessionId: 1,
+                metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
+              },
+            });
+          }, 15);
+        }
+      }
+      return;
+    }
+    case "Page.stopScreencast": {
+      if (burstSession && burstSession.sessionId === sessionId) burstSession = null;
+      return reply({});
+    }
+    case "Page.screencastFrameAck": {
+      reply({});
+      if (burstSession && burstSession.sessionId === sessionId) {
+        burstSession.acks++;
+        if (burstSession.sent < burstSession.max) {
+          burstSession.sent++;
+          const nextFrameSid = 100 + burstSession.sent;
+          const sid = sessionId;
+          setTimeout(() => {
+            if (!burstSession || burstSession.sessionId !== sid) return;
+            send({
+              sessionId: sid,
+              method: "Page.screencastFrame",
+              params: {
+                data: TINY_JPEG_B64,
+                sessionId: nextFrameSid,
+                metadata: { deviceWidth: 1280, deviceHeight: 800, offsetTop: 0, pageScaleFactor: 1, scrollOffsetX: 0, scrollOffsetY: 0 },
+              },
+            });
+          }, 10);
+        }
+      }
+      return;
+    }
+    case "Page.createIsolatedWorld":
+      return reply({ executionContextId: 7 });
+    case "Runtime.evaluate": {
+      const tab = tabBySession(sessionId);
+      if (tab?.url === "http://example.test/input-probe") {
+        return reply({
+          result: {
+            type: "string",
+            value: JSON.stringify({
+              heldKeys: [...heldKeys].sort(),
+              heldButtons,
+              keyUps,
+              mouseReleases,
+            }),
+          },
+        });
+      }
+      if (tab?.url === "http://example.test/burst") {
+        return reply({
+          result: {
+            type: "string",
+            value: JSON.stringify({
+              sent: burstSession?.sent ?? 0,
+              acks: burstSession?.acks ?? 0,
+            }),
+          },
+        });
+      }
+      return reply({ result: { type: "string", value: "copied-selection-text" } });
+    }
+    case "Page.handleJavaScriptDialog": {
+      reply({});
+      if (sessionId) {
+        send({
+          sessionId,
+          method: "Page.javascriptDialogClosed",
+          params: { result: params.accept === true, userInput: params.promptText ?? "" },
+        });
+      }
+      return;
+    }
+    case "DOM.setFileInputFiles": {
+      if (profileDir) {
+        mkdirSync(profileDir, { recursive: true });
+        writeFileSync(join(profileDir, "chosen-files.json"), JSON.stringify(params.files ?? []));
+      }
+      return reply({});
+    }
+    default:
+      return reply({});
+  }
+}
+
+let acc = Buffer.alloc(0);
+reader.on("data", (chunk) => {
+  acc = Buffer.concat([acc, chunk]);
+  let idx;
+  while ((idx = acc.indexOf(0)) !== -1) {
+    const raw = acc.subarray(0, idx).toString("utf8");
+    acc = acc.subarray(idx + 1);
+    try {
+      const msg = JSON.parse(raw);
+      void handleCommand(msg);
+    } catch {}
+  }
+});
+reader.on("end", () => process.exit(0));
+reader.on("error", () => process.exit(0));

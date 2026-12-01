@@ -68,7 +68,8 @@ pub async fn protect(State(s): State<Server>, req: Request, next: Next) -> Respo
     let ticket_route=path=="/api/fs/raw" || (path.starts_with("/api/project/") && (path.ends_with("/files/raw")||path.ends_with("/files/download/zip")));
     let ticket=get && ticket_route && query.as_ref().and_then(|q|q.get("dl_token")).is_some_and(|v|s.downloads.valid(v));
     let export_ticket=path.strip_prefix("/api/db/grid-export/").is_some_and(crate::database::valid_export_ticket);
-    if !stream_token && !ticket && !export_ticket && !s.token.is(req
+    let wb_ticket=get && path.strip_prefix("/api/web-browser/download/").is_some_and(|t|crate::web_browser::is_download_ticket(&s, t));
+    if !stream_token && !ticket && !export_ticket && !wb_ticket && !s.token.is(req
         .headers()
         .get("Authorization")
         .and_then(|x| x.to_str().ok())

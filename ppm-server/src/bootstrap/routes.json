@@ -93,32 +93,6 @@
     }
   },
   {
-    "route": "/api/web-browser/capabilities",
-    "phase": 10,
-    "data": {
-      "available": false,
-      "enabled": null,
-      "browsers": [],
-      "installHint": "Install Chromium or Google Chrome (for example: sudo apt install chromium).",
-      "publicRequest": false,
-      "refused": "disabled",
-      "state": "stopped",
-      "settings": {
-        "maxTabs": 4,
-        "idleStopMinutes": 10,
-        "autoFps": true,
-        "fpsCap": 12,
-        "jpegQuality": 55,
-        "allowLocalhost": true,
-        "allowLan": true,
-        "allowPublicTunnel": true,
-        "audio": true,
-        "aiControl": true,
-        "browserPath": null
-      }
-    }
-  },
-  {
     "route": "/api/tunnel/named/status",
     "phase": 10,
     "deferred": true
