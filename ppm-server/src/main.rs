@@ -13,6 +13,7 @@ mod codex;
 mod chat;
 mod claude;
 mod accounts;
+mod antigravity;
 mod specs;
 mod org;
 mod assistant;
@@ -243,6 +244,7 @@ async fn run() -> storage::Result<()> {
         .merge(extensions::catalog::routes())
         .route("/api/extensions/contributions", get(extensions::http_contributions))
         .merge(accounts::routes())
+        .merge(antigravity::routes())
         .merge(specs::routes())
         .merge(org::routes())
         .merge(assistant::routes())

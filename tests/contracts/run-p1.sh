@@ -32,6 +32,10 @@ if [ "$suite" = p1-p7-route-coverage ]; then
     grep -q route-inventory "$scratch/source/src/server/index.ts"
 fi
 set --
+if [ "$suite" = basic-antigravity-accounts ]; then
+    install -m 700 "$repo/tests/contracts/fixture-agy.py" "$scratch/fixture-agy"
+    set -- --setenv ANTIGRAVITY_AGY_EXE /scratch/fixture-agy
+fi
 if [ "$suite" = basic-provider-file-capture ]; then
     install -m 700 "$repo/tests/contracts/file-capture-provider.py" "$scratch/fake-write-provider"
     set -- --ro-bind "$scratch/fake-write-provider" /tools/claude --ro-bind "$scratch/fake-write-provider" /oracle/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude
