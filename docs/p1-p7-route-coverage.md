@@ -19,7 +19,7 @@
 | Rust process after the run | `alive pid=4 threads=135 fds=42 children=1`; `VmHWM:	  169716 kB VmRSS:	  169716 kB`; panics in its log: 0 |
 | Probe exit code | 3 (gaps or false-green flags found). 0 is clean; 1 is a dead listener or failed capacity check. |
 
-One caveat: the copy was built at head `cd9add55`, and this checkout's head (`3875657`) is later, so the result describes that binary, not the head.
+The audit checkout started from `3875657`. The copied binary's build record names its descendant `cd9add55`. The SHA-256 above identifies the executable used for these measurements.
 
 ## How to read it
 
