@@ -19,7 +19,7 @@ Estimates are focused engineer-days for one developer, including contract fixtur
 | P7. Extensions and language services | 8–15 d | extensions, ext-mcp, lsp, project/lsp, extension and LSP sockets. Git Graph and Monaco diagnostics/completion. | Activate Git Graph, expand a tree, execute a command, open a webview, restart the host during an RPC. Edit a document across a version gap and check full resync and URI translation. |
 | P8. Project work and collaboration | 20–35 d | tasks, org, journal, memory, schedules, teams, group-chat and its WS, sessions-collab, sessions-mcp, project/specs, specs-mcp, assistant, assistant-mcp, card-files, ai-resources and remaining notifications. Connect enabled ppm.notify delivery to the notification dispatcher for push, Telegram and ntfy; P7 covers validation, the per-extension budget and disabled delivery. | Demo a task handoff, journal update on second device, one timed run and group reply. Check idempotent writes, ownership and restart recovery. Run journal-e2e.mjs and selected assistant/task e2e. |
 | P9. Database and design | 20–35 d | db, db-tools-mcp; project/designs, design-mcp, design-preview, design-shares, design-shots, /s. Query/edit scratch SQLite, preview and share a disposable design. | Compare paging, types, export bytes and rollback after a failed changeset. Check sandbox CSP, guest scope, comments and snapshot restore. Add external drivers in separate fixture-backed slices. |
-| P10. Devices and operations | 25–45 d | remote-desktop, android, web-browser and their sockets; preview, tunnel(s), share-host, tailscale, cloud, loopback, speech, vault, proxy, antigravity-accounts, jira, cli, logs, trace, upgrade, debug and remaining system/settings. Add separate Claude and Codex accounts via OAuth inside ppm-rs, Switch account, and rotation when an account reaches its limit. Never import tokens from ~/.ppm. | Ship by family: browser tab then device viewer, private preview, settings/integrations and diagnostics. Test binary frames, nonce expiry, feature flags, revocation and disconnect cleanup against disposable peers. Verify explicit switching and limit-triggered rotation with separately enrolled test accounts. Exercise service and upgrade operations only in a VM. |
+| P10. Devices and operations | 25–45 d | remote-desktop, android, web-browser and their sockets; preview, tunnel(s), share-host, tailscale, cloud, loopback, speech, vault, proxy, antigravity-accounts, jira, cli, logs, trace, upgrade, debug and remaining system/settings. Own the 31 account credential method/route pairs listed below. Add separate Claude and Codex accounts via OAuth inside ppm-rs, Switch account, and rotation when an account reaches its limit. Never import tokens from ~/.ppm. | Ship by family: browser tab then device viewer, private preview, settings/integrations and diagnostics. Test binary frames, nonce expiry, feature flags, revocation and disconnect cleanup against disposable peers. Verify explicit switching and limit-triggered rotation with separately enrolled test accounts. Exercise service and upgrade operations only in a VM. |
 
 **After P6.** Daily local editing and two chat providers take priority. The extension ABI and LSP each introduce child-process lifecycles. External DB drivers, Android, screen control, tunnels, Telegram, Jira and cloud need separate peers, credentials or devices. Assistant automation needs storage and reliable cross-session messaging. Ship those in later gates. Keep optional capabilities disabled through existing UI-supported settings where available; document unavailable panels where the UI has no switch. A visible control must not report a successful write that did nothing.
 
@@ -209,4 +209,24 @@ Of the 135 audited 501s, **31 belong to P10 multi-account** and **104 are due no
 ### Other P1–P7 gaps
 
 - Chat WebSocket `/ws/project/:project/chat/:id` is refused on Rust for session id `9371` with `providerId=claude`, `codex` and none, where TypeScript upgrades. The cause is not checked; the probe uses a made-up session id, so it may be that Rust opens only a known session.
-- 405 on a mounted method (the rows flagged `405-FALSE-GREEN` in the table).
+### Mounted methods returning 405
+
+These 15 additional pairs bring the immediate audit backlog to 119. The basic-routes helper owns 112 pairs (98 plus 14). The P8 Telegram helper owns seven pairs (six plus one). Each needs a paired fixture through the mounted method.
+
+| Method | Route | Pinned TS probe status | Owner |
+|---|---|---:|---|
+| POST | `/api/project/:projectName/chat/sessions/:id/messages` | 400 | Basic routes |
+| POST | `/api/project/:projectName/tags` | 400 | Basic routes |
+| POST | `/api/settings/mcp` | 400 | Basic routes |
+| DELETE | `/api/project/:projectName/chat/sessions` | 400 | Basic routes |
+| PUT | `/api/settings/clawbot` | 200 | P8 Telegram |
+| PUT | `/api/settings/config-key` | 400 | Basic routes |
+| PUT | `/api/settings/design` | 400 | Basic routes |
+| PUT | `/api/settings/device-name` | 400 | Basic routes |
+| PUT | `/api/settings/keybindings` | 200 | Basic routes |
+| PUT | `/api/settings/proxy` | 200 | Basic routes |
+| PUT | `/api/settings/query-audit` | 200 | Basic routes |
+| PUT | `/api/settings/session-trace` | 200 | Basic routes |
+| PUT | `/api/settings/theme` | 400 | Basic routes |
+| POST | `/api/settings/themes` | 400 | Basic routes |
+| DELETE | `/api/settings/approval-rules` | 400 | Basic routes |
