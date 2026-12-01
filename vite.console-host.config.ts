@@ -2,7 +2,7 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 /**
@@ -38,8 +38,13 @@ function consoleHostManifest(): Plugin {
           const bytes = readFileSync(path);
           return { path: name, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
         });
-      const pkg = JSON.parse(readFileSync(resolve(__dirname, "package.json"), "utf-8")) as { version: string };
-      const manifest = { name: "ppm-console-ui", version: pkg.version, minProtocol: PROTOCOL_VERSION, protocol: PROTOCOL_VERSION, files };
+      // The package's own version, not PPM's: it moves only when the content does, at release
+      // (`scripts/console-host-ui-release.ts`), so the owner signs it only then. Same shape as the
+      // signing script writes, so an unchanged build gives the manifest that was signed.
+      const recordFile = resolve(__dirname, "native/ppm-console-host/ui-release.json");
+      const recorded = existsSync(recordFile) ? (JSON.parse(readFileSync(recordFile, "utf-8")) as { version?: string }).version : undefined;
+      files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      const manifest = { name: "ppm-console-ui", version: recorded ?? "0.0.0", minProtocol: PROTOCOL_VERSION, files };
       writeFileSync(join(OUT_DIR, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
     },
   };

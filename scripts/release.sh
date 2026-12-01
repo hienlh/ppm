@@ -153,14 +153,40 @@ run bun run build:web      || fail "build:web failed."
 run bun scripts/copy-monaco.ts || fail "copy-monaco failed."
 run bun scripts/precompress-web.ts || fail "precompress-web failed."
 # The Console Host's viewer package (`native/ppm-console-host/ui/`): it ships in the npm package and
-# beside the binary, and PPM hands it to the service with `stage-ui`. Its manifest carries the PPM
-# version, so a release rebuilds it; then every file is checked against that manifest.
+# beside the binary, and PPM hands it to the service with `stage-ui`, which accepts it only with the
+# owner's minisign signature (security design D15, D17). The package has its own version, which moves
+# only when its content does (`scripts/console-host-ui-release.ts`): unchanged, the last signature is
+# reused; changed, the owner signs it here. minisign asks for the key's password on this terminal;
+# this script never reads, passes or stores it, and stops if no person is at the terminal.
 run bun run build:console-host-ui || fail "build:console-host-ui failed."
-if [ "$DRY_RUN" != "1" ]; then
+if [ "$DRY_RUN" = "1" ]; then
+  echo "  [dry-run] would compare the viewer package with the last signed one and ask you to sign it only if it changed"
+else
+  UI_OUT=$(bun scripts/console-host-ui-release.ts prepare) || fail "preparing the viewer package failed."
+  UI_STATE=$(printf '%s\n' "$UI_OUT" | grep -E '^UI_STATE=(unchanged|changed)$' | cut -d= -f2)
+  UI_VERSION=$(printf '%s\n' "$UI_OUT" | grep -E '^UI_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' | cut -d= -f2)
+  { [ -n "$UI_STATE" ] && [ -n "$UI_VERSION" ]; } || fail "could not read the viewer package's state."
+  if [ "$UI_STATE" = "changed" ]; then
+    echo "  -> the viewer package changed: version $UI_VERSION needs your signature"
+    { [ -t 0 ] && [ -t 1 ]; } \
+      || fail "the viewer package changed and needs your signature: run this release yourself in a terminal (minisign asks for the key's password there)."
+    { [ -n "${PPM_CONSOLE_UI_SIGNING_KEY:-}" ] && [ -f "$PPM_CONSOLE_UI_SIGNING_KEY" ]; } \
+      || fail "set PPM_CONSOLE_UI_SIGNING_KEY to the path of your minisign secret key file (the file's path, never its password)."
+    UI_PUB=$(mktemp)
+    { echo "untrusted comment: PPM release key"; grep -vE '^\s*(#|$)' native/ppm-console-host/protocol/release-keys.txt | head -1; } > "$UI_PUB"
+    bun scripts/sign-console-host-package.ts native/ppm-console-host/ui --name ppm-console-ui --version "$UI_VERSION" \
+      --key "$PPM_CONSOLE_UI_SIGNING_KEY" --pub "$UI_PUB" || { rm -f "$UI_PUB"; fail "signing the viewer package failed."; }
+    rm -f "$UI_PUB"
+    bun scripts/console-host-ui-release.ts record || fail "recording the signed viewer package failed."
+  else
+    echo "  -> the viewer package is unchanged: version $UI_VERSION, its signature reused"
+  fi
   bun -e 'import { checkBundledUi } from "./src/services/console-host/console-host-bundle.ts";
+import { existsSync } from "node:fs";
 const r = checkBundledUi("native/ppm-console-host/ui");
 if (!r.ok) { console.error(r.error); process.exit(1); }
-console.log(`  -> viewer package ${r.ui.version}, ${r.ui.files.length} files`);' || fail "the viewer package does not match its manifest."
+if (!existsSync("native/ppm-console-host/ui/manifest.json.minisig")) { console.error("no signature beside the manifest"); process.exit(1); }
+console.log(`  -> viewer package ${r.ui.version}, ${r.ui.files.length} files, signed`);' || fail "the viewer package does not match its manifest or is not signed."
 fi
 
 # Skill assets are generated artifacts kept in git (mirrors the published pkg).
@@ -168,11 +194,12 @@ fi
 # matches exactly what npm ships.
 if [ "$DRY_RUN" = "1" ]; then
   echo "  [dry-run] would commit + push regenerated assets/skills and the viewer package to origin/$BRANCH if they changed"
-elif [ -n "$(git status --porcelain assets/skills native/ppm-console-host/ui)" ]; then
+elif [ -n "$(git status --porcelain assets/skills native/ppm-console-host/ui native/ppm-console-host/ui-release.json native/ppm-console-host/ui-release.minisig)" ]; then
   echo "  -> skill assets changed — committing"
   # `-A` on the viewer package: a rebuild removes the old hashed files as well as adding new ones.
   git add assets/skills
   git add -A native/ppm-console-host/ui
+  [ -f native/ppm-console-host/ui-release.json ] && git add native/ppm-console-host/ui-release.json native/ppm-console-host/ui-release.minisig
   git commit -q -m "chore: regenerate skill assets and the viewer package for $TAG"
   git push origin "$BRANCH" || fail "pushing skill-asset commit failed (remote moved?)."
 fi

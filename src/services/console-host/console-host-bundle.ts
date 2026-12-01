@@ -49,7 +49,9 @@ export function checkBundledUi(dir: string | null = findBundledUiDir()): BundleC
   if (m.name !== "ppm-console-ui") return fail("manifest.json is not a viewer package");
   const version = m.version;
   if (typeof version !== "string" || !parseVersion(version)) return fail("manifest.json has no valid version");
-  const protocol = m.protocol, minProtocol = m.minProtocol;
+  // `protocol` is optional: the signing script writes `minProtocol` only, which is what the service checks.
+  const minProtocol = m.minProtocol;
+  const protocol = m.protocol === undefined ? minProtocol : m.protocol;
   if (!Number.isInteger(protocol) || !Number.isInteger(minProtocol)) return fail("manifest.json has no protocol");
   if (!Array.isArray(m.files) || m.files.length === 0 || m.files.length > MAX_FILES) return fail("manifest.json lists no files");
 
