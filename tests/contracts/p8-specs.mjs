@@ -309,4 +309,15 @@ for(const [port,home,file,sql] of [
     assert.equal(greenResult.data.spec.tasks[0].status,"done");
     assert.equal(greenResult.data.message,"Green: task 1 done. Whole suite: no new failures.");
     console.log("PASS Thorough task approval starts the baseline before suite comparison",port);
+    const [sessionStatus,session]=await post("project/demo/chat/sessions",{providerId:"claude",title:"New session",spec:{kind:"bugfix",title:"  Fix startup  ",checks:"thorough"}});
+    assert.equal(sessionStatus,201);
+    assert.deepEqual(session.data.spec,{slug:"fix-startup"});
+    const sessionSpec=(await get("fix-startup"))[1].data;
+    assert.equal(sessionSpec.sessionId,session.data.id);
+    assert.equal(sessionSpec.kind,"bugfix");
+    assert.equal(sessionSpec.checks,"thorough");
+    const [ordinaryStatus,ordinary]=await post("project/demo/chat/sessions",{providerId:"claude",spec:{kind:"unknown"}});
+    assert.equal(ordinaryStatus,201);
+    assert.equal(ordinary.data.spec,undefined);
+    console.log("PASS a new chat binds its spec and an unknown spec kind leaves an ordinary chat",port);
 }

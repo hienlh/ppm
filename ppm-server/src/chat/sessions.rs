@@ -62,22 +62,29 @@ async fn create(
         return crate::assistant::sessions::create(s,body["title"].as_str().unwrap_or("New Chat").into(),provider.into()).await;
     }
     let design=body.get("designSlug").filter(|v|!v.is_null()).map(|v|v.as_str().filter(|slug|crate::design_preview::slug_ok(slug)).map(str::to_owned).ok_or_else(||api::bad("Invalid designSlug"))).transpose()?;
-    if body.get("spec").is_some_and(|v| !v.is_null())
-    {
-        return Err(api::Failure(
-            axum::http::StatusCode::NOT_IMPLEMENTED,
-            "Specialist sessions unavailable in this build".into(),
-        ));
-    }
+    let spec = &body["spec"];
+    let start_spec = design.is_none() && matches!(spec["kind"].as_str(),Some("quick"|"feature"|"bugfix"));
+    let spec_title = spec["title"].as_str().map(str::trim).filter(|s|!s.is_empty())
+        .or_else(||body["title"].as_str().filter(|s|!s.is_empty())).unwrap_or("Spec")
+        .chars().take(120).collect::<String>();
+    let spec_options = json!({"kind":spec["kind"],"checks":spec["checks"],"workflow":spec["workflow"]});
     let title = body["title"].as_str().unwrap_or("New Chat").to_owned();
-    api::db(s,move|db|{
+    api::db(s.clone(),move|db|{
         let path=api::project_path(db,&name)?;
         let tx=db.transaction()?;
         let (id, created)=insert_session(&tx,&name,&title,codex)?;
         if let Some(slug)=design{tx.execute("INSERT INTO session_designs(session_id,design_slug) VALUES(?,?)",rusqlite::params![id,slug])?;}
         tx.commit()?;
         let provider=if codex{"codex"}else{"claude"};
-        Ok((axum::http::StatusCode::CREATED,api::ok(json!({"id":id,"providerId":provider,"title":title,"projectName":name,"projectPath":path,"createdAt":created}))))
+        let mut created_session=json!({"id":id,"providerId":provider,"title":title,"projectName":name,"projectPath":path,"createdAt":created});
+        if start_spec {
+            let mut options=spec_options;
+            options["sessionId"]=json!(id);
+            if let Ok(view)=crate::specs::create_in_project(db,&s,&name,&path,&options,&spec_title) {
+                created_session["spec"]=json!({"slug":view["slug"]});
+            }
+        }
+        Ok((axum::http::StatusCode::CREATED,api::ok(created_session)))
     }).await
 }
 async fn list(

@@ -252,7 +252,7 @@ async fn attach(
     Ok(api::ok(result))
 }
 
-fn create_in_project(
+pub(crate) fn create_in_project(
     db: &mut rusqlite::Connection,
     s: &Server,
     name: &str,

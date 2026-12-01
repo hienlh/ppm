@@ -8,7 +8,7 @@ This inventory was taken at `66502256`. Reference paths and line numbers refer t
 | files/media.rs:191 | Transcode requested with no working H.264 encoder | Reference refusal confirmed. Missing ffmpeg or encoder throws at `src/services/media-transcode/transcode-stream.ts:99`. The HTTP handler returns 501 at `src/server/helpers/media-route-handlers.ts:73`. |
 | accounts.rs:20 | Account route served by the placeholder | Open pending P10 integration and valid account fixtures. |
 | chat/sessions.rs:52 | Session create with a provider other than Claude or Codex | Open. Test supported providers and the reference's unknown-provider response. |
-| chat/sessions.rs:68 | Session create with a non-null spec | Open. Exercise a valid spec and chat binding. |
+| chat/sessions.rs:68 | Session create with a non-null spec | Implemented through the spec store. Paired `p8-specs` verifies the returned slug, session binding, kind and checks for a new bugfix spec. An unknown kind creates an ordinary chat on both servers. |
 | assistant/settings_route.rs:85 | In-process settings call reaches its fallback | Open. Compare the allowlist against mounted pane handlers. |
 | basic/file_changes.rs:44 | A real edit requires a snapshot, Git comparison, undo journal or transcript | Open. The existing basic-file-changes fixture explicitly expects Rust-only 501s here. |
 | database/server_routes.rs:27 | Saved SQLite connection reaches the server-connection helper | Open. Exercise each caller with a saved SQLite file and compare the response. |
