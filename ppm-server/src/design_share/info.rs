@@ -79,7 +79,14 @@ fn manifest(s: &Server, link: &links::Resolved) -> Result<Value, Failure> {
     )
 }
 
-pub(super) async fn get(State(s): State<Server>, Path(code): Path<String>) -> Response {
+pub(super) async fn get(
+    State(s): State<Server>,
+    Path(code): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(r) = super::read_limit(&s, super::limits::Read::Api, &headers) {
+        return r;
+    }
     let mut reply = match links::resolve(s.clone(), code).await {
         None => {
             Failure(StatusCode::NOT_FOUND, "This link is no longer valid".into()).into_response()

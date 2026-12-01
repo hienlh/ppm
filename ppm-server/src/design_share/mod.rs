@@ -1,8 +1,9 @@
 mod assets;
 mod info;
-mod snapshots;
-pub(crate) mod restore;
+pub(crate) mod limits;
 pub(crate) mod links;
+pub(crate) mod restore;
+mod snapshots;
 use crate::Server;
 use axum::{
     extract::{Path, Request, State},
@@ -32,7 +33,14 @@ async fn invalid_page() -> Response {
 
 const GUEST_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; worker-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'";
 
-async fn page(State(state): State<Server>, Path(code): Path<String>) -> Response {
+async fn page(
+    State(state): State<Server>,
+    Path(code): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(r) = read_limit(&state, limits::Read::Api, &headers) {
+        return r;
+    }
     if links::resolve(state, code).await.is_none() {
         return invalid_page().await;
     }
@@ -106,4 +114,33 @@ pub fn routes() -> Router<Server> {
     Router::new()
         .nest("/s", guest)
         .route("/s/", any(invalid_page))
+}
+
+fn read_limit(
+    state: &Server,
+    budget: limits::Read,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
+    let wait = state
+        .share_limits
+        .take_read(budget, &limits::client_key(headers));
+    if wait == 0 {
+        return None;
+    }
+    let mut r = crate::api::Failure(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many requests; wait a moment and try again".into(),
+    )
+    .into_response();
+    for (k, v) in [
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-robots-tag", "noindex, nofollow"),
+        ("x-content-type-options", "nosniff"),
+    ] {
+        r.headers_mut().insert(k, v.parse().unwrap());
+    }
+    r.headers_mut()
+        .insert("retry-after", limits::retry_after(wait).parse().unwrap());
+    Some(r)
 }

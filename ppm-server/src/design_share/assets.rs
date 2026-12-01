@@ -174,6 +174,9 @@ pub(super) async fn get(
     Path((code, path)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if let Some(r) = super::read_limit(&s, super::limits::Read::Assets, req.headers()) {
+        return r;
+    }
     let mut result = match links::resolve(s.clone(), code.clone()).await {
         Some(pin) => serve(s, pin.pin, &code, &path, req)
             .await

@@ -12,7 +12,7 @@ Each item stays open until the paired fixtures pass after rebasing on main. HEAD
 - [x] Print preview (page and slide HTML, CSP, refresh refusal)
 - [x] Owner and guest preview design system aliases
 - [ ] Project design CRUD and listing
-- [ ] Valid share links and guest scope
+- [x] Valid share links and guest scope
 - [ ] Owner and guest comments
 - [x] Design snapshots and restore (history, pre-restore backup, undo and interrupted swap recovery)
 - [ ] Design MCP tools
