@@ -34,7 +34,7 @@ async fn list(State(s): State<Server>) -> Reply {
     api::db(s.clone(), move |db| Ok(api::ok(json!({"managers":summaries(db,&s)?})))).await
 }
 
-fn summaries(db: &Connection, server: &Server) -> Result<Vec<Value>, Failure> {
+pub(super) fn summaries(db: &Connection, server: &Server) -> Result<Vec<Value>, Failure> {
     let config = crate::chat::prepare::config(db)?;
     let mut stmt = db.prepare(
         "SELECT p.name,m.project_path,m.session_id,m.provider_id,

@@ -52,6 +52,19 @@ for (const [port,home,file,query] of [
   assert.equal((await request("GET","cards?limit=2")).data.nextBefore,1);
   assert.equal((await request("GET","cards?before=1")).data.cards.length,0);
   for(const q of ["limit=101","before=0","project="])assert.equal((await request("GET","cards?"+q)).ok,false);
+  const cardRoute="cards/00000000-0000-4000-8000-00000000000";
+  assert.equal((await request("POST",cardRoute+"1/dismiss")).ok,false);
+  for(const action of ["dismiss","dismiss","restore"]){
+    const response=await request("POST",cardRoute+"4/"+action);
+    assert.equal(response.data.card.status,"dismissed");
+    assert.equal(response.data.card.answer.by,"user");
+    assert.ok(Number.isInteger(response.data.card.answer.at));
+    transcript.at(-1)[3].data.card.answer.at="<time>";
+  }
+  const withdrawn=new Database(home+"/"+file);
+  withdrawn.query("UPDATE assistant_cards SET answer_json=? WHERE kind='budget'").run(JSON.stringify({by:"manager",withdrawn:true}));
+  withdrawn.close();
+  assert.equal((await request("POST",cardRoute+"4/restore")).data.card.status,"open");
   const base="http://127.0.0.1:"+port+"/api/";
   assert.deepEqual((await request("GET","managers")).data.managers,[]);
   const post=async(path,body)=>(await (await fetch(base+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)})).json()).data;

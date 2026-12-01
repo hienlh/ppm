@@ -4,6 +4,41 @@ use std::collections::HashMap;
 
 pub(super) fn routes() -> Router<Server> {
     Router::new().route("/api/assistant/cards",get(list)).route("/api/assistant/cards/open",get(open))
+        .route("/api/assistant/cards/{id}/dismiss",axum::routing::post(dismiss))
+        .route("/api/assistant/cards/{id}/restore",axum::routing::post(restore))
+}
+
+type ActionReply=Result<(StatusCode,axum::Json<Value>),Failure>;
+async fn dismiss(State(s):State<Server>,Path(id):Path<String>)->ActionReply{transition(s,id,false).await}
+async fn restore(State(s):State<Server>,Path(id):Path<String>)->ActionReply{transition(s,id,true).await}
+async fn transition(s:Server,id:String,restore:bool)->ActionReply{
+    let missing=||Failure(StatusCode::NOT_FOUND,"No such card".into());
+    if id.len()!=36 || !id.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-'){return Err(missing());}
+    api::db(s.clone(),move|db|{
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let read=||tx.query_row("SELECT c.*,p.name AS project_name FROM assistant_cards c LEFT JOIN projects p ON p.path=c.project_key WHERE c.id=?",[&id],render).optional();
+        let before=read()?.ok_or_else(missing)?;
+        let conflict=if restore{
+            (before["status"]!="dismissed" || before["answer"]["withdrawn"]!=true).then_some("This card was not withdrawn")
+        }else{(before["status"]!="open").then_some("already_answered")};
+        if let Some(error)=conflict{return Ok((StatusCode::CONFLICT,axum::Json(json!({"ok":false,"error":error,"data":{"card":before}}))));}
+        if !restore && !matches!(before["kind"].as_str(),Some("needs_decision"|"urgent"|"done"|"failed"|"budget")){
+            return Err(api::bad("This card cannot be dismissed"));
+        }
+        let now=jiff::Timestamp::now().as_millisecond();
+        let answer=(!restore).then(||json!({"by":"user","channel":"ppm","at":now}).to_string());
+        tx.execute("UPDATE assistant_cards SET status=?,answer_json=?,updated_at=? WHERE id=?",
+            params![if restore{"open"}else{"dismissed"},answer,now,id])?;
+        let card=read()?.ok_or_else(missing)?;
+        let counts=waiting_counts(&tx)?;
+        let waiting=matches!(card["kind"].as_str(),Some("needs_decision"|"urgent"|"approval"|"question"|"rules_change"|"budget"));
+        let managers=if waiting{Some(managers::summaries(&tx,&s)?)}else{None};
+        tx.commit()?;
+        let _=s.events.send(json!({"type":"assistant:card","card":card}).to_string());
+        let _=s.events.send(json!({"type":"assistant:waiting_changed","total":counts["total"],"byProject":counts["byProject"]}).to_string());
+        if let Some(list)=managers{let _=s.events.send(json!({"type":"assistant:managers_changed","managers":list}).to_string());}
+        Ok((StatusCode::OK,api::ok(json!({"card":card}))))
+    }).await
 }
 
 fn render(row:&rusqlite::Row<'_>)->rusqlite::Result<Value>{
