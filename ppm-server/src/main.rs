@@ -1,4 +1,5 @@
 mod group_chat;
+mod schedules;
 mod memory;
 mod tasks;
 mod teams;
