@@ -1,0 +1,365 @@
+//! One Telegram bot as the Assistant's bridge talks to it (`telegram-bot-client.ts`): long-polling for messages and
+//! button presses, sending and editing HTML messages, inline keyboards.
+//!
+//! Telegram's limits are handled here so no caller has to: a 429 is waited out once (Telegram says how long), a message
+//! Telegram cannot parse as HTML is resent as plain text rather than lost, and repeated edits of one message are spaced
+//! out. A failure that may still have delivered the message (a timeout, a dropped connection, a cut-off 2xx, a 504) is
+//! marked `maybe_sent`, because the Bot API has no idempotency key and a blind retry duplicates it.
+//! The token is in every URL, so nothing here logs a URL or a raw transport error.
+use super::ports::BoxFut;
+use crate::notifications::{http, telegram as base};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    /// None when Telegram was never reached.
+    pub error_code: Option<i64>,
+    pub description: String,
+    pub retry_after: Option<u64>,
+    pub maybe_sent: bool,
+}
+
+pub type Reply = Result<Value, Failure>;
+
+/// One Bot API call, answered with Telegram's JSON (`{ok,result}` or `{ok:false,error_code,...}`).
+pub trait Transport: Send + Sync {
+    fn call(&self, method: &str, body: Value, timeout_s: u64) -> BoxFut<Result<Value, Failure>>;
+}
+
+pub struct Curl {
+    pub token: String,
+}
+
+/// curl's own error numbers: a request that was sent and then lost (timeout 28, empty reply 52, receive failure 56,
+/// partial file 18, closed connection 55 on send) may well have arrived; a refused connection (7) or DNS failure (6) did not.
+fn network_maybe_sent(said: &str) -> bool {
+    ["(28)", "(52)", "(56)", "(18)", "(55)"].iter().any(|code| said.starts_with(code))
+}
+
+impl Transport for Curl {
+    fn call(&self, method: &str, body: Value, timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
+        let url = format!("{}/bot{}/{}", base::api_base(), self.token, method);
+        let token = self.token.clone();
+        Box::pin(async move {
+            let reply = http::request("POST", &url, &[("Content-Type", "application/json")], Some(&body.to_string()), timeout_s)
+                .await
+                .map_err(|e| {
+                    let said = base::scrub(&e, &token);
+                    Failure { error_code: None, maybe_sent: network_maybe_sent(&said), description: said, retry_after: None }
+                })?;
+            match serde_json::from_slice::<Value>(&reply.body) {
+                Ok(v) if v.is_object() => Ok(v),
+                _ if (200..300).contains(&reply.status) || reply.status == 504 => Err(Failure {
+                    error_code: None,
+                    description: format!("answer cut off (HTTP {})", reply.status),
+                    retry_after: None,
+                    maybe_sent: true,
+                }),
+                _ => Err(Failure {
+                    error_code: Some(reply.status as i64),
+                    description: format!("not a Bot API answer (HTTP {})", reply.status),
+                    retry_after: None,
+                    maybe_sent: false,
+                }),
+            }
+        })
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct SendOptions {
+    pub reply_markup: Option<Value>,
+    pub reply_to: Option<i64>,
+    pub silent: bool,
+}
+
+pub struct Options {
+    pub edit_interval: Duration,
+    pub max_retry_after_s: u64,
+    pub request_timeout_s: u64,
+    pub send_timeout_s: u64,
+    /// How a wait is taken; a test shrinks it.
+    pub scale: fn(Duration) -> Duration,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self { edit_interval: Duration::from_secs(1), max_retry_after_s: 30, request_timeout_s: 10, send_timeout_s: 30, scale: |d| d }
+    }
+}
+
+pub struct Client {
+    transport: Arc<dyn Transport>,
+    options: Options,
+    bot_id: String,
+    last_edit: Mutex<HashMap<String, Instant>>,
+}
+
+/// Telegram's HTML subset, turned into the text it reads as: tags dropped, entities decoded.
+pub fn strip_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => tag = false,
+            c if !tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+fn failure(v: &Value) -> Failure {
+    Failure {
+        error_code: v["error_code"].as_i64(),
+        description: v["description"].as_str().unwrap_or("no description").to_owned(),
+        retry_after: v["parameters"]["retry_after"].as_u64(),
+        maybe_sent: false,
+    }
+}
+
+impl Client {
+    pub fn new(token: &str, transport: Arc<dyn Transport>, options: Options) -> Self {
+        let bot_id = token.split(':').next().unwrap_or("").to_owned();
+        Self { transport, options, bot_id, last_edit: Mutex::default() }
+    }
+    pub fn curl(token: &str) -> Self {
+        Self::new(token, Arc::new(Curl { token: token.to_owned() }), Options::default())
+    }
+    /// The bot's id: the digits before the token's colon. Safe to log.
+    pub fn bot_id(&self) -> &str {
+        &self.bot_id
+    }
+
+    async fn once(&self, method: &str, body: &Value, timeout_s: u64) -> Reply {
+        let v = self.transport.call(method, body.clone(), timeout_s).await?;
+        if v["ok"] == true { Ok(v["result"].clone()) } else { Err(failure(&v)) }
+    }
+
+    /// One call with the single 429 wait.
+    async fn call(&self, method: &str, body: Value, timeout_s: u64) -> Reply {
+        let mut res = self.once(method, &body, timeout_s).await;
+        if let Err(f) = &res {
+            if f.error_code == Some(429) && f.retry_after.is_some_and(|s| s <= self.options.max_retry_after_s) {
+                tokio::time::sleep((self.options.scale)(Duration::from_secs(f.retry_after.unwrap()))).await;
+                res = self.once(method, &body, timeout_s).await;
+            }
+        }
+        if let Err(f) = &res {
+            if f.error_code.is_some() && method != "getUpdates" {
+                eprintln!("[telegram] {method} failed: {} {}", f.error_code.unwrap(), f.description);
+            }
+        }
+        res
+    }
+
+    /// A text call: a message Telegram cannot parse as HTML goes again as plain text.
+    async fn text_call(&self, method: &str, mut body: Value, timeout_s: u64) -> Reply {
+        let res = self.call(method, body.clone(), timeout_s).await;
+        if let Err(f) = &res {
+            if f.error_code == Some(400) && f.description.to_ascii_lowercase().contains("can't parse entities") {
+                eprintln!("[telegram] {method}: Telegram could not parse the HTML; sending it as plain text");
+                body["text"] = json!(strip_html(body["text"].as_str().unwrap_or("")));
+                body.as_object_mut().unwrap().remove("parse_mode");
+                return self.call(method, body, timeout_s).await;
+            }
+        }
+        res
+    }
+
+    /// Long-poll for messages and button presses. `offset` confirms every update before it.
+    pub async fn get_updates(&self, offset: i64, timeout_s: u64) -> Reply {
+        self.once("getUpdates", &json!({"offset":offset,"timeout":timeout_s,"allowed_updates":["message","callback_query"]}), timeout_s + 10).await
+    }
+
+    pub async fn send_message(&self, chat_id: &str, html: &str, options: &SendOptions) -> Reply {
+        let mut body = json!({"chat_id":chat_id,"text":html,"parse_mode":"HTML","link_preview_options":{"is_disabled":true}});
+        if let Some(m) = &options.reply_markup {
+            body["reply_markup"] = m.clone();
+        }
+        if let Some(id) = options.reply_to {
+            body["reply_parameters"] = json!({"message_id":id,"allow_sending_without_reply":true});
+        }
+        if options.silent {
+            body["disable_notification"] = json!(true);
+        }
+        self.text_call("sendMessage", body, self.options.send_timeout_s).await
+    }
+
+    /// Replace a message's text. An edit within the interval of the last one to the same message is skipped
+    /// (`Ok(None)`: throttled) unless `last`; "message is not modified" counts as success.
+    pub async fn edit_message_text(&self, chat_id: &str, message_id: i64, html: &str, markup: Option<&Value>, last: bool) -> Result<Option<()>, Failure> {
+        let key = format!("{chat_id}:{message_id}");
+        {
+            let mut seen = self.last_edit.lock().unwrap();
+            let now = Instant::now();
+            if !last && seen.get(&key).is_some_and(|at| now.duration_since(*at) < self.options.edit_interval) {
+                return Ok(None);
+            }
+            if seen.len() > 500 {
+                seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(60));
+            }
+            seen.insert(key, now);
+        }
+        let mut body = json!({"chat_id":chat_id,"message_id":message_id,"text":html,"parse_mode":"HTML","link_preview_options":{"is_disabled":true}});
+        if let Some(m) = markup {
+            body["reply_markup"] = m.clone();
+        }
+        match self.text_call("editMessageText", body, self.options.request_timeout_s).await {
+            Ok(_) => Ok(Some(())),
+            Err(f) if f.description.contains("message is not modified") => Ok(Some(())),
+            Err(f) => Err(f),
+        }
+    }
+
+    pub async fn delete_message(&self, chat_id: &str, message_id: i64) -> Reply {
+        self.call("deleteMessage", json!({"chat_id":chat_id,"message_id":message_id}), self.options.request_timeout_s).await
+    }
+
+    pub async fn answer_callback_query(&self, id: &str, text: Option<&str>) -> Reply {
+        let mut body = json!({"callback_query_id":id});
+        if let Some(t) = text {
+            body["text"] = json!(t.chars().take(200).collect::<String>());
+        }
+        self.call("answerCallbackQuery", body, self.options.request_timeout_s).await
+    }
+
+    /// Replace the buttons under a message; `None` removes them.
+    pub async fn edit_message_reply_markup(&self, chat_id: &str, message_id: i64, markup: Option<&Value>) -> Reply {
+        self.call(
+            "editMessageReplyMarkup",
+            json!({"chat_id":chat_id,"message_id":message_id,"reply_markup":markup.cloned().unwrap_or(json!({"inline_keyboard":[]}))}),
+            self.options.request_timeout_s,
+        )
+        .await
+    }
+
+    pub async fn set_my_commands(&self, commands: &[(&str, &str)]) -> Reply {
+        let list: Vec<Value> = commands.iter().map(|(c, d)| json!({"command":c,"description":d})).collect();
+        self.call("setMyCommands", json!({"commands":list}), self.options.request_timeout_s).await
+    }
+}
+
+#[cfg(test)]
+pub mod fake {
+    use super::*;
+
+    /// Scripted answers by method, and a record of every call.
+    #[derive(Default)]
+    pub struct Fake {
+        pub calls: Mutex<Vec<(String, Value)>>,
+        answers: Mutex<HashMap<String, Vec<Result<Value, Failure>>>>,
+        next_id: Mutex<i64>,
+    }
+    impl Fake {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self { next_id: Mutex::new(100), ..Default::default() })
+        }
+        /// The next call of `method` gets this (then the default).
+        pub fn script(&self, method: &str, answer: Result<Value, Failure>) {
+            self.answers.lock().unwrap().entry(method.to_owned()).or_default().push(answer);
+        }
+        pub fn sent(&self, method: &str) -> Vec<Value> {
+            self.calls.lock().unwrap().iter().filter(|(m, _)| m == method).map(|(_, b)| b.clone()).collect()
+        }
+        pub fn texts(&self) -> Vec<String> {
+            self.sent("sendMessage").iter().map(|b| b["text"].as_str().unwrap_or("").to_owned()).collect()
+        }
+    }
+    impl Transport for Fake {
+        fn call(&self, method: &str, body: Value, _timeout_s: u64) -> BoxFut<Result<Value, Failure>> {
+            self.calls.lock().unwrap().push((method.to_owned(), body));
+            let scripted = {
+                let mut all = self.answers.lock().unwrap();
+                all.get_mut(method).filter(|v| !v.is_empty()).map(|v| v.remove(0))
+            };
+            let default = if method == "getUpdates" {
+                json!({"ok":true,"result":[]})
+            } else if method == "sendMessage" {
+                let mut id = self.next_id.lock().unwrap();
+                *id += 1;
+                json!({"ok":true,"result":{"message_id":*id}})
+            } else {
+                json!({"ok":true,"result":true})
+            };
+            let long_poll = method == "getUpdates";
+            Box::pin(async move {
+                if long_poll {
+                    // A real long poll waits; an instant answer would spin the poller's loop.
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                scripted.unwrap_or(Ok(default))
+            })
+        }
+    }
+    pub fn client(fake: &Arc<Fake>) -> Client {
+        Client::new("1:x", fake.clone(), Options { scale: |_| Duration::ZERO, ..Default::default() })
+    }
+    /// A client whose edits are not spaced, for code that edits one message in quick succession.
+    pub fn unthrottled(fake: &Arc<Fake>) -> Client {
+        Client::new("1:x", fake.clone(), Options { scale: |_| Duration::ZERO, edit_interval: Duration::ZERO, ..Default::default() })
+    }
+    pub fn limited(retry_after: u64) -> Result<Value, Failure> {
+        Ok(json!({"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":retry_after}}))
+    }
+    pub fn refused(code: i64, description: &str) -> Result<Value, Failure> {
+        Ok(json!({"ok":false,"error_code":code,"description":description}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::*;
+    use super::*;
+
+    #[tokio::test]
+    async fn a_429_is_waited_out_once() {
+        let fake = Fake::new();
+        fake.script("sendMessage", limited(2));
+        let ok = client(&fake).send_message("5", "hi", &SendOptions::default()).await;
+        assert!(ok.is_ok());
+        assert_eq!(fake.sent("sendMessage").len(), 2);
+        fake.script("sendMessage", limited(2));
+        fake.script("sendMessage", limited(2));
+        assert_eq!(client(&fake).send_message("5", "hi", &SendOptions::default()).await.unwrap_err().error_code, Some(429));
+        let long = Fake::new();
+        long.script("sendMessage", limited(31));
+        assert!(client(&long).send_message("5", "hi", &SendOptions::default()).await.is_err());
+        assert_eq!(long.sent("sendMessage").len(), 1, "a wait over 30 s is the queue's to sleep, not the client's");
+    }
+    #[tokio::test]
+    async fn unparseable_html_goes_again_as_plain_text() {
+        let fake = Fake::new();
+        fake.script("sendMessage", refused(400, "Bad Request: can't parse entities: Unsupported start tag"));
+        client(&fake).send_message("5", "<b>a</b> &amp; b", &SendOptions::default()).await.unwrap();
+        let calls = fake.sent("sendMessage");
+        assert_eq!(calls[1]["text"], "a & b");
+        assert!(calls[1].get("parse_mode").is_none());
+    }
+    #[tokio::test]
+    async fn edits_of_one_message_are_spaced_unless_final() {
+        let fake = Fake::new();
+        let c = client(&fake);
+        assert_eq!(c.edit_message_text("5", 9, "a", None, false).await.unwrap(), Some(()));
+        assert_eq!(c.edit_message_text("5", 9, "b", None, false).await.unwrap(), None);
+        assert_eq!(c.edit_message_text("5", 9, "c", None, true).await.unwrap(), Some(()));
+        assert_eq!(c.edit_message_text("5", 10, "d", None, false).await.unwrap(), Some(()));
+        fake.script("editMessageText", refused(400, "Bad Request: message is not modified"));
+        assert_eq!(c.edit_message_text("5", 11, "e", None, true).await.unwrap(), Some(()));
+    }
+    #[test]
+    fn curl_errors_say_whether_the_request_may_have_arrived() {
+        for sent in ["(28) Operation timed out", "(52) Empty reply from server", "(56) Recv failure"] {
+            assert!(network_maybe_sent(sent), "{sent}");
+        }
+        for not in ["(7) Failed to connect", "(6) Could not resolve host", "request failed"] {
+            assert!(!network_maybe_sent(not), "{not}");
+        }
+        assert_eq!(strip_html("<b>x</b> &lt;y&gt;"), "x <y>");
+    }
+}

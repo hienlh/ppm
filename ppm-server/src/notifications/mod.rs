@@ -4,16 +4,16 @@ mod connect;
 mod dispatcher;
 mod feed;
 mod format;
-mod http;
+pub(crate) mod http;
 mod ntfy;
 mod push;
 mod routes;
 mod settings;
-mod telegram;
+pub(crate) mod telegram;
 
 #[allow(unused_imports)]
 pub use dispatcher::{broadcast, DetailStyle, Options, Outcome, Payload};
-pub use format::{extension_deep_link, notification_path};
+pub use format::{escape_html, extension_deep_link, notification_path};
 pub use routes::routes;
 
 use rusqlite::{Connection, OptionalExtension};

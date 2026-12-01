@@ -1,6 +1,10 @@
 mod settings;
 pub(crate) mod sessions;
 mod managers;
+pub(crate) mod telegram;
+pub mod restart_news;
+pub mod wake;
+pub mod watch;
 use crate::{
     api::{self, Failure, Reply},
     Server,
@@ -18,6 +22,7 @@ use serde_json::{json, Value};
 pub fn routes() -> Router<Server> {
     Router::new()
         .merge(managers::routes())
+        .merge(telegram::routes())
         .route("/api/assistant/settings",get(settings::get))
         .merge(sessions::routes())
         .route("/api/assistant/waiting", get(waiting))

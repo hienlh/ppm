@@ -1,0 +1,91 @@
+{
+ "steps": [
+  {
+   "op": "sourceRetry",
+   "value": true
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w1"
+    }
+   ]
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "failed",
+   "error": "boom\nsecond line"
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "advance",
+   "ms": 61000
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "done"
+  },
+  {
+   "op": "advance",
+   "ms": 61000
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "stopped",
+   "cancelledBy": "user"
+  },
+  {
+   "op": "setItems",
+   "items": [
+    {
+     "key": "w2"
+    }
+   ]
+  },
+  {
+   "op": "sourceRetry",
+   "value": false
+  },
+  {
+   "op": "nextSend",
+   "value": "error:no provider"
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "advance",
+   "ms": 61000
+  },
+  {
+   "op": "pump",
+   "session": "a1"
+  },
+  {
+   "op": "turnEnded",
+   "session": "a1",
+   "outcome": "stopped",
+   "error": "killed"
+  }
+ ]
+}
