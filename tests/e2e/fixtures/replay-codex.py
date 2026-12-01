@@ -82,6 +82,14 @@ for line in sys.stdin:
                         result=json.load(response)["result"]
                         assert bool(result.get("isError")) == expected_error
                         assert json.loads(result["content"][0]["text"])["sessions"] == []
+                foreign=(Path.cwd()/"foreign-peer").read_text()
+                message["params"]["arguments"]={"session_ids":[foreign]}
+                req=urllib.request.Request(sessions["url"],data=json.dumps(message).encode(),headers=session_headers)
+                with urllib.request.urlopen(req,timeout=5) as response:
+                    result=json.load(response)["result"]
+                    assert result["isError"]
+                    refused=json.loads(result["content"][0]["text"])
+                    assert refused=={"sessions":[],"errors":[foreign+": That session belongs to another project; the session tools reach your own project only."]}
                 peer=(Path.cwd()/"status-peer").read_text()
                 message["params"]["arguments"]={"session_ids":[peer]}
                 req=urllib.request.Request(sessions["url"],data=json.dumps(message).encode(),headers=session_headers)

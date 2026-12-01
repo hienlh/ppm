@@ -11,6 +11,10 @@ for(const [port,home,file,sql] of [
   const root=mkdtempSync("/tmp/paired-controls-");
   async function post(path,body){const r=await fetch("http://127.0.0.1:"+port+path,{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body)});assert(r.ok);return (await r.json()).data;}
   await post("/api/projects",{name:"controls",path:root});
+  const other=mkdtempSync("/tmp/other-controls-");
+  await post("/api/projects",{name:"other-controls",path:other});
+  const foreign=await post("/api/project/other-controls/chat/sessions",{providerId:"codex",title:"Private fixture"});
+  writeFileSync(root+"/foreign-peer",foreign.id);
   const settings=await fetch("http://127.0.0.1:"+port+"/api/settings/ai",{method:"PUT",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({ppm_tools:{session_status:true}})});
   assert.equal(settings.status,200);
   for(const scenario of ["decline","allow","routing","specs","steer","cancel","queue","death"]){
