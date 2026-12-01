@@ -18,7 +18,8 @@ pub(super) async fn get(State(s): State<Server>) -> Reply {
             if let Some(mode @ ("ask"|"full"))=saved["permission_mode"].as_str(){settings["permission_mode"]=json!(mode);}
             if let Some(zone)=saved["timezone"].as_str(){settings["timezone"]=json!(zone);}
         }
-        let servers=settings["mcp_servers"].as_array().into_iter().flatten().filter_map(mask_server).collect::<Vec<_>>();
+        let mut names=std::collections::HashSet::new();
+        let servers=settings["mcp_servers"].as_array().into_iter().flatten().take(20).filter_map(mask_server).filter(|server| names.insert(server["name"].as_str().unwrap().to_ascii_lowercase().replace('_', "-"))).collect::<Vec<_>>();
         settings["mcp_servers"]=json!(servers);
         if let Some(id)=sessions::main_id(db)?{settings["main_session"]=json!({"session_id":id,"provider_id":"claude"});}
         let providers:Vec<_>=crate::chat::prepare::available().as_array().unwrap().iter().filter(|p|p["supportsAssistantSessions"]==true).map(|p|json!({"id":p["id"],"name":p["name"]})).collect();
@@ -47,20 +48,36 @@ fn provider_defaults(raw: &Value) -> Value {
 
 fn mask_server(server: &Value) -> Option<Value> {
     let transport = server["transport"].as_str()?;
-    let mut visible = json!({"id":server["id"].as_str().unwrap_or(""),"name":server["name"].as_str()?,"enabled":server["enabled"]!=false,"transport":transport});
+    let name = server["name"].as_str()?.trim();
+    if name.is_empty() || name.len() > 48 || !name.as_bytes()[0].is_ascii_alphanumeric()
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        || name.contains("__") {
+        return None;
+    }
+    let folded = name.to_ascii_lowercase().replace('_', "-");
+    if matches!(folded.trim_end_matches('-'), "ppm-assistant" | "ppm-sessions") {
+        return None;
+    }
+    let id = server["id"].as_str().filter(|s| s.len() <= 64 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))).unwrap_or("");
+    let mut visible = json!({"id":id,"name":name,"enabled":server["enabled"]!=false,"transport":transport});
     let field = match transport {
         "stdio" => {
-            visible["command"] = json!(server["command"].as_str()?);
-            visible["args"] = json!(server["args"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>());
+            let command = server["command"].as_str()?.trim();
+            if command.is_empty() || command.encode_utf16().count() > 1024 { return None; }
+            let args = match &server["args"] {
+                Value::Null => vec![],
+                Value::Array(args) if args.len() <= 64 => args.iter().map(|v| v.as_str().filter(|s| s.encode_utf16().count() <= 4096)).collect::<Option<Vec<_>>>()?,
+                _ => return None,
+            };
+            visible["command"] = json!(command);
+            visible["args"] = json!(args);
             "env"
         }
         "http" => {
-            visible["url"] = json!(server["url"].as_str()?);
+            let url = server["url"].as_str()?.trim();
+            let parsed = url::Url::parse(url).ok()?;
+            if !matches!(parsed.scheme(), "http" | "https") { return None; }
+            visible["url"] = json!(url);
             "headers"
         }
         _ => return None,
@@ -73,4 +90,19 @@ fn mask_server(server: &Value) -> Option<Value> {
     }
     visible[field] = Value::Object(masked);
     Some(visible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_servers_cannot_take_builtin_names() {
+        for name in ["ppm-assistant", "PPM_Assistant_", "ppm-sessions-", "a__b"] {
+            let server = json!({"transport":"stdio","name":name,"command":"fixture"});
+            assert!(mask_server(&server).is_none());
+        }
+        let server = json!({"transport":"stdio","name":"local-tools","command":"fixture"});
+        assert!(mask_server(&server).is_some());
+    }
 }
