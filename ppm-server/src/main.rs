@@ -82,6 +82,7 @@ pub struct Server {
     db_id: (u64,u64),
     terminals:terminal::Sessions,
     chats:chat::socket::Chats,
+    devices:std::sync::Arc<assistant::requesting_device::Devices>,
     usage:chat::usage::Usage,
     players:files::media::Players,
     previews:files::preview::Sessions,
@@ -186,6 +187,7 @@ async fn run() -> storage::Result<()> {
         db_id:(m.dev(),m.ino()),
         terminals:Default::default(),
         chats:Default::default(),
+        devices:Default::default(),
         usage:Default::default(),
         players:Default::default(),
         previews:Default::default(),
@@ -301,6 +303,12 @@ async fn run() -> storage::Result<()> {
         .fallback_service(tower_http::services::ServeDir::new("dist/web").precompressed_br().precompressed_gzip().fallback(axum::routing::get(app_shell))).layer(axum::middleware::from_fn(design_share::protect_shell)).with_state(state);
     let listener = tokio::net::TcpListener::bind(address).await?;
     assistant::chat_control::install((*root).clone());
+    let devices=root.devices.clone();
+    let chats=root.chats.clone();
+    assistant::device_broker::assistant_ui_broker().set_delivery(
+        Some(std::sync::Arc::new(move |id,frame|devices.deliver(id,frame,true))),
+        Some(std::sync::Arc::new(move |id|chats.assistant_canonical(id))),
+    );
     assistant::card_followup::start((*root).clone());
     tokio::spawn(database::audit_retention::schedule((*root).clone()));
     tokio::spawn(journal::schedule((*root).clone()));

@@ -90,8 +90,11 @@ async fn remove(State(s): State<Server>, Path(id): Path<String>) -> Reply {
         }
         tx.commit()?;
         if was_main {
+            // The main-session pointer and the row were removed together.
             announce(&s, None);
         }
+        s.devices.drop_session(&s.chats.assistant_canonical(&id));
+        super::device_broker::forget_session(&id);
         Ok(api::ok(json!({"deleted":id})))
     })
     .await

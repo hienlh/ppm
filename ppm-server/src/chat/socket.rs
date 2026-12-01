@@ -37,6 +37,10 @@ fn with_card_notes(project: &str, session: &str, original: &Value, rendered: &Va
     rendered.clone()
 }
 impl Chats {
+    pub(crate) fn assistant_canonical(&self,id:&str)->String{
+        self.0.lock().unwrap().get(&format!("__assistant__/{id}"))
+            .and_then(|h|h.preview.lock().unwrap().canonical.clone()).unwrap_or_else(||id.to_owned())
+    }
     pub(crate) fn session_live(&self,id:&str)->Option<crate::assistant::telegram::ports::Live>{
         let handles=self.0.lock().unwrap();
         for handle in handles.values(){
@@ -241,8 +245,11 @@ pub async fn upgrade(
     }
     let requested_codex=q.get("providerId").is_some_and(|v|v=="codex");
     let server=s.clone();
+    let assistant=project=="__assistant__";
+    let client_id=q.get("clientId").filter(|s|(8..=64).contains(&s.len()) && s.bytes().all(|c|c.is_ascii_alphanumeric() || c==b'-')).cloned();
+    let non_viewer=q.get("viewer").is_some_and(|s|s=="0");
     match open(s,project,id,requested_codex).await {
-        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle, server)),
+        Ok(handle)=>ws.on_upgrade(move |socket| attach(socket, handle, server,assistant,client_id,non_viewer)),
         Err(error)=>error.into_response(),
     }
 }
@@ -365,7 +372,25 @@ async fn open_session(s:Server,project:String,session:String,requested_codex:boo
     }).clone();
     Ok(handle)
 }
-async fn attach(mut ws: WebSocket, h: Handle, server: Server) {
+struct DeviceSocket(mpsc::Sender<String>);
+impl crate::assistant::requesting_device::Socket for DeviceSocket{
+    fn send(&self,frame:&str)->bool{self.0.try_send(frame.into()).is_ok()}
+}
+struct DeviceRegistration(Server,String,u64);
+impl Drop for DeviceRegistration{
+    fn drop(&mut self){self.0.devices.disconnect(&self.0.chats.assistant_canonical(&self.1),self.2);}
+}
+async fn attach(mut ws: WebSocket, h: Handle, server: Server, assistant:bool,client_id:Option<String>,non_viewer:bool) {
+    use crate::assistant::{device_broker,requesting_device::Client};
+    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+    let socket_id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    let (device_tx,mut device_rx)=mpsc::channel(16);
+    let session=h.state.lock().unwrap()["sessionId"].as_str().unwrap_or_default().to_owned();
+    let _registration=assistant.then(||{
+        server.devices.connect(&server.chats.assistant_canonical(&session),Client{id:socket_id,client_id,non_viewer,socket:Arc::new(DeviceSocket(device_tx))});
+        DeviceRegistration(server.clone(),session.clone(),socket_id)
+    });
+    let mut offered=std::collections::HashSet::<String>::new();
     let mut rx = h.events.subscribe();
     let initial = h.state.lock().unwrap().clone();
     if ws
@@ -377,8 +402,28 @@ async fn attach(mut ws: WebSocket, h: Handle, server: Server) {
     }
     loop {
         tokio::select! {
+            Some(frame)=device_rx.recv(),if assistant=>{
+                if let Ok(value)=serde_json::from_str::<Value>(&frame){
+                    if let Some(id)=value["requestId"].as_str(){
+                        offered.retain(|id|device_broker::assistant_ui_broker().owns(id));
+                        offered.insert(id.to_owned());
+                    }
+                }
+                if ws.send(Message::Text(frame.into())).await.is_err(){return}
+            },
             input=ws.recv()=>match input{
                 Some(Ok(Message::Text(t)))=>if let Ok(mut v)=serde_json::from_str::<Value>(&t){
+                    if v["type"]=="assistant_ui_result"{
+                        if assistant && !non_viewer{
+                            if let Some(result)=device_broker::parse_assistant_ui_result(&v){
+                                if result["requestId"].as_str().is_some_and(|id|offered.remove(id)){
+                                    device_broker::assistant_ui_broker().settle(&session,&result);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(obj)=v.as_object_mut(){obj.remove("_deviceSocket");if assistant && !non_viewer{obj.insert("_deviceSocket".into(),json!(socket_id));}}
                     if v["type"]=="tab_open_result"{let _=h.tab_results.send(v);continue;}
                     if let Some(obj)=v.as_object_mut(){obj.remove("_extension");obj.remove("_collabExpectedMode");obj.remove("_systemTurn");obj.remove("_watchTurn");obj.remove("_fromTelegram");obj.insert("_fromUserSocket".into(),Value::Bool(true));}
                     // A card the Assistant's own tool endpoint is waiting on is answered here, not by the provider's loop; and
@@ -474,6 +519,10 @@ impl Turn {
     }
     fn publish_user_message(&self,msg:&Value){
         use crate::assistant::{full_mode::TurnOrigin,telegram::ports::{self,Lifecycle}};
+        if self.project=="__assistant__"{
+            let canonical=self.server.chats.assistant_canonical(&self.id);
+            self.server.devices.note_sender(&canonical,msg["_deviceSocket"].as_u64(),false);
+        }
         if let Some(ports)=ports::get(){
             let session_id=self.preview.lock().unwrap().canonical.clone().unwrap_or_else(||self.id.clone());
             let _=ports.lifecycle.send(Lifecycle::UserMessage{
@@ -1053,6 +1102,7 @@ impl Turn {
         self.preview.lock().unwrap().model=msg["model"].as_str().or(response["model"].as_str()).map(str::to_owned);
         let canonical=response["thread"]["id"].as_str().ok_or_else(||io::Error::other("Codex returned no thread id"))?.to_owned();
         self.preview.lock().unwrap().canonical=Some(canonical.clone());
+        if self.project=="__assistant__" && self.id!=canonical{self.server.devices.rekey(&self.id,&canonical);}
         if thread.is_none(){
             let project=self.project.clone();let id=self.id.clone();let target=canonical.clone();
             api::db(self.server.clone(),move|db|{
