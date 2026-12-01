@@ -12,7 +12,8 @@ use crate::{
     api::{self, Failure},
     assistant::project_scope::Listed,
     basic::{
-        appearance::js_trim,
+        appearance::{js_trim, utf16_len},
+        chat_search,
         turns::{self, one_line, prompt_text_of, short_tool_arg},
     },
     design_mcp::neutralize_fences,
@@ -28,8 +29,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const TOOLS: [&str; 2] = ["list_session_turns", "read_session_turns"];
+pub(crate) const TOOLS: [&str; 3] = ["search_sessions", "list_session_turns", "read_session_turns"];
 
+const DEFAULT_SEARCH_LIMIT: i64 = 10;
+const MAX_SEARCH_LIMIT: i64 = 20;
+const MAX_QUERY_CHARS: usize = 500;
+const TITLE_HITS: usize = 10;
 const DEFAULT_LIST_LIMIT: i64 = 50;
 const MAX_LIST_LIMIT: i64 = 200;
 /// Turns one read may name or span.
@@ -488,6 +493,72 @@ fn failure(r: Refusal) -> Value {
 
 // ---- the tools
 
+async fn search(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failure> {
+    let Some(project) = &caller.project else { return Ok(text_result("This chat has no project, so there is nothing to search.", true)) };
+    let query = args["query"].as_str().map(|q| js_trim(q).to_owned()).unwrap_or_default();
+    if query.is_empty() || utf16_len(&query) > MAX_QUERY_CHARS {
+        return Ok(text_result(&format!("`query` must be 1 to {MAX_QUERY_CHARS} characters."), true));
+    }
+    let limit = match int_arg(args, "limit", 1, MAX_SEARCH_LIMIT, DEFAULT_SEARCH_LIMIT) {
+        Ok(n) => n as usize,
+        Err(m) => return Ok(text_result(&m, true)),
+    };
+    let (server, path, q) = (s.clone(), project.path.clone(), query.clone());
+    let found = tokio::task::spawn_blocking(move || -> rusqlite::Result<_> {
+        let c = chat_search::open_index(&server)?;
+        let titles = chat_search::ai_title_hits(&c, &path, &q, TITLE_HITS)?;
+        let hits = chat_search::ai_text_hits(&c, &path, &q, limit)?;
+        Ok((titles, hits, chat_search::indexed_count(&c, &path), chat_search::known_count(&c, &path)))
+    })
+    .await
+    .map_err(|e| api_failure(e.to_string()))?;
+    let (titles, hits, indexed, total) = found.map_err(|e| api_failure(e.to_string()))?;
+    let mut notes: Vec<String> = vec![];
+    if total == 0 {
+        notes.push("The search index holds no session of this project yet: PPM builds it when someone searches the chat list.".into());
+    } else if indexed < total {
+        notes.push(format!("Index incomplete ({indexed}/{total} sessions indexed): some sessions may be missing."));
+    }
+    if titles.is_empty() && hits.is_empty() {
+        notes.push(format!("No session matches \"{}\".", one_line(&query, 80)));
+        return Ok(text_result(&notes.join("\n"), false));
+    }
+    let mut lines: Vec<String> = vec![];
+    if !titles.is_empty() {
+        lines.push("Title matches (session · provider · title):".into());
+        for t in &titles {
+            lines.push(format!("- {} · {} · {}", t.session_id, if t.provider_id.is_empty() { "?" } else { &t.provider_id }, one_line(&t.title, 200)));
+        }
+    }
+    if !hits.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("Content matches (session · provider · title · turn · turn id · time · who: excerpt):".into());
+        for h in &hits {
+            let turn = match &h.turn_id {
+                Some(id) if !id.is_empty() => format!("Turn {} · {id}", h.turn_n.map_or("?".to_owned(), |n| n.to_string())),
+                _ => "turn not known yet".to_owned(),
+            };
+            let title = one_line(&h.title, 120);
+            lines.push(format!(
+                "- {} · {} · {} · {turn} · {} · {}: {}",
+                h.session_id,
+                if h.provider_id.is_empty() { "?" } else { &h.provider_id },
+                if title.is_empty() { "(untitled)" } else { &title },
+                h.ts,
+                h.role,
+                one_line(&h.snippet, 300)
+            ));
+        }
+    }
+    let scope = format!("Every session below is in {}.", turn_refs::project_label(&project.name, &project.name));
+    notes.push(scope);
+    notes.push(fenced(&lines.join("\n")));
+    notes.push("Read a turn with read_session_turns(session_id, turn_ids).".into());
+    Ok(text_result(&notes.join("\n"), false))
+}
+
 async fn list(s: &Server, caller: &Caller, args: &Value) -> Result<Value, Failure> {
     let session_id = args["session_id"].as_str().unwrap_or("");
     let offset = match int_arg(args, "offset", 0, 1_000_000, 0) {
@@ -640,6 +711,7 @@ pub(super) async fn call(s: &Server, session: &str, tool: &str, args: &Value) ->
         Err(message) => return Ok(text_result(&message, true)),
     };
     let answer = match tool {
+        "search_sessions" => search(s, &caller, args).await,
         "list_session_turns" => list(s, &caller, args).await,
         "read_session_turns" => read(s, &caller, args).await,
         _ => Ok(text_result(&format!("Unknown tool: {tool}"), true)),

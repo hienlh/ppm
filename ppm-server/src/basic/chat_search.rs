@@ -1,6 +1,6 @@
 //! `GET /chat/search`: a project's chats by title, then by what was said in them.
 //!
-//! Content is searched in an FTS5 index (`search-index.db` beside the database) that is kept fresh lazily, as the reference
+//! Content is searched in an FTS5 index (`search-index-v3.db` beside the database; the older `search-index.db` is never opened) that is kept fresh lazily, as the reference
 //! does: a search lists the chats, starts a background pass that re-reads those whose conversation changed, and answers from
 //! what the index holds at that moment. The first search of a project therefore finds titles only.
 use super::appearance::{js_trim, utf16_len};
@@ -27,6 +27,9 @@ pub fn routes() -> Router<Server> {
 }
 
 const INDEXER_VERSION: i64 = 5;
+/// FTS5 cannot gain a column, so the turn-aware index is a file of its own (`search-index-db.service.ts`); the old file is left alone.
+const SEARCH_INDEX_FILE: &str = "search-index-v3.db";
+const SEARCH_INDEX_SCHEMA_VERSION: i64 = 3;
 const MESSAGE_TEXT_CAP: usize = 64_000;
 const EVENT_TEXT_CAP: usize = 4000;
 const RECONCILE_BUDGET: usize = 200;
@@ -142,19 +145,29 @@ fn columns(msg: &Value) -> (String, String) {
 // ---- the index
 
 fn index_path(s: &Server) -> PathBuf {
-    s.home.join("search-index.db")
+    s.home.join(SEARCH_INDEX_FILE)
 }
 
-fn open_index(s: &Server) -> rusqlite::Result<Connection> {
+pub(crate) fn open_index(s: &Server) -> rusqlite::Result<Connection> {
     let c = Connection::open(index_path(s))?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
+    c.execute_batch("PRAGMA journal_mode = WAL;")?;
+    init_schema(&c)?;
+    Ok(c)
+}
+
+fn init_schema(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tool_text, session_id UNINDEXED, project_path UNINDEXED, message_id UNINDEXED, turn_id UNINDEXED, turn_n UNINDEXED, role UNINDEXED, ts UNINDEXED, tokenize = 'unicode61 remove_diacritics 2');
+        "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tool_text, session_id UNINDEXED, project_path UNINDEXED, message_id UNINDEXED, turn_id UNINDEXED, turn_n UNINDEXED, role UNINDEXED, ts UNINDEXED, tokenize = 'unicode61 remove_diacritics 2');
          CREATE TABLE IF NOT EXISTS session_meta (session_id TEXT PRIMARY KEY, project_path TEXT NOT NULL, provider_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', jsonl_mtime INTEGER NOT NULL DEFAULT 0, indexed_at INTEGER NOT NULL DEFAULT 0, msg_count INTEGER NOT NULL DEFAULT 0, indexer_version INTEGER NOT NULL DEFAULT 0);
          CREATE INDEX IF NOT EXISTS idx_session_meta_project ON session_meta(project_path);",
     )?;
-    Ok(c)
+    // Stamped once the schema exists, and never over a newer version.
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < SEARCH_INDEX_SCHEMA_VERSION {
+        c.execute_batch(&format!("PRAGMA user_version = {SEARCH_INDEX_SCHEMA_VERSION}"))?;
+    }
+    Ok(())
 }
 
 fn is_stale(c: &Connection, id: &str, mtime: i64) -> bool {
@@ -179,6 +192,25 @@ fn stale_key(info: &SessionInfo) -> i64 {
     info.updated.as_deref().or(Some(info.created.as_str())).and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond()).unwrap_or(0)
 }
 
+/// The turn each message belongs to (`stampClaudeMessages`): by record uuid, else the turn of the message before it, never onto a
+/// real prompt the scan has no uuid for. A chat with no turn index (another provider) is indexed without turn ids.
+fn stamp_turns(info: &SessionInfo, messages: &[Value]) -> Vec<Option<(String, i64)>> {
+    let mut out = vec![None; messages.len()];
+    let (Some(path), "claude") = (&info.path, info.provider) else { return out };
+    let Ok(scanned) = super::turns::scan(path) else { return out };
+    let mut last: Option<usize> = None;
+    for (at, m) in messages.iter().enumerate() {
+        let own = m["sdkUuid"].as_str().and_then(|u| scanned.of_uuid.get(u)).copied();
+        if own.is_some() {
+            last = own;
+        } else if real_prompt_message(m).is_some() {
+            last = None;
+        }
+        out[at] = last.map(|t| (scanned.turns[t].id.clone(), t as i64 + 1));
+    }
+    out
+}
+
 fn index_session(s: &Server, c: &Connection, project_path: &str, info: &SessionInfo, mtime: i64) -> rusqlite::Result<()> {
     let messages: Vec<Value> = match &info.path {
         Some(path) if info.provider == "claude" => match crate::chat::history::parse_transcript(s, path, &info.id) {
@@ -187,18 +219,20 @@ fn index_session(s: &Server, c: &Connection, project_path: &str, info: &SessionI
         },
         _ => vec![],
     };
+    let stamps = stamp_turns(info, &messages);
     c.execute_batch("BEGIN")?;
     let done = (|| -> rusqlite::Result<()> {
         c.execute("DELETE FROM messages_fts WHERE session_id = ?1", [&info.id])?;
         let mut count = 0i64;
-        for msg in &messages {
+        for (at, msg) in messages.iter().enumerate() {
             let (text, tool_text) = columns(msg);
             if text.is_empty() && tool_text.is_empty() {
                 continue;
             }
+            let (turn_id, turn_n) = stamps[at].clone().map_or((None, None), |(id, n)| (Some(id), Some(n)));
             c.execute(
-                "INSERT INTO messages_fts (text, tool_text, session_id, project_path, message_id, turn_id, turn_n, role, ts) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7)",
-                params![text, tool_text, info.id, project_path, msg["id"].as_str().unwrap_or(""), msg["role"].as_str().unwrap_or(""), msg["timestamp"].as_str().unwrap_or("")],
+                "INSERT INTO messages_fts (text, tool_text, session_id, project_path, message_id, turn_id, turn_n, role, ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![text, tool_text, info.id, project_path, msg["id"].as_str().unwrap_or(""), turn_id, turn_n, msg["role"].as_str().unwrap_or(""), msg["timestamp"].as_str().unwrap_or("")],
             )?;
             count += 1;
         }
@@ -259,11 +293,11 @@ fn start_backfill(s: &Server, project_path: &str, sessions: Vec<SessionInfo>) {
     });
 }
 
-fn indexed_count(c: &Connection, project_path: &str) -> i64 {
+pub(crate) fn indexed_count(c: &Connection, project_path: &str) -> i64 {
     c.query_row("SELECT COUNT(*) FROM session_meta WHERE project_path=?1 AND indexer_version=?2", params![project_path, INDEXER_VERSION], |r| r.get(0)).unwrap_or(0)
 }
 
-fn known_count(c: &Connection, project_path: &str) -> i64 {
+pub(crate) fn known_count(c: &Connection, project_path: &str) -> i64 {
     let stored: i64 = c.query_row("SELECT COUNT(*) FROM session_meta WHERE project_path=?1", [project_path], |r| r.get(0)).unwrap_or(0);
     stored.max(enumerated().lock().unwrap().get(project_path).copied().unwrap_or(0) as i64)
 }
@@ -279,6 +313,89 @@ fn fts_query(raw: &str) -> String {
         .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+// ---- what the AI's `search_sessions` reads (`session-search.ts`): the index as it is, nothing listed, nothing backfilled
+
+/// Most hits of either kind one AI search returns.
+pub(crate) const MAX_AI_SEARCH_HITS: usize = 20;
+/// Rows read per hit asked for, so several matches in one turn still leave enough turns.
+const ROWS_PER_HIT: usize = 5;
+
+pub(crate) struct TextHit {
+    pub session_id: String,
+    pub provider_id: String,
+    pub title: String,
+    pub turn_id: Option<String>,
+    pub turn_n: Option<i64>,
+    pub role: String,
+    pub ts: String,
+    pub snippet: String,
+}
+
+pub(crate) struct TitleHit {
+    pub session_id: String,
+    pub provider_id: String,
+    pub title: String,
+}
+
+/// The best content hit of each turn, matched in the `text` column only, quoted as plain text.
+pub(crate) fn ai_text_hits(c: &Connection, project_path: &str, raw_query: &str, limit: usize) -> rusqlite::Result<Vec<TextHit>> {
+    let matched = fts_query(raw_query);
+    let max = limit.clamp(1, MAX_AI_SEARCH_HITS);
+    if matched.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut stmt = c.prepare(
+        "SELECT messages_fts.session_id, COALESCE(meta.provider_id, ''), COALESCE(meta.title, ''), messages_fts.turn_id, messages_fts.turn_n, messages_fts.role, messages_fts.ts, \
+         snippet(messages_fts, 0, '', '', '…', 16) \
+         FROM messages_fts LEFT JOIN session_meta AS meta ON meta.session_id = messages_fts.session_id \
+         WHERE messages_fts MATCH ?1 AND messages_fts.project_path = ?2 ORDER BY bm25(messages_fts) LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![format!("{{text}} : ({matched})"), project_path, (max * ROWS_PER_HIT) as i64], |r| {
+        Ok(TextHit {
+            session_id: r.get(0)?,
+            provider_id: r.get(1)?,
+            title: r.get(2)?,
+            turn_id: r.get::<_, Option<String>>(3)?,
+            turn_n: r.get::<_, Option<rusqlite::types::Value>>(4)?.and_then(|v| match v {
+                rusqlite::types::Value::Integer(n) => Some(n),
+                rusqlite::types::Value::Text(t) => t.parse().ok(),
+                _ => None,
+            }),
+            role: r.get(5)?,
+            ts: r.get(6)?,
+            snippet: r.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        let row = row?;
+        let key = format!("{}\0{}", row.session_id, row.turn_id.clone().unwrap_or_else(|| format!("?{}", row.ts)));
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(row);
+        if out.len() >= max {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Sessions of the project whose indexed title holds the whole query, newest indexed first.
+pub(crate) fn ai_title_hits(c: &Connection, project_path: &str, raw_query: &str, limit: usize) -> rusqlite::Result<Vec<TitleHit>> {
+    let q = js_trim(raw_query);
+    if q.is_empty() {
+        return Ok(vec![]);
+    }
+    let pattern = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let mut stmt = c.prepare(
+        "SELECT session_id, provider_id, title FROM session_meta WHERE project_path = ?1 AND title != '' AND title LIKE ?2 ESCAPE '\\' ORDER BY indexed_at DESC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![project_path, pattern, limit.clamp(1, MAX_AI_SEARCH_HITS) as i64], |r| Ok(TitleHit { session_id: r.get(0)?, provider_id: r.get(1)?, title: r.get(2)? }))?;
+    rows.collect()
 }
 
 // ---- the route
@@ -438,4 +555,99 @@ async fn search(State(s): State<Server>, Path(name): Path<String>, RawQuery(raw)
         }
     });
     Ok(ok(json!({"results": results, "indexing": indexing})))
+}
+
+#[cfg(test)]
+mod ai_search_tests {
+    use super::*;
+
+    fn index() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        init_schema(&c).unwrap();
+        c
+    }
+
+    fn row(c: &Connection, session: &str, project: &str, turn: Option<(&str, i64)>, text: &str, tool_text: &str, ts: &str) {
+        c.execute(
+            "INSERT INTO messages_fts (text, tool_text, session_id, project_path, message_id, turn_id, turn_n, role, ts) VALUES (?1, ?2, ?3, ?4, 'm', ?5, ?6, 'user', ?7)",
+            params![text, tool_text, session, project, turn.map(|t| t.0), turn.map(|t| t.1), ts],
+        )
+        .unwrap();
+    }
+
+    fn meta(c: &Connection, session: &str, project: &str, title: &str, indexed_at: i64) {
+        c.execute("INSERT INTO session_meta (session_id, project_path, provider_id, title, indexed_at) VALUES (?1, ?2, 'claude', ?3, ?4)", params![session, project, title, indexed_at]).unwrap();
+    }
+
+    #[test]
+    fn the_schema_is_stamped_version_3_once() {
+        let c = index();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 3);
+        c.execute_batch("PRAGMA user_version = 4").unwrap();
+        init_schema(&c).unwrap();
+        let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 4, "a newer version is never stamped over");
+    }
+
+    #[test]
+    fn only_the_text_column_is_matched_and_a_turn_is_named_once() {
+        let c = index();
+        meta(&c, "s1", "/p", "Plan", 1);
+        row(&c, "s1", "/p", Some(("t1", 1)), "we chose zebrafinch for the logo", "", "2026-12-01T10:00:00Z");
+        row(&c, "s1", "/p", Some(("t1", 1)), "zebrafinch again in the same turn", "", "2026-12-01T10:00:01Z");
+        row(&c, "s1", "/p", Some(("t2", 2)), "nothing here", "password=hunter2 zebrafinch", "2026-12-01T10:00:02Z");
+        row(&c, "s2", "/other", Some(("t9", 1)), "zebrafinch in another project", "", "2026-12-01T10:00:03Z");
+        row(&c, "s1", "/p", None, "zebra before the turn was known", "", "2026-12-01T10:00:04Z");
+        let hits = ai_text_hits(&c, "/p", "zebrafinch", 10).unwrap();
+        let turns: Vec<_> = hits.iter().map(|h| (h.session_id.as_str(), h.turn_id.clone(), h.turn_n)).collect();
+        assert_eq!(turns, vec![("s1", Some("t1".to_string()), Some(1))], "tool text and other projects are not read, one hit per turn");
+        assert_eq!(hits[0].title, "Plan");
+        let prefix = ai_text_hits(&c, "/p", "zebra", 10).unwrap();
+        assert_eq!(prefix.len(), 2, "prefix match: the first turn, and the message with no turn yet");
+        assert!(prefix.iter().any(|h| h.turn_id.is_none()));
+        assert!(ai_text_hits(&c, "/p", "***", 10).unwrap().is_empty());
+        assert_eq!(ai_text_hits(&c, "/p", "zebra", 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn titles_match_the_whole_query_literally_newest_indexed_first() {
+        let c = index();
+        meta(&c, "a", "/p", "100% sure plan", 1);
+        meta(&c, "b", "/p", "Plan_b", 3);
+        meta(&c, "c", "/p", "plan c", 2);
+        meta(&c, "d", "/other", "plan d", 9);
+        meta(&c, "e", "/p", "", 9);
+        let ids = |q: &str| ai_title_hits(&c, "/p", q, 10).unwrap().into_iter().map(|t| t.session_id).collect::<Vec<_>>();
+        assert_eq!(ids("plan"), vec!["b", "c", "a"]);
+        assert_eq!(ids("100%"), vec!["a"], "a % in the query is a character, not a wildcard");
+        assert_eq!(ids("plan_b"), vec!["b"]);
+        assert!(ids("pla_").is_empty(), "nor is _");
+        assert!(ids("   ").is_empty());
+    }
+    #[test]
+    fn messages_are_stamped_by_record_uuid_and_never_onto_an_unknown_prompt() {
+        let dir = std::env::temp_dir().join(format!("tt-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let user = |uuid: &str, pid: &str, text: &str| json!({"type":"user","uuid":uuid,"promptId":pid,"timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"user","content":text}}).to_string();
+        let reply = |uuid: &str| json!({"type":"assistant","uuid":uuid,"timestamp":"2026-12-01T10:00:01.000Z","message":{"id":format!("msg_{uuid}"),"role":"assistant","content":[{"type":"text","text":"ok"}]}}).to_string();
+        std::fs::write(&path, [user("u1", "p1", "first"), reply("r1"), user("u2", "p2", "second"), reply("r2")].join("\n") + "\n").unwrap();
+        let info = SessionInfo { id: "s".into(), provider: "claude", title: None, created: String::new(), updated: None, path: Some(path) };
+        let messages = vec![
+            json!({"role":"user","content":"first","sdkUuid":"u1"}),
+            json!({"role":"assistant","content":"merged, no uuid"}),
+            json!({"role":"assistant","content":"ok","sdkUuid":"r2"}),
+            json!({"role":"user","content":"written after the scan","sdkUuid":"u3"}),
+            json!({"role":"assistant","content":"its answer"}),
+        ];
+        let stamps = stamp_turns(&info, &messages);
+        assert_eq!(stamps[0], Some(("u:u1".to_string(), 1)));
+        assert_eq!(stamps[1], Some(("u:u1".to_string(), 1)), "a message with no uuid takes the turn before it");
+        assert_eq!(stamps[2], Some(("u:u2".to_string(), 2)));
+        assert_eq!(stamps[3], None, "a real prompt the scan has not seen opens no known turn");
+        assert_eq!(stamps[4], None);
+        let other = SessionInfo { provider: "codex", ..info };
+        assert!(stamp_turns(&other, &messages).iter().all(Option::is_none));
+    }
 }

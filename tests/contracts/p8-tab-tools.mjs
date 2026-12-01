@@ -373,6 +373,51 @@ await runPaired("AI tab tools",async kit=>{
     ["read_session_turns",{session_id:foreign,turn_ids:[tf]}],["read_session_turns",{session_id:foreign,turn_ids:[tf],project:"other"}],["read_session_turns",{session_id:foreign,from_turn:1,to_turn:1,project:"other"}],
     ["read_session_turns",{session_id:foreign,project:"other"}],["read_session_turns",{session_id:foreign,turn_ids:[tf],project:"nowhere"}],["list_session_turns",{session_id:foreign}],
   ]);
+  // ---- search_sessions: reads only what the chat list's search has already indexed (nothing is listed or backfilled by the tool). The
+  // index is built by searching the chat list the way the UI does, and left to finish before the tool's chats exist. The reference keeps
+  // a second session row for a chat whose id was migrated and titles the others by their first prompt, so what is paired for hits is
+  // their shape (turn number, who, excerpt of the one chat that holds the word), and answers that carry no hit verbatim.
+  assert.equal((await call("PUT","/api/settings/ai",{ppm_tools:{open_file:true,open_preview:true,memory_search:true,memory_read:true,memory_write:true,memory_forget:true,list_session_turns:true,read_session_turns:true,search_sessions:true}}))[0],200);
+  const quokka=(await call("POST","/api/project/app/chat/sessions",{providerId:"claude",title:"Quokka planning"}))[1].data.id;
+  await turn(quokka,[["open_file",{path:"docs/zebrafinch.md"}]],()=>({opened:true}));
+  await turn(quokka,[["open_file",{path:"docs/zebrafinch-again.md"}],["open_file",{path:"src/a.txt"}]],()=>({opened:true}));
+  let indexing;
+  for(let n=0;n<80;n++){
+    const found=(await call("GET","/api/project/app/chat/search?q=zebrafinch"))[1].data;
+    indexing=found.indexing;
+    if(!indexing.running&&indexing.indexed>=indexing.total&&found.results.some(r=>r.matchedIn==="content"))break;
+    await new Promise(r=>setTimeout(r,500));
+  }
+  assert.ok(!indexing.running&&indexing.indexed>=indexing.total,"the index finished: "+JSON.stringify(indexing));
+  await new Promise(r=>setTimeout(r,4000));   // the last poll started one more pass: let it end before the tool's own chats exist
+  const shapeOf=text=>{
+    if(/^(?:The search index|Index incomplete)?[^\n]*\n?No session matches /.test(text)||/^No session matches /.test(text))return {none:true};
+    if(!text.startsWith("Every session below"))return norm(text);
+    const lines=text.split("\n");
+    const hits=lines.filter(l=>l.startsWith("- ")&&/zebrafinch/.test(l)&&!/search_sessions/.test(l)).map(l=>{const m=l.match(/ · (Turn \d+|turn not known yet) · \S+ · \S+ · (\w+): (.*)$/);return m?m[1]+" · "+m[2]+": "+m[3]:null;}).filter(Boolean);
+    const titled=lines.some(l=>l.startsWith("- ")&&/ · Quokka planning$/.test(l));
+    if(!hits.length&&!titled)return {none:true};
+    return {scope:lines[0],fence:lines[1],hits:[...new Set(hits)].sort(),titles:titled,tail:lines.at(-1)};
+  };
+  const sessShape=async(name,reader,items)=>{
+    const out=await turn(reader,items,()=>({opened:true}));
+    assert.deepEqual(out.cards,[],name+": a card was shown");
+    assert.equal(out.results.length,items.length,name+": every call answers: "+JSON.stringify(out.results));
+    rec("history: "+name,items.map(([t,input],i)=>[t,out.errors[i],shapeOf(out.results[i])]));
+  };
+  const searcher=await session();
+  await sessShape("search_sessions",searcher,[
+    ["search_sessions",{query:"zebrafinch"}],["search_sessions",{query:"zebra"}],["search_sessions",{query:"  zebrafinch  "}],["search_sessions",{query:"zebrafinch again"}],
+    ["search_sessions",{query:"zebrafinch OR nothing"}],["search_sessions",{query:"Quokka"}],["search_sessions",{query:"quokka planning"}],["search_sessions",{query:"Quo_kka"}],
+    ["search_sessions",{query:"Quo%"}],["search_sessions",{query:"no-such-word-anywhere"}],["search_sessions",{query:"***"}],["search_sessions",{query:"\"zebrafinch\" -x ("}],
+  ]);
+  const searchRefused=await session();
+  await sessShape("search_sessions refused",searchRefused,[
+    ["search_sessions",{}],["search_sessions",{query:""}],["search_sessions",{query:"   "}],["search_sessions",{query:5}],["search_sessions",{query:"x".repeat(501)}],
+    ["search_sessions",{query:"qqqqnone",limit:0}],["search_sessions",{query:"qqqqnone",limit:21}],["search_sessions",{query:"qqqqnone",limit:"2"}],["search_sessions",{query:"qqqqnone",limit:1.5}],
+    ["search_sessions",{query:"qqqqnone",limit:20}],["search_sessions",{query:"qqqqnone",limit:1}],["search_sessions",{query:"qqqqnone",limit:null}],
+  ]);
+
   // ---- a transcript that moves under the reader. Hand-written Claude transcripts in the shared HOME (both servers read the same file):
   // a same-size rewrite, one that keeps the mtime, one that shifts every later record, and an append — each read must answer the file
   // as it is now, never a mix of two versions. Then a turn longer than the 64 MiB read budget, whose last answer lies beyond it.

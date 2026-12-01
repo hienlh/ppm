@@ -53,6 +53,34 @@
     }
   },
   {
+    "name": "search_sessions",
+    "title": "Search this project's chats",
+    "description": "Search the titles and the prompt and answer text of this project's earlier chat sessions (Claude and Codex). Call it when the user mentions something discussed or decided in another chat (\"where we talked about X\", \"the fix from last week\") instead of asking them to find it. Each content match names its session and turn; read the turn with read_session_turns. It does not search what tools printed, and it reads only what PPM has already indexed: the answer says when that index is incomplete.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Words to look for; every word must match (prefix match)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Content matches to return (default 10)."
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "list_session_turns",
     "title": "List a chat's turns",
     "description": "List the turns of one of this project's chat sessions: number, turn id, time, status and the first line of each prompt, newest last. Call it when you know the session but not the turn, then read the turns you need with read_session_turns. Shows the last 50 turns; pass offset to page back to older ones.",
