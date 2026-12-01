@@ -31,7 +31,8 @@ async function exercise(port,home,file,lookup){
     ["open_query",{sql:"SELECT 42"}],
     ["db_execute",{sql:"UPDATE items SET label='rollback'",reason:"Verify rollback",expected_rows:2}],
     ["db_query",{sql:"SELECT label FROM items WHERE label='seed'"}],
-    ["db_execute",{sql:"UPDATE items SET label='done' WHERE id=1",reason:"Verify an approved update",expected_rows:1}]
+    ["db_execute",{sql:"UPDATE items SET label='done' WHERE id=1",reason:"Verify an approved update",expected_rows:1}],
+    ["db_execute",{sql:"DELETE FROM items",reason:"Test the shared password lock",expected_rows:1}]
   ];
   const content=steps.map(([name,args])=>"DBTOOL: "+JSON.stringify({name,input:{connection:"scratch",...args}})).join("\n");
   const outputs=[];let approved=0,tabs=0,started=false;
@@ -46,6 +47,16 @@ async function exercise(port,home,file,lookup){
           if(f.type==="approval_request"&&f.tool==="ppm:db_execute"){
             assert([1,2].includes(f.input.expectedRows));
             const path="db/ai-approvals/"+f.requestId;
+            if (f.input.reason === "Test the shared password lock") {
+              for (let attempt=0; attempt<4; attempt++) {
+                assert.equal((await post("db/connections/export",{ppmPassword:"wrong"})).status,403);
+              }
+              assert.equal((await post(path,{approved:true,password:"wrong"})).status,429);
+              assert.equal((await post(path,{approved:true,password:token})).status,429);
+              assert.equal((await post(path,{approved:false})).status,200);
+              assert.equal((await post(path,{approved:true,password:token})).status,404);
+              return;
+            }
             assert.equal((await post(path,{approved:true,password:"fixture-wrong"})).status,403);
             assert.equal((await post(path,{approved:true,password:token})).status,200);
             assert.equal((await post(path,{approved:true,password:token})).status,404);
