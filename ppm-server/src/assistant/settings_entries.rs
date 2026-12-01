@@ -160,7 +160,35 @@ fn core() -> Vec<Entry> {
                 put("/api/settings/theme", body)
             },
         ),
+        Base::direct("voice.enabled", "voice", "Voice Input → Voice messages", BOOL()).with(
+            |db| json!(crate::voice_settings::read_config(db)["enabled"] == true),
+            |_, v| put("/api/speech/voice-settings", json!({"enabled":v})),
+        ),
+        Base::direct("voice.review_before_send", "voice", "Voice Input → Read the transcript before sending", BOOL()).with(
+            |db| crate::voice_settings::read_config(db)["review_before_send"].clone(),
+            |_, v| put("/api/speech/voice-settings", json!({"reviewBeforeSend":v})),
+        ),
     ];
+    for (surface, label) in [("composer", "Chat box"), ("telegram", "Telegram")] {
+        out.push(
+            Base::direct(
+                format!("voice.transcript_fix.{surface}"),
+                "voice",
+                format!("Voice Input → {label} transcript: Haiku clean-up or hints"),
+                choice(list(&["haiku", "hints"]), &[("haiku", "Tidied by Claude Haiku"), ("hints", "As heard, with hints")]),
+            )
+            .with(
+                move |db| crate::voice_settings::read_config(db)["transcript_fix"][surface].clone(),
+                move |_, v| put("/api/speech/voice-settings", json!({"transcriptFix":{surface:v}})),
+            ),
+        );
+    }
+    out.push(
+        Base::direct("voice.words", "voice", "Voice Input → Words for every project", Spec::StringList { max_items: 200, max_length: 80 }).with(
+            |db| crate::voice_settings::read_config(db)["words"].clone(),
+            |_, v| put("/api/speech/voice-settings", json!({"words":v})),
+        ),
+    );
     for (event, label) in NOTIFICATION_EVENT_LABELS {
         let mut entry = Base::direct(format!("notifications.events.{event}"), "notifications", format!("Notifications → {label}"), BOOL()).with(
             move |db| crate::notifications::settings::resolve(Some(&row(db, "notifications")))["events"][event].clone(),
@@ -196,6 +224,19 @@ fn core() -> Vec<Entry> {
         out.push(
             Base::direct(format!("session_trace.{field}"), "storage", label, spec)
                 .with(move |db| row(db, "session_trace").get(field).cloned().filter(|v| !v.is_null()).unwrap_or(json!(default)), move |_, v| put("/api/settings/session-trace", json!({field:v})))
+                .reason(PRUNES)
+                .when(lowered, "when the limit is lowered")
+                .warns(lower_warns),
+        );
+    }
+    for (field, label, spec) in [
+        ("retention_days", "Storage → Keep the query log for", int(1, 3650, "days")),
+        ("max_size_mb", "Storage → Query log at most", int(10, 102_400, "MB")),
+    ] {
+        let default = if field == "retention_days" { 30 } else { 500 };
+        out.push(
+            Base::direct(format!("query_audit.{field}"), "storage", label, spec)
+                .with(move |db| row(db, "query_audit").get(field).cloned().filter(|v| !v.is_null()).unwrap_or(json!(default)), move |_, v| put("/api/settings/query-audit", json!({field:v})))
                 .reason(PRUNES)
                 .when(lowered, "when the limit is lowered")
                 .warns(lower_warns),
@@ -384,6 +425,25 @@ fn ai_rows(db: &Connection) -> Vec<Entry> {
             |_, v| put("/api/settings/ai", json!({"share_provider_context":v})),
         ),
     ];
+    out.push(
+        Base::card(
+            "accounts.strategy",
+            "accounts",
+            "Accounts → Which Claude account a chat uses",
+            Spec::Enum {
+                values: ["round-robin", "fill-first", "lowest-usage"].map(String::from).to_vec(),
+                labels: &[("round-robin", "Take turns"), ("fill-first", "Use one until it is full"), ("lowest-usage", "The least used")],
+            },
+        )
+        .with(
+            |db| {
+                let stored: Option<String> = db.query_row("SELECT value FROM config WHERE key='account_strategy'", [], |r| r.get(0)).ok();
+                json!(stored.unwrap_or_else(|| "round-robin".into()))
+            },
+            |_, v| put("/api/accounts/settings", json!({"strategy":v})),
+        )
+        .reason("It changes which account is charged"),
+    );
     out.extend(assistant_rows());
     out.extend(telegram_rows());
     out.push(
@@ -489,6 +549,33 @@ mod tests {
         assert_eq!(call("theme.style", json!("aurora")).body, json!({"style":"aurora","mode":"dark"}));
         assert_eq!(call("theme.mode", json!("light")).body, json!({"style":"slate","mode":"light","customThemeId":"c1"}));
         assert_eq!(call("assistant.telegram.card_desk", json!(true)).body, json!({"card_desk":true}));
+        assert_eq!(call("query_audit.retention_days", json!(7)), WriteCall { method: "PUT", path: "/api/settings/query-audit".into(), body: json!({"retention_days":7}) });
+        assert_eq!(call("query_audit.max_size_mb", json!(20)).body, json!({"max_size_mb":20}));
+        assert_eq!(call("accounts.strategy", json!("fill-first")), WriteCall { method: "PUT", path: "/api/accounts/settings".into(), body: json!({"strategy":"fill-first"}) });
+    }
+
+    #[test]
+    fn the_query_log_limits_and_the_account_strategy_are_entries_with_the_references_reads_and_tiers() {
+        let db = scratch();
+        db.execute_batch("CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+        assert_eq!((entry(&db, "query_audit.retention_days").read)(&db), json!(30));
+        assert_eq!((entry(&db, "query_audit.max_size_mb").read)(&db), json!(500));
+        assert_eq!((entry(&db, "accounts.strategy").read)(&db), json!("round-robin"));
+        store(&db, "query_audit", json!({"retention_days":9,"max_size_mb":40}));
+        db.execute("INSERT INTO config(key,value) VALUES('account_strategy','lowest-usage')", []).unwrap();
+        assert_eq!((entry(&db, "query_audit.retention_days").read)(&db), json!(9));
+        assert_eq!((entry(&db, "query_audit.max_size_mb").read)(&db), json!(40));
+        assert_eq!((entry(&db, "accounts.strategy").read)(&db), json!("lowest-usage"));
+        let days = entry(&db, "query_audit.retention_days");
+        assert_eq!(days.tier, Tier::Direct);
+        assert_eq!(days.card_reason, Some(PRUNES));
+        assert!(check_value(&days, &json!(3650)).is_ok() && check_value(&days, &json!(3651)).is_err() && check_value(&days, &json!(0)).is_err() && check_value(&days, &json!(1.5)).is_err());
+        let size = entry(&db, "query_audit.max_size_mb");
+        assert!(check_value(&size, &json!(10)).is_ok() && check_value(&size, &json!(9)).is_err() && check_value(&size, &json!(102_400)).is_ok() && check_value(&size, &json!(102_401)).is_err());
+        let strategy = entry(&db, "accounts.strategy");
+        assert_eq!(strategy.tier, Tier::Card);
+        assert_eq!(strategy.card_reason, Some("It changes which account is charged"));
+        assert!(check_value(&strategy, &json!("fill-first")).is_ok() && check_value(&strategy, &json!("random")).is_err());
     }
 
     #[test]

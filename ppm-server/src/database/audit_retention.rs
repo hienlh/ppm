@@ -99,6 +99,13 @@ fn stats(home: &Path, limit: Limits) -> Reply {
     ))
 }
 
+/// The query log's retention routes, mounted by the database router and by the settings tools' in-process router alike.
+pub(crate) fn routes() -> Router<Server> {
+    Router::new()
+        .route("/api/settings/query-audit", axum::routing::get(self::get).put(update))
+        .route("/api/settings/query-audit/logs", axum::routing::delete(clear))
+}
+
 pub(super) async fn get(State(s): State<Server>) -> Reply {
     let home = s.home.clone();
     api::db(s, move |db| stats(&home, limits(db)?)).await

@@ -25,6 +25,7 @@ mod api;
 mod basic;
 mod files;
 mod metrics;
+mod voice_settings;
 mod git_repos;
 mod git;
 mod import;
@@ -259,6 +260,7 @@ async fn run() -> storage::Result<()> {
         .merge(files::routes())
         .merge(git::routes())
         .merge(metrics::routes())
+        .merge(voice_settings::routes())
         .route("/api/project/{name}/shell/run",axum::routing::post(terminal::run::run))
         .route("/api/auth/check", get(|| async { api::ok(json!(true)) }))
         .route("/api/projects", get(api::list).post(api::add))
