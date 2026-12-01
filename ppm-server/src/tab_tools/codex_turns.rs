@@ -863,6 +863,21 @@ impl HeaderIndex {
         meta
     }
 
+    /// Whether a candidate chosen from the cache is still that file: its size and mtime now are those its header was read under.
+    /// When it changed, its header is read again (shared with the cache) and must still satisfy `holds`; a file that is gone is not a match.
+    fn current(&self, inner: &mut Inner, path: &Path, size: u64, modified: Option<std::time::SystemTime>, holds: impl Fn(&Meta) -> bool) -> bool {
+        let Ok(now) = std::fs::metadata(path) else {
+            inner.headers.remove(path);
+            return false;
+        };
+        let now = FileStat { path: path.to_owned(), size: now.len(), modified: now.modified().ok() };
+        if now.size == size && now.modified == modified {
+            return true;
+        }
+        let mut fresh = 0usize;
+        self.meta(inner, &now, &mut fresh).is_some_and(|m| holds(&m))
+    }
+
     /// One pass over `roots` in order: in each, a rollout named for the thread whose cwd is the project's, else one whose
     /// `session_meta.id` is the thread (its name may carry another id). At most `budget` headers are read from disk for the by-id
     /// part, over all passes of one lookup; an exhausted budget ends that part only, a later folder's named rollout is still looked for.
@@ -876,7 +891,7 @@ impl HeaderIndex {
             let mut ignored = 0usize;
             for (path, size, modified) in files.iter().filter(|(p, _, _)| named(p)) {
                 let meta = self.meta(inner, &stat(path, *size, *modified), &mut ignored);
-                if meta.and_then(|m| m.cwd).is_some_and(|cwd| same_dir(&cwd, project_path)) {
+                if meta.and_then(|m| m.cwd).is_some_and(|cwd| same_dir(&cwd, project_path)) && self.current(inner, path, *size, *modified, |m| m.cwd.as_deref().is_some_and(|cwd| same_dir(cwd, project_path))) {
                     return Some(path.clone());
                 }
             }
@@ -886,7 +901,8 @@ impl HeaderIndex {
                     continue;
                 }
                 let meta = self.meta(inner, &stat(path, *size, *modified), spent);
-                if meta.is_some_and(|m| m.id.as_deref() == Some(thread_id) && m.cwd.is_some_and(|cwd| same_dir(&cwd, project_path))) {
+                let is_it = |m: &Meta| m.id.as_deref() == Some(thread_id) && m.cwd.as_deref().is_some_and(|cwd| same_dir(cwd, project_path));
+                if meta.as_ref().is_some_and(is_it) && self.current(inner, path, *size, *modified, is_it) {
                     return Some(path.clone());
                 }
             }
@@ -1112,12 +1128,17 @@ mod tests {
         let root = scratch("concurrent");
         filler(&root, 30);
         let index = std::sync::Arc::new(HeaderIndex::default());
+        // Every caller has begun before the first walk can start (the lock is held until they have), so one walk is enough for all of them;
+        // a caller that begins after a walk finished must walk again, and that is not what is measured here.
+        let held = index.inner.lock().unwrap();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let (index, root) = (index.clone(), root.clone());
                 std::thread::spawn(move || index.lookup(&[root], "/proj/app", THREAD, 5_000))
             })
             .collect();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(held);
         assert!(handles.into_iter().all(|h| h.join().unwrap().is_none()));
         assert_eq!(reads(&index), 30, "eight callers, one set of reads");
         assert_eq!(index.walks.load(std::sync::atomic::Ordering::Relaxed), 1, "and one walk");
@@ -1148,5 +1169,40 @@ mod tests {
         }
         assert_eq!(found, Some(hit));
         assert!(reads(&index) <= 13, "no header is read twice");
+    }
+
+    #[test]
+    fn a_positive_hit_is_checked_against_the_file_as_it_is_now() {
+        let root = scratch("positive");
+        let hit = put(&root, THREAD, THREAD, "/proj/app");
+        let index = HeaderIndex::default();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), Some(hit.clone()));
+        assert_eq!(reads(&index), 1);
+        // Within the listing's lifetime: unchanged is answered from the cache, with no read.
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), Some(hit.clone()));
+        assert_eq!(reads(&index), 1);
+        // The rollout is replaced by one of another project: its header is read again and the hit is gone.
+        std::fs::write(&hit, format!("{}\n", json!({"type":"session_meta","payload":{"id":THREAD,"cwd":"/proj/elsewhere","pad":"x"}}))).unwrap();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), None);
+        assert_eq!(reads(&index), 2, "the replaced file was read once");
+        // And back to the project's: found again, one more read.
+        std::fs::write(&hit, format!("{}\n", json!({"type":"session_meta","payload":{"id":THREAD,"cwd":"/proj/app","pad":"xyz"}}))).unwrap();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), Some(hit.clone()));
+        assert_eq!(reads(&index), 3);
+        // Removed: no longer a match, even though the listing still names it.
+        std::fs::remove_file(&hit).unwrap();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), None);
+    }
+
+    #[test]
+    fn a_header_fallback_hit_is_checked_too() {
+        let root = scratch("positive-id");
+        let hit = put(&root, "99999999-2222-4333-8444-555555555555", THREAD, "/proj/app");
+        let index = HeaderIndex::default();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), Some(hit.clone()));
+        std::fs::write(&hit, format!("{}\n", json!({"type":"session_meta","payload":{"id":"aaaaaaaa-2222-4333-8444-555555555555","cwd":"/proj/app","pad":"x"}}))).unwrap();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), None, "its header now names another thread");
+        std::fs::remove_file(&hit).unwrap();
+        assert_eq!(index.lookup(&[root.clone()], "/proj/app", THREAD, 5_000), None);
     }
 }
