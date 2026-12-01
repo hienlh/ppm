@@ -362,9 +362,13 @@ const byKey = (list, key) => list.find((x) => x.issueKey === key).id;
 const rid3 = byKey(extraTs.body.data, "PROJ-201");
 const rid4 = byKey(extraTs.body.data, "PROJ-202");
 const rid5 = byKey(extraTs.body.data, "PROJ-203");
+const rid6 = byKey(extraTs.body.data, "PROJ-204");
+const rid7 = byKey(extraTs.body.data, "PROJ-205");
 assert.equal(rid3, byKey(extraRs.body.data, "PROJ-201"));
 assert.equal(rid4, byKey(extraRs.body.data, "PROJ-202"));
 assert.equal(rid5, byKey(extraRs.body.data, "PROJ-203"));
+assert.equal(rid6, byKey(extraRs.body.data, "PROJ-204"));
+assert.equal(rid7, byKey(extraRs.body.data, "PROJ-205"));
 
 // 5a. Configured default_provider = "codex" creates a new Codex chat using the managed Codex account!
 await compare("debug rid4 on configured codex provider", `/api/jira/results/${rid4}/debug`, "POST", { prompt: "Inspect PROJ-202 via Codex" }, { expectStatus: 200 });
@@ -442,7 +446,114 @@ check(
   { ts: normTs(codexResTs), rs: normTs(codexResRs) },
 );
 
-// 5c. All managed Claude accounts disabled -> neither side runs ambient Claude; both settle identically with no transcript!
+// 5c. Configured non-Claude/Codex provider ("cursor") for a new debug chat, persisted provider & history,
+// and resume on Cursor after switching default_provider back to "claude"!
+for (const side of ["ts", "rs"]) {
+  const r = await call(side, "/api/settings/ai", "PUT", {
+    default_provider: "cursor",
+    providers: { cursor: { type: "cli", cli_command: "cursor-agent", permission_mode: "bypassPermissions" } },
+  });
+  assert.equal(r.status, 200, `${side} set default_provider=cursor failed: ${JSON.stringify(r)}`);
+}
+await compare("debug rid6 on configured cursor provider", `/api/jira/results/${rid6}/debug`, "POST", { prompt: "Inspect PROJ-204 via Cursor" }, { expectStatus: 200 });
+const [curDoneTs, curDoneRs] = await Promise.all([waitStatus("ts", rid6, "done"), waitStatus("rs", rid6, "done")]);
+check(
+  "new debug session uses configured cursor provider TS==Rust",
+  curDoneTs.status === "done"
+    && curDoneRs.status === "done"
+    && !!curDoneTs.sessionId
+    && !!curDoneRs.sessionId
+    && curDoneTs.aiSummary === "cursor-debug:resume=false:force=true:Inspect PROJ-204 via Cursor"
+    && curDoneRs.aiSummary === "cursor-debug:resume=false:force=true:Inspect PROJ-204 via Cursor",
+  { ts: normTs(curDoneTs), rs: normTs(curDoneRs) },
+);
+const [curListTs, curListRs] = await Promise.all([
+  call("ts", "/api/project/jirademo/chat/sessions?providerId=cursor", "GET"),
+  call("rs", "/api/project/jirademo/chat/sessions?providerId=cursor", "GET"),
+]);
+check(
+  "cursor debug session persisted under providerId=cursor TS==Rust",
+  curListTs.status === 200
+    && curListRs.status === 200
+    && (curListTs.body?.data?.sessions ?? []).some((s) => s.id === curDoneTs.sessionId && s.providerId === "cursor")
+    && (curListRs.body?.data?.sessions ?? []).some((s) => s.id === curDoneRs.sessionId && s.providerId === "cursor"),
+  { ts: curListTs.body?.data?.sessions, rs: curListRs.body?.data?.sessions },
+);
+const [curHistTs, curHistRs] = await Promise.all([
+  call("ts", `/api/project/jirademo/chat/sessions/${curDoneTs.sessionId}/messages?providerId=cursor`, "GET"),
+  call("rs", `/api/project/jirademo/chat/sessions/${curDoneRs.sessionId}/messages?providerId=cursor`, "GET"),
+]);
+check(
+  "opened Cursor debug session history matches TS==Rust",
+  curHistTs.status === 200
+    && curHistRs.status === 200
+    && JSON.stringify(simplMsgs(curHistTs)) === JSON.stringify(simplMsgs(curHistRs))
+    && simplMsgs(curHistRs).some((m) => m.role === "user" && m.content.includes("Inspect PROJ-204 via Cursor"))
+    && simplMsgs(curHistRs).some((m) => m.role === "assistant" && m.content === "cursor-debug:resume=false:force=true:Inspect PROJ-204 via Cursor"),
+  { ts: simplMsgs(curHistTs), rs: simplMsgs(curHistRs) },
+);
+
+// Cancel a paused Cursor debug session on rid7, switch default_provider back to "claude", then resume -> MUST stay on Cursor!
+writeFileSync("/scratch/cursor-pause-init", "1");
+try {
+  await compare("debug rid7 on cursor (paused before init)", `/api/jira/results/${rid7}/debug`, "POST", { prompt: "Pause PROJ-205" }, { expectStatus: 200 });
+  for (const side of ["ts", "rs"]) {
+    for (let i = 0; i < 60; i++) {
+      const r = await call(side, `/api/jira/results/${rid7}`, "GET");
+      if (r.body?.data?.status === "running" && r.body?.data?.sessionId) break;
+      await Bun.sleep(25);
+    }
+  }
+  for (let i = 0; i < 80; i++) {
+    if (existsSync("/scratch/cursor-init-paused")) {
+      const lines = readFileSync("/scratch/cursor-init-paused", "utf8").trim().split("\n").filter(Boolean);
+      if (lines.length >= 2) break;
+    }
+    await Bun.sleep(25);
+  }
+  await compare("cancel paused cursor debug session", `/api/jira/results/${rid7}/cancel`, "POST", {}, { expectStatus: 200 });
+  writeFileSync("/scratch/cursor-abort-init", "1");
+} finally {
+  if (existsSync("/scratch/cursor-pause-init")) rmSync("/scratch/cursor-pause-init", { force: true });
+  if (existsSync("/scratch/cursor-init-paused")) rmSync("/scratch/cursor-init-paused", { force: true });
+}
+await Promise.all([waitStatus("ts", rid7, "failed"), waitStatus("rs", rid7, "failed")]);
+for (const side of ["ts", "rs"]) {
+  for (let i = 0; i < 60; i++) {
+    const r = await call(side, `/api/jira/results/${rid7}/cancel`, "POST", {});
+    if (r.status === 404) break;
+    await Bun.sleep(50);
+  }
+}
+if (existsSync("/scratch/cursor-abort-init")) rmSync("/scratch/cursor-abort-init", { force: true });
+for (const side of ["ts", "rs"]) {
+  const r = await call(side, "/api/settings/ai", "PUT", { default_provider: "claude" });
+  assert.equal(r.status, 200);
+}
+await compare("resume failed Cursor debug session while default is claude", `/api/jira/results/${rid7}/resume`, "POST", { prompt: "Finish PROJ-205 on Cursor" }, { expectStatus: 200 });
+const [curResTs, curResRs] = await Promise.all([waitStatus("ts", rid7, "done"), waitStatus("rs", rid7, "done")]);
+check(
+  "resumed Cursor debug session stays on Cursor after default switches to claude TS==Rust",
+  curResTs.status === "done"
+    && curResRs.status === "done"
+    && /^cursor-debug:resume=(true|false):force=true:Finish PROJ-205 on Cursor$/.test(curResTs.aiSummary)
+    && /^cursor-debug:resume=(true|false):force=true:Finish PROJ-205 on Cursor$/.test(curResRs.aiSummary),
+  { ts: normTs(curResTs), rs: normTs(curResRs) },
+);
+const [curList2Ts, curList2Rs] = await Promise.all([
+  call("ts", "/api/project/jirademo/chat/sessions?providerId=cursor", "GET"),
+  call("rs", "/api/project/jirademo/chat/sessions?providerId=cursor", "GET"),
+]);
+check(
+  "resumed Cursor debug session persisted under providerId=cursor TS==Rust",
+  curList2Ts.status === 200
+    && curList2Rs.status === 200
+    && (curList2Ts.body?.data?.sessions ?? []).some((s) => s.id === curResTs.sessionId && s.providerId === "cursor")
+    && (curList2Rs.body?.data?.sessions ?? []).some((s) => s.id === curResRs.sessionId && s.providerId === "cursor"),
+  { ts: curList2Ts.body?.data?.sessions, rs: curList2Rs.body?.data?.sessions },
+);
+
+// 5d. All managed Claude accounts disabled -> neither side runs ambient Claude; both settle identically with no transcript!
 for (const side of ["ts", "rs"]) {
   const r = await call(side, `/api/accounts/${claudeAcctIds[side]}`, "PATCH", { status: "disabled" });
   assert.equal(r.status, 200, `${side} disable claude account failed: ${JSON.stringify(r)}`);

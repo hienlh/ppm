@@ -84,6 +84,8 @@ Bun.serve({
             makeIssue("PROJ-201", "Auth token expiry edge case"),
             makeIssue("PROJ-202", "Codex provider routing check"),
             makeIssue("PROJ-203", "Codex resume provider check"),
+            makeIssue("PROJ-204", "Cursor provider routing check"),
+            makeIssue("PROJ-205", "Cursor resume provider check"),
           ]
         : [
             makeIssue("PROJ-101", "Fix login crash"),

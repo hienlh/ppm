@@ -292,31 +292,28 @@ impl JiraDebugManager {
         .await;
         broadcast_status_change(&s, rid, &result.issue_key, "running", None);
 
-        let session_res: Result<String, String> = if item.resume && result.session_id.is_some() {
+        let session_res: Result<(String, String), String> = if item.resume
+            && result.session_id.is_some()
+        {
             let sid = result.session_id.clone().unwrap();
             let sid_c = sid.clone();
             let pn_c = proj_name.clone();
-            // Keep an existing session row untouched so its original provider (Claude or Codex)
-            // is preserved on resume. Only if no row exists at all, register a default Claude
-            // session matching TS `chatService.getSession(id) ?? { providerId: "claude" }`.
+            // Keep an existing session row untouched so its original provider (Claude, Codex,
+            // Cursor, or Antigravity) is preserved on resume. Only if no row exists at all,
+            // register a default Claude session matching TS `chatService.getSession(id) ?? { providerId: "claude" }`.
             api::db(s.clone(), move |c| {
-                let known: Option<String> = c
-                    .query_row(
-                        "SELECT s.id FROM chat_sessions s
-                         LEFT JOIN codex_sessions cx ON cx.id = s.id
-                         WHERE s.id = ?1 OR cx.thread_id = ?1",
-                        [&sid_c],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if known.is_none() {
+                let known = lookup_existing_session(c, &sid_c)?;
+                let open_id = if let Some(canonical) = known {
+                    canonical
+                } else {
                     c.execute(
                         "INSERT INTO chat_sessions (id, project, title, created)
                          VALUES (?1, ?2, 'Resumed Chat', strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                         rusqlite::params![sid_c, pn_c],
                     )?;
-                }
-                Ok(sid_c)
+                    sid_c.clone()
+                };
+                Ok((open_id, sid_c))
             })
             .await
             .map_err(|e| e.1)
@@ -333,18 +330,18 @@ impl JiraDebugManager {
                     .collect::<String>()
             );
             let pn_c = proj_name.clone();
+            let home_c = (*s.home).clone();
             api::db(s.clone(), move |c| {
-                let is_codex = default_ai_provider(c) == "codex";
-                let (sid, _) =
-                    crate::chat::sessions::insert_session(c, &pn_c, &title, is_codex)?;
-                Ok(sid)
+                let provider = resolve_default_provider(c, &home_c);
+                let sid = insert_provider_session(c, &pn_c, &title, provider)?;
+                Ok((sid.clone(), sid))
             })
             .await
             .map_err(|e| e.1)
         };
 
-        let session_id = match session_res {
-            Ok(sid) => sid,
+        let (open_session_id, display_session_id) = match session_res {
+            Ok(pair) => pair,
             Err(err_msg) => {
                 if !*abort_rx.borrow() {
                     let summary: String = err_msg.chars().take(300).collect();
@@ -360,17 +357,24 @@ impl JiraDebugManager {
             }
         };
 
-        let sid_c = session_id.clone();
+        let sid_c = display_session_id.clone();
         let _ = api::db(s.clone(), move |c| {
             db::update_result_status(c, rid, "running", Some(&sid_c), None)
         })
         .await;
-        broadcast_status_change(&s, rid, &result.issue_key, "running", Some(&session_id));
+        broadcast_status_change(
+            &s,
+            rid,
+            &result.issue_key,
+            "running",
+            Some(&display_session_id),
+        );
 
         let run_res = run_chat_debug_turn(
             &s,
             &proj_name,
-            &session_id,
+            &open_session_id,
+            &display_session_id,
             &prompt,
             &mut abort_rx,
         )
@@ -442,14 +446,15 @@ impl JiraDebugManager {
 async fn run_chat_debug_turn(
     s: &Server,
     proj_name: &str,
-    session_id: &str,
+    open_session_id: &str,
+    initial_display_id: &str,
     prompt: &str,
     abort_rx: &mut watch::Receiver<bool>,
 ) -> Result<(String, String), String> {
     let chat = crate::chat::socket::open_for_delivery(
         s.clone(),
         proj_name.to_string(),
-        session_id.to_string(),
+        open_session_id.to_string(),
     )
     .await
     .map_err(|e| e.1)?;
@@ -464,7 +469,7 @@ async fn run_chat_debug_turn(
     }))
     .map_err(|e| e.to_string())?;
 
-    let mut active_session_id = session_id.to_string();
+    let mut active_session_id = initial_display_id.to_string();
     let mut last_assistant_text = String::new();
     let mut saw_phase_leave = false;
 
@@ -500,7 +505,7 @@ async fn run_chat_debug_turn(
                             }
                             Some("done") => {
                                 if let Some(done_sid) = event["sessionId"].as_str().filter(|v| !v.is_empty()) {
-                                    if done_sid != session_id {
+                                    if done_sid != open_session_id {
                                         active_session_id = done_sid.to_string();
                                     }
                                 }
@@ -562,6 +567,56 @@ fn default_ai_provider(db: &rusqlite::Connection) -> String {
     .unwrap_or_else(|| "claude".into())
 }
 
+/// Resolve the active default provider identically to TS `providerRegistry.getDefault()` +
+/// `chat/sessions.rs`: pick the configured `default_provider` when it is registered/available on
+/// this host, falling back to `"claude"` otherwise.
+fn resolve_default_provider(db: &rusqlite::Connection, home: &std::path::Path) -> &'static str {
+    match default_ai_provider(db).as_str() {
+        "codex" => "codex",
+        "cursor" if crate::cursor::is_available() => "cursor",
+        "antigravity" if crate::antigravity::connection::is_available(Some(home)) => "antigravity",
+        _ => "claude",
+    }
+}
+
+fn insert_provider_session(
+    db: &rusqlite::Connection,
+    project: &str,
+    title: &str,
+    provider: &str,
+) -> rusqlite::Result<String> {
+    let codex = provider == "codex";
+    let (sid, _) = crate::chat::sessions::insert_session(db, project, title, codex)?;
+    if matches!(provider, "cursor" | "antigravity") {
+        db.execute(
+            "INSERT INTO other_chat_providers(id, provider) VALUES (?1, ?2)",
+            rusqlite::params![sid, provider],
+        )?;
+    }
+    if provider == "cursor" {
+        db.execute("INSERT INTO cursor_sessions(id) VALUES (?1)", [&sid])?;
+    } else if provider == "antigravity" {
+        db.execute("INSERT INTO antigravity_sessions(id) VALUES (?1)", [&sid])?;
+    }
+    Ok(sid)
+}
+
+fn lookup_existing_session(
+    db: &rusqlite::Connection,
+    sid: &str,
+) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        "SELECT s.id FROM chat_sessions s
+         LEFT JOIN codex_sessions cx ON cx.id = s.id
+         LEFT JOIN antigravity_sessions ag ON ag.id = s.id
+         LEFT JOIN cursor_sessions cur ON cur.id = s.id
+         WHERE s.id = ?1 OR cx.thread_id = ?1 OR ag.acp_id = ?1 OR cur.cli_id = ?1",
+        [sid],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 fn broadcast_status_change(
     s: &Server,
     result_id: i64,
@@ -579,4 +634,49 @@ fn broadcast_status_change(
         payload["sessionId"] = json!(sid);
     }
     let _ = s.events.send(payload.to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_db() -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, project TEXT, title TEXT, created TEXT);
+             CREATE TABLE codex_sessions (id TEXT PRIMARY KEY, thread_id TEXT);
+             CREATE TABLE other_chat_providers (id TEXT PRIMARY KEY, provider TEXT NOT NULL);
+             CREATE TABLE cursor_sessions (id TEXT PRIMARY KEY, cli_id TEXT);
+             CREATE TABLE antigravity_sessions (id TEXT PRIMARY KEY, acp_id TEXT);",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn provider_sessions_persist_and_resolve_on_resume() {
+        let db = test_db();
+        let claude_id = insert_provider_session(&db, "demo", "Claude", "claude").unwrap();
+        let codex_id = insert_provider_session(&db, "demo", "Codex", "codex").unwrap();
+        let cursor_id = insert_provider_session(&db, "demo", "Cursor", "cursor").unwrap();
+        let ag_id = insert_provider_session(&db, "demo", "Antigravity", "antigravity").unwrap();
+
+        db.execute("UPDATE codex_sessions SET thread_id = 'cx-thread-1' WHERE id = ?1", [&codex_id]).unwrap();
+        db.execute("UPDATE cursor_sessions SET cli_id = 'cur-cli-1' WHERE id = ?1", [&cursor_id]).unwrap();
+        db.execute("UPDATE antigravity_sessions SET acp_id = 'ag-acp-1' WHERE id = ?1", [&ag_id]).unwrap();
+
+        assert_eq!(lookup_existing_session(&db, &claude_id).unwrap(), Some(claude_id.clone()));
+        assert_eq!(lookup_existing_session(&db, "cx-thread-1").unwrap(), Some(codex_id.clone()));
+        assert_eq!(lookup_existing_session(&db, "cur-cli-1").unwrap(), Some(cursor_id.clone()));
+        assert_eq!(lookup_existing_session(&db, "ag-acp-1").unwrap(), Some(ag_id.clone()));
+
+        let cur_provider: String = db
+            .query_row("SELECT provider FROM other_chat_providers WHERE id = ?1", [&cursor_id], |r| r.get(0))
+            .unwrap();
+        let ag_provider: String = db
+            .query_row("SELECT provider FROM other_chat_providers WHERE id = ?1", [&ag_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cur_provider, "cursor");
+        assert_eq!(ag_provider, "antigravity");
+    }
 }
