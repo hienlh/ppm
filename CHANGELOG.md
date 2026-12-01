@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.26.52] - 2026-12-01
+
+### Changed
+
+- **Bypass asks for nothing again**, as before 0.26.50; the always-ask limits apply in Bypass only if you turn on the new "Always-ask limits also in Bypass" switch (off by default).
+
+### Fixed
+
+- **Smart runs read-only shell commands without a card**, long PowerShell pipelines, `Select-String`, git and `gh` reads included; read-only commands also run unasked in Ask mode.
+- **Fewer false always-ask cards**: deleting a scratch or temp folder the command made, a test home under temp, directory listings, GitHub reads and PR or issue comments posted through `gh api` no longer ask; a project that lives under temp is still protected.
+- **Smart's judge answers faster**: it stays warm with thinking off, reads who sent the request, and a command that would only read no longer gets a card just because the judge timed out.
+
 ## [0.26.51] - 2026-11-30
 
 ### Fixed
