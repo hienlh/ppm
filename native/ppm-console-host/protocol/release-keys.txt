@@ -1,8 +1,12 @@
 # Release public keys for signed packages (stage-ui, stage-core), one minisign public key (the base64
 # line of a minisign .pub file) per line. Lines starting with # are ignored.
 #
-# Empty until the owner generates the release key (security design D17: minisign -G, the secret key
-# encrypted with a password, kept on Google Drive, the password never on the Drive). While empty, the
-# core refuses every staged package.
+# The owner's release key (security design D17: minisign -G, the secret key encrypted with a password,
+# kept on Google Drive, the password never on the Drive). The secret key never comes near this repository.
 #
-# A new key is added here in a core signed with an old key, before anything is signed with it.
+# Rotating: add the new key here beside the old one, release a core carrying both (signed with the old
+# key), and only then sign with the new key; drop the old line in a later core. A core with no key here
+# refuses every staged package.
+
+# minisign public key 0EE97E853C42DBBA, added 2026-12-01.
+RWS620I8hX7pDpe/zZGEOzyJkGkjHwCYtv5MWUO7URdukJFIK5fQXIu8

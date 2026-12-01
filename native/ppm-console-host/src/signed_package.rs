@@ -365,12 +365,39 @@ pub(crate) mod tests {
         assert_eq!(compare_versions("1.0", "1.0.0"), None);
     }
 
+    /// The owner's release key, as the owner gave it (its public half only).
+    const OWNER_KEY: &str = "RWS620I8hX7pDpe/zZGEOzyJkGkjHwCYtv5MWUO7URdukJFIK5fQXIu8";
+
     #[test]
-    fn this_build_reads_its_release_key_list() {
-        // Empty until the release key exists (security design D17): staging is then refused.
-        match release_keys() {
-            Ok(keys) => assert!(!keys.is_empty()),
-            Err(e) => assert!(e.contains("no release key")),
-        }
+    fn this_build_carries_the_owners_release_key_0ee97e853c42dbba() {
+        let keys = release_keys().expect("the release key list parses");
+        assert_eq!(keys.len(), 1);
+        assert!(RELEASE_KEYS.lines().any(|l| l.trim() == OWNER_KEY));
+        // A minisign public key is "Ed", the key id (8 bytes, little-endian), then the 32-byte key.
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::STANDARD.decode(OWNER_KEY).unwrap();
+        assert_eq!((raw.len(), &raw[..2]), (42, &b"Ed"[..]));
+        let mut id = raw[2..10].to_vec();
+        id.reverse();
+        let hex: String = id.iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(hex, "0EE97E853C42DBBA");
+    }
+
+    /// A signature carrying the owner key's id but not made with the owner's secret key is refused.
+    /// (No valid signature exists in this repository: only the owner can make one.)
+    #[test]
+    fn a_forged_signature_under_the_owners_key_id_is_refused() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let raw = base64::engine::general_purpose::STANDARD.decode(OWNER_KEY).unwrap();
+        let key_id = &raw[2..10];
+        let mut sig = b"Ed".to_vec();
+        sig.extend_from_slice(key_id);
+        sig.extend_from_slice(&[7u8; 64]);
+        let text = format!("untrusted comment: forged\n{}\ntrusted comment: timestamp:0\tfile:manifest.json\n{}\n", b64(&sig), b64(&[9u8; 64]));
+        let signature = Signature::decode(&text).expect("well-formed, so it reaches the key check");
+        let key = PublicKey::from_base64(OWNER_KEY).unwrap();
+        assert!(key.verify(b"{\"name\":\"ppm-console-ui\"}", &signature, false).is_err());
+        assert!(key.verify(b"{\"name\":\"ppm-console-ui\"}", &signature, true).is_err());
     }
 }
