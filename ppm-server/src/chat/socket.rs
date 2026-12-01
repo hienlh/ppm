@@ -887,11 +887,7 @@ impl Turn {
         }
         let _stream = LiveStream(self.preview.clone());
         self.preview.lock().unwrap().stream_start = Some(jiff::Timestamp::now().as_millisecond());
-        if mode == "bypassPermissions" {
-            conn.initialize().await?;
-        } else {
-            conn.initialize_with(json!({"subtype":"initialize","hooks":{"PreToolUse":[{"hookCallbackIds":["approve-write"]}]}})).await?;
-        }
+        conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
         let mut turn = uuid::Uuid::new_v4().to_string();
         let mut active_content=msg["content"].as_str().unwrap_or("").to_owned();
         user_content=with_card_notes(&self.project,&self.id,&msg,&user_content);
@@ -927,7 +923,7 @@ impl Turn {
                     }
                     drop(conn);
                     conn=Connection::spawn(cli.as_ref(),&self.cwd,&login,&args)?;
-                    if mode=="bypassPermissions"{conn.initialize().await?;}else{conn.initialize_with(json!({"subtype":"initialize","hooks":{"PreToolUse":[{"hookCallbackIds":["approve-write"]}]}})).await?;}
+                    conn.initialize_with(crate::basic::file_changes::capture::hooks(mode=="bypassPermissions")).await?;
                     conn.send(&initial_frame).await?;
                 }
                 _=async {match grace {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>{
@@ -1080,6 +1076,12 @@ impl Turn {
                         self.emit(json!({"type":"phase_changed","phase":"streaming"}));self.emit(json!({"type":"text","content":f["event"]["delta"]["text"]}));}
                     Some("control_request")=>{
                         let id=f["request_id"].as_str().unwrap_or("");
+                        if f["request"]["subtype"]=="hook_callback" && f["request"]["callback_id"]=="capture-write" {
+                            let server=self.server.clone();let session=self.id.clone();let cwd=self.cwd.clone();let input=f["request"]["input"].clone();
+                            let _=tokio::task::spawn_blocking(move||crate::basic::file_changes::capture::observe(&server,&session,std::path::Path::new(&cwd),&input)).await;
+                            conn.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":{}}})).await?;
+                            continue;
+                        }
                         let hook=f["request"]["subtype"]=="hook_callback" && f["request"]["input"]["hook_event_name"]=="PreToolUse";
                         if let Some(policy)=policy.filter(|_|hook || f["request"]["subtype"]=="can_use_tool"){
                             let (name,input)=if hook{(&f["request"]["input"]["tool_name"],&f["request"]["input"]["tool_input"])}else{(&f["request"]["tool_name"],&f["request"]["input"])};
