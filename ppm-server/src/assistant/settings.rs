@@ -11,6 +11,8 @@ pub(super) async fn get(State(s): State<Server>) -> Reply {
                     if !value.is_boolean() || v.is_boolean(){*value=v.clone();}
                 }
             }
+            settings["providers"] = provider_defaults(&saved["providers"]);
+            settings["default_provider"] = json!(saved["default_provider"].as_str().filter(|id| valid_provider_id(id)));
             if saved.get("main_session")==Some(&Value::Null){settings["main_session"]=Value::Null;}
             if let Some(enabled)=saved["settings_tools"].as_bool(){settings["settings_tools"]=json!(enabled);}
             if let Some(mode @ ("ask"|"full"))=saved["permission_mode"].as_str(){settings["permission_mode"]=json!(mode);}
@@ -22,6 +24,25 @@ pub(super) async fn get(State(s): State<Server>) -> Reply {
         let providers:Vec<_>=crate::chat::prepare::available().as_array().unwrap().iter().filter(|p|p["supportsAssistantSessions"]==true).map(|p|json!({"id":p["id"],"name":p["name"]})).collect();
         Ok(api::ok(json!({"settings":settings,"providers":providers,"limits":{"instructionsMaxChars":8000,"maxServers":20,"managerTemplateMaxBytes":16384},"managerTemplateBuiltIn":include_str!("manager-template.md")})))
     }).await
+}
+
+fn valid_provider_id(id: &str) -> bool {
+    (1..=40).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn provider_defaults(raw: &Value) -> Value {
+    let mut providers = json!({});
+    if let Some(entries) = raw.as_object() {
+        for (id, value) in entries {
+            if !valid_provider_id(id) { continue; }
+            let model = value["model"].as_str().map(|s| s.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))).filter(|s| !s.is_empty() && s.encode_utf16().count() <= 200);
+            if let Some(model) = model { providers[id]["model"] = json!(model); }
+            if let Some(effort @ ("low" | "medium" | "high" | "xhigh" | "max")) = value["effort"].as_str() {
+                providers[id]["effort"] = json!(effort);
+            }
+        }
+    }
+    providers
 }
 
 fn mask_server(server: &Value) -> Option<Value> {

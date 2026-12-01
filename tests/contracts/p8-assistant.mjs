@@ -104,15 +104,19 @@ for (const [port,home,file,query] of [
     {id:"stdio",name:"local-peer",enabled:true,transport:"stdio",command:"fixture-command",args:[],env:{EXAMPLE:synthetic}},
     {id:"http",name:"http-peer",enabled:false,transport:"http",url:"http://127.0.0.1/fixture",headers:{Authorization:synthetic}}
   ];
+  const providerSettings={default_provider:"claude",providers:{claude:{model:"  fixture-model  ",effort:"high",unknown:"drop"},codex:{}}};
   if(port===8305){
-    const result=await fetch(base+"assistant/settings",{method:"PUT",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify({...settings.settings,mcp_servers:servers})});
+    const result=await fetch(base+"assistant/settings",{method:"PUT",headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify({...settings.settings,...providerSettings,mcp_servers:servers})});
     assert.equal(result.status,200);
   }else{
     const scratch=new Database(home+"/"+file);
-    scratch.query("UPDATE settings SET value=json_patch(value,?) WHERE key='assistant'").run(JSON.stringify({mcp_servers:servers}));
+    scratch.query("UPDATE settings SET value=json_patch(value,?) WHERE key='assistant'").run(JSON.stringify({...providerSettings,mcp_servers:servers}));
     scratch.close();
   }
-  const masked=(await request("GET","settings")).data.settings.mcp_servers;
+  const saved=(await request("GET","settings")).data.settings;
+  assert.equal(saved.default_provider,"claude");
+  assert.deepEqual(saved.providers,{claude:{model:"fixture-model",effort:"high"}});
+  const masked=saved.mcp_servers;
   assert.equal(masked[0].env.EXAMPLE,"");
   assert.equal(masked[1].headers.Authorization,"");
   assert.ok(!JSON.stringify(masked).includes(synthetic));
